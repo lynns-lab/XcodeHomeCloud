@@ -1223,6 +1223,10 @@ struct DistributionTests {
         try app.remove(#require(app.ledger.environments.first), client: admin)
         let access = events.filter(\.restricted)
         #expect(access.map(\.action) == ["grantTestFlight", "revokeTestFlight"])
+        let saved = try #require(events.first { $0.action == "saveEnvironment" && $0.outcome == "succeeded" }?.operationID)
+        let removed = try #require(events.first { $0.action == "removeEnvironment" }?.operationID)
+        #expect(saved != removed)
+        #expect(access.compactMap(\.operationID) == [saved, removed])
         #expect(access.allSatisfy { $0.client == admin && $0.repository == original.id && $0.details == ["clientID": paired.uuidString] })
     }
 
@@ -1360,6 +1364,15 @@ struct DistributionTests {
         var local = KeyGrant(.privateRun, repository: repo)
         local.alias = "DEPLOY_TOKEN"
         let environment = RepositoryEnvironment(store: MemorySecretStore())
+        var authorized = true
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.repositoryEntries(.init(repository: repo, kind: .secret, action: .set("deploy_token", "value", replacing: false))) {
+                guard authorized else { throw HostSettingsError("Repository deselected") }
+                authorized = false
+                return environment
+            }
+        }
+        #expect(try environment.executionValues().secrets.isEmpty)
         for kind in [RepositoryKeyKind.secret, .variable] {
             _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false))) { environment }
             await #expect(throws: HostSettingsError.self) {

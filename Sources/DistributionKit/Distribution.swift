@@ -370,13 +370,14 @@ package final class DistributionManager {
     }
 
     package func apply(_ proposed: SigningEnvironment, update: SigningUpdate, settings: any DistributionHost, client: UUID? = nil) async throws {
+        let operationID = UUID()
         var outcome = "failed"
         defer {
             var details: [String: String] = [:]
             if outcome == "succeeded" {
                 details["environmentRevision"] = ledger.environments.first { $0.id == proposed.id }?.revision.uuidString
             }
-            audit(.init("saveEnvironment", outcome, client: client, repository: proposed.id, details: details))
+            audit(.init("saveEnvironment", outcome, client: client, repository: proposed.id, operationID: operationID, details: details))
         }
         guard settings.canDistribute(proposed) else { throw HostSettingsError("Save a verified private repository first.") }
         let old = ledger.environments.first { $0.id == proposed.id }
@@ -394,7 +395,7 @@ package final class DistributionManager {
         entry.allowedMacs = try settings.approvedMacs(entry.allowedMacs ?? [:])
         try update.install(profiles) { fingerprint in
             audit(.init("certificateInstalled", "succeeded", client: client, repository: proposed.id,
-                        restricted: true, details: ["fingerprint": fingerprint]))
+                        operationID: operationID, restricted: true, details: ["fingerprint": fingerprint]))
         }
         entry = try await keys.register(entry, update: update)
         if let client { try settings.requireAdmin(client) }
@@ -402,26 +403,27 @@ package final class DistributionManager {
             throw HostSettingsError("Keys were registered. Refresh the environment before saving.")
         }
         try configure(entry)
-        recordAccessChanges(from: old, to: entry, client: client)
+        recordAccessChanges(from: old, to: entry, client: client, operationID: operationID)
         outcome = "succeeded"
     }
 
     package func remove(_ entry: SigningEnvironment, client: UUID? = nil) throws {
+        let operationID = UUID()
         var outcome = "failed"
-        defer { audit(.init("removeEnvironment", outcome, client: client, repository: entry.id)) }
+        defer { audit(.init("removeEnvironment", outcome, client: client, repository: entry.id, operationID: operationID)) }
         guard try ledger.environment(entry.id).revision == entry.revision else { throw HostSettingsError("Refresh the environment.") }
         try configure(entry, remove: true)
-        recordAccessChanges(from: entry, to: nil, client: client)
+        recordAccessChanges(from: entry, to: nil, client: client, operationID: operationID)
         outcome = "succeeded"
     }
 
-    private func recordAccessChanges(from old: SigningEnvironment?, to new: SigningEnvironment?, client: UUID?) {
+    private func recordAccessChanges(from old: SigningEnvironment?, to new: SigningEnvironment?, client: UUID?, operationID: UUID) {
         let before = old?.allowedMacs ?? [:]
         let after = new?.allowedMacs ?? [:]
         for id in Set(before.keys).union(after.keys) where before[id] != after[id] {
             for allowed in [false, true] where (allowed ? after : before)[id] != nil {
                 audit(.init(allowed ? "grantTestFlight" : "revokeTestFlight", "succeeded",
-                            client: client, repository: new?.id ?? old?.id, restricted: true,
+                            client: client, repository: new?.id ?? old?.id, operationID: operationID, restricted: true,
                             details: ["clientID": id.uuidString]))
             }
         }

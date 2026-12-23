@@ -6,6 +6,7 @@ package struct DistributionEvent: Sendable {
     package let restricted: Bool
     package let repository: Int?
     package let runID: UUID?
+    package let operationID: UUID?
     package let client: UUID?
     package let runner: UUID?
     package let outcome: String
@@ -14,12 +15,13 @@ package struct DistributionEvent: Sendable {
 
     init(_ action: String, _ outcome: String, client: UUID?, run: DistributionRun? = nil,
          plan: ArchivePlan? = nil, repository: Int? = nil, runner: UUID? = nil,
-         reason: String? = nil, restricted: Bool = false, details: [String: String] = [:]) {
+         reason: String? = nil, operationID: UUID? = nil, restricted: Bool = false, details: [String: String] = [:]) {
         let plan = plan ?? run?.plan
         self.action = action
         self.restricted = restricted
         self.repository = plan?.environment.id ?? repository
         self.runID = plan?.id
+        self.operationID = operationID ?? plan?.id
         self.client = client
         self.runner = runner
         self.outcome = outcome

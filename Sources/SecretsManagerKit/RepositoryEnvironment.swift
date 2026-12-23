@@ -16,8 +16,9 @@ package struct RepositoryEnvironment: Sendable {
         return try JSONDecoder().decode(RepositoryValues.self, from: data)
     }
 
-    package func entries(of kind: RepositoryKeyKind, applying action: RepositoryEnvironmentRequest.Action = .list) throws -> [RepositoryEntry] {
-        var values = try executionValues()
+    package func entries(of kind: RepositoryKeyKind, applying action: RepositoryEnvironmentRequest.Action,
+                         to current: RepositoryValues) throws -> [RepositoryEntry] {
+        var values = current
         let isSecret = kind == .secret
         let field = isSecret ? \RepositoryValues.secrets : \RepositoryValues.variables
         switch action {

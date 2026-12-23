@@ -184,7 +184,9 @@ extension HostSettingsModel {
                 submitAudit(event)
             }
         }
+        let environment = RepositoryEnvironment(store: repositoryStore(request.repository.id))
         let entries = try await releaseKeys.repositoryEntries(request) {
+            outcome = "refused"
             guard self.management.coordinator == nil, self.github.selectedPrivateRepository(request.repository.id) == request.repository else {
                 throw HostSettingsError("Select this private repository on the coordinator first.")
             }
@@ -195,7 +197,7 @@ extension HostSettingsModel {
                 }
             }
             outcome = "failed"
-            return RepositoryEnvironment(store: self.repositoryStore(request.repository.id))
+            return environment
         }
         outcome = "succeeded"
         return entries

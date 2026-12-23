@@ -69,7 +69,8 @@ final class ArchiveModel {
             return
         }
         guard environment != nil else {
-            issue = "Choose Set Up Signing to configure iOS Release."
+            issue = coordinator.canAdminister ? "Choose Set Up Signing to configure iOS Release."
+                : "Ask an Admin to configure signing and allow this Mac to request TestFlight operations."
             return
         }
         guard fetchNumber else { return }

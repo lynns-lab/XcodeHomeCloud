@@ -259,6 +259,7 @@ package actor ReleaseKeychain {
     let localStore: (any SecretStore)?
     let cloud: any SynchronizedSecrets
     var generation = UUID()
+    var environmentRevision = UUID()
     var activating = false
     let distributionIdentities: @Sendable () throws -> Set<String>
     let identities: @Sendable () throws -> [DeveloperIdentity]

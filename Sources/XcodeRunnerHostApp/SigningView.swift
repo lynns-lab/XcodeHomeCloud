@@ -107,7 +107,7 @@ struct SigningView: View {
                 }
             }
             if !coordinator.canAdminister {
-                Text("An Admin can edit signing settings. TestFlight access is listed under Allowed Macs.")
+                Text("Ask an Admin to edit signing settings or add this Mac to Allowed Macs for TestFlight.")
                     .foregroundStyle(.secondary)
             } else if let administratorError {
                 Text(administratorError).foregroundStyle(.secondary)

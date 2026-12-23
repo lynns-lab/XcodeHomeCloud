@@ -291,16 +291,27 @@ extension ReleaseKeychain {
     package func repositoryEntries(_ request: RepositoryEnvironmentRequest,
                                    authorize: @MainActor @Sendable () throws -> RepositoryEnvironment) async throws -> [RepositoryEntry] {
         let environment = try await authorize()
-        try Task.checkCancellation()
-        if case .set(let name, _, _) = request.action {
-            let key = try RepositoryEnvironmentRequest.executionName(name)
-            if try localKeys().contains(where: { entry in
-                entry.key.permissions.contains { $0.repository.id == request.repository.id && $0.operation == .privateRun && $0.alias == key }
-            }) {
-                throw HostSettingsError("\(key) is a shared secret for private runs. Choose another name or revoke its permission.")
+        while true {
+            try Task.checkCancellation()
+            if case .set(let name, _, _) = request.action {
+                let key = try RepositoryEnvironmentRequest.executionName(name)
+                if try localKeys().contains(where: { entry in
+                    entry.key.permissions.contains { $0.repository.id == request.repository.id && $0.operation == .privateRun && $0.alias == key }
+                }) {
+                    throw HostSettingsError("\(key) is a shared secret for private runs. Choose another name or revoke its permission.")
+                }
             }
+            let current = try environment.executionValues()
+            // Keychain reads can block while the coordinator changes access. Re-read if a different
+            // edit reached this actor while we checked the pairing on the main actor.
+            let keys = generation, revision = environmentRevision
+            _ = try await authorize()
+            try Task.checkCancellation()
+            guard generation == keys, revision == environmentRevision else { continue }
+            let result = try environment.entries(of: request.kind, applying: request.action, to: current)
+            if request.isChange { environmentRevision = UUID() }
+            return result
         }
-        return try environment.entries(of: request.kind, applying: request.action)
     }
 
     package func addingSecrets(to values: RepositoryValues, for repository: GitHubRepository) throws -> RepositoryValues {
