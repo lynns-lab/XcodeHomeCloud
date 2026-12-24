@@ -165,7 +165,7 @@ enum HostLinkRequest: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .signingFrame, .packageData, .operation(.files), .archiveChunk: true
+        case .signingFrame, .compilerCache(.upload), .packageData, .operation(.files), .archiveChunk: true
         default: false
         }
     }
@@ -449,7 +449,8 @@ enum HostLinkReply: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .signingFrame, .packageData, .operation(.results), .operation(.output(_, nil)), .archiveEvent(.bytes): true
+        case .signingFrame, .compilerCache(.data(.some)), .packageData, .operation(.results),
+             .operation(.output(_, nil)), .archiveEvent(.bytes): true
         default: false
         }
     }

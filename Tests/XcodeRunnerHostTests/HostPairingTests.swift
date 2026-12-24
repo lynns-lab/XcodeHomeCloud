@@ -10523,29 +10523,38 @@ struct HostPairingTests {
         await management.shutDown()
     }
 
-    @Test func packageChunksUseBinaryEncoding() async throws {
+    @Test func packageAndCompilerPayloadsUseBinaryEncoding() async throws {
         let key = SymmetricKey(size: .bits256)
         let data = Data((0..<65536).map { UInt8(truncatingIfNeeded: $0) })
+        let object = CacheKey(.object, hashing: data)
         let (server, endpoint) = try await listener(key: key) { request, reply, _ in
-            guard case .packageData(let received) = request, received == data else { throw HostLinkError.unexpectedReply }
-            try await reply(.packageData(received))
+            switch request {
+            case .packageData(let received):
+                try await reply(.packageData(received))
+            case .compilerCache(.upload(let id, let received)) where id == object:
+                try await reply(.compilerCache(.data(received)))
+            default: throw HostLinkError.unexpectedReply
+            }
         }
         defer { server.cancel() }
         let connection = NetworkConnection(to: endpoint) { HostLink.clientTLS() }
         try await HostLink.authenticate(connection, key: key, identity: "listener", as: .client)
         let messages = HostLink.Messages<HostLinkRequest, HostLinkReply>(authenticated: connection)
-        let request = HostLinkRequest.packageData(data)
-        try await messages.send(request, isChunk: request.isChunk)
-        let header = try await connection.receive(exactly: 4).content
-        let count = header.reduce(0) { $0 << 8 | Int($1) }
-        let bytes = try await connection.receive(exactly: count).content
-        #expect(bytes.count < data.base64EncodedData().count)
-        let answer = try PropertyListDecoder().decode(HostLinkReply.self, from: bytes)
-        guard case .packageData(let returned) = answer else {
-            Issue.record("Expected the package data.")
-            return
+        for request in [HostLinkRequest.packageData(data), .compilerCache(.upload(object, data))] {
+            #expect(request.isChunk)
+            try await messages.send(request, isChunk: request.isChunk)
+            let header = try await connection.receive(exactly: 4).content
+            let count = header.reduce(0) { $0 << 8 | Int($1) }
+            let bytes = try await connection.receive(exactly: count).content
+            #expect(bytes.count < data.base64EncodedData().count)
+            let answer = try PropertyListDecoder().decode(HostLinkReply.self, from: bytes)
+            switch (request, answer) {
+            case (.packageData, .packageData(let returned)),
+                 (.compilerCache(.upload), .compilerCache(.data(let returned?))):
+                #expect(returned == data)
+            default: Issue.record("Expected the uploaded payload.")
+            }
         }
-        #expect(returned == data)
     }
 
     @Test func managementAuthenticatesEachTLS13ConnectionBeforeReadingRequests() async throws {
