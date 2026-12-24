@@ -89,6 +89,9 @@ let package = Package(name: "FixtureDependency",
                 options += ["--prefix-mapping", f"{checkout}=/^xcodeRunnerRepository",
                             "--prefix-mapping", f"{packages}=/^xcodeRunnerPackages"]
                 xcode_options += ["-clonedSourcePackagesDirPath", str(packages)]
+            elif not test_mode:
+                options += ["--warm-cache"]
+                xcode_options.append("-quiet")
             else:
                 options += ["--derived-data", "RelativeDerivedData"]
                 xcode_options += ["-clonedSourcePackagesDirPath", "RelativePackages"]
@@ -115,6 +118,12 @@ let package = Package(name: "FixtureDependency",
         log = result.stdout
         errors = [line for line in log.splitlines() if "error:" in line or "Expectation failed" in line]
         assert result.returncode == 0, (name, result.stderr, errors, log[-4000:])
+        if "--warm-cache" in options:
+            path = Path(next(line.removeprefix("Log: ") for line in log.splitlines() if line.startswith("Log: ")))
+            assert not (path.parent / "DerivedData").exists(), name
+            assert (path.parent / "Results.xcresult").is_dir(), name
+            assert "cacheable task" in log and "SwiftCompile" not in log, log[-500:]
+            log = path.read_text()
         assert str(storage / "CompilationCache" / repository) in log, name
         if test_mode:
             assert "Test controlledPayload() passed" in log, log[-4000:]
@@ -135,6 +144,8 @@ let package = Package(name: "FixtureDependency",
         assert [marker.read_text() for marker in queue.glob("*/cleanup-probe")] == ["obsolete"], queue
 
     actions = run("actions-explicit", work / "actions" / "checkout", "101", "actions", legacy=True)
+    warm = run("actions-warm", work / "Warm" / "checkout", "303", "actions")
+    warmed = run("after-warm", work / "Other" / "checkout", "303", "direct", test_mode="checkout")
     client_obsolete = seed_obsolete("101")
     client = run("client-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
                     test_mode="checkout")
@@ -161,10 +172,10 @@ let package = Package(name: "FixtureDependency",
     private = run("private-direct", work / "Remote" / "private" / "1" / "Checkout", "remote-abc", "direct")
     private_moved = run("private-moved", work / "Remote" / "private" / "2" / "Checkout", "remote-abc", "direct")
     private_workflow = run("private-workflow", work / "Remote" / "private" / "3" / "Checkout", "remote-abc", "workflow")
-    runs = [actions, client, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out,
+    runs = [actions, warm, warmed, client, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out,
             private, private_moved, private_workflow]
-    assert actions["missNotes"] > 0 and direct["missNotes"] > 0 and private["missNotes"] > 0, runs
-    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (client, reverse, outside, workflow, relocated, private_moved, private_workflow)), runs
+    assert warm["missNotes"] > 0 and actions["missNotes"] > 0 and direct["missNotes"] > 0 and private["missNotes"] > 0, runs
+    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (warmed, client, reverse, outside, workflow, relocated, private_moved, private_workflow)), runs
     assert opted_out["missNotes"] > 0, runs
     return runs
 

@@ -6,6 +6,7 @@ import OSLog
 import ParameterStoreKit
 import RunnerBuildKit
 import Subprocess
+import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -30,7 +31,13 @@ struct Build: BuildActionCommand {
 struct BuildForTesting: BuildActionCommand {
     static let configuration = CommandConfiguration(commandName: "build-for-testing", abstract: "Build test products for later execution.", discussion: BuildOptions.usage)
     static let action = XcodeBuildAction.buildForTesting
+    @Flag(help: "Prime the compilation cache in fresh DerivedData, then remove the test products and keep the log and result bundle.")
+    var warmCache = false
     @OptionGroup var options: BuildOptions
+
+    mutating func run() async throws {
+        try await options.run(Self.action, warmCache: warmCache)
+    }
 }
 
 struct Test: BuildActionCommand {
@@ -84,7 +91,7 @@ struct BuildOptions: ParsableArguments {
             "-allowProvisioningUpdates", "-hideShellScriptEnvironment", "-retry-tests-on-failure",
         ]
         let runnerFlags: Set<String> = [
-            "--local", "--fresh-simulator", "--cache-diagnostics", "--map-source-directory", "--no-map-source-directory",
+            "--local", "--fresh-simulator", "--warm-cache", "--cache-diagnostics", "--map-source-directory", "--no-map-source-directory",
         ]
         var action: XcodeBuildAction?
         var runner: [String] = []
@@ -177,13 +184,18 @@ struct BuildOptions: ParsableArguments {
         destinations.dropFirst().flatMap { ["-destination", $0] } + additionalArguments
     }
 
-    func run(_ action: XcodeBuildAction) async throws {
+    func run(_ action: XcodeBuildAction, warmCache: Bool = false) async throws {
         let requestedAt = Date()
+        if warmCache && (derivedData != nil || additionalArguments.contains(where: {
+            $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
+        })) {
+            throw ValidationError("--warm-cache needs fresh DerivedData. Omit --derived-data and -derivedDataPath.")
+        }
         let processEnvironment = ProcessInfo.processInfo.environment
         let host = try HostInstallation.hostedConfiguration()
         if host == nil, !local, action != .testWithoutBuilding, HostApp.executable() != nil,
            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
-            try runRemotely(action)
+            try runRemotely(action, warmCache: warmCache)
         }
         guard repositoryEnvironment == nil else {
             throw ValidationError("--repository-environment requires a remote build or test from a paired client.")
@@ -263,6 +275,8 @@ struct BuildOptions: ParsableArguments {
                 )
             }
             request.compilationCache = cache
+        } else if warmCache {
+            throw ValidationError("Use a runner or specify --compilation-cache to warm a local cache.")
         } else if cacheDiagnostics || mapSourceDirectory == true || !prefixMappings.isEmpty {
             throw ValidationError("Specify --compilation-cache with cache diagnostics, source directory mapping, or prefix mappings.")
         }
@@ -303,6 +317,11 @@ struct BuildOptions: ParsableArguments {
             let values = try JSONDecoder().decode(RepositoryValues.self, from: input)
             values.apply(to: &request)
         }
+        if warmCache {
+            // This mode displays its own summary. Keep Xcode's text metrics in the log
+            // even when the caller normally suppresses build output.
+            request.arguments.removeAll { $0 == "-quiet" || $0 == "-json" }
+        }
         if let testSourceRootVariable {
             guard !testSourceRootVariable.isEmpty, !testSourceRootVariable.contains("=") else {
                 throw ValidationError("--test-source-root-variable requires an environment variable name.")
@@ -330,7 +349,11 @@ struct BuildOptions: ParsableArguments {
                 return try maintenance.beginBuild(in: cache.directory)
             }
         }
-        runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
+        let cacheNotes = Mutex(CompilationCacheNotes())
+        if warmCache {
+            runner.observeCacheWarmup = { data in cacheNotes.withLock { $0.append(data) } }
+        }
+        runner.removesImplicitDerivedData = warmCache || action == .test || action == .testWithoutBuilding
         let operationLease: FileHandle?
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {
             let descriptor = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
@@ -395,9 +418,19 @@ struct BuildOptions: ParsableArguments {
             do {
                 let result = try await configuredRunner.run(action, request: request, requestedAt: requestedAt) { data in
                     packageFailure?.observe(data)
-                    try FileHandle.standardOutput.write(contentsOf: data)
+                    if !warmCache { try FileHandle.standardOutput.write(contentsOf: data) }
                 }
                 print("Log: \(result.logURL.path(percentEncoded: false))")
+                if warmCache {
+                    guard let usage = cacheNotes.withLock({ $0.finish() }) else {
+                        Self.replayLog(result.logURL)
+                        throw ValidationError("Xcode did not report any cacheable tasks. Check the scheme and compilation cache settings.")
+                    }
+                    let percent = Int((100 * Double(usage.hits) / Double(usage.cacheableTasks)).rounded())
+                    let note = "note: \(usage.hits) hits / \(usage.cacheableTasks) cacheable tasks (\(percent)%)\n"
+                    var mask = SecretMask(Array(request.secretEnvironment.values))
+                    try FileHandle.standardOutput.write(contentsOf: mask.consume(Data(note.utf8), finishing: true))
+                }
                 if request.secretEnvironment.isEmpty {
                     print("Result bundle: \(result.resultBundleURL.path(percentEncoded: false))")
                 } else {
@@ -405,6 +438,7 @@ struct BuildOptions: ParsableArguments {
                 }
             } catch let failure as XcodeBuildFailure {
                 if let result = failure.result {
+                    if warmCache { Self.replayLog(result.logURL) }
                     Self.writeError("Log: " + result.logURL.path(percentEncoded: false))
                 }
                 let exitCode: Int32
@@ -460,7 +494,7 @@ struct BuildOptions: ParsableArguments {
     /// Replaces this process with the app, which sends the checkout to the coordinator and shows the operation's output.
     ///
     /// The pairings with coordinators are in the app's Keychain item, and macOS gives it to the app alone.
-    private func runRemotely(_ action: XcodeBuildAction) throws -> Never {
+    private func runRemotely(_ action: XcodeBuildAction, warmCache: Bool) throws -> Never {
         let localFolders = [
             ("--derived-data", derivedData), ("--compilation-cache", compilationCache), ("--pool-directory", poolDirectory),
             ("--build-service-path", buildServicePath),
@@ -483,7 +517,8 @@ struct BuildOptions: ParsableArguments {
         guard let app = HostApp.executable() else {
             throw ValidationError("Remote builds need the xcode-runner inside XcodeHomeRunner.app, at Contents/Helpers/xcode-runner.")
         }
-        let arguments = ClientCommand.run([action.rawValue] + hostArguments, outputDirectory: Self.url(outputDirectory ?? "XcodeRunnerOutput"),
+        let command = [action.rawValue] + (warmCache ? ["--warm-cache"] : []) + hostArguments
+        let arguments = ClientCommand.run(command, outputDirectory: Self.url(outputDirectory ?? "XcodeRunnerOutput"),
                                              repositoryEnvironment: repositoryEnvironment, includePaths: includePath)
         try HostApp.replaceProcess(with: [app.path(percentEncoded: false)] + arguments)
     }
@@ -519,6 +554,19 @@ struct BuildOptions: ParsableArguments {
         add("test-source-root-variable", testSourceRootVariable)
         if !xcodeArguments.isEmpty { arguments += ["--"] + xcodeArguments }
         return arguments
+    }
+
+    private static func replayLog(_ url: URL) {
+        guard !Task.isCancelled else { return }
+        do {
+            let log = try FileHandle(forReadingFrom: url)
+            defer { try? log.close() }
+            while let data = try log.read(upToCount: 65536) {
+                try FileHandle.standardOutput.write(contentsOf: data)
+            }
+        } catch {
+            Self.writeError("Could not replay the failed build log: " + error.localizedDescription)
+        }
     }
 
     private static func writeError(_ line: String) {

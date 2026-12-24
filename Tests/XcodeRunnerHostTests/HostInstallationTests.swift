@@ -113,6 +113,15 @@ struct HostInstallationTests {
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
         #expect(FileManager.default.isExecutableFile(atPath: service.startHook.path))
         #expect(FileManager.default.fileExists(atPath: service.socket.path))
+
+        let hook = Process()
+        hook.executableURL = service.startHook
+        hook.environment = ["GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "42"]
+        try hook.run()
+        hook.waitUntilExit()
+        #expect(hook.terminationStatus == 0)
+        let pickup = service.socket.deletingLastPathComponent().appending(component: "job")
+        #expect(try String(contentsOf: pickup, encoding: .utf8) == "42 read")
     }
 
     @Test func sharedCompilerCacheIsolatesOwnersRepositoriesAndVisibility() async throws {

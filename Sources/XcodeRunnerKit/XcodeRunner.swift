@@ -17,6 +17,8 @@ public struct XcodeRunner: Sendable {
     package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
     package var removesImplicitDerivedData = false
+    /// Collect cache summaries before masking. Do not persist or display these bytes.
+    package var observeCacheWarmup: (@Sendable (Data) -> Void)?
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
     /// or SimulatorPool.defaultDirectory when no execution pool is configured.
@@ -295,6 +297,7 @@ public struct XcodeRunner: Sendable {
                     var mask = SecretMask(masks)
                     for try await buffer in execution.standardOutput {
                         let data = buffer.withUnsafeBytes { Data($0) }
+                        observeCacheWarmup?(data)
                         let safe = mask.consume(data)
                         if !safe.isEmpty { try writeOutput(safe) }
                         diagnostics.consume(data)
@@ -317,7 +320,7 @@ public struct XcodeRunner: Sendable {
                 }
                 guard case .exited(let code) = status, code != 0, action != .testWithoutBuilding else { break }
                 let diagnostics = execution.closureResult
-                if canReplayCachedDiagnostics && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
+                if observeCacheWarmup == nil && canReplayCachedDiagnostics && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
                     let uncachedSettings = assignments(CompilationCache.disabledSettings)
                     if hasConfigurationOverride {
                         // Both -xcconfig and XCODE_XCCONFIG_FILE take precedence over command-line settings.
