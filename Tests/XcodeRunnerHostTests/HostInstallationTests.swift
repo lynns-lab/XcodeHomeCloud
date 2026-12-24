@@ -314,15 +314,82 @@ struct HostInstallationTests {
         do {
             let first = try #require(buffer.reserve(key, value))
             let second = try #require(buffer.reserve(key, value))
+            var batch = SharedCompilerCache.Batch(coordinator: nil, scope: .init(repository: 1, owner: 2, isPublic: true))
+            let a = CompilerJobID(run: 1, runner: 1, name: "first")
+            let b = CompilerJobID(run: 2, runner: 2, name: "second")
+            let accepted = batch.append([key: first], from: a, limit: first.size)
+            let reused = batch.append([key: second], from: b, limit: first.size)
+            #expect(accepted && reused)
+            #expect(batch.manifests.map(\.job) == [a, b])
+            #expect(batch.bytes == first.size)
             withExtendedLifetime((first, second)) {
-                #expect(buffer.full)
+                #expect(buffer.hasFullBatch)
                 #expect(!first.reused && second.reused)
                 #expect(buffer.canReserve(key, value))
                 #expect(!buffer.canReserve(key, Data("new".utf8)))
                 #expect(buffer.reserve(key, Data("new".utf8)) == nil)
             }
         }
-        #expect(!buffer.full)
+        #expect(!buffer.hasFullBatch)
+    }
+
+    @Test func aFullTemporaryVolumeDoesNotBlockReuseOrRetryEverySave() throws {
+        let writes = Mutex(0)
+        let buffer = CompilerBuffer(memoryLimit: 0) { data in
+            let attempt = writes.withLock { $0 += 1; return $0 }
+            if attempt == 2 { throw POSIXError(.ENOSPC) }
+            return data
+        }
+        let now = ContinuousClock.now
+        let data = Data("result".utf8)
+        let first = CacheKey(.action, hashing: Data("first".utf8))
+        let second = CacheKey(.action, hashing: Data("second".utf8))
+        let saved = try #require(buffer.reserve(first, data, now: now))
+        withExtendedLifetime(saved) {
+            #expect(buffer.reserve(second, data, now: now) == nil)
+            #expect(buffer.reserve(first, data, now: now)?.reused == true)
+            #expect(buffer.reserve(second, data, now: now) == nil)
+            #expect(buffer.reserve(second, data, now: now + .seconds(1))?.data == data)
+            #expect(writes.withLock { $0 } == 3)
+        }
+    }
+
+    @Test func compilerOffersKeepOutputsWithTheirFirstActionAcrossBatches() async throws {
+        var object = CompilerObject()
+        object.blob.data = Data(repeating: 7, count: 4096)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        var lookup = CompilerActionValue()
+        lookup.entries = ["value": key.digest]
+        let action = try lookup.serializedData()
+        let first = CacheKey(.action, hashing: Data("first".utf8))
+        let second = CacheKey(.action, hashing: Data("second".utf8))
+        object.blob.data = Data(repeating: 8, count: 4096)
+        let extra = try object.serializedData()
+        let other = CacheKey(.object, hashing: extra)
+        var result = CompilerActionResult()
+        result.primary.reference.id = key.digest
+        var output = CompilerActionResult.Output()
+        output.reference.id = other.digest
+        result.outputs = [output]
+        lookup.entries = ["value": try result.serializedData()]
+        let combined = try lookup.serializedData()
+        let limit = extra.count + combined.count + 2 * key.digest.count
+        let buffer = CompilerBuffer(capacity: 2 * limit, batchLimit: limit)
+        let uploads = Mutex<[[CacheKey: Data]]>([])
+        let job = CompilerSession(buffer: buffer, read: { _ in nil }) { entries in
+            uploads.withLock { $0.append(entries.mapValues(\.data)) }
+        }
+        _ = await job.handle(.stage(key, bytes))
+        _ = await job.handle(.stage(other, extra))
+        // The first attempt cannot fit both outputs in a single offer.
+        _ = await job.handle(.stage(CacheKey(.action, hashing: Data("oversized".utf8)), combined))
+        _ = await job.handle(.stage(first, action))
+        _ = await job.handle(.stage(second, combined))
+        #expect(uploads.withLock { $0.isEmpty })
+        await job.finish()
+        #expect(uploads.withLock { $0 } == [[key: bytes, first: action], [other: extra, second: combined]])
+        #expect(!buffer.hasFullBatch)
     }
 
     @Test func slowGitHubAdmissionOnlyMissesLookupsWhilePending() async throws {
