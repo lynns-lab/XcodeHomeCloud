@@ -398,13 +398,13 @@ enum RemoteOperationClient {
         /// Release the hold if the dispatch connection cannot recover within the retry window.
         func canRetryDispatch(for timeout: Duration) -> Bool {
             guard monitored, failure == nil else { return false }
-            let now = ContinuousClock.now
+            let now = HostLink.clock.now
             let deadline = retryDeadline ?? now.advanced(by: timeout)
             guard now < deadline else { expireDispatchRetry(); return false }
             retryDeadline = deadline
             if retryExpiry == nil {
                 retryExpiry = Task {
-                    do { try await Task.sleep(until: deadline) } catch { return }
+                    do { try await HostLink.clock.sleep(until: deadline, tolerance: nil) } catch { return }
                     guard !Task.isCancelled else { return }
                     expireDispatchRetry()
                 }
@@ -633,7 +633,7 @@ enum RemoteOperationClient {
                     throw CancellationError()
                 }
                 while true {
-                    try await Task.sleep(for: RemoteOperation.keepaliveInterval)
+                    try await HostLink.clock.sleep(for: RemoteOperation.keepaliveInterval)
                     try await link.send(.operation(.keepalive))
                 }
             }

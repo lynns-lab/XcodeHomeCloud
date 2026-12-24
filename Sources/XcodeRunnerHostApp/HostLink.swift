@@ -584,8 +584,13 @@ struct PairingAgreement: Sendable {
     }
 }
 
+protocol HostDeadlineClock: Clock where Instant == ContinuousClock.Instant {}
+extension ContinuousClock: HostDeadlineClock {}
+
 /// Connections between paired Macs: a coordinator and the Macs it manages, or a paired Mac and the coordinators it shows.
 enum HostLink {
+    @TaskLocal static var clock: any HostDeadlineClock = ContinuousClock()
+
     /// Advertised by a Mac for each Mac paired with it. The app's `NSBonjourServices` lists both types.
     static let managementService = "_xcrunner._tcp"
     /// Advertised by a Mac while it waits to pair.
@@ -1117,10 +1122,11 @@ enum HostLink {
     static func within<Result: Sendable>(
         _ timeout: Duration, _ operation: @escaping @Sendable () async throws -> Result
     ) async throws -> Result {
-        try await withThrowingTaskGroup { group in
+        let deadline = clock.now + timeout
+        return try await withThrowingTaskGroup { group in
             group.addTask { try await operation() }
             group.addTask {
-                try await Task.sleep(for: timeout)
+                try await clock.sleep(until: deadline, tolerance: nil)
                 throw HostLinkError.timedOut
             }
             defer { group.cancelAll() }

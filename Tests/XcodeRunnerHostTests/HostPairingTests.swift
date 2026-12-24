@@ -21,14 +21,84 @@ import XcodeRunnerKit
 import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
+private final class ManualClock: HostDeadlineClock {
+    typealias Instant = ContinuousClock.Instant
+    private struct State {
+        var now = Instant.now
+        var timers: [UUID: (deadline: Instant, completion: AsyncStream<Void>.Continuation)] = [:]
+    }
+    private let state = Mutex(State())
+    let minimumResolution = Duration.nanoseconds(1)
+    private let readings = AsyncStream<Instant>.makeStream()
+    var now: Instant {
+        let value = state.withLock { $0.now }
+        readings.continuation.yield(value)
+        return value
+    }
+    let cancellations = AsyncStream<Instant>.makeStream()
+    private let schedules = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    func waitForCurrentTimeRead() async throws {
+        let current = state.withLock { $0.now }
+        for await value in readings.stream where value == current { return }
+        throw CancellationError()
+    }
+
+    func waitForTimer(after duration: Duration) async throws {
+        let deadline = now + duration
+        func isScheduled() -> Bool {
+            state.withLock { $0.timers.values.contains { $0.deadline == deadline } }
+        }
+        if isScheduled() { return }
+        for await _ in schedules.stream where isScheduled() { return }
+        throw CancellationError()
+    }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        let id = UUID()
+        let (events, completion) = AsyncStream<Void>.makeStream()
+        try await withTaskCancellationHandler {
+            let waiting = state.withLock { state in
+                guard !Task.isCancelled, deadline > state.now else { return false }
+                state.timers[id] = (deadline, completion)
+                return true
+            }
+            if waiting {
+                schedules.continuation.yield()
+                for await _ in events {}
+            }
+            try Task.checkCancellation()
+        } onCancel: {
+            let timer = self.state.withLock { $0.timers.removeValue(forKey: id) }
+            timer?.completion.finish()
+            self.cancellations.continuation.yield(deadline)
+        }
+    }
+
+    func advance(by duration: Duration) {
+        let ready = state.withLock { state in
+            state.now += duration
+            let expired = state.timers.filter { $0.value.deadline <= state.now }
+            for id in expired.keys { state.timers[id] = nil }
+            return expired.values
+        }
+        for timer in ready { timer.completion.finish() }
+    }
+}
+
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostPairingTests {
+    private func waitForObservation(_ condition: @escaping @MainActor () -> Bool) async throws {
+        for await ready in Observations(condition) where ready { return }
+        throw CancellationError()
+    }
+
     private func waitToPair(_ management: HostManagement, as role: PairingRole = .coordinator) async throws -> NWEndpoint {
         switch role {
         case .coordinator: management.allowManagement()
         case .client: management.allowClient()
         }
-        try await waitUntil { management.pairingWindow?.port != nil }
+        try await waitForObservation { management.pairingWindow?.port != nil }
         return try local(management.pairingWindow?.port)
     }
 
@@ -54,7 +124,7 @@ struct HostPairingTests {
     private func pair(_ macs: PairedMacs, with management: HostManagement, access: MacAccess = .developer) async throws -> PairedMac {
         let endpoint = try await waitToPair(management, as: macs.role)
         let pairing = Task { try await macs.pair(at: endpoint, access: access) }
-        try await waitUntil { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
+        try await waitForObservation { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
         #expect(management.pairingWindow?.request?.access == access)
         #expect(macs.codeConfirmation?.code == management.pairingWindow?.request?.code)
         macs.confirmCode()
@@ -121,7 +191,7 @@ struct HostPairingTests {
         host.management.start()
         worker.management.start()
         defer { await host.management.shutDown(); await worker.management.shutDown() }
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         let endpoint = try local(worker.management.managementPort)
         #expect(host.managedMacs.runnerClients.isEmpty)
         let original = try #require(workerStore.read())
@@ -137,7 +207,7 @@ struct HostPairingTests {
         let retry = managedMac(store: writable, at: root.appending(path: "Mini"))
         retry.management.start()
         defer { await retry.management.shutDown() }
-        try await waitUntil { retry.management.managementPort != nil }
+        try await waitForObservation { retry.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: id, at: try local(retry.management.managementPort))
         #expect(retry.management.clientGrant == granted)
         #expect(host.managedMacs.settingsSyncErrors().isEmpty)
@@ -158,7 +228,7 @@ struct HostPairingTests {
         defer { await restarted.management.shutDown() }
         let runner = managedMac(store: writable, at: root.appending(path: "Mini"))
         let client = try #require(runner.management.grantedHost)
-        try await waitUntil { restarted.management.ports[client.id] != nil }
+        try await waitForObservation { restarted.management.ports[client.id] != nil }
         let address = try local(restarted.management.ports[client.id])
         let reply = try await HostLink.send(.runs, to: address, key: client.pairing.symmetricKey, identity: client.id.uuidString)
         guard case .runs = reply else { throw HostLinkError.unexpectedReply }
@@ -198,12 +268,12 @@ struct HostPairingTests {
             await other.management.shutDown()
         }
         for (mac, service) in [(first, worker), (second, other)] {
-            try await waitUntil { service.management.managementPort != nil }
+            try await waitForObservation { service.management.managementPort != nil }
             await host.managedMacs.checkStatus(of: mac.id, at: try local(service.management.managementPort))
         }
         let grant = try #require(worker.management.grantedHost)
         let sibling = try #require(other.management.grantedHost)
-        try await waitUntil { host.management.ports[grant.id] != nil && host.management.ports[sibling.id] != nil }
+        try await waitForObservation { host.management.ports[grant.id] != nil && host.management.ports[sibling.id] != nil }
         let address = try local(host.management.ports[grant.id])
         let otherAddress = try local(host.management.ports[sibling.id])
         await client.checkStatus(of: grant.id, at: address)
@@ -247,12 +317,12 @@ struct HostPairingTests {
             await runner.management.shutDown()
             await client.shutDown()
         }
-        try await waitUntil { runner.management.managementPort != nil }
+        try await waitForObservation { runner.management.managementPort != nil }
         let management = try local(runner.management.managementPort)
         await host.managedMacs.checkStatus(of: mac.id, at: management)
         let grant = try #require(runner.management.clientGrant)
         let credential = try #require(runner.management.grantedHost)
-        try await waitUntil { host.management.ports[grant.id] != nil && host.management.ports[regular.id] != nil }
+        try await waitForObservation { host.management.ports[grant.id] != nil && host.management.ports[regular.id] != nil }
         let address = try local(host.management.ports[grant.id])
         let (server, reverse) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) { request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
@@ -381,7 +451,7 @@ struct HostPairingTests {
         #expect(!host.managedMacs.allowsCompilerCache(.open(repository: 7, isPublic: nil, job: nil), from: mac.pairing))
         #expect(host.managedMacs.allowsCompilerCache(.open(repository: 7, isPublic: true, job: nil), from: mac.pairing))
         worker.publicVM = .init(repositoryID: 7, repository: nil, state: .waitingForJob)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
         let first = try #require(worker.management.clientGrant)
         #expect(host.authorizesClient(first.id))
@@ -404,7 +474,7 @@ struct HostPairingTests {
         }
         restored.management.start()
         defer { await restored.management.shutDown() }
-        try await waitUntil { restored.management.managementPort != nil }
+        try await waitForObservation { restored.management.managementPort != nil }
         let endpoint = try local(restored.management.managementPort)
         if !reportsToCoordinator {
             // The coordinator missed the dedicated service entirely. Even if it cannot save the
@@ -497,7 +567,7 @@ struct HostPairingTests {
         #expect(PairedMacs(store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false).macs == [mac])
         #expect(HostManagement(store: managedStore, name: "Managed", advertises: false).coordinator == management.coordinator)
 
-        try await waitUntil { management.managementPort != nil }
+        try await waitForObservation { management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(management.managementPort))
         #expect(macs.status(of: mac.id) == .online)
         // A coordinator registers the Mac's runners from its own sign-in, and leaves the Mac's GitHub settings alone.
@@ -557,7 +627,7 @@ struct HostPairingTests {
 
         occupied.task.cancel()
         _ = await occupied.task.result
-        try await waitUntil { management.managementPort != nil }
+        try await waitForObservation { management.managementPort != nil }
         #expect(management.errorMessage == nil)
         let reply = try await HostLink.send(.unpair, to: occupied.endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
         guard case .unpaired = reply else {
@@ -618,7 +688,7 @@ struct HostPairingTests {
         let managed = managedMac(at: root)
         let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: managed.management)
-        try await waitUntil { managed.management.managementPort != nil }
+        try await waitForObservation { managed.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
         #expect(macs.status(of: mac.id) == .online)
 
@@ -714,7 +784,7 @@ struct HostPairingTests {
             await coordinator.managedMacs.shutDown()
             await client.shutDown()
         }
-        try await waitUntil { runner.management.managementPort != nil && coordinator.management.ports[shown.id] != nil }
+        try await waitForObservation { runner.management.managementPort != nil && coordinator.management.ports[shown.id] != nil }
         runner.sampleResources()
         runner.sampleResources()
         await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
@@ -1161,8 +1231,7 @@ struct HostPairingTests {
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedClient(host: shown)
         let slow = UUID(), selected = UUID()
-        let held = Mutex(false)
-        let release = AsyncStream<Void>.makeStream()
+        let pending = AsyncStream<Void>.makeStream()
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             switch request {
             case .settings(.read):
@@ -1172,8 +1241,10 @@ struct HostPairingTests {
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
             case .macs(.read(let id)):
                 if id == slow {
-                    held.withLock { $0 = true }
-                    for await _ in release.stream {}
+                    // Leave this request unanswered. The listener reads again until
+                    // the client closes the connection when it leaves this pane.
+                    pending.continuation.finish()
+                    return
                 } else if id == selected {
                     await MainActor.run { runner.runnerScanError = runner.runnerScanError == nil ? "Unreadable" : nil }
                 }
@@ -1191,17 +1262,23 @@ struct HostPairingTests {
             }
             try await reply(.macs(report))
         }
-        defer { release.continuation.finish(); server.task.cancel(); await pairing.shutDown() }
+        defer {
+            await pairing.shutDown()
+            server.task.cancel()
+            _ = await server.task.result
+        }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         let window = ClientWindowModel(pairing: pairing, pane: .general)
-        let pane = try #require(window.panes?.runner(selected))
+        let panes = try #require(window.panes)
+        let pane = panes.runner(selected)
         window.start()
         defer { window.stop() }
-        try await waitUntil { held.withLock { $0 } }
+        for await _ in pending.stream {}
+        try Task.checkCancellation()
         window.pane = .settings(.managedMac(selected))
-        try await waitUntil { pane.report?.runnerScanError == "Unreadable" }
-        window.refresh()
-        try await waitUntil { pane.report?.runnerScanError == nil }
+        try await waitForObservation { pane.report?.runnerScanError == "Unreadable" }
+        panes.refreshRunners()
+        try await waitForObservation { pane.report?.runnerScanError == nil && pane.report != nil }
         #expect(pairing.macsManaged(by: shown.id).paneMessage == nil)
     }
 
@@ -1224,7 +1301,7 @@ struct HostPairingTests {
             await host.management.shutDown()
         }
         #expect(window.issues == ["The group will appear after Studio connects to this Mac."])
-        try await waitUntil { runner.management.managementPort != nil }
+        try await waitForObservation { runner.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         let granted = try #require(runner.management.grantedHost)
         try await waitUntil { window.coordinator?.remoteHost == granted }
@@ -1248,7 +1325,7 @@ struct HostPairingTests {
         localPane.setPaused(true)
         #expect(runner.isPaused)
         client.browsingStateChanged(.ready)
-        try await waitUntil { host.management.ports[granted.id] != nil }
+        try await waitForObservation { host.management.ports[granted.id] != nil }
         await client.checkStatus(of: granted.id, at: try local(host.management.ports[granted.id]))
         try await waitUntil { window.browser.report != nil }
         #expect(window.panes?.mac.isOnline == true && window.panes?.runner(mac.id) === localPane)
@@ -1283,7 +1360,7 @@ struct HostPairingTests {
             await host.management.shutDown()
             await other.management.shutDown()
         }
-        try await waitUntil { runner.management.managementPort != nil && pairedHost.management.ports[old.id] != nil }
+        try await waitForObservation { runner.management.managementPort != nil && pairedHost.management.ports[old.id] != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         let grant = try #require(runner.management.grantedHost)
         let window = ClientWindowModel(pairing: client, service: runner)
@@ -1335,7 +1412,7 @@ struct HostPairingTests {
         let draft = try #require(pane.draft)
         draft.pool.capacityInput = "2"
         #expect(pane.canSave)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
         let opened = ClientWindowModel(pairing: client, service: runner)
         let notification = HostRun.ID(client: shown.id, submission: UUID())
@@ -1426,7 +1503,7 @@ struct HostPairingTests {
             await runner.management.shutDown()
             await coordinator.managedMacs.shutDown()
         }
-        try await waitUntil { runner.management.managementPort != nil }
+        try await waitForObservation { runner.management.managementPort != nil }
         await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         runner.runnerScanError = "Unreadable"
         let window = serviceWindow(coordinator, pane: .environments)
@@ -2352,20 +2429,26 @@ struct HostPairingTests {
         let worker = managedMac(at: root.appending(path: "Worker"))
         let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
+        let clock = ManualClock()
         let unanswered = Mutex<Int?>(nil)
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
             if unanswered.withLock({ count in
                 guard let current = count else { return false }
                 count = current + 1
                 return true
-            }) { return }
+            }) {
+                clock.advance(by: HostLink.requestTimeout)
+                return
+            }
             try await reply(await worker.answer(.read))
         }
         defer { runner.task.cancel() }
         await macs.checkStatus(of: mac.id, at: runner.endpoint)
         unanswered.withLock { $0 = 0 }
         await #expect(throws: HostLinkError.timedOut) {
-            try await macs.synchronizedSettings(of: mac, at: runner.endpoint)
+            try await HostLink.$clock.withValue(clock) {
+                try await macs.synchronizedSettings(of: mac, at: runner.endpoint)
+            }
         }
         #expect(unanswered.withLock { $0 } == 1)
         await worker.management.shutDown()
@@ -2380,7 +2463,7 @@ struct HostPairingTests {
         let pane: MacPaneModel
         if paired {
             let mac = try await pair(macs, with: runner.management)
-            try await waitUntil { runner.management.managementPort != nil }
+            try await waitForObservation { runner.management.managementPort != nil }
             await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
             pane = MacPaneModel(macs: macs, id: mac.id, removed: {})
         } else {
@@ -2655,7 +2738,7 @@ struct HostPairingTests {
         }
         await restarted.refreshPoolStatus()
         restarted.management.start()
-        try await waitUntil { restarted.management.managementPort != nil }
+        try await waitForObservation { restarted.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(restarted.management.managementPort))
         #expect(pane.report?.runnerLabelsReadError != nil)
         #expect(!pane.hasEdits && !pane.canSave)
@@ -2680,7 +2763,7 @@ struct HostPairingTests {
         await runner.refreshPoolStatus()
         let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: runner.management)
-        try await waitUntil { runner.management.managementPort != nil }
+        try await waitForObservation { runner.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         let pane = MacPaneModel(macs: macs, id: mac.id, removed: {})
         let draft = try #require(pane.draft)
@@ -2709,7 +2792,7 @@ struct HostPairingTests {
         }
         await restarted.refreshPoolStatus()
         restarted.management.start()
-        try await waitUntil { restarted.management.managementPort != nil }
+        try await waitForObservation { restarted.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(restarted.management.managementPort))
         let report = try #require(pane.report)
         #expect(report.xcodeError != nil && report.runnerLabelsReadError != nil)
@@ -2786,7 +2869,7 @@ struct HostPairingTests {
         let mac = try await pair(macs, with: managed.management)
         await managed.configureDefaultPool()
         await managed.refreshPoolStatus()
-        try await waitUntil { managed.management.managementPort != nil }
+        try await waitForObservation { managed.management.managementPort != nil }
         let endpoint = try local(managed.management.managementPort)
 
         // Leaving the pane as its shared read starts must still deliver the answer to the other observers.
@@ -3143,7 +3226,7 @@ struct HostPairingTests {
             managedMacs: macs
         )
         let mac = try await pair(macs, with: managed.management)
-        try await waitUntil { managed.management.managementPort != nil }
+        try await waitForObservation { managed.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
         await coordinator.github.restore()
         coordinator.github.storageIsReady = true
@@ -3178,7 +3261,7 @@ struct HostPairingTests {
         // The listener keeps its last port after shutting down, so the new one is awaited.
         let stoppedPort = managed.management.managementPort
         managed.management.start()
-        try await waitUntil { managed.management.managementPort.map { $0 != stoppedPort } ?? false }
+        try await waitForObservation { managed.management.managementPort.map { $0 != stoppedPort } ?? false }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
         await coordinator.github.synchronize()
         #expect(coordinator.github.errorMessage == nil)
@@ -3226,10 +3309,10 @@ struct HostPairingTests {
         try await waitUntil { setup.xcodeStorageWarning == nil }
         #expect(!login.enabled)
         #expect(thisMac.management.pairingWindow?.role == .coordinator)
-        try await waitUntil { thisMac.management.pairingWindow?.port != nil }
+        try await waitForObservation { thisMac.management.pairingWindow?.port != nil }
 
         let pairing = Task { try await host.pair(at: try local(thisMac.management.pairingWindow?.port)) }
-        try await waitUntil { host.codeConfirmation != nil }
+        try await waitForObservation { host.codeConfirmation != nil }
         let code = try #require(host.codeConfirmation?.code)
         // Another code than the service's is one that another Mac showed, and the local service refuses it.
         await #expect(throws: HostSettingsError.self) { try await setup.allowPairing(showing: code == "000000" ? "111111" : "000000") }
@@ -3237,7 +3320,7 @@ struct HostPairingTests {
         #expect(thisMac.management.coordinator == nil)
 
         setup.start()
-        try await waitUntil { setup.phase == .waiting && thisMac.management.pairingWindow?.port != nil }
+        try await waitForObservation { setup.phase == .waiting && thisMac.management.pairingWindow?.port != nil }
         sheet.start()
         defer { sheet.stop() }
         host.pairableMacsChanged([.init(id: "this", name: HostPane.macName, endpoint: try local(thisMac.management.pairingWindow?.port))])
@@ -3252,7 +3335,7 @@ struct HostPairingTests {
         // General stays open when the sheet closes and the coordinator later removes this Mac.
         setup.sectionAppeared()
         defer { setup.sectionDisappeared() }
-        try await waitUntil { setup.phase == .managed && thisMac.management.managementPort != nil }
+        try await waitForObservation { setup.phase == .managed && thisMac.management.managementPort != nil }
         await host.checkStatus(of: runner.id, at: try local(thisMac.management.managementPort))
         await host.remove(runner.id)
         try #require(thisMac.management.coordinator == nil)
@@ -3311,7 +3394,7 @@ struct HostPairingTests {
         sheet.start()
         defer { sheet.stop(); await runner.management.shutDown() }
         setup.start()
-        try await waitUntil { host.managedMacs.isDiscovering && runner.management.pairingWindow?.port != nil }
+        try await waitForObservation { host.managedMacs.isDiscovering && runner.management.pairingWindow?.port != nil }
         let endpoint = try local(runner.management.pairingWindow?.port)
         host.managedMacs.pairableMacsChanged([.init(id: "this", name: HostPane.macName, endpoint: endpoint)])
         try await waitUntil { sheet.selection == "this" }
@@ -3327,6 +3410,18 @@ struct HostPairingTests {
         try await waitUntil { sheet.isChoosingMac }
         #expect(sheet.errorMessage == nil && sheet.retryMessage == nil)
         #expect(try #require(paired).id == runner.management.coordinator?.id)
+    }
+
+    private func waitForSheetDismissal(in window: NSWindow, performing action: () -> Void) async throws {
+        let (events, completion) = AsyncStream<Void>.makeStream()
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEndSheetNotification, object: window, queue: nil
+        ) { _ in completion.finish() }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        action()
+        for await _ in events {}
+        try Task.checkCancellation()
+        #expect(window.attachedSheet == nil)
     }
 
     @Test func clientVerifiesTheCoordinatorsCodeInRapportUI() async throws {
@@ -3357,8 +3452,8 @@ struct HostPairingTests {
         }
         // Dismissing the PIN prompt after a refusal leaves Add Mac open to retry.
         try await request()
-        coordinator.refusePairing()
-        try await waitUntil { model.isChoosingMac && window.attachedSheet == nil }
+        try await waitForSheetDismissal(in: window) { coordinator.refusePairing() }
+        try await waitForObservation { model.isChoosingMac }
         #expect(!finished && model.errorMessage != nil)
 
         try await request()
@@ -3370,11 +3465,11 @@ struct HostPairingTests {
         enter(code == "000000" ? "111111" : "000000")
         try await waitUntil { (editor.value(forKey: "text") as? String)?.isEmpty == true || model.codeRequest == nil }
         #expect(model.codeRequest != nil)
-        enter(code)
-        try await waitUntil { model.codeConfirmation?.isConfirmed == true && window.attachedSheet == nil }
+        try await waitForSheetDismissal(in: window) { enter(code) }
+        try await waitForObservation { model.codeConfirmation?.isConfirmed == true }
         #expect(!finished && client.macs.isEmpty)
         coordinator.allowPairing()
-        try await waitUntil { model.isChoosingMac }
+        try await waitForObservation { model.isChoosingMac }
         #expect(finished)
         #expect(client.clientHost?.name == "Coordinator")
         await coordinator.shutDown()
@@ -3397,13 +3492,13 @@ struct HostPairingTests {
             parent.dismiss(sheet)
         }
         parent.presentAsSheet(sheet)
-        try await waitUntil { coordinator.isDiscovering }
+        try await waitForObservation { coordinator.isDiscovering }
         coordinator.pairableMacsChanged([.init(id: "runner", name: runner.name, endpoint: try await waitToPair(runner))])
         model.pair()
         try await waitUntil { model.errorMessage != nil || window.attachedSheet?.attachedSheet != nil }
         let prompt = try #require(window.attachedSheet?.attachedSheet)
-        prompt.cancelOperation(nil)
-        try await waitUntil { window.attachedSheet == nil && runner.pairingWindow == nil }
+        try await waitForSheetDismissal(in: window) { prompt.cancelOperation(nil) }
+        try await waitForObservation { runner.pairingWindow == nil }
         #expect(cancelled && coordinator.macs.isEmpty && runner.coordinator == nil)
         await runner.shutDown()
         await coordinator.shutDown()
@@ -3419,12 +3514,12 @@ struct HostPairingTests {
         await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .confirm(code: "000000")) }
         #expect(try await host.answer(pairing: .allow(.client)).window?.role == .client)
         await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .allow(.client)) }
-        try await waitUntil { host.management.pairingWindow?.port != nil }
+        try await waitForObservation { host.management.pairingWindow?.port != nil }
         let endpoint = try local(host.management.pairingWindow?.port)
 
         // Another code than the one that this Mac shows for the request refuses it and ends the wait.
         let refused = Task { try await client.pair(at: endpoint) }
-        try await waitUntil { client.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
+        try await waitForObservation { client.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
         let shown = try #require(try await host.answer(pairing: .read).window?.code)
         await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .confirm(code: shown == "000000" ? "111111" : "000000")) }
         #expect(host.management.pairingWindow == nil)
@@ -3436,15 +3531,15 @@ struct HostPairingTests {
 
         // The code that the paired Mac shows pairs the Macs once the paired Mac confirmed too.
         _ = try await host.answer(pairing: .allow(.client))
-        try await waitUntil { host.management.pairingWindow?.port != nil }
+        try await waitForObservation { host.management.pairingWindow?.port != nil }
         let pairing = Task { try await client.pair(at: try local(host.management.pairingWindow?.port)) }
-        try await waitUntil { client.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
+        try await waitForObservation { client.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
         let code = try #require(client.codeConfirmation?.code)
         let confirmed = try await host.answer(pairing: .confirm(code: code)).window
         #expect(confirmed?.isAllowed == true)
         client.confirmCode()
         let paired = try await pairing.value
-        try await waitUntil { host.management.pairingWindow == nil }
+        try await waitForObservation { host.management.pairingWindow == nil }
         let report: HostPairingReport = try await host.answer(pairing: .read)
         #expect(report.clients.map(\.name) == ["Client"] && report.clients.map(\.id) == [paired.id])
         // A command that confirmed the wait learns from its end that this Mac paired.
@@ -3470,7 +3565,7 @@ struct HostPairingTests {
         /// Lists the coordinator as found on the network while it waits for a paired Mac.
         func find() async throws -> PairedMacs.PairableMac {
             _ = try await host.answer(pairing: .allow(.client))
-            try await waitUntil { host.management.pairingWindow?.port != nil }
+            try await waitForObservation { host.management.pairingWindow?.port != nil }
             let found = PairedMacs.PairableMac(id: UUID().uuidString, name: "Managed", endpoint: try local(host.management.pairingWindow?.port))
             client.pairableMacsChanged([found])
             return found
@@ -3484,12 +3579,12 @@ struct HostPairingTests {
             }
         }
         #expect(shown.count == 1 && client.macs.isEmpty)
-        try await waitUntil { host.management.pairingWindow?.request == nil }
+        try await waitForObservation { host.management.pairingWindow?.request == nil }
         _ = try await host.answer(pairing: .cancel)
 
         // Each Mac's command gets the other's code, as an agent that runs both passes them on.
         let paired = try await client.pair(with: try await find().id) { shown.append($0.code) } otherCode: {
-            try await waitUntil { host.management.pairingWindow?.request?.code != nil }
+            try await waitForObservation { host.management.pairingWindow?.request?.code != nil }
             let hostCode = try #require(host.management.pairingWindow?.request?.code)
             _ = try await host.answer(pairing: .confirm(code: try #require(shown.last)))
             return hostCode
@@ -4323,7 +4418,7 @@ struct HostPairingTests {
         #expect(host.canAddMacs)
         #expect(HostManagement(store: hostStore, name: "Managed", advertises: false).clients == host.management.clients)
 
-        try await waitUntil { host.management.ports[shown.id] != nil && host.management.ports[alsoShown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil && host.management.ports[alsoShown.id] != nil }
         let otherEndpoint = try local(host.management.ports[alsoShown.id])
         await first.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
         await second.checkStatus(of: alsoShown.id, at: otherEndpoint)
@@ -4440,7 +4535,7 @@ struct HostPairingTests {
         let managed = try await pair(host.managedMacs, with: runner)
         let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
         let shown = try await pair(client, with: host.management, access: .admin)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
         await client.checkStatus(of: shown.id, at: endpoint)
         let laptop = try #require(host.management.clients.first)
@@ -4517,7 +4612,7 @@ struct HostPairingTests {
         }
         let mac = try await pair(coordinator.managedMacs, with: runner)
         let shown = try await pair(client, with: coordinator.management, access: .admin)
-        try await waitUntil { coordinator.management.ports[shown.id] != nil }
+        try await waitForObservation { coordinator.management.ports[shown.id] != nil }
         let endpoint = try local(coordinator.management.ports[shown.id])
         await client.checkStatus(of: shown.id, at: endpoint)
         let relay = client.macsManaged(by: shown.id)
@@ -4619,7 +4714,7 @@ struct HostPairingTests {
         await runner.management.shutDown()
         let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
         let shown = try await pair(client, with: host.management, access: .admin)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
         await client.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
         let relay = client.macsManaged(by: shown.id)
         if !hadHostID {
@@ -4640,12 +4735,12 @@ struct HostPairingTests {
             host.managedMacs.pairableMacsChanged([.init(id: id, name: "Mini", endpoint: endpoint)])
             try await waitUntil { relay.waitingMacs.first?.id == id }
             let pairing = Task { try await relay.pair(with: id) }
-            try await waitUntil { relay.codeConfirmation != nil && mac.management.pairingWindow?.request?.code != nil }
+            try await waitForObservation { relay.codeConfirmation != nil && mac.management.pairingWindow?.request?.code != nil }
             try await relay.confirmCode()
             mac.management.allowPairing()
             let added = try await pairing.value
             #expect(added.id != original.id)
-            try await waitUntil { mac.management.managementPort != nil }
+            try await waitForObservation { mac.management.managementPort != nil }
             mac.sampleResources()
             await host.managedMacs.checkStatus(of: added.id, at: try local(mac.management.managementPort))
             await client.refresh(shown.id)
@@ -4739,7 +4834,7 @@ struct HostPairingTests {
 
         let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         let shown = try await pair(client, with: host.management, access: .admin)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
         await client.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
         let settings = try #require(client.settings[shown.id])
 
@@ -4804,7 +4899,7 @@ struct HostPairingTests {
             store: MemorySecretStore(), name: "Client", role: .client, browses: false, openURL: { opened.append($0); return true }
         )
         let shown = try await pair(client, with: host.management, access: .admin)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
         await client.checkStatus(of: shown.id, at: endpoint)
         let settings = try #require(client.settings[shown.id])
@@ -6017,7 +6112,7 @@ struct HostPairingTests {
         let mac = try await pair(host.managedMacs, with: runner.management)
         let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         let shown = try await pair(client, with: host.management, access: .admin)
-        try await waitUntil { host.management.ports[shown.id] != nil && runner.management.managementPort != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil && runner.management.managementPort != nil }
         let hostEndpoint = try local(host.management.ports[shown.id])
         let nativeEndpoint = try local(runner.management.managementPort)
         let managed = client.macsManaged(by: shown.id)
@@ -6327,14 +6422,14 @@ struct HostPairingTests {
         ownDefaults.environment = [.init(name: "RUN_GROUP", value: "local")]
         try runner.saveJobOptions(.init([.environment: ownDefaults.environment]))
         let managed = try await pair(host.managedMacs, with: runner.management)
-        try await waitUntil { runner.management.managementPort != nil }
+        try await waitForObservation { runner.management.managementPort != nil }
         runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
 
         // The paired Mac pairs with the coordinator only, and lists its managed runner.
         let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         let shown = try await pair(client, with: host.management, access: .admin)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
         // The runner list can arrive before the paired Mac has read the coordinator's settings.
         let window = ClientWindowModel(pairing: client, pane: .runners)
@@ -6442,7 +6537,7 @@ struct HostPairingTests {
         host.managedMacs.pairableMacsChanged([.init(id: "other", name: "Other", endpoint: waiting)])
         try await waitUntil { macs.waitingMacs == [WaitingMac(id: "other", name: "Other")] }
         sheet.pair()
-        try await waitUntil { macs.codeConfirmation != nil && other.pairingWindow?.request?.code != nil }
+        try await waitForObservation { macs.codeConfirmation != nil && other.pairingWindow?.request?.code != nil }
         #expect(macs.codeConfirmation?.code == other.pairingWindow?.request?.code)
         #expect(other.pairingWindow?.request?.requesterName == "Coordinator")
         // Only the paired Mac that started the pairing gets its code and confirms it.
@@ -6465,7 +6560,7 @@ struct HostPairingTests {
         #expect(!sheet.isLookingForMacs)
 
         // Removing a Mac on the paired Mac ends its pairing with the coordinator.
-        try await waitUntil { other.managementPort != nil }
+        try await waitForObservation { other.managementPort != nil }
         await host.managedMacs.checkStatus(of: added.id, at: try local(other.managementPort))
         await macs.remove(added.id)
         #expect(macs.paneMessage == nil)
@@ -6499,7 +6594,7 @@ struct HostPairingTests {
         #expect(host.jobOptions == changed)
         #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id).environment == [enabled])
         runner.management.start()
-        try await waitUntil { runner.management.managementPort != nil }
+        try await waitForObservation { runner.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
         #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id) == changed.enabledEntries)
         await runner.management.stopManagement()
@@ -6613,7 +6708,7 @@ struct HostPairingTests {
         host.storageDidBecomeAvailable(storage)
         let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         let shown = try await pair(client, with: host.management)
-        try await waitUntil { host.management.ports[shown.id] != nil }
+        try await waitForObservation { host.management.ports[shown.id] != nil }
 
         return (host, storage, shown, try local(host.management.ports[shown.id]), try await makeCheckout(at: root, githubRepository: githubRepository))
     }
@@ -6845,7 +6940,7 @@ struct HostPairingTests {
         let laptop = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
         let admin = try await pair(laptop, with: host.management, access: .admin)
         defer { await laptop.shutDown(); await host.management.shutDown() }
-        try await waitUntil { host.management.ports[admin.id] != nil }
+        try await waitForObservation { host.management.ports[admin.id] != nil }
         await laptop.checkStatus(of: admin.id, at: try local(host.management.ports[admin.id]))
         let source = CoordinatorSource.remote(laptop, admin)
         let owner = CoordinatorSource.local(host)
@@ -7011,15 +7106,17 @@ struct HostPairingTests {
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
         let workerStorage = try worker.installation.initializeStorage()
         worker.storageDidBecomeAvailable(workerStorage)
+        // This fixture has no advertised package or compiler service.
+        worker.operations.sharedCompilerCache = nil
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
 
         host.management.start()
         let granted = try #require(worker.management.grantedHost)
-        try await waitUntil { host.management.ports[granted.id] != nil }
+        try await waitForObservation { host.management.ports[granted.id] != nil }
         try host.management.setAdmin(true, for: granted.id)
         let grantEndpoint = try local(host.management.ports[granted.id])
 
@@ -7476,7 +7573,7 @@ struct HostPairingTests {
         if forward {
             host.setPaused(true)
             let mac = try await pair(host.managedMacs, with: runner.management)
-            try await waitUntil { runner.management.managementPort != nil }
+            try await waitForObservation { runner.management.managementPort != nil }
             await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         }
         let source = directory.appending(path: "App/Package.swift")
@@ -7551,10 +7648,10 @@ struct HostPairingTests {
             await host.managedMacs.shutDown()
             await worker.management.shutDown()
         }
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: runner.id, at: try local(worker.management.managementPort))
         let granted = try #require(client.grantedHost)
-        try await waitUntil { host.management.ports[granted.id] != nil }
+        try await waitForObservation { host.management.ports[granted.id] != nil }
         let address = try local(host.management.ports[granted.id])
         await client.checkStatus(of: granted.id, at: address)
         await observer.checkStatus(of: shown.id, at: endpoint)
@@ -7584,7 +7681,7 @@ struct HostPairingTests {
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let runner = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: runner.id, at: try local(worker.management.managementPort))
 
         let source = directory.appending(path: "App/Package.swift")
@@ -8640,7 +8737,8 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let activities = RunActivityCounter()
-        let host = managedMac(at: root, activities: activities)
+        let clock = ManualClock()
+        let host = HostLink.$clock.withValue(clock) { managedMac(at: root, activities: activities) }
         host.storageDidBecomeAvailable(try host.installation.initializeStorage())
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
@@ -8649,12 +8747,14 @@ struct HostPairingTests {
             try await host.dispatch(job, from: UUID(), includingManagedMacs: false, allowRuntimeDownload: false,
                 next: { throw HostLinkError.unexpectedReply }, reply: { response in
                     guard case .operation(.busy) = response else { Issue.record("Expected a busy pool"); return }
-                    try await Task.sleep(for: .seconds(6))
-                    #expect(try await host.pool.status()?.waitingJobCount == 1)
+                    clock.advance(by: .seconds(6))
+                    let status = try await host.pool.status()
+                    #expect(status?.waitingJobCount == 1)
                     #expect(activities.active == 1)
                 })
         }
         #expect(activities.active == 1)
+        clock.advance(by: .seconds(5))
         try await waitUntil { activities.active == 0 }
         #expect(try await host.pool.status()?.waitingJobCount == 0)
     }
@@ -8666,15 +8766,21 @@ struct HostPairingTests {
         let timeout = Duration.seconds(8)
         let coordinatorActivity = RunActivityCounter()
         let workerActivity = RunActivityCounter()
-        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout, activities: coordinatorActivity)
+        let coordinatorClock = ManualClock()
+        let workerClock = ManualClock()
+        let (host, _, shown, endpoint, _) = try await HostLink.$clock.withValue(coordinatorClock) {
+            try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout, activities: coordinatorActivity)
+        }
         let logs = host.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: timeout, activities: workerActivity)
+        let worker = HostLink.$clock.withValue(workerClock) {
+            managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: timeout, activities: workerActivity)
+        }
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
 
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
@@ -8712,14 +8818,22 @@ struct HostPairingTests {
                 #expect(try await pool.reserve(next) == nil)
             }
             if silent {
-                try await Task.sleep(for: .seconds(4))
+                try await coordinatorClock.waitForTimer(after: timeout)
+                try await workerClock.waitForTimer(after: timeout)
+                coordinatorClock.advance(by: .seconds(4))
+                workerClock.advance(by: .seconds(4))
                 try await link.send(.operation(.keepalive))
-                // Both waiters must keep their place beyond their original deadlines.
-                try await Task.sleep(for: .seconds(5))
+                // The worker reads its clock when the coordinator relays this renewal.
+                try await workerClock.waitForCurrentTimeRead()
+                coordinatorClock.advance(by: .seconds(5))
+                workerClock.advance(by: .seconds(5))
+                try await coordinatorClock.waitForTimer(after: .seconds(3))
+                try await workerClock.waitForTimer(after: .seconds(3))
                 for (pool, next) in zip(pools, younger) {
                     #expect(try await pool.status()?.waitingJobCount == 2)
                     #expect(try await pool.reserve(next) == nil)
                 }
+                coordinatorClock.advance(by: .seconds(3))
                 guard case .refused("Lost contact while waiting for an execution slot.") =
                     try await HostLink.within(.seconds(8), link.receive) else { throw HostLinkError.unexpectedReply }
             }
@@ -9062,7 +9176,7 @@ struct HostPairingTests {
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
         let occupied = Task { try await worker.pool.withSlot { try await Task.sleep(for: .seconds(60)) } }
         defer { occupied.cancel() }
@@ -9163,7 +9277,9 @@ struct HostPairingTests {
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let selecting = AsyncStream<Void>.makeStream()
         let handshakes = Mutex(0)
+        let clock = ManualClock()
         let retryWindow = Duration.seconds(2)
+        let deadline = clock.now + retryWindow
         let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
             switch request {
             case .operation(.monitorSubmission):
@@ -9188,8 +9304,10 @@ struct HostPairingTests {
                 switch expected {
                 case .holdLost: _ = try await next()
                 case .busy, .dispatchLost, .dispatchInProgress:
-                    // Outlast the retry window. Had `.dispatching` left its expiry armed, the hold would end before this answer.
-                    try await Task.sleep(for: retryWindow + .seconds(1))
+                    // The client must process .dispatching before the retry window expires.
+                    for await cancelled in clock.cancellations.stream where cancelled == deadline { break }
+                    try Task.checkCancellation()
+                    clock.advance(by: retryWindow + .seconds(1))
                     if expected == .dispatchLost { throw CancellationError() }
                     try await reply(.operation(expected == .dispatchInProgress ? .dispatchInProgress : .busy))
                 }
@@ -9202,22 +9320,24 @@ struct HostPairingTests {
         let token = try #require(try await hold.connect(submission.id, to: mac, at: endpoint))
         let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: submission, submissionHold: token)
-        try #require(hold.canRetryDispatch(for: retryWindow))
-        let result = await #expect(throws: HostAvailability.self) {
-            try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
-        }
-        switch expected {
-        case .holdLost:
-            guard case .unavailable("The hold expired.")? = result else { throw HostLinkError.unexpectedReply }
-        case .dispatchLost, .dispatchInProgress:
-            try hold.check()
-            guard case .retryDispatch? = result else { throw HostLinkError.unexpectedReply }
-            #expect(!hold.canRetryDispatch(for: retryWindow))
-        case .busy:
-            try hold.check()
-            guard case .busy? = result else { throw HostLinkError.unexpectedReply }
-            #expect(handshakes.withLock { $0 } == 2)
-            #expect(hold.canRetryDispatch(for: retryWindow))
+        try await HostLink.$clock.withValue(clock) {
+            try #require(hold.canRetryDispatch(for: retryWindow))
+            let result = await #expect(throws: HostAvailability.self) {
+                try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
+            }
+            switch expected {
+            case .holdLost:
+                guard case .unavailable("The hold expired.")? = result else { throw HostLinkError.unexpectedReply }
+            case .dispatchLost, .dispatchInProgress:
+                try hold.check()
+                guard case .retryDispatch? = result else { throw HostLinkError.unexpectedReply }
+                #expect(!hold.canRetryDispatch(for: retryWindow))
+            case .busy:
+                try hold.check()
+                guard case .busy? = result else { throw HostLinkError.unexpectedReply }
+                #expect(handshakes.withLock { $0 } == 2)
+                #expect(hold.canRetryDispatch(for: retryWindow))
+            }
         }
     }
 
@@ -9340,7 +9460,7 @@ struct HostPairingTests {
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
 
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
@@ -9385,18 +9505,26 @@ struct HostPairingTests {
         let coordinatorActivity = RunActivityCounter()
         let workerActivity = RunActivityCounter()
         let clientActivity = RunActivityCounter()
-        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: repository,
-                                                                                  activities: coordinatorActivity)
+        let coordinatorClock = ManualClock()
+        let (host, storage, shown, endpoint, directory) = try await HostLink.$clock.withValue(coordinatorClock) {
+            try await hostAndCheckout(at: root, githubRepository: repository, activities: coordinatorActivity)
+        }
         let logs = host.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
-                                operationKeepaliveTimeout: .seconds(9), activities: workerActivity)
+        let workerClock = ManualClock()
+        let timeout = Duration.seconds(9)
+        let worker = try HostLink.$clock.withValue(workerClock) {
+            managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
+                       operationKeepaliveTimeout: timeout, activities: workerActivity)
+        }
         let workerStorage = try worker.installation.initializeStorage()
         worker.storageDidBecomeAvailable(workerStorage)
+        // This fixture has no advertised package or compiler service.
+        worker.operations.sharedCompilerCache = nil
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
 
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
@@ -9432,7 +9560,8 @@ struct HostPairingTests {
                         }
                         if !interrupted { throw NWError.posix(.ENETDOWN) }
                         // Endpoint lookup can outlast an ordinary retry on both execution Macs.
-                        try await Task.sleep(for: .seconds(6))
+                        coordinatorClock.advance(by: .seconds(6))
+                        workerClock.advance(by: .seconds(6))
                         #expect(try await host.pool.status()?.waitingJobCount == 1)
                         #expect(try await worker.pool.status()?.waitingJobCount == 1)
                         #expect(clientActivity.active == 1 && coordinatorActivity.active == 1 && workerActivity.active == 1)
@@ -9454,7 +9583,7 @@ struct HostPairingTests {
         let submissions = coordinatorActivity.started
         let viewer = PairedMacs(store: MemorySecretStore(), name: "Viewer", role: .client, browses: false)
         let shared = try await pair(viewer, with: host.management)
-        try await waitUntil { host.management.ports[shared.id] != nil }
+        try await waitForObservation { host.management.ports[shared.id] != nil }
         await viewer.checkStatus(of: shared.id, at: try local(host.management.ports[shared.id]))
         guard case .runs(let report) = try await viewer.clientReply(.runs, from: shared) else {
             throw HostLinkError.unexpectedReply
@@ -9502,11 +9631,14 @@ struct HostPairingTests {
 
         host.setPaused(true)
         let testing = Output()
+        let clientClock = ManualClock()
         let test = Task {
-            try await RemoteOperationClient.run(
-                ["test"], in: checkout, host: shown, outputDirectory: output, endpoint: { _ in endpoint },
-                beginActivity: clientActivity.begin
-            ) { testing.append($0) }
+            try await HostLink.$clock.withValue(clientClock) {
+                try await RemoteOperationClient.run(
+                    ["test"], in: checkout, host: shown, outputDirectory: output, endpoint: { _ in endpoint },
+                    beginActivity: clientActivity.begin
+                ) { testing.append($0) }
+            }
         }
         defer { test.cancel() }
         try await waitUntil { testing.text.contains("started\n") }
@@ -9516,7 +9648,11 @@ struct HostPairingTests {
         let running = try #require(live.runs.first { $0.state == .running })
         #expect(running.runnerID == paired.id)
         // The CLI keeps a quiet job alive beyond the connection's silence deadline.
-        try await Task.sleep(for: .seconds(11))
+        try await clientClock.waitForTimer(after: RemoteOperation.keepaliveInterval)
+        workerClock.advance(by: RemoteOperation.keepaliveInterval)
+        clientClock.advance(by: RemoteOperation.keepaliveInterval)
+        try await workerClock.waitForTimer(after: timeout)
+        workerClock.advance(by: .seconds(6))
         #expect(try await worker.pool.status()?.activeJobCount == 1)
         #expect(clientActivity.active == 1 && coordinatorActivity.active == 1 && workerActivity.active == 1)
         test.cancel()
@@ -9656,7 +9792,7 @@ struct HostPairingTests {
         try await worker.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
         await worker.refreshXcodeStorageAccess(in: workerStorage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
         recordBuilds(request(test), on: host, fasterRunner: paired.id)
         for expected in ["Managed", "Fast"] {
@@ -9789,14 +9925,18 @@ struct HostPairingTests {
         let coordinatorActivity = RunActivityCounter()
         let workerActivity = RunActivityCounter()
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, activities: coordinatorActivity)
-        let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
-                                operationKeepaliveTimeout: .seconds(8), activities: workerActivity)
+        let clock = ManualClock()
+        let timeout = Duration.seconds(8)
+        let worker = try HostLink.$clock.withValue(clock) {
+            managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
+                       operationKeepaliveTimeout: timeout, activities: workerActivity)
+        }
         let storage = try worker.installation.initializeStorage()
         worker.storageDidBecomeAvailable(storage)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         host.setPaused(true)
         let paired = try await pair(host.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
+        try await waitForObservation { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
         try Data().write(to: worker.installation.hostRoot.appending(path: "spawn-detached"))
         let logs = worker.installation.logsDirectory.deletingLastPathComponent()
@@ -9820,13 +9960,16 @@ struct HostPairingTests {
             #expect(consequence.hasPrefix("1 run will stop."))
             let pid = try #require(Int32(String(contentsOf: detachedPID, encoding: .utf8)))
             #expect(getpgid(pid) == pid)
-            try await Task.sleep(for: .seconds(4))
+            try await clock.waitForTimer(after: timeout)
+            clock.advance(by: .seconds(4))
             try await link.send(.operation(.keepalive))
+            try await clock.waitForTimer(after: timeout)
             // Past the original deadline, but still within the interval renewed by the message.
-            try await Task.sleep(for: .seconds(5))
+            clock.advance(by: .seconds(5))
             #expect(try await worker.pool.status()?.activeJobCount == 1)
 
             // Leave the socket open but stop sending keepalives.
+            clock.advance(by: .seconds(3))
             let failure = try await HostLink.within(.seconds(12), link.receive)
             guard case .refused("Lost contact with the paired Mac.") = failure else {
                 throw HostLinkError.unexpectedReply
@@ -9933,7 +10076,7 @@ struct HostPairingTests {
         let management = managed.management
         let macs = PairedMacs(store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: management)
-        try await waitUntil { management.managementPort != nil }
+        try await waitForObservation { management.managementPort != nil }
         let endpoint = try local(management.managementPort)
 
         let beforeUpdate = coordinatorStore.read()
@@ -10009,7 +10152,7 @@ struct HostPairingTests {
         let management = HostManagement(store: managedStore, name: "Managed", advertises: false)
         let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: management)
-        try await waitUntil { management.managementPort != nil }
+        try await waitForObservation { management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(management.managementPort))
         managedStore.failWrites(with: CocoaError(.fileWriteNoPermission))
 
@@ -10040,7 +10183,7 @@ struct HostPairingTests {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let endpoint = try await waitToPair(management)
         let pairing = Task { try await macs.pair(at: endpoint) }
-        try await waitUntil { management.pairingWindow?.request?.code != nil }
+        try await waitForObservation { management.pairingWindow?.request?.code != nil }
 
         management.refusePairing()
         await #expect(throws: HostLinkError.refused("Managed did not allow the pairing.")) { try await pairing.value }
@@ -10058,13 +10201,13 @@ struct HostPairingTests {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let endpoint = try await waitToPair(management)
         let pairing = Task { try await macs.pair(at: endpoint) }
-        try await waitUntil { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
+        try await waitForObservation { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
         macs.confirmCode()
         // Lets the confirmation arrive before the coordinator leaves.
         try await Task.sleep(for: .milliseconds(200))
 
         pairing.cancel()
-        try await waitUntil { management.pairingWindow == nil }
+        try await waitForObservation { management.pairingWindow == nil }
         #expect(management.pairingMessage == "Pairing stopped because Coordinator did not finish pairing.")
         management.allowPairing()
         #expect(management.coordinator == nil)
@@ -10086,7 +10229,7 @@ struct HostPairingTests {
             return
         }
         #expect(message == "Managed could not verify the pairing request.")
-        try await waitUntil { management.pairingWindow == nil }
+        try await waitForObservation { management.pairingWindow == nil }
         #expect(management.pairingMessage == "Pairing stopped because Someone did not finish pairing.")
 
         await management.shutDown()
@@ -10140,7 +10283,7 @@ struct HostPairingTests {
         let pairing = Task { try await macs.pair(at: endpoint) }
         var answers = answered.stream.makeAsyncIterator()
         await answers.next()
-        try await waitUntil { macs.codeConfirmation != nil }
+        try await waitForObservation { macs.codeConfirmation != nil }
 
         try await Task.sleep(for: .milliseconds(200))
         #expect(macs.macs.isEmpty)
@@ -10176,7 +10319,7 @@ struct HostPairingTests {
         var kept: [HostPairing.ID] = []
         for other in [namesake, older, alsoOlder] { kept.append(try await pair(other, with: host).id) }
         let original = try await pair(laptop, with: host)
-        try await waitUntil { host.ports[original.id] != nil }
+        try await waitForObservation { host.ports[original.id] != nil }
 
         // The paired Macs do not find the coordinator on the network, so only they forget their pairings.
         await laptop.remove(original.id)
@@ -10193,12 +10336,12 @@ struct HostPairingTests {
         #expect(HostManagement(store: store, name: "Studio", advertises: false).clients == host.clients)
 
         // A pairing that the coordinator could not save replaces nothing, and the coordinator keeps accepting the earlier one.
-        try await waitUntil { host.ports[replacement.id] != nil }
+        try await waitForObservation { host.ports[replacement.id] != nil }
         await laptop.remove(replacement.id)
         store.failWrites(with: CocoaError(.fileWriteNoPermission))
         let endpoint = try await waitToPair(host, as: .client)
         let unsaved = Task { try await laptop.pair(at: endpoint) }
-        try await waitUntil { laptop.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
+        try await waitForObservation { laptop.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
         laptop.confirmCode()
         host.allowPairing()
         await #expect(throws: HostLinkError.refused("Studio could not save the pairing.")) { try await unsaved.value }
@@ -10218,18 +10361,18 @@ struct HostPairingTests {
         let first = PairedMacs(store: saved, name: "Laptop", role: .client, browses: false, clientID: id)
         let second = PairedMacs(store: keychain, name: "Laptop", role: .client, browses: false, clientID: id)
         let paired = try await pair(first, with: host)
-        try await waitUntil { host.ports[paired.id] != nil }
+        try await waitForObservation { host.ports[paired.id] != nil }
 
         let endpoint = try await waitToPair(host, as: .client)
         let pairing = Task { try await second.pair(at: endpoint) }
-        try await waitUntil { second.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
+        try await waitForObservation { second.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
         // The first process saves its pairing while the second shows its code.
         try keychain.write(try #require(saved.read()))
         second.confirmCode()
         host.allowPairing()
         // The coordinator would replace the pairing that the first process uses, so the second one sends no confirmation.
         await #expect(throws: HostSettingsError.self) { try await pairing.value }
-        try await waitUntil { host.pairingWindow == nil }
+        try await waitForObservation { host.pairingWindow == nil }
         #expect(host.clients.map(\.id) == [paired.id])
         #expect(host.ports[paired.id] != nil)
 

@@ -22,6 +22,7 @@ final class RemoteOperations {
     private let tool: URL
     private let runnerName: String
     private let keepaliveTimeout: Duration
+    private let clock = HostLink.clock
     private let beginActivity: RunActivity.Begin
     private nonisolated static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Client operation")
     /// The storage that jobs use, once the runner prepared it.
@@ -58,7 +59,7 @@ final class RemoteOperations {
 
         func renew(_ hold: Hold, timeout: Duration) throws {
             guard self.hold === hold else { throw CancellationError() }
-            let now = ContinuousClock.now
+            let now = hold.clock.now
             guard now < hold.deadline else { return }
             hold.deadline = now.advanced(by: timeout)
             // Workers hear from the paired Mac through the coordinator. A coordinator cannot renew their
@@ -69,17 +70,19 @@ final class RemoteOperations {
 
     @MainActor fileprivate final class Hold {
         let token: UUID
+        let clock: any HostDeadlineClock
         var deadline: ContinuousClock.Instant
 
-        init(token: UUID, timeout: Duration) {
+        init(token: UUID, timeout: Duration, clock: any HostDeadlineClock) {
             self.token = token
-            deadline = ContinuousClock.now.advanced(by: timeout)
+            self.clock = clock
+            deadline = clock.now.advanced(by: timeout)
         }
 
-        var isExpired: Bool { ContinuousClock.now >= deadline }
+        var isExpired: Bool { clock.now >= deadline }
 
         func waitUntilExpired() async throws {
-            while ContinuousClock.now < deadline { try await Task.sleep(until: deadline) }
+            while !isExpired { try await clock.sleep(until: deadline, tolerance: nil) }
             try Task.checkCancellation()
         }
     }
@@ -191,8 +194,9 @@ final class RemoteOperations {
         if expectsRetry, !request.ended {
             guard request.hold == nil else { return }
             // A client that did not establish a hold only has the busy response and the next retry.
+            let deadline = clock.now + .seconds(5)
             request.expires = Task {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                do { try await clock.sleep(until: deadline, tolerance: nil) } catch { return }
                 endDispatch(request, reason: "retryExpired")
             }
         } else {
@@ -249,7 +253,7 @@ final class RemoteOperations {
                         next: @escaping @Sendable () async throws -> HostLinkRequest,
                         reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
         let request = pendingSubmission(HostRun.ID(client: sender, submission: submission)).request
-        let hold = Hold(token: token, timeout: keepaliveTimeout)
+        let hold = Hold(token: token, timeout: keepaliveTimeout, clock: clock)
         request.expires?.cancel()
         request.hold = hold
         let timeout = keepaliveTimeout
@@ -405,7 +409,7 @@ final class RemoteOperations {
         let environment = hostEnvironment
         let swiftBatchCount = host?.jobOptions?.swiftBatchCount
         let runner = runnerName
-        let contact = ClientContact(timeout: keepaliveTimeout)
+        let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)
         let receive: @Sendable () async throws -> HostLinkRequest = {
             return try await contact.receive(next, reply: reply)
         }
@@ -868,7 +872,12 @@ private final class ClientContact: Sendable {
     private let timeout: Duration
     private let timedOut = Mutex(false)
 
-    init(timeout: Duration) { self.timeout = timeout }
+    private let clock: any HostDeadlineClock
+
+    init(timeout: Duration, clock: any HostDeadlineClock) {
+        self.timeout = timeout
+        self.clock = clock
+    }
 
     var expired: Bool { timedOut.withLock { $0 } }
 
@@ -880,7 +889,7 @@ private final class ClientContact: Sendable {
             let message = try await withThrowingTaskGroup(of: HostLinkRequest.self) { group in
                 group.addTask { try await next() }
                 group.addTask {
-                    try await Task.sleep(for: self.timeout)
+                    try await self.clock.sleep(for: self.timeout)
                     self.timedOut.withLock { $0 = true }
                     // Cancelling the pending receive closes the connection. Send the reason first if it is still usable.
                     try? await HostLink.within(.seconds(1)) {
