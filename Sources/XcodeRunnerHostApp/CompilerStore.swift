@@ -316,7 +316,7 @@ actor CompilerStore {
 
     /// Only replies from the coordinator enter this Mac's copy. Each guest has its own
     /// overlay and still needs a new grant. Missing objects are fetched independently.
-    nonisolated func publicReader(in scope: CompilerScope, from pairing: UUID,
+    nonisolated func publicReader(in scope: CompilerScope, from pairing: UUID, canContribute: Bool = false,
                                   fetch: @escaping @Sendable (CacheKey) async throws -> Data?) -> @Sendable (CacheKey) async throws -> Data? {
         guard scope.isPublic else { return fetch }
         // The guest sends one request at a time. A disk operation can outlive its
@@ -354,10 +354,13 @@ actor CompilerStore {
             // Budget reads before the coordinator request and writes after its
             // response. Both share the time already spent waiting for admission.
             let started = Self.lookupStartedAt ?? HostLink.clock.now
-            let hit = try await local(until: started + Self.diskTimeout, write: false) { store in
-                try store.read(key, in: scope, from: pairing)
+            // A contributor must see coordinator misses even when this Mac has a copy.
+            if !canContribute {
+                let hit = try await local(until: started + Self.diskTimeout, write: false) { store in
+                    try store.read(key, in: scope, from: pairing)
+                }
+                if let hit { return hit }
             }
-            if let hit { return hit }
             try Task.checkCancellation()
             guard let value = try await fetch(key), key.accepts(value) else { return nil }
             let writeDeadline = min(HostLink.clock.now + Self.diskTimeout, started + Self.lookupTimeout - Self.diskTimeout)
@@ -473,8 +476,12 @@ actor CompilerStore {
     }
 
     private func insert(_ entries: [CacheKey: Data], into db: OpaquePointer, in scope: CompilerScope, replacing: Bool = false) throws {
-        let conflict = replacing ? "REPLACE" : "IGNORE"
-        try statement(db, "INSERT OR \(conflict) INTO entries VALUES (?,?,?,?,?,unixepoch())") { query in
+        let conflict = replacing ? """
+            DO UPDATE SET payload=excluded.payload, inserted=excluded.inserted
+            WHERE entries.payload IS NOT excluded.payload
+            """ : "DO NOTHING"
+        let sql = "INSERT INTO entries VALUES (?,?,?,?,?,unixepoch()) ON CONFLICT(owner,repository,kind,digest) \(conflict)"
+        try statement(db, sql) { query in
             for (key, payload) in entries {
                 try Task.checkCancellation()
                 let data = key.kind == .action ? Data(SHA256.hash(data: payload)) + payload : payload
