@@ -844,7 +844,7 @@ final class HostSettingsModel {
         self.managedMacs.managingHost = self
         self.github.pairedMacs = self.managedMacs
         self.github.management = self.management
-        for queue in [self.github.dispatch] + Array(self.github.native.values) {
+        for queue in self.github.jobQueues {
             queue.host = self
             queue.audit = audit
         }
