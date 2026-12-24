@@ -17,8 +17,8 @@ import zlib
 from execution_pool_probe import build_probe
 
 # Pass an ad-hoc signed app from build-runner-host.sh; the installer must reject it.
-if len(sys.argv) != 3:
-    sys.exit('Usage: check-runner-host.py XCODE_HOME_RUNNER_APP XCODE_RUNNER_CLI')
+if len(sys.argv) not in (3, 4):
+    sys.exit('Usage: check-runner-host.py XCODE_HOME_RUNNER_APP XCODE_RUNNER_CLI [RUNNER_HOST_PROBE]')
 app = Path(sys.argv[1]).resolve()
 executable = str(app/'Contents/MacOS/XcodeHomeRunner')
 cli = Path(sys.argv[2]).resolve()
@@ -254,7 +254,7 @@ with tempfile.TemporaryDirectory(prefix='Client test ') as temporary:
 
 
 # The probe runs the same service with a local Actions message queue and a registration grant.
-executable = str(build_probe(scripts.parent, 'RunnerHostProbe'))
+executable = str(Path(sys.argv[3]).resolve()) if len(sys.argv) == 4 else str(build_probe(scripts.parent, 'RunnerHostProbe'))
 
 with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as temporary:
     root = Path(temporary)
