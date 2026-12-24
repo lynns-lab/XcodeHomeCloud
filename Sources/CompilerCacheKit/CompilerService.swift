@@ -147,7 +147,7 @@ package final class CompilerService: Sendable {
             #!/bin/bash
             case "$GITHUB_EVENT_NAME/$GITHUB_REF" in
                 push/refs/heads/*) mode=branch ;;
-                pull_request/*) mode=read ;;
+                pull_request/*|workflow_dispatch/*) mode=read ;;
                 *) exit 0 ;;
             esac
             printf '%s %s' "$GITHUB_RUN_ID" "$mode" > '\(file.path)' || true

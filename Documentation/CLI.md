@@ -156,6 +156,19 @@ A failure before transfer can be retried. If a transfer is unconfirmed, check it
 
 On the coordinator or an Admin Mac, run `xcode-runner host audit list --category signing --json` and follow an `operationID` with `host audit trace --operation ID --json`. The actor identifies the requesting Mac. GitHub run checks supply the original and triggering accounts, commit, run ID and attempt. The trace separates authorization checks, input, signing, notarization, product transfer and the coordinator sending its receipt. Apple’s `notarizationID` remains visible if a later step fails. A sent receipt alone cannot confirm that a job saved the product.
 
+### Warm the compilation cache
+
+Run a build on a push to your default branch to prepare compiler results for other jobs. For example, build the iOS Simulator test products once for all arm64 Simulator destinations.
+
+```sh
+xcode-runner build-for-testing --warm-cache --workspace App.xcworkspace --scheme App \
+  --destination 'generic/platform=iOS Simulator' --setting ARCHS=arm64
+```
+
+The runner starts with fresh DerivedData and removes it when the build ends. It keeps the log and result bundle, prints the cache counts and shows the build log on failure. This mode captures plain text from Xcode even if you pass `-quiet` or `-json`. It fails if Xcode reports no cacheable tasks and never retries without caching. Omit `--warm-cache` when you need the products for `test-without-building`. To warm a local cache, supply `--local --compilation-cache PATH`.
+
+Cache preparation follows the [normal sharing rules](#shared-compilation-cache). The coordinator verifies a successful job before accepting any contributions.
+
 ### Run locally
 
 Add `--local` to use Xcode on the current Mac. To reuse compiled tests, run `build-for-testing` and `test-without-building` locally with the same `--derived-data` directory. A test run removes DerivedData it created and keeps the log and result bundle.
@@ -195,7 +208,7 @@ A submitted workflow reports the counts for each measured job in its local summa
 
 Each runner keeps its own compiler cache. Submitted builds, submitted workflows and GitHub Actions jobs for the same recognized GitHub repository can reuse compiler output across checkouts on that Mac. For a repository without a recognized GitHub ID, the runner maps checkout paths inside a cache specific to the paired Mac and local Git repository. When a build moves to another Mac, the runner asks the coordinator for missing compiler results for that repository. A cache miss or an unavailable coordinator leaves the local compiler in charge. The runner uses the storage selected during setup. No shared folder or cache path is required.
 
-The coordinator separates public and private entries by GitHub owner and repository ID. When the cache volume is more than 70% full, each runner reclaims idle compiler caches, oldest first. If disk usage is still above 50%, the coordinator continues with idle shared repository caches. Cleanup stops at 50% usage or when no eligible cache remains. Cleanup skips active builds and caches used in the last 24 hours, checks available capacity again before each deletion and leaves build outputs, workspaces and VM images intact. The coordinator also pauses new shared writes and reclaims idle shared caches below 16 GB free. Client runs and pull requests can read entries. To contribute, a GitHub Actions job must succeed on a push to the default branch. Public contributions also require branch protection. The coordinator checks the job against the runner that GitHub registered for this run. Release dispatches do not contribute.
+The coordinator separates public and private entries by GitHub owner and repository ID. When the cache volume is more than 70% full, each runner reclaims idle compiler caches, oldest first. If disk usage is still above 50%, the coordinator continues with idle shared repository caches. Cleanup stops at 50% usage or when no eligible cache remains. Cleanup skips active builds and caches used in the last 24 hours, checks available capacity again before each deletion and leaves build outputs, workspaces and VM images intact. The coordinator also pauses new shared writes and reclaims idle shared caches below 16 GB free. Client runs, pull requests and manually dispatched workflows can read entries. To contribute, a GitHub Actions job must succeed on a push to the default branch. Public contributions also require branch protection. The coordinator checks the job against the runner that GitHub registered for this run. Release dispatches do not contribute.
 
 Each runner batches results in memory for up to ten minutes or 256 MiB and sends only entries missing from the coordinator. A job that exceeds the buffer keeps compiling locally. Restarting a runner loses any unsent results. Use the cache hit counts above to measure reuse.
 

@@ -744,7 +744,7 @@ struct GitHubClient: Sendable {
             }.contents
         }
         let run: Run = try await load(runPath)
-        guard run.id == job.run, ["push", "pull_request"].contains(run.event) else { return .denied }
+        guard run.id == job.run, ["push", "pull_request", "workflow_dispatch"].contains(run.event) else { return .denied }
         let repo: Repository = try await load(base)
         guard repo.id == scope.repository, repo.owner.id == scope.owner,
               repo.visibility == (scope.isPublic ? "public" : "private") else { return .denied }

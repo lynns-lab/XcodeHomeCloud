@@ -146,7 +146,9 @@ struct GitHubClientTests {
         #expect(try await access(visibility: "private") == .contribute)
         #expect(try await access(visibility: "internal") == .denied)
         #expect(try await access(event: "pull_request") == .read)
-        #expect(try await access(event: "workflow_dispatch") == .denied)
+        #expect(try await access(event: "workflow_dispatch") == .read)
+        #expect(try await access(event: "workflow_dispatch", visibility: "private", completed: false) == .read)
+        #expect(try await access(event: "pull_request_target") == .denied)
         #expect(try await access(owner: 3) == .denied)
         await #expect(throws: GitHubError.self) { try await access(branchStatus: 401, completed: false) }
         #expect(try await access(branchStatus: 503, completed: false) == .read)

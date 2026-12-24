@@ -192,7 +192,7 @@ struct XcodeRunnerKitTests {
 
     enum CachedBuildOutcome: String, CaseIterable, Sendable {
         case recovered, externalConfiguration, retryFailed, cacheDisabledByArgument, cacheDisabledBySetting, testWithoutBuilding
-        case otherServiceCrash, otherCompilerFailure
+        case otherServiceCrash, otherCompilerFailure, warmingCache
 
         var retries: Bool { self == .recovered || self == .externalConfiguration || self == .retryFailed }
     }
@@ -266,6 +266,7 @@ struct XcodeRunnerKitTests {
         }
         let action: XcodeBuildAction = switch outcome {
         case .testWithoutBuilding: .testWithoutBuilding
+        case .warmingCache: .buildForTesting
         case .retryFailed: .build
         default: .test
         }
@@ -276,7 +277,9 @@ struct XcodeRunnerKitTests {
 
         let result: XcodeBuildResult
         do {
-            result = try await XcodeRunner(executableURL: executable).run(action, request: request) {
+            var runner = XcodeRunner(executableURL: executable)
+            if outcome == .warmingCache { runner.observeCacheWarmup = { _ in } }
+            result = try await runner.run(action, request: request) {
                 try handle.write(contentsOf: $0)
             }
         } catch let failure as XcodeBuildFailure {
