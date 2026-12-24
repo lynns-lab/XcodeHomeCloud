@@ -13,9 +13,7 @@ import XcodeRunnerVM
 
 @MainActor @Observable
 final class PublicRunnerControls {
-    struct Paused: Error {
-        var forMemoryWarning = false
-    }
+    struct Paused: Error {}
 
     let installation: HostInstallation
     private(set) var isPaused: Bool
@@ -27,8 +25,7 @@ final class PublicRunnerControls {
     var coordinatorChanged = false
     private(set) var plan: PublicRunnerPlan?
     var repositoryIDs: Set<Int> { Set(repositories.map(\.id)) }
-    var memoryWarning: Bool { memoryPressure == 2 }
-    var waitingForMemory: Bool { memoryWarning || memoryPressure == 4 }
+    var waitingForMemory: Bool { memoryPressure == 4 }
 
     func update(_ plan: PublicRunnerPlan) {
         self.plan = plan
@@ -131,8 +128,7 @@ final class PublicRunnerControls {
 
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
-        if shouldDrain || slot > vmCount { throw Paused() }
-        if waitingForMemory { throw Paused(forMemoryWarning: memoryWarning) }
+        if shouldDrain || waitingForMemory || slot > vmCount { throw Paused() }
         // A saved reduction takes effect even while the service is cleaning up retired Simulators.
         if let host, slot > (try host.pool.configuration()?.vmCount ?? 0) { throw Paused() }
     }
@@ -197,30 +193,8 @@ final class PublicRunnerControls {
     }
 
     func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob? {
-        while canWait(on: wire) {
-            // Preflight itself can raise a warning. Rebooting the guest would repeat that load.
-            if controls.waitingForMemory {
-                guard controls.memoryWarning else { return nil }
-                state = .waitingForMemory
-                try await Task.sleep(for: .milliseconds(250))
-                continue
-            }
-            do {
-                if let job = try await offerGuest(on: wire, at: location, coordinator: coordinator) { return job }
-            } catch let pause as PublicRunnerControls.Paused where pause.forMemoryWarning {
-                // The warning that blocked a claim may have cleared during cleanup.
-                continue
-            }
-        }
-        return nil
-    }
-
-    private func canWait(on wire: VMWire) -> Bool {
-        !draining && !controls.repositoryIDs.isEmpty && wire.isWaiting
-    }
-
-    private func offerGuest(on wire: VMWire, at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob? {
-        try await withThrowingTaskGroup(of: GitHubRunnerJob?.self) { group in
+        guard canWait(on: wire) else { return nil }
+        return try await withThrowingTaskGroup(of: GitHubRunnerJob?.self) { group in
             group.addTask { try await self.requestJob(at: location, coordinator: coordinator) }
             group.addTask {
                 try await self.waitUntilUnavailable(on: wire)
@@ -231,8 +205,12 @@ final class PublicRunnerControls {
         }
     }
 
+    private func canWait(on wire: VMWire) -> Bool {
+        !draining && !controls.waitingForMemory && !controls.repositoryIDs.isEmpty && wire.isWaiting
+    }
+
     private func waitUntilUnavailable(on wire: VMWire) async throws {
-        while claimed != nil || (canWait(on: wire) && !controls.waitingForMemory) {
+        while claimed != nil || canWait(on: wire) {
             try await Task.sleep(for: .milliseconds(250))
         }
     }

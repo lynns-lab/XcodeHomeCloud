@@ -5006,26 +5006,22 @@ struct HostPairingTests {
         #expect(try await idle.value == nil)
         #expect(dispatch.capacity(for: 1) == 0)
         await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
-        controls.memoryPressure = 2
         let pressured = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
         defer { pressured.cancel() }
-        try await waitUntil { slot.report?.state == .waitingForMemory }
-        #expect(dispatch.capacity(for: 1) == 0)
+        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        controls.update(dispatch.plan(controls.repositories, for: host.management.hostID))
+        controls.memoryPressure = 2
+        #expect(slot.isReady(for: 1))
         controls.memoryPressure = 4
         #expect(try await pressured.value == nil)
-        controls.memoryPressure = 1
+        #expect(dispatch.capacity(for: 1) == 0)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
+        controls.memoryPressure = 2
         try await slot.runIfAvailable {
-            controls.memoryPressure = 2
             let waiting = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
             defer { waiting.cancel() }
-            try await waitUntil { slot.report?.state == .waitingForMemory }
-            #expect(dispatch.capacity(for: 1) == 0)
-            controls.memoryPressure = 1
             try await waitUntil { dispatch.capacity(for: 1) == 1 }
-            controls.memoryPressure = 2
-            try await waitUntil { dispatch.capacity(for: 1) == 0 }
             try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
-            controls.memoryPressure = 1
             let job = try #require(try await waiting.value)
             #expect(job.jit == "one-job" && job.runnerID == 9)
             #expect(slot.report?.repository == "owner/Project1")
