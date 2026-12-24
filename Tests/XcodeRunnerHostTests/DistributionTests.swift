@@ -448,9 +448,12 @@ struct DistributionTests {
                 managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
                 installedXcodes: { [] })
         }
-        let coordinator = CoordinatorSource.local(settings())
+        let original = settings()
+        defer { await closeAuditLogs(original) }
+        let coordinator = CoordinatorSource.local(original)
         _ = try await coordinator.distribution(.list)
         let reopened = settings()
+        defer { await closeAuditLogs(reopened) }
         #expect(reopened.management.clients.isEmpty)
         #expect(reopened.authorizesClient(coordinator.submitterID))
         #expect(!reopened.authorizesClient(UUID()))
@@ -465,6 +468,7 @@ struct DistributionTests {
         let service = Service()
         service.pause = .waiting
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         settings.distribution = DistributionManager(root: root, service: service)
         let coordinator = settings.distribution
         let host = Host()

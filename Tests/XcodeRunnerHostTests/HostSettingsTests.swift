@@ -198,6 +198,7 @@ struct HostSettingsTests {
         try Data([1]).write(to: marker)
         #expect(throws: HostSettingsError.self) { try VMStorage.createImageDirectory(directory) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         let monitor = Task { await VMDeployment.monitor(settings) }
         defer { monitor.cancel() }
         try await waitUntil { settings.vmSetup != nil }
@@ -218,7 +219,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         let pool = settings.pool
         // A pre-VM pool record, with an explicit zero for one workload.
         try FileManager.default.createDirectory(at: pool.directory, withIntermediateDirectories: true)
@@ -286,6 +287,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         host.maximumVMCount = 1
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
         let controls = PublicRunnerControls(installation: host.installation)
@@ -376,7 +378,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         settings.hostState = .running
         try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2))
         await settings.refreshPoolStatus()
@@ -454,6 +456,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         await settings.configureDefaultPool()
         #expect(settings.defaultPoolError == nil)
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
@@ -466,6 +469,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         let lock = settings.pool.directory.appending(path: "pool.lock")
         try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
         await settings.configureDefaultPool()
@@ -568,12 +572,13 @@ struct HostSettingsTests {
         #expect(RunnerSlots(state: "unavailable", reason: "Storage unavailable.").activity == "Storage unavailable.")
     }
 
-    @Test func aSavedPauseDoesNotHideStorageProblemsAtStartup() throws {
+    @Test func aSavedPauseDoesNotHideStorageProblemsAtStartup() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         try installation.savePaused(true)
         let host = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(host) }
         let window = serviceWindow(host)
 
         for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
@@ -695,6 +700,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         let storage = try host.installation.initializeStorage()
         try host.installation.saveDeveloperDirectory(root)
         await host.refreshPoolStatus()
@@ -724,6 +730,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         let storage = try host.installation.initializeStorage()
         await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in
             if disclaim { throw POSIXError(.ENOSYS) }
@@ -965,7 +972,7 @@ struct HostSettingsTests {
     }
 
     @Test(arguments: ["developer-directory", "build-service-path", "JobDefaults/options.json"])
-    func unreadableJobSettingsNeedAttentionEvenWithFreeSlots(_ path: String) throws {
+    func unreadableJobSettingsNeedAttentionEvenWithFreeSlots(_ path: String) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -973,6 +980,7 @@ struct HostSettingsTests {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("invalid".utf8).write(to: file)
         let host = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(host) }
         host.hostState = .running
         let sample = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: "available", available: 1))
         let report = HostSettingsReport(host)
@@ -982,13 +990,14 @@ struct HostSettingsTests {
         #expect(warning == (report.xcodeError ?? report.buildServiceError ?? "Could not read job defaults."))
     }
 
-    @Test func missingJobToolsAreReportedTogetherWithServiceProblems() throws {
+    @Test func missingJobToolsAreReportedTogetherWithServiceProblems() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         try installation.saveDeveloperDirectory(root.appending(path: "Xcode.app/Contents/Developer"))
         try installation.saveBuildServiceExecutableURL(root.appending(path: "BuildService"))
         let host = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(host) }
         host.hostState = .running
         host.setPaused(true)
         host.runnerScanError = "Could not read the folder."
@@ -1129,6 +1138,7 @@ struct HostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let settings = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(settings) }
         await settings.refreshPoolStatus()
         settings.github.selectedRepositoryIDs = []
         settings.runnerDraft.pool.capacityInput = "2"
@@ -1149,6 +1159,7 @@ struct HostSettingsTests {
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 2)
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [repository])
         let reopened = model(at: root)
+        defer { await closeAuditLogs(reopened) }
         await reopened.refreshPoolStatus()
         #expect(reopened.runnerDraft.pool.keepsSimulatorsForever)
         #expect(reopened.runnerDraft.pool.capacityInput == "2")
@@ -1160,7 +1171,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         try await settings.pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 30))
         settings.runnerDraft.pool.simulatorIdleRetentionInput = "5"
         await settings.refreshPoolStatus()
@@ -1188,7 +1199,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         settings.runnerDraft.pool.simulatorIdleRetentionInput = "30"
@@ -1206,7 +1217,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         try await settings.pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 15))
         await settings.refreshPoolStatus()
         settings.runnerDraft.pool.capacityInput = "3"
@@ -1291,7 +1302,7 @@ struct HostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         let lock = settings.pool.directory.appending(path: "pool.lock")
@@ -1312,20 +1323,22 @@ struct HostSettingsTests {
     @Test func poolApplyDoesNotWriteRepositoryConfiguration() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: installation.hostRoot.path(percentEncoded: false))
-            try? FileManager.default.removeItem(at: root)
-        }
+        defer { try? FileManager.default.removeItem(at: root) }
         let record = installation.hostRoot.appending(path: "github-host.json")
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         settings.github.selectedRepositoryIDs = []
         settings.runnerDraft.pool.capacityInput = "6"
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: installation.hostRoot.path(percentEncoded: false))
+        // Block atomic replacement of the repository file while the audit database remains writable.
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: record.path)
+        defer {
+            do { try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: record.path) }
+            catch { Issue.record(error) }
+        }
 
         await settings.applyPoolConfiguration()
 
@@ -1498,6 +1511,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = try await modelWithUnreadSettings(at: root)
+        defer { await closeAuditLogs(settings) }
         let installation = settings.installation
         let pane = MacPaneModel(settings: settings)
         let draft = settings.runnerDraft
@@ -1563,6 +1577,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = try await modelWithUnreadSettings(at: root)
+        defer { await closeAuditLogs(settings) }
         let pane = MacPaneModel(settings: settings)
         settings.runnerDraft.selectedXcode = nil
         try settings.installation.saveRunnerLabels(["fast"])
@@ -1582,6 +1597,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = try await modelWithUnreadSettings(at: root)
+        defer { await closeAuditLogs(settings) }
         let pane = MacPaneModel(settings: settings)
         settings.runnerDraft.selectedXcode = nil
         try settings.installation.saveDeveloperDirectory(nil)
@@ -1623,6 +1639,7 @@ struct HostSettingsTests {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         _ = try installation.initializeStorage(at: root.appending(path: "Active"))
         let settings = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(settings) }
         await settings.configureDefaultPool()
         let pending = installation.hostRoot.appending(path: "requested-storage-directory")
         let unreadable = Data([0xff])
@@ -1672,7 +1689,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         let active = try settings.installation.initializeStorage(at: root.appending(path: "Active"))
         settings.storageDidBecomeAvailable(active)
         let alias = root.appending(path: "Current")
@@ -1763,7 +1780,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
-        defer { await settings.audit.flush() }
+        defer { await closeAuditLogs(settings) }
         settings.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         #expect(settings.hostState == .needsAttention)
         #expect(settings.storageError != nil)

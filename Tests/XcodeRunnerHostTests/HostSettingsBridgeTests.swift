@@ -14,6 +14,7 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         let coordinator = host(installation)
+        defer { await closeAuditLogs(coordinator) }
         let (server, bridge) = serve(coordinator)
         defer { server.stop() }
         let service = HostSettingsService(installation: installation, hostRequest: bridge.request)
@@ -23,7 +24,6 @@ struct HostSettingsBridgeTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(page.events.map(\.source) == ["cli", "mcp"])
-        await coordinator.audit.flush()
     }
 
     @Test func repositoryRequestsUseSavedSelectionAndPreserveTheGUIDraft() async throws {
@@ -37,11 +37,9 @@ struct HostSettingsBridgeTests {
         let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
         github.selectedRepositoryIDs = []
         let settings = host(installation, github: github)
+        defer { await closeAuditLogs(settings) }
         let (server, bridge) = serve(settings)
-        defer {
-            server.stop()
-            await closeAuditLogs(settings)
-        }
+        defer { server.stop() }
 
         guard case .repositories(let before, _) = try await bridge.request(.getRepositories) else {
             throw HostLinkError.unexpectedReply
@@ -98,11 +96,9 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         let settings = host(installation)
+        defer { await closeAuditLogs(settings) }
         let (server, bridge) = serve(settings)
-        defer {
-            server.stop()
-            await closeAuditLogs(settings)
-        }
+        defer { server.stop() }
         func perform(_ request: HostLinkRequest) async throws -> HostSettingsReport {
             let reply = try await HostControl.reply(to: request, over: bridge)
             guard case .settings(let report) = reply else { throw CocoaError(.coderInvalidValue) }
@@ -185,10 +181,11 @@ struct HostSettingsBridgeTests {
         }
     }
 
-    @Test func statusReportsTheSelectedBuildAndHandlesOlderReports() throws {
+    @Test func statusReportsTheSelectedBuildAndHandlesOlderReports() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
         settings.runners = [
             RunnerSettingsRow(directory: root.appending(path: "runner"), name: "Example", state: .running, configurationError: nil),
         ]
@@ -357,11 +354,9 @@ struct HostSettingsBridgeTests {
             openURL: { opened.append($0); return true }
         )
         let settings = host(installation, github: github)
+        defer { await closeAuditLogs(settings) }
         let (server, bridge) = serve(settings)
-        defer {
-            server.stop()
-            await closeAuditLogs(settings)
-        }
+        defer { server.stop() }
         func perform(_ request: GitHubRequest) async throws -> GitHubReport {
             let reply = try await HostControl.reply(to: .github(request), over: bridge)
             guard case .github(let report) = reply else { throw CocoaError(.coderInvalidValue) }
@@ -419,11 +414,9 @@ struct HostSettingsBridgeTests {
         )
         await github.restore()
         let settings = host(installation, github: github)
+        defer { await closeAuditLogs(settings) }
         let (server, bridge) = serve(settings)
-        defer {
-            server.stop()
-            await closeAuditLogs(settings)
-        }
+        defer { server.stop() }
 
         func output(_ arguments: String...) async throws -> Any {
             let command = try HostControl.Repositories.parse(arguments + ["--visibility", "private"])
@@ -492,7 +485,9 @@ struct HostSettingsBridgeTests {
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore())
         )
-        let (server, bridge) = serve(host(installation, github: github))
+        let settings = host(installation, github: github)
+        defer { await closeAuditLogs(settings) }
+        let (server, bridge) = serve(settings)
         defer { server.stop() }
 
         let error = try await #require(throws: HostSettingsError.self) {
@@ -537,7 +532,9 @@ struct HostSettingsBridgeTests {
         await github.restore()
         #expect(github.report.configurationReadError != nil)
         #expect(github.errorMessage?.contains("Could not access GitHub credentials") == true)
-        let (server, bridge) = serve(host(installation, github: github))
+        let settings = host(installation, github: github)
+        defer { await closeAuditLogs(settings) }
+        let (server, bridge) = serve(settings)
         defer { server.stop() }
 
         let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
@@ -572,6 +569,7 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = self.host(HostInstallation(homeDirectory: root.appending(path: "Host")))
         let managed = self.host(HostInstallation(homeDirectory: root.appending(path: "Managed")), named: "Managed")
+        defer { await closeAuditLogs(host, managed) }
         // The coordinator pairs with the Mac as a person does after seeing the same code on both.
         managed.management.allowManagement()
         try await waitUntil { managed.management.pairingWindow?.port != nil }
@@ -705,6 +703,7 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = self.host(HostInstallation(homeDirectory: root.appending(path: "Host")))
         let managed = self.host(HostInstallation(homeDirectory: root.appending(path: "Managed")), named: "Managed")
+        defer { await closeAuditLogs(host, managed) }
         let (server, bridge) = serve(host)
         defer { server.stop() }
         /// Lists the Mac as found on the network once the coordinator looks for Macs, while it waits for a coordinator.
