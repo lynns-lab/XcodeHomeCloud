@@ -1288,7 +1288,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         failures[directory.url] = nil
         let endActivity = RunActivity.begin()
         var failure: NativeRunnerFolder.Failure?
-        let measurements = GitHubBuildCache()
+        let measurements = GitHubBuildCache(runnerDirectory: directory.url)
         do {
             try await slot.run(audit: audit, withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
                 guard let group = self.serviceGroups[directory.name] else { return false }
