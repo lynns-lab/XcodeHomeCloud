@@ -484,6 +484,10 @@ If a GitHub runner needs attention, check **GitHub Runners** on that Mac’s pan
 
 In **Environments**, select **Build Settings** or **Environment Variables** under **Shared · xcodebuild**. Click **+** in the toolbar to add a row, the pencil to edit it or the trash button to delete it. Choose **Done** in the editor, then **Save** in the toolbar to apply your changes to both shared tables. The coordinator shares these values with runners. Keep secrets out of both tables.
 
+Under **Build Settings → Compilation Cache**, leave **Swift batch count** on **Automatic** to let each Mac group Swift files for compilation. To reuse more results across Macs with different core counts, select **Fixed**, choose a count, then click **Save**. This sets the Swift driver's `-driver-batch-count` option for batch builds without changing how many jobs a Mac can run in parallel. This is an internal driver option. Switch back to **Automatic** if a toolchain no longer supports it.
+
+The coordinator sends the count to runners for submitted builds, tests, workflows and GitHub Actions. Only the count goes to public VMs. Update the coordinator, runners and guest images together. A job that supplies its own `XCODE_XCCONFIG_FILE` controls its own settings.
+
 `xcode-runner` commands started by the service use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
 Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired coordinator. Use `--local` for the service on the current Mac.

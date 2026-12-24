@@ -403,6 +403,7 @@ final class RemoteOperations {
         hostEnvironment["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
         let environment = hostEnvironment
+        let swiftBatchCount = host?.jobOptions?.swiftBatchCount
         let runner = runnerName
         let contact = ClientContact(timeout: keepaliveTimeout)
         let receive: @Sendable () async throws -> HostLinkRequest = {
@@ -465,6 +466,13 @@ final class RemoteOperations {
                     }
                     try Task.checkCancellation()
                     var jobEnvironment = environment
+                    // The workflow engine starts with a filtered environment. Direct builds inherit the host's settings.
+                    if let swiftBatchCount, folders.isWorkflow || ProcessInfo.processInfo.environment["XCODE_XCCONFIG_FILE"] == nil {
+                        let config = folders.record.appending(component: "SwiftBatching.xcconfig")
+                        try GitHubBuildCache.swiftBatchSetting(swiftBatchCount).write(to: config, atomically: true, encoding: .utf8)
+                        let variable = folders.isWorkflow ? "XCODE_RUNNER_SWIFT_BATCH_CONFIG" : "XCODE_XCCONFIG_FILE"
+                        jobEnvironment[variable] = config.path(percentEncoded: false)
+                    }
                     let service: CompilerService?
                     if let id = cacheRepositoryID,
                        let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil) {

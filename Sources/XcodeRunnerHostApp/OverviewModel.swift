@@ -212,7 +212,7 @@ enum CoordinatorSource {
                 }
                 settings.recordSetting("jobDefaults", previous: before, current: HostSettingsReport(settings).auditValues("jobDefaults"))
                 await settings.managedMacs.distributeJobOptions()
-                if edits[.environment] != nil { await settings.github.synchronize() }
+                if edits.entries[.environment] != nil { await settings.github.synchronize() }
             }
         case .remote(let hosts, let host):
             try await hosts.saveJobOptions(edits, of: host.id)
@@ -489,9 +489,24 @@ final class OverviewModel: PaneSaving {
     var jobOptionsError: String? { coordinator.jobOptionsError }
 
     subscript(jobOptions kind: HostJobOptions.Kind) -> [HostJobOptions.Entry] {
-        get { draft?.jobOptions[kind] ?? jobOptions?[kind] ?? [] }
+        get { draft?.jobOptions.entries[kind] ?? jobOptions?[kind] ?? [] }
         set {
-            draft?.jobOptions[kind] = newValue == jobOptions?[kind] ? nil : newValue
+            draft?.jobOptions.entries[kind] = newValue == jobOptions?[kind] ? nil : newValue
+            draft?.jobOptionsError = nil
+        }
+    }
+
+    var swiftBatchCount: Int? {
+        get {
+            switch draft?.jobOptions.swiftBatching {
+            case .automatic: nil
+            case .fixed(let count): count
+            case nil: jobOptions?.swiftBatchCount
+            }
+        }
+        set {
+            draft?.jobOptions.swiftBatching = newValue == jobOptions?.swiftBatchCount
+                ? nil : newValue.map(HostJobOptions.SwiftBatching.fixed) ?? .automatic
             draft?.jobOptionsError = nil
         }
     }
@@ -537,7 +552,7 @@ final class OverviewModel: PaneSaving {
     func revert() {
         guard showsSave else { return }
         if pane == .environments {
-            draft?.jobOptions = [:]
+            draft?.jobOptions = .init()
             draft?.jobOptionsError = nil
         } else {
             selection = savedSelection

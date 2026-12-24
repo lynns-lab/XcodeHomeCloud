@@ -742,10 +742,10 @@ extension VMImage {
             async let _: Void = serveCompiler(session, on: cacheWire)
             let access = session != nil
             if let policy = job.policy {
-                let task = VMTask.networkJob(jit: job.jit, repositoryID: job.repositoryID, policy: policy, cache: access)
+                let task = VMTask.networkJob(jit: job.jit, repositoryID: job.repositoryID, policy: policy, cache: access, swiftBatchCount: job.swiftBatchCount)
                 try await wire.send(task, limit: VMWire.jobLimit)
             } else {
-                try await wire.send(VMTask.run(jit: job.jit, cache: access))
+                try await wire.send(VMTask.run(jit: job.jit, cache: access, swiftBatchCount: job.swiftBatchCount))
             }
             // GitHub permits five days of execution in addition to listener startup and pickup.
             let outcome = try await withThrowingTaskGroup(of: (VMReport, TimeInterval)?.self) { group in

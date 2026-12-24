@@ -341,7 +341,8 @@ extension HostSettingsReport {
         case "buildService": return ["configured": String(savedBuildService != nil)]
         case "jobDefaults":
             guard let jobOptions else { return [:] }
-            return ["buildSettings": String(jobOptions.buildSettings.count), "environment": String(jobOptions.environment.count)]
+            return ["buildSettings": String(jobOptions.buildSettings.count), "environment": String(jobOptions.environment.count),
+                    "swiftBatchCount": jobOptions.swiftBatchCount.map(String.init) ?? "automatic"]
         case "vmCount", "vmStorage": return publicVM?.details?.auditValues(field) ?? [:]
         default: return [:]
         }

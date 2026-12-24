@@ -95,6 +95,9 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_REMOTE_OPERATION_LEASE' in os.environ:
             # Workflow steps reopen the lease because the engine only passes standard I/O descriptors to them.
             args.extend(['--env', 'XCODE_RUNNER_REMOTE_OPERATION_LEASE=' + os.environ['XCODE_RUNNER_REMOTE_OPERATION_LEASE']])
+        if not plan and 'XCODE_RUNNER_SWIFT_BATCH_CONFIG' in os.environ:
+            # act inherits host variables only when the workflow or job has not supplied its own value.
+            env['XCODE_XCCONFIG_FILE'] = os.environ['XCODE_RUNNER_SWIFT_BATCH_CONFIG']
         for key in ('XCODE_RUNNER_CLIENT_CACHE_NAMESPACE', 'XCODE_RUNNER_CACHE_SOCKET'):
             if not plan and key in os.environ:
                 args.extend(['--env', key + '=' + os.environ[key]])

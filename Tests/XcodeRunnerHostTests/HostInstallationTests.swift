@@ -41,7 +41,9 @@ struct HostInstallationTests {
         let job = try #require(GitHubBuildCache())
         var environment = ["PATH": root.path + ":/usr/bin:/bin", "name": "project", "dir": "source", "arg": "option",
                            "SHELLOPTS": "errexit:nounset:pipefail"]
-        job.configure(&environment, cache: root.appending(component: "My Cache"), socket: root.appending(component: "cache.sock"))
+        job.configure(&environment, cache: root.appending(component: "My Cache"), socket: root.appending(component: "cache.sock"), swiftBatchCount: 10)
+        let config = try #require(environment["XCODE_XCCONFIG_FILE"])
+        #expect(try String(contentsOfFile: config, encoding: .utf8).contains("OTHER_SWIFT_FLAGS = -driver-batch-count 10 $(inherited)"))
         func build(_ settings: [String] = []) throws -> (Int32, String) {
             let child = Process()
             let pipe = Pipe()
@@ -64,6 +66,10 @@ struct HostInstallationTests {
         #expect(job.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 3))
         let next = try #require(GitHubBuildCache())
         #expect(next.usage() == nil)
+        var withoutCache: [String: String] = [:]
+        next.configure(&withoutCache, cache: nil, socket: nil, swiftBatchCount: 10)
+        let batching = try #require(withoutCache["XCODE_XCCONFIG_FILE"])
+        #expect(try String(contentsOfFile: batching, encoding: .utf8) == "OTHER_SWIFT_FLAGS = -driver-batch-count 10 $(inherited)")
     }
 
     @Test func compilerServiceRecognizesEmbeddedResultsAndRemoteReferences() throws {
@@ -574,10 +580,16 @@ struct HostInstallationTests {
         #expect(snapshot.options(managedBy: UUID()) == HostJobOptions())
         #expect(snapshot.options(managedBy: nil).buildSettings.first?.value == "local")
         #expect(throws: (any Error).self) {
-            try store.update([.environment: [.init(name: "BAD=NAME", value: "wrong")]])
+            try store.update(.init([.environment: [.init(name: "BAD=NAME", value: "wrong")]]))
         }
         #expect(try store.read().options(managedBy: coordinator) == inherited)
-        let updated = try store.update([.environment: [.init(name: "REGION", value: "local")]])
+        #expect(snapshot.options(managedBy: nil).swiftBatchCount == nil)
+        #expect(throws: HostSettingsError.self) { try store.update(.init(swiftBatching: .fixed(0))) }
+        try store.update(.init(swiftBatching: .fixed(10)))
+        let updated = try store.update(.init([.environment: [.init(name: "REGION", value: "local")]]))
+        #expect(updated.swiftBatchCount == 10)
+        try store.update(.init(swiftBatching: .automatic))
+        #expect(try store.read().options(managedBy: nil).swiftBatchCount == nil)
         #expect(updated.buildSettings == snapshot.options(managedBy: nil).buildSettings)
         #expect(try store.read().options(managedBy: coordinator) == HostJobOptions())
     }
@@ -593,10 +605,10 @@ struct HostInstallationTests {
             .init(name: "SECOND", value: "host"),
             .init(name: "DISABLED", value: "unused", isEnabled: false),
         ]
-        try installation.parameters.update([
+        try installation.parameters.update(.init([
             .buildSettings: entries + [.init(name: "THIRD", value: "host")],
             .environment: entries,
-        ])
+        ]))
         var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", destination: .specifier("platform=macOS"), outputDirectory: root)
         request.arguments = ["THIRD=from command line"]
         request.buildSettings["FIRST"] = "job"

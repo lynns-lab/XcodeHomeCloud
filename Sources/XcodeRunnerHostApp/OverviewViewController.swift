@@ -408,6 +408,32 @@ private struct JobOptionsSection: View {
 
     var body: some View {
         let rows = Binding(get: { model[jobOptions: kind] }, set: { model[jobOptions: kind] = $0 })
+        if kind == .buildSettings {
+            GroupBox("Compilation Cache") {
+                HStack {
+                    Picker("Swift batch count", selection: Binding(
+                        get: { model.swiftBatchCount != nil },
+                        set: { model.swiftBatchCount = $0 ? 10 : nil }
+                    )) {
+                        Text("Automatic").tag(false)
+                        Text("Fixed").tag(true)
+                    }
+                    .fixedSize()
+                    if let count = model.swiftBatchCount {
+                        Stepper("\(count)", value: Binding(
+                            get: { model.swiftBatchCount ?? count },
+                            set: { model.swiftBatchCount = $0 }
+                        ), in: 1...Int.max)
+                        .fixedSize()
+                    }
+                    Spacer()
+                }
+                Text("Automatic lets each Mac choose. A fixed count helps Macs with different CPU core counts reuse Swift builds.")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(model.isSavingJobOptions || !model.coordinator.canAdminister)
+            .padding([.horizontal, .top])
+        }
         Table(rows) {
             TableColumn("Enabled") { entry in
                 Toggle("Enabled", isOn: entry.isEnabled)
