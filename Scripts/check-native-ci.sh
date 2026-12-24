@@ -15,7 +15,10 @@ cancel_jobs() {
 }
 trap cancel_jobs INT TERM
 
-app="$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app"
+# The Release host build has already checked out the packages for this job.
+host="$RUNNER_TEMP/RunnerHost"
+app="$host/XcodeHomeRunner.app"
+derived="$host/DerivedData"
 cli="$RUNNER_TEMP/bin/xcode-runner"
 
 # The tests and the probe builds share two slots and a compiler store.
@@ -23,7 +26,6 @@ probe_temp="$RUNNER_TEMP"
 "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2 &
 # If setup fails, fail the tests but still run all six standalone checks.
 wait "$!" || probe_temp=
-derived="$RUNNER_TEMP/PackageTests"
 package_test() {
     local action=$1 start=$SECONDS
     local -a cache=()
