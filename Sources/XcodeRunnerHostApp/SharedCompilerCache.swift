@@ -102,7 +102,7 @@ private final class CompilerReader: Sendable {
         default: throw HostLinkError.rejected
         }
         do {
-            return try await HostLink.within(.seconds(4)) {
+            return try await HostLink.within(CompilerStore.coordinatorTimeout) {
                 for await value in response { return value }
                 throw HostLinkError.unexpectedReply
             }
@@ -396,6 +396,7 @@ actor CompilerJobSession {
 
     func handle(_ message: CacheMessage) async -> Data? {
         guard available else { return nil }
+        let started = ContinuousClock.now
         if opening != nil {
             // Concurrent warm-ups need the same grant. Ordinary lookups can
             // compile locally while the coordinator checks the job.
@@ -414,12 +415,14 @@ actor CompilerJobSession {
                 continuation.finish()
                 return
             }
-            let result = await session?.handle(message.operation)
+            let result = await CompilerStore.$lookupStartedAt.withValue(started) {
+                await session?.handle(message.operation)
+            }
             continuation.yield((result, await session?.available == true, await session?.acceptsWrites == true))
             continuation.finish()
         }
         let timeout = Task {
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            do { try await Task.sleep(until: started + CompilerStore.lookupTimeout) } catch { return }
             continuation.finish()
         }
         defer {
@@ -514,9 +517,14 @@ final class SharedCompilerCache {
     func attach(_ storage: HostInstallation.Storage) { store = CompilerStore(storage: storage) }
 
     func cleanIfNeeded(continuing: Bool) async {
-        guard let settings, settings.management.coordinator == nil, let store else { return }
-        do { try await store.cleanIfNeeded(continuing: continuing) }
-        catch is CancellationError { }
+        guard let store else { return }
+        let standalone = HostInstallation.Storage(directory: (settings?.installation ?? HostInstallation()).hostRoot)
+        let copiesOnly = currentCoordinator != nil
+        do {
+            try await store.onDisk { store in
+                try store.cleanIfNeeded(continuing: continuing, copiesOnly: copiesOnly, standalone: standalone)
+            }
+        } catch is CancellationError { }
         catch { Self.log.notice("Could not check free space for the shared compiler cache.") }
     }
 
@@ -543,11 +551,18 @@ final class SharedCompilerCache {
             if writable, let job {
                 submit = { [weak self] values in await self?.enqueue(scope, coordinator: coordinator, job: job, values: values) }
             } else { submit = nil }
-            let reader = coordinator.map { CompilerReader(coordinator: $0, scope: scope) }
+            let remoteRead = coordinator.map { pairing -> @Sendable (CacheKey) async throws -> Data? in
+                let reader = CompilerReader(coordinator: pairing, scope: scope)
+                // A writer must see coordinator misses, even when this Mac still has a copy.
+                if !writable, job != nil, scope.isPublic, let store {
+                    return store.publicReader(in: scope, from: pairing.id) { try await reader.read($0) }
+                }
+                return { try await reader.read($0) }
+            }
             return CompilerSession(buffer: buffer, onPressure: { [weak self] in await self?.flush() }, read: { [weak self] key in
-                if let reader {
+                if let remoteRead {
                     guard await self?.currentCoordinator == coordinator else { throw HostLinkError.rejected }
-                    return try await reader.read(key)
+                    return try await remoteRead(key)
                 }
                 guard let self, case .data(let result) = try await self.request(.read(scope, key), coordinator: coordinator) else {
                     throw HostLinkError.unexpectedReply

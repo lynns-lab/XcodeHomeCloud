@@ -410,6 +410,14 @@ extension VMImage {
         guard coordinator?.needsPairing != true else { throw HostLinkError.rejected }
         let installation = settings?.installation ?? HostInstallation()
         let cache = settings?.sharedCompilerCache ?? coordinator.map { SharedCompilerCache(coordinator: $0) }
+        if settings == nil, let cache {
+            // A dedicated VM service can run without a native pool or a selected build volume.
+            do {
+                cache.attach(try installation.storage() ?? HostInstallation.Storage(directory: installation.hostRoot))
+            } catch {
+                SharedCompilerCache.log.notice("Runner storage unavailable. Serving public jobs from the coordinator cache.")
+            }
+        }
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
@@ -449,6 +457,13 @@ extension VMImage {
                 let disk = await RunnerStorageSample.read(in: folder)
                 volumeSample = (folder, volumes, disk)
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+            }
+        }
+        let maintenance = Task {
+            guard settings == nil, let cache else { return }
+            while !Task.isCancelled {
+                await cache.cleanIfNeeded(continuing: false)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
         let updates = Task {
@@ -541,6 +556,7 @@ extension VMImage {
         defer {
             plans.cancel()
             disks.cancel()
+            maintenance.cancel()
             updates.cancel()
             sampling.cancel()
         }

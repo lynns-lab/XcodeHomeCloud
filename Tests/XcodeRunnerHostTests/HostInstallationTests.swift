@@ -199,9 +199,39 @@ struct HostInstallationTests {
         #expect(try await store.missing(manifest, in: scope).isEmpty)
         #expect(try await store.commit([:], jobs: [manifest], in: scope) == 0)
         #expect(try await CompilerStore(storage: storage).read(key, in: scope) == bytes)
+        let pairing = UUID()
+        let first = store.publicReader(in: scope, from: pairing) { try await store.read($0, in: scope) }
+        #expect(try await first(action) == value)
+        // A job can finish before it reads the output. An incomplete copy must take the new action.
+        var embedded = CompilerActionResult()
+        embedded.primary.embedded = bytes
+        var update = CompilerActionValue()
+        update.entries = ["value": try embedded.serializedData()]
+        let replacement = try update.serializedData()
+        let refetch = store.publicReader(in: scope, from: pairing) { _ in replacement }
+        #expect(try await refetch(action) == replacement)
+        #expect(try await first(key) == bytes)
+        let second = CompilerStore(storage: storage).publicReader(in: scope, from: pairing) { _ in throw POSIXError(.ENOTCONN) }
+        #expect(try await second(action) == replacement)
+        #expect(try await second(key) == bytes)
+        // Admission consumed the time reserved for local I/O.
+        let late = try await CompilerStore.$lookupStartedAt.withValue(.now - .seconds(4)) {
+            let lookup = store.publicReader(in: scope, from: pairing) { _ in nil }
+            return try await lookup(key)
+        }
+        #expect(late == nil)
+        let otherMac = UUID()
+        let newPairing = store.publicReader(in: scope, from: otherMac) { _ in nil }
+        #expect(try await newPairing(action) == nil)
+        // A late reply can still be saved for the next guest.
+        let slow = store.publicReader(in: scope, from: otherMac) { _ in bytes }
+        _ = try await CompilerStore.$lookupStartedAt.withValue(.now - .seconds(1)) { try await slow(key) }
+        #expect(try await newPairing(key) == bytes)
         let other = CompilerScope(repository: 3, owner: 2, isPublic: false)
         for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
             #expect(try await store.read(action, in: isolated) == nil)
+            let lookup = store.publicReader(in: isolated, from: pairing) { _ in nil }
+            #expect(try await lookup(action) == nil)
         }
         #expect(try await store.read(action, in: scope) == value)
         try FileManager.default.moveItem(at: storage.directory, to: root.appending(component: "Moved"))
@@ -209,6 +239,101 @@ struct HostInstallationTests {
             try await store.commit([key: bytes], expecting: [key], in: scope)
         }
         #expect(!FileManager.default.fileExists(atPath: storage.directory.path))
+    }
+
+    @Test func publicRunnerCopiesOnlyCoordinatorResultsAndReclaimsThemIndependently() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root.appending(path: "Home"))
+            .initializeStorage(at: root.appending(path: "Jobs"))
+        let space = Mutex<Int64>(40_000_000_000)
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: space.withLock { $0 }, total: 100_000_000_000) }
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        let pairing = UUID()
+        var object = CompilerObject()
+        object.blob.data = Data("verified".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        let reader = store.publicReader(in: scope, from: pairing) { _ in bytes }
+        let session = CompilerSession(read: reader, submit: nil)
+        object.blob.data = Data("job output".utf8)
+        let jobBytes = try object.serializedData()
+        let unverified = CacheKey(.object, hashing: jobBytes)
+        _ = await session.handle(.stage(unverified, jobBytes))
+        #expect(await session.handle(.read(unverified)) == nil)
+        #expect(await session.handle(.read(key)) == bytes)
+        await session.finish()
+        #expect(try await store.read(key, in: scope) == nil)
+        try await store.commit([key: bytes], expecting: [key], in: scope)
+        let folder = storage.compilationCacheDirectory.appending(path: "Shared/Public")
+        let name = "\(pairing.uuidString).\(scope.filename)"
+        let backup = folder.appending(component: "." + name)
+        try FileManager.default.copyItem(at: folder.appending(component: name), to: backup)
+        space.withLock { $0 = RunnerStorageSample.lowSpaceBytes - 1 }
+        try await store.cleanIfNeeded(at: Date().addingTimeInterval(86_401), copiesOnly: true)
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+        #expect(try await store.read(key, in: scope) == bytes)
+        let miss = store.publicReader(in: scope, from: pairing) { _ in nil }
+        #expect(try await miss(key) == nil)
+        #expect(try await miss(unverified) == nil)
+        #expect(try await reader(key) == bytes)
+        #expect(try await miss(key) == nil)
+
+        // Standalone public jobs can precede the selection of a native cache directory.
+        let previous = CompilerStore(storage: .init(directory: root)) { _ in
+            CacheVolume(available: 40_000_000_000, total: 100_000_000_000)
+        }
+        let standalone = previous.publicReader(in: scope, from: pairing) { _ in bytes }
+        #expect(try await standalone(key) == bytes)
+        let earlier = root.appending(path: "CompilationCache/Shared/Public/\(pairing.uuidString).\(scope.filename)")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: earlier.path)
+        let selected = CompilerStore(storage: storage) { _ in
+            let free: Int64 = FileManager.default.fileExists(atPath: earlier.path) ? 40_000_000_000 : 50_000_000_000
+            return CacheVolume(available: free, total: 100_000_000_000)
+        }
+        let fetch = selected.publicReader(in: scope, from: pairing) { _ in bytes }
+        #expect(try await fetch(key) == bytes)
+        try await selected.cleanIfNeeded(at: Date().addingTimeInterval(86_401), continuing: true,
+                                         copiesOnly: true, standalone: .init(directory: root))
+        #expect(try await previous.read(key, in: scope, from: pairing) == nil)
+        #expect(try await selected.read(key, in: scope, from: pairing) == bytes)
+    }
+
+    @Test func aStalledPublicCacheDiskDoesNotBlockCoordinatorHits() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root.appending(path: "Home"))
+            .initializeStorage(at: root.appending(path: "Jobs"))
+        let stalled = DispatchGroup()
+        stalled.enter()
+        let store = CompilerStore(storage: storage) { _ in
+            if stalled.wait(timeout: .now() + 5) == .timedOut {
+                Issue.record("The guest waited for a stalled disk instead of using the coordinator reply.")
+            }
+            return CacheVolume(available: 40_000_000_000, total: 100_000_000_000)
+        }
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        var object = CompilerObject()
+        object.blob.data = Data("from the coordinator".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        let pairing = UUID()
+        let lookup = store.publicReader(in: scope, from: pairing) { _ in bytes }
+        do {
+            defer { stalled.leave() }
+            // The first save holds the store actor. The next read must still reach the coordinator.
+            #expect(try await lookup(key) == bytes)
+            #expect(try await lookup(key) == bytes)
+            let maintenance = Task {
+                try await store.onDisk { try $0.cleanIfNeeded(copiesOnly: true) }
+            }
+            maintenance.cancel()
+            await #expect(throws: CancellationError.self) { try await maintenance.value }
+        }
+        _ = try await store.read(key, in: scope, from: pairing)
+        #expect(try await lookup(key) == bytes)
+        let next = store.publicReader(in: scope, from: pairing) { _ in nil }
+        #expect(try await next(key) == bytes)
     }
 
     @Test(arguments: [RunnerStorageSample.lowSpaceBytes - 1, Int64(29_999_999_999), Int64(40_000_000_000)])
@@ -293,7 +418,21 @@ struct HostInstallationTests {
         var lookup = CompilerActionValue()
         lookup.entries = ["value": key.digest]
         try await store.commit([key: data, action: try lookup.serializedData()], expecting: [key, action], in: scope)
+        let pairing = UUID()
+        let copy = store.publicReader(in: scope, from: pairing) { try await store.read($0, in: scope) }
+        #expect(try await copy(key) == data)
+        let actionValue = try lookup.serializedData()
+        #expect(try await copy(action) == actionValue)
         var connection: OpaquePointer?
+        let local = cache.appending(path: "Shared/Public/\(pairing.uuidString).\(scope.filename)")
+        try #require(sqlite3_open(local.path, &connection) == SQLITE_OK)
+        // Still valid protobuf, but the object no longer matches the action's output ID.
+        object.blob.data = Data("changed".utf8)
+        let payload = try object.serializedData().map { String(format: "%02x", $0) }.joined()
+        try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'\(payload)' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(connection)
+        let withoutUpstream = store.publicReader(in: scope, from: pairing) { _ in nil }
+        #expect(try await withoutUpstream(action) == nil)
         let database = cache.appending(path: "Shared/Public/\(scope.filename)")
         try #require(sqlite3_open(database.path, &connection) == SQLITE_OK)
         try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
