@@ -546,9 +546,8 @@ final class SharedCompilerCache {
             } else { submit = nil }
             let remoteRead = coordinator.map { pairing -> @Sendable (CacheKey) async throws -> Data? in
                 let reader = CompilerReader(coordinator: pairing, at: pairing.coordinatorEndpoint, scope: scope)
-                // A writer must see coordinator misses, even when this Mac still has a copy.
-                if !writable, job != nil, scope.isPublic, let store {
-                    return store.publicReader(in: scope, from: pairing.id) { try await reader.read($0) }
+                if job != nil, scope.isPublic, let store {
+                    return store.publicReader(in: scope, from: pairing.id, canContribute: writable) { try await reader.read($0) }
                 }
                 return { try await reader.read($0) }
             }

@@ -214,6 +214,15 @@ struct HostInstallationTests {
         let second = CompilerStore(storage: storage).publicReader(in: scope, from: pairing) { _ in throw POSIXError(.ENOTCONN) }
         #expect(try await second(action) == replacement)
         #expect(try await second(key) == bytes)
+
+        // A warm-up must see the coordinator's current action and any missing outputs.
+        let warm = store.publicReader(in: scope, from: pairing, canContribute: true) { requested in
+            requested == action ? value : nil
+        }
+        #expect(try await warm(key) == nil)
+        #expect(try await warm(action) == value)
+        #expect(try await second(action) == value)
+
         // Admission consumed the time reserved for local I/O.
         let late = try await CompilerStore.$lookupStartedAt.withValue(.now - .seconds(4)) {
             let lookup = store.publicReader(in: scope, from: pairing) { _ in nil }
