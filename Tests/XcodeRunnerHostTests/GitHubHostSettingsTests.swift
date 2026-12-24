@@ -90,6 +90,7 @@ struct GitHubHostSettingsTests {
     private func actionsHost(
         at root: URL, repositoryIDs: [Int] = [1], isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
         listing: String? = nil, replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
+        didRequest: @escaping @Sendable (URLRequest) -> Void = { _ in },
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
@@ -107,6 +108,7 @@ struct GitHubHostSettingsTests {
             .init(path: "/user/installations/10/repositories", body: listing)
         ] + replies)
         let client = GitHubClient { request in
+            defer { didRequest(request) }
             if request.url?.path.hasPrefix("/queue") == true, let poll { return try await poll(request) }
             return try await transport.send(request)
         }
@@ -489,12 +491,18 @@ struct GitHubHostSettingsTests {
             .init(path: sets + "/2/sessions", body: #"{"sessionId":"\#(next)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"new","statistics":\#(empty)}"#),
             .init(path: sets + "/2/sessions/" + next.uuidString, body: "")
         ]
+        let (events, observed) = AsyncStream<String>.makeStream()
+        var paths = events.makeAsyncIterator()
         let (model, transport) = try await actionsHost(at: root, replies: replies, poll: { request in
             if request.url?.query?.contains("lastMessageId=3") == true || request.value(forHTTPHeaderField: "Authorization") == "Bearer new" {
                 try await Task.sleep(for: .seconds(90))
                 throw URLError(.timedOut)
             }
             return try await queue.send(request)
+        }, didRequest: { request in
+            if let path = request.url?.path, [jit, close, "/queue/3", sets + "/2/sessions"].contains(path) {
+                observed.yield(path)
+            }
         })
         let management = HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false)
         model.management = management
@@ -502,24 +510,29 @@ struct GitHubHostSettingsTests {
         let slot = GitHubJobDispatch.Slot(mac: management.hostID, number: 0)
         let offer = NativeOffer(service: UUID(), workload: .macOS, number: 0, repositories: [1])
         _ = try await model.nativePlan(.init(service: offer.service, labels: [.macOS: [1: ["macos", "gpu"]]]), from: slot.mac)
-        let waiting = Task {
-            try await jobs.offer(slot, pinned: nil, native: offer, prepare: { _ in .init(name: "runner", workFolder: "_work") }) { _ in }
+        async let waiting = jobs.offer(slot, pinned: nil, native: offer, prepare: { _ in
+            .init(name: "runner", workFolder: "_work")
+        }) { _ in }
+        try await waitForObservation { jobs.capacity(for: 1) == 1 }
+        let clock = ManualClock()
+        let listener = Task {
+            await HostLink.$clock.withValue(clock) {
+                await model.listen(for: jobs, timeline: GitHubJobTimeline(logsDirectory: root))
+            }
         }
-        defer { waiting.cancel() }
-        try await waitUntil { jobs.capacity(for: 1) == 1 }
-        let listener = Task { await model.listen(for: jobs, timeline: GitHubJobTimeline(logsDirectory: root)) }
         defer { listener.cancel() }
-        try await waitUntil { await transport.requests.contains { $0.url?.path == jit || $0.url?.path == close } }
-        try #require(await transport.requests.last?.url?.path == jit)
-        let job = try await waiting.value
+        try #require(await paths.next() == jit)
+        let job = try await waiting
         #expect(job.runnerID == 9)
-        try await waitUntil { await !queue.requests.isEmpty }
-        #expect(await queue.requests.first?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "1")
         complete.finish()
-        try await waitUntil { await queue.requests.last?.url?.path == "/queue/3" }
+        try #require(await paths.next() == "/queue/3")
+        #expect(await queue.requests.first?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "1")
         #expect(jobs.plan([], for: slot.mac).listening == [1])
         try await jobs.finish(slot, id: job.id, error: nil)
-        try await waitUntil { await transport.requests.last?.url?.path == sets + "/2/sessions" }
+        try #require(await paths.next() == close)
+        try await clock.waitForTimer(after: PairedMacs.settingsInterval)
+        clock.advance(by: PairedMacs.settingsInterval)
+        try #require(await paths.next() == sets + "/2/sessions")
         listener.cancel()
         await listener.value
         let requests = await transport.requests
