@@ -3047,6 +3047,7 @@ struct GitHubHostSettingsTests {
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         let panes = try #require(serviceWindow(settings).panes)
         if visibility == "private" {
             await model.synchronize()
@@ -3151,6 +3152,7 @@ struct GitHubHostSettingsTests {
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         let window = serviceWindow(settings)
         let panes = try #require(window.panes)
         let pane = panes.repositories(.privateRunners)

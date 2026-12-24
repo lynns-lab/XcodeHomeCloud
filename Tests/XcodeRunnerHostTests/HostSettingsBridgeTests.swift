@@ -36,8 +36,12 @@ struct HostSettingsBridgeTests {
         try GitHubHostConfiguration(repositories: [first, second]).save(to: record)
         let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
         github.selectedRepositoryIDs = []
-        let (server, bridge) = serve(host(installation, github: github))
-        defer { server.stop() }
+        let settings = host(installation, github: github)
+        let (server, bridge) = serve(settings)
+        defer {
+            server.stop()
+            await closeAuditLogs(settings)
+        }
 
         guard case .repositories(let before, _) = try await bridge.request(.getRepositories) else {
             throw HostLinkError.unexpectedReply
@@ -95,7 +99,10 @@ struct HostSettingsBridgeTests {
         let installation = HostInstallation(homeDirectory: root)
         let settings = host(installation)
         let (server, bridge) = serve(settings)
-        defer { server.stop() }
+        defer {
+            server.stop()
+            await closeAuditLogs(settings)
+        }
         func perform(_ request: HostLinkRequest) async throws -> HostSettingsReport {
             let reply = try await HostControl.reply(to: request, over: bridge)
             guard case .settings(let report) = reply else { throw CocoaError(.coderInvalidValue) }
@@ -349,8 +356,12 @@ struct HostSettingsBridgeTests {
             app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
             openURL: { opened.append($0); return true }
         )
-        let (server, bridge) = serve(host(installation, github: github))
-        defer { server.stop() }
+        let settings = host(installation, github: github)
+        let (server, bridge) = serve(settings)
+        defer {
+            server.stop()
+            await closeAuditLogs(settings)
+        }
         func perform(_ request: GitHubRequest) async throws -> GitHubReport {
             let reply = try await HostControl.reply(to: .github(request), over: bridge)
             guard case .github(let report) = reply else { throw CocoaError(.coderInvalidValue) }
@@ -407,8 +418,12 @@ struct HostSettingsBridgeTests {
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
         await github.restore()
-        let (server, bridge) = serve(host(installation, github: github))
-        defer { server.stop() }
+        let settings = host(installation, github: github)
+        let (server, bridge) = serve(settings)
+        defer {
+            server.stop()
+            await closeAuditLogs(settings)
+        }
 
         func output(_ arguments: String...) async throws -> Any {
             let command = try HostControl.Repositories.parse(arguments + ["--visibility", "private"])

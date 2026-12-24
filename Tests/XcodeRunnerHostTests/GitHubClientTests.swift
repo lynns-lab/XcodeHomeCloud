@@ -72,6 +72,13 @@ async throws -> (GitHubJobDispatch.Intake, GitHubTestTransport) {
     return (.init(set: set, trace: trace, authorize: { nil }), transport)
 }
 
+private extension AuditLog {
+    func trace(_ query: AuditQuery) async throws -> AuditPage {
+        let access = AuditEvent(actor: "local", source: "cli", mac: "coordinator", category: "audit", event: "audit.read", outcome: "succeeded")
+        return try await answer(.list(query), administrator: false, access: access) { true }
+    }
+}
+
 struct GitHubClientTests {
     @Test func distributionChecksTheProtectedBranchAndEnabledWorkflowsWithoutDispatching() async throws {
         let repo = GitHubRepository(id: 17, fullName: "owner/App", isPrivate: true, visibility: "private")
@@ -595,7 +602,7 @@ struct GitHubClientTests {
         let dispatch = GitHubJobDispatch(workload: native ? .macOS : nil)
         let audit = AuditLog(root: root)
         dispatch.audit = audit
-        defer { await audit.flush() }
+        defer { await #expect(throws: Never.self) { try await audit.close() } }
         let (a, transport) = try await publicIntake(1, at: root, runners: [9])
         let (b, _) = try await publicIntake(2, at: root.appending(path: "B"), runners: [10])
         dispatch.open(a)
@@ -651,10 +658,7 @@ struct GitHubClientTests {
         #expect(sent["macID"] as? String == second.mac.uuidString)
         #expect(sent["vmSlot"] as? Int == (native ? nil : 2) && sent["runnerID"] as? Int == 9)
         #expect(sent["dispatchID"] as? String == newer.id.uuidString)
-        func trace(_ query: AuditQuery) async throws -> AuditPage {
-            let access = AuditEvent(actor: "local", source: "cli", mac: "coordinator", category: "audit", event: "audit.read", outcome: "succeeded")
-            return try await audit.answer(.list(query), administrator: false, access: access) { true }
-        }
+        let trace = audit.trace
         let initial = try await trace(.init(dispatchID: newer.id.uuidString))
         #expect(initial.events.filter { $0.event == "dispatch.jobCompleted" }.count == 4)
         #expect(initial.events.first { $0.event == "dispatch.jobCompleted" }?.details["githubRunID"] == "302")
@@ -890,7 +894,7 @@ struct GitHubClientTests {
         let dispatch = GitHubJobDispatch(workload: native ? .macOS : nil)
         let audit = AuditLog(root: root)
         dispatch.audit = audit
-        defer { await audit.flush() }
+        defer { await #expect(throws: Never.self) { try await audit.close() } }
         let (a, transport) = try await publicIntake(1, at: root, runners: [9, 10])
         dispatch.open(a)
         let first = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
@@ -924,11 +928,8 @@ struct GitHubClientTests {
         await #expect(throws: HostLinkError.self) { _ = try await rejected.value }
         let job = try await (measured ? one : two).value
         #expect(job.runnerID == 10 && dispatch.capacity(for: 2) == 0)
-        let access = AuditEvent(actor: "local", source: "cli", mac: "coordinator", category: "audit", event: "audit.read", outcome: "succeeded")
-        let choices = try await audit.answer(.list(.init(event: "dispatch.candidate", outcome: "selected")),
-                                             administrator: false, access: access) { true }
-        let retry = try await audit.answer(.list(.init(dispatchID: job.id.uuidString)),
-                                           administrator: false, access: access) { true }
+        let choices = try await audit.trace(.init(event: "dispatch.candidate", outcome: "selected"))
+        let retry = try await audit.trace(.init(dispatchID: job.id.uuidString))
         #expect(retry.events.contains { $0.event == "dispatch.delivery" && $0.outcome == "failed" })
         #expect(AuditTrace(events: retry.events.reversed(), gaps: []).attempts.count == 2)
         #expect(choices.events.count == 2 && choices.events.allSatisfy { $0.details["rank"] == "0" })

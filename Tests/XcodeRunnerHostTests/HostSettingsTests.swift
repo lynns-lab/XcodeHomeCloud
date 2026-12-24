@@ -11,6 +11,14 @@ import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
 @MainActor
+func closeAuditLogs(_ hosts: HostSettingsModel...) async {
+    for host in hosts {
+        do { try await host.audit.close() }
+        catch { Issue.record(error) }
+    }
+}
+
+@MainActor
 func serviceWindow(_ settings: HostSettingsModel, pane: HostPane? = nil) -> ClientWindowModel {
     let pairing = PairedMacs(store: MemorySecretStore(), name: settings.management.name, role: .client, browses: false)
     return ClientWindowModel(pairing: pairing, service: settings, pane: pane)
@@ -58,7 +66,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.waitingJobCount == 0)
         #expect(settings.poolStatus?.usage == "0 in use")
         #expect(settings.pool.directory == settings.installation.poolDirectory)
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -67,6 +75,7 @@ struct HostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let xcode = InstalledXcode(application: URL(filePath: "/Applications/Xcode.app"), version: "27.3", build: nil)
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), installedXcodes: { [xcode] })
+        defer { await closeAuditLogs(settings) }
         settings.restartHost = {}
         await settings.configureDefaultPool()
         await settings.refreshPoolStatus()
@@ -317,6 +326,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         host.maximumVMCount = 1
         host.hostState = .running
         host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
@@ -484,6 +494,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         await settings.refreshPoolStatus()
         let pane = MacPaneModel(settings: settings)
         #expect(!pane.canSave)
@@ -499,6 +510,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         let jobs = ClientJobs()
         let controls = PublicRunnerControls(installation: settings.installation)
         settings.vmControls = controls
@@ -745,6 +757,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         let storage = try host.installation.initializeStorage()
         host.storageDidBecomeAvailable(storage)
         host.hostState = .running
@@ -988,6 +1001,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 3)
@@ -1031,6 +1045,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         let pool = host.pool
         try await pool.configure(maximumConcurrentJobs: 2)
         host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
@@ -1060,6 +1075,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
+        defer { await closeAuditLogs(host) }
         let base = host.pool
         _ = try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3))
         let macOS = RunnerWorkload.macOS.pool(in: base)
@@ -1227,7 +1243,7 @@ struct HostSettingsTests {
         try await settings.pool.configure(maximumConcurrentJobs: 2)
         await settings.refreshPoolStatus()
         #expect(settings.runnerDraft.pool.capacityInput == "2")
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1243,7 +1259,7 @@ struct HostSettingsTests {
         #expect(settings.runnerDraft.pool.capacityInput == "3")
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 3)
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1263,7 +1279,7 @@ struct HostSettingsTests {
         await settings.applyPoolConfiguration()
         #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 2)
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1352,7 +1368,7 @@ struct HostSettingsTests {
             await settings.refreshPoolStatus()
             return settings.poolStatus?.activeJobCount == 0
         }
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1406,7 +1422,7 @@ struct HostSettingsTests {
             return settings.poolStatus?.activeJobCount == 0
         }
         #expect(settings.poolStatus?.waitingJobCount == 0)
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1452,7 +1468,7 @@ struct HostSettingsTests {
         let failed = RunnerActivity(sample: nil, report: unavailable)
         #expect(failed.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(failed.sidebarStatus?.warning == unavailable.poolError)
-        await settings.audit.flush()
+        try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1519,6 +1535,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = try await modelWithUnreadSettings(at: root)
+        defer { await closeAuditLogs(settings) }
         let pane = MacPaneModel(settings: settings)
         let draft = settings.runnerDraft
         draft.selectedXcode = "relative"
@@ -1580,6 +1597,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         await settings.configureDefaultPool()
         await settings.refreshPoolStatus()
         let pane = MacPaneModel(settings: settings)
@@ -1628,6 +1646,7 @@ struct HostSettingsTests {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let active = try installation.initializeStorage(at: root.appending(path: "Active"))
         let settings = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(settings) }
         settings.storageDidBecomeAvailable(active)
         settings.hostState = .running
         #expect(HostSettingsReport(settings).storageMessage.contains("must not contain or be inside Work, CompilationCache, or Build."))
@@ -1681,6 +1700,7 @@ struct HostSettingsTests {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let active = try installation.initializeStorage(at: root.appending(path: "Active"))
         let settings = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(settings) }
         settings.storageDidBecomeAvailable(active)
         settings.hostState = .running
         let previous = root.appending(path: "Previous selection")
@@ -1724,6 +1744,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
         await settings.configureDefaultPool()
         await settings.refreshPoolStatus()
         let pane = MacPaneModel(settings: settings)
