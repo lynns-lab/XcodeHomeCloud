@@ -31,6 +31,7 @@ final class GitHubHostSettings {
     let app: GitHubApp
     let dispatch = GitHubJobDispatch()
     let native = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobDispatch(workload: $0)) })
+    var jobQueues: [GitHubJobDispatch] { [dispatch] + Array(native.values) }
     @ObservationIgnored var probe: (authorize: RunnerHostApplication.Authorization, transport: GitHubClient.Transport)?
     private let installation: HostInstallation
     private let record: URL
@@ -1039,7 +1040,7 @@ final class GitHubHostSettings {
                         if await summaryAccessLost(error, key: key, read: read, readingLogs: false) { return result }
                     }
                 }
-                let listeners = [dispatch] + Array(native.values)
+                let listeners = jobQueues
                 let pending = jobs.filter { job in
                     guard let runner = job.runnerId else { return false }
                     return listeners.contains { $0.awaitingExit(repository: repository, runner: runner) }
@@ -1617,7 +1618,7 @@ extension GitHubHostSettings {
 
     func listenForJobs(timeline: GitHubJobTimeline) async {
         await withTaskGroup(of: Void.self) { group in
-            for jobs in [dispatch] + Array(native.values) {
+            for jobs in jobQueues {
                 jobs.durations = management?.settings?.operations.history.durations
                 if jobs.workload != nil {
                     jobs.runnerOrder = { [weak self] in

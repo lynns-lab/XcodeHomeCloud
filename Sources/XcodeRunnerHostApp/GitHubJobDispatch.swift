@@ -340,9 +340,9 @@ final class GitHubJobDispatch {
         let runs = active.filter { $0.key.mac == mac }.values
         let ready = waiting.filter { $0.slot.mac == mac }.map { $0.slot.number }
         let time = now()
-        let withdrawn = runs.filter { shouldWithdraw($0, at: time) }
+        let withdrawn = withdrawals(at: time).intersection(runs.map(\.id))
         for (slot, run) in active where slot.mac == mac {
-            guard withdrawn.contains(where: { $0 === run }) else {
+            guard withdrawn.contains(run.id) else {
                 if run.withdrawal == "surplus", run.pickedUp == nil, !run.completed {
                     observe("withdrawalRescinded", run.delivered ? "delivered" : "pending",
                             run: run, slot: slot, reason: "demandChanged")
@@ -361,7 +361,7 @@ final class GitHubJobDispatch {
             issues[failure.repository] = failure.message
         }
         return .init(repositories: repositories, listening: Set(intakes.keys), readySlots: Set(ready), errors: issues,
-                     completed: Set(runs.filter(\.completed).map(\.id)), withdrawn: Set(withdrawn.map(\.id)))
+                     completed: Set(runs.filter(\.completed).map(\.id)), withdrawn: withdrawn)
     }
 
     func retryRemovals(for repository: Int, remove: (Int) async throws -> Void) async throws {
@@ -434,15 +434,36 @@ final class GitHubJobDispatch {
         runningCount(for: id) + (intakes[id]?.set.hasStaleRoutingLabels == true ? 0 : available(for: id))
     }
 
-    private func shouldWithdraw(_ run: Reservation, at time: Date) -> Bool {
-        if run.pickupTimedOut(at: time) { return true }
-        guard let assigned = intakes[run.repository]?.assigned, run.pickedUp == nil, !run.completed else { return false }
-        // Discount runners already being withdrawn before choosing any other surplus runners.
-        let live = active.values.filter { $0.repository == run.repository && !$0.completed && !$0.pickupTimedOut(at: time) }
-        let unused = live.filter { $0.pickedUp == nil }.sorted {
-            ($0.demand.time, $0.id.uuidString) > ($1.demand.time, $1.id.uuidString)
+    private func withdrawals(at time: Date) -> Set<UUID> {
+        var withdrawn = Set<UUID>()
+        var live: [Int: [Reservation]] = [:]
+        for run in active.values where !run.completed {
+            if run.pickupTimedOut(at: time) { withdrawn.insert(run.id) }
+            else { live[run.repository, default: []].append(run) }
         }
-        return unused.prefix(max(0, live.count - assigned)).contains { $0 === run }
+        // Timed-out runners already count towards the surplus. Withdraw the
+        // newest unclaimed reservations first if demand dropped further.
+        for (repository, runs) in live {
+            guard let assigned = intakes[repository]?.assigned, runs.count > assigned else { continue }
+            let unused = runs.filter { $0.pickedUp == nil }.sorted {
+                ($0.demand.time, $0.id.uuidString) > ($1.demand.time, $1.id.uuidString)
+            }
+            withdrawn.formUnion(unused.prefix(runs.count - assigned).map(\.id))
+        }
+        return withdrawn
+    }
+
+    // Native jobs and VMs share the Mac's CPU and disk. Count reservations
+    // before pickup so simultaneous arrivals can spread out across Macs.
+    private var jobsPerMac: [UUID: Int] {
+        var counts: [UUID: Int] = [:]
+        for queue in host?.github.jobQueues ?? [self] {
+            let withdrawn = queue.withdrawals(at: queue.now())
+            for (slot, run) in queue.active where !run.completed && run.removal == nil && !withdrawn.contains(run.id) {
+                counts[slot.mac, default: 0] += 1
+            }
+        }
+        return counts
     }
 
     func receive(_ events: [GitHubRunnerScaleSet.Offer], statistics: GitHubRunnerScaleSet.Statistics,
@@ -515,6 +536,8 @@ final class GitHubJobDispatch {
 
     private func schedule() {
         defer { for intake in intakes.values { recordWait(intake) } }
+        lazy var running = jobsPerMac
+        lazy var measurements = durations?.estimates(route: workload == nil ? .publicVM : .runner)
         while !waiting.isEmpty {
             let candidates = intakes.values.filter { intake in
                 !intake.set.hasStaleRoutingLabels && intake.failure == nil && !intake.pending.isEmpty && available(for: intake.repository) > 0
@@ -540,13 +563,15 @@ final class GitHubJobDispatch {
                     (order.firstIndex(of: waiting[$1].slot.mac) ?? order.count)
                 }
             }
-            let estimates = eligible.count > 1 ? durations?.estimates(route: workload == nil ? .publicVM : .runner) : nil
+            let estimates = eligible.count > 1 ? measurements : nil
             let times = estimates?.ratios ?? [:]
-            let fastest = eligible.compactMap { times[waiting[$0].slot.mac] }.min() ?? 0
-            guard let index = eligible.min(by: {
-                (times[waiting[$0].slot.mac] ?? fastest) < (times[waiting[$1].slot.mac] ?? fastest)
-            }) else { return }
+            let fallback = eligible.compactMap { times[waiting[$0].slot.mac] }.min() ?? 1
+            func cost(_ mac: UUID) -> Double {
+                (times[mac] ?? fallback) * Double(1 + running[mac, default: 0])
+            }
             let options = waiting
+            let ranked = eligible.sorted { cost(options[$0].slot.mac) < cost(options[$1].slot.mac) }
+            guard let index = ranked.first else { return }
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             if let retry = retries[intake.repository]?.first {
@@ -554,18 +579,18 @@ final class GitHubJobDispatch {
                 retries[intake.repository]?.removeFirst()
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
             }
-            active[offer.slot] = run
             if audit != nil {
                 let order = eligible.map { options[$0].slot.mac }
-                let ranked = eligible.sorted {
-                    (times[options[$0].slot.mac] ?? fastest) < (times[options[$1].slot.mac] ?? fastest)
-                }
+                let fastest = cost(offer.slot.mac)
                 for candidate in options.indices {
                     let slot = options[candidate].slot
                     let rank = ranked.firstIndex(of: candidate)
                     var fields = (estimates ?? .init()).auditFields(for: slot.mac, rotation: order, rank: rank ?? -1, slots: nil, xcode: nil)
                     fields["available"] = String(eligible.count { options[$0].slot.mac == slot.mac })
                     fields["capacity"] = "offered"
+                    fields["activeOnMac"] = String(running[slot.mac, default: 0])
+                    fields["weightedEstimate"] = String(cost(slot.mac))
+                    if times[slot.mac] == nil { fields["fallback"] = String(fallback) }
                     fields["labels"] = labels[slot.mac]?[intake.repository]?.sorted().joined(separator: ",")
                     fields["tieBreak"] = runnerOrder == nil ? "offerOrder" : "rotation"
                     let reason: String
@@ -573,8 +598,8 @@ final class GitHubJobDispatch {
                         reason = options[candidate].repositories?.contains(intake.repository) == false ? "repository" : "labels"
                     } else if rank == nil { reason = "previousPickupFailure" }
                     else if eligible.count == 1 { reason = "onlyEligible" }
-                    else if (times[slot.mac] ?? fastest) > fastest { reason = "slower" }
-                    else if eligible.count(where: { (times[options[$0].slot.mac] ?? fastest) == fastest }) > 1 {
+                    else if cost(slot.mac) > fastest { reason = "slower" }
+                    else if eligible.count(where: { cost(options[$0].slot.mac) == fastest }) > 1 {
                         reason = runnerOrder == nil ? "offerOrder" : "rotation"
                     } else { reason = "fastest" }
                     observe("candidate", candidate == index ? "selected" : "excluded", run: run, slot: slot,
@@ -585,6 +610,8 @@ final class GitHubJobDispatch {
                         details: ["queueMS": String(Int(elapsed * 1000)), "eligible": String(eligible.count),
                                   "assigned": String(intake.assigned ?? 0), "priority": "oldestDemand"])
             }
+            running[offer.slot.mac, default: 0] += 1
+            active[offer.slot] = run
             run.record(.slotAcquired, slot: offer.slot)
             offer.ready.yield()
         }
@@ -636,7 +663,7 @@ final class GitHubJobDispatch {
                 throw error
             }
             try Task.checkCancellation()
-            guard intakes[intake.repository] === intake, !shouldWithdraw(run, at: now()) else {
+            guard intakes[intake.repository] === intake, !withdrawals(at: now()).contains(run.id) else {
                 throw CancellationError()
             }
             do { try saveRegistrations() }

@@ -5620,6 +5620,50 @@ struct HostPairingTests {
         #expect(restarted.capacity(for: 1) == 0)
     }
 
+    enum NativeDemand: CaseIterable { case withdrawn, reassigned, started }
+
+    @Test(.timeLimit(.minutes(1)), arguments: NativeDemand.allCases)
+    func publicDispatchUsesCurrentNativeDemand(afterWithdrawal: NativeDemand) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await host.audit.flush() }
+        let simulator = try #require(host.github.native[.simulator])
+        let (builds, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        simulator.open(builds)
+        let busy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        try simulator.updateLabels([1: []], for: busy.mac)
+        let native = NativeOffer(service: UUID(), workload: .simulator, number: 1, repositories: [1])
+        let job = try await simulator.offer(busy, pinned: nil, native: native, prepare: { _ in
+            RunnerTarget(name: "iOS", workFolder: "Work")
+        }) { _ in }
+        try simulator.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: builds)
+        try #require(simulator.plan([], for: busy.mac).withdrawn.contains(job.id))
+        let started = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8))
+        let assigned = afterWithdrawal == .reassigned ? 1 : 0
+        try simulator.receive(afterWithdrawal == .started ? events : [],
+                              statistics: .init(totalAssignedJobs: assigned, totalAvailableJobs: 0), pollID: UUID(), in: builds)
+
+        let vm = host.github.dispatch
+        let (checks, _) = try await publicIntake(2, at: root, runners: [10], setID: 2)
+        defer {
+            await builds.trace.timeline.flush()
+            await checks.trace.timeline.flush()
+        }
+        vm.open(checks)
+        let idle = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let (selected, choice) = AsyncStream<UUID>.makeStream()
+        let offers = [busy, idle].map { slot in
+            Task.immediate { try await vm.offer(slot, pinned: nil) { _ in choice.yield(slot.mac) } }
+        }
+        defer { for task in offers { task.cancel() } }
+        try #require(vm.capacity(for: 2) == 2)
+        try vm.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: checks)
+        var choices = selected.makeAsyncIterator()
+        #expect(await choices.next() == (afterWithdrawal == .withdrawn ? busy : idle).mac)
+    }
+
     @Test func nativeRunnerRefusesAStolenSlotBeforeJITAndAnotherMacTakesTheJob() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

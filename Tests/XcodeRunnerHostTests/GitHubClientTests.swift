@@ -843,6 +843,46 @@ struct GitHubClientTests {
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }
 
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [nil, 90, 180] as [TimeInterval?], [false, true])
+    func coordinatorAccountsForOtherJobsOnTheSameMac(idleSeconds: TimeInterval?, native: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dispatch = GitHubJobDispatch(workload: native ? .macOS : nil)
+        let (a, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        let (b, _) = try await publicIntake(2, at: root, runners: [10], setID: 2)
+        defer {
+            await a.trace.timeline.flush()
+            await b.trace.timeline.flush()
+        }
+        dispatch.open(a)
+        dispatch.open(b)
+        let busy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let spare = GitHubJobDispatch.Slot(mac: busy.mac, number: 2)
+        let idle = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let durations = JobDurations(root: root)
+        dispatch.durations = durations
+        dispatch.runnerOrder = { [busy.mac, idle.mac] }
+        if let idleSeconds {
+            let key = JobDurations.Job.github(route: native ? .runner : .publicVM, repository: 1, workflow: "ci.yml", name: "Build")
+            let end = Date.now
+            durations.record([.init(job: key, mac: busy.mac, startedAt: end - 60, exitedAt: end),
+                              .init(job: key, mac: idle.mac, startedAt: end - idleSeconds, exitedAt: end)])
+        }
+        _ = try await offer(busy, to: dispatch) { _ in }
+        let (selected, choice) = AsyncStream<GitHubJobDispatch.Slot>.makeStream()
+        let offers = [spare, idle].map { slot in
+            Task.immediate {
+                try await offer(slot, to: dispatch) { _ in choice.yield(slot) }
+            }
+        }
+        defer { for task in offers { task.cancel() } }
+        try #require(dispatch.capacity(for: 2) == 2)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: b)
+        var choices = selected.makeAsyncIterator()
+        #expect(await choices.next() == (idleSeconds == 180 ? spare : idle))
+        _ = await durations.warning()
+    }
+
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
     func coordinatorUsesOnlyIdleMacsAndRetriesFailedDelivery(measured: Bool, native: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -1196,20 +1236,24 @@ struct GitHubClientTests {
         let (reopened, _) = try await publicIntake(1, at: root, runners: [], setID: setID, after: [11, 12].map { id in
             .init(path: "/_apis/runtime/runnerscalesets/\(setID)/generatejitconfig", body: #"{"encodedJITConfig":"retry","runner":{"id":\#(id)}}"#)
         })
+        defer {
+            await intake.trace.timeline.flush()
+            await reopened.trace.timeline.flush()
+        }
         restarted.open(reopened)
         let other = UUID()
         restarted.runnerOrder = { [mac, second.mac, other] }
-        var receivers: [UUID] = []
+        let (selected, choice) = AsyncStream<UUID>.makeStream()
         let offers = [first, second, .init(mac: other, number: 1), .init(mac: other, number: 2)].map { slot in
-            Task { try await offer(slot, to: restarted) { _ in receivers.append(slot.mac) } }
+            Task.immediate { try await offer(slot, to: restarted) { _ in choice.yield(slot.mac) } }
         }
         defer { for task in offers { task.cancel() } }
-        try await waitUntil { restarted.capacity(for: 2) == 4 }
-        for count in 1...2 {
-            try restarted.receive([], statistics: .init(totalAssignedJobs: count, totalAvailableJobs: 0), pollID: UUID(), in: reopened)
-            try await waitUntil { receivers.count == count }
-        }
-        #expect(receivers == (change == .none ? [other, other] : [mac, second.mac]))
+        try #require(restarted.capacity(for: 2) == 4)
+        try restarted.receive([], statistics: .init(totalAssignedJobs: 2, totalAvailableJobs: 0), pollID: UUID(), in: reopened)
+        var receivers = Set<UUID>()
+        for await mac in selected.prefix(2) { receivers.insert(mac) }
+        let expected = change == .none ? [other] : [mac, sameMac ? other : second.mac]
+        #expect(receivers == Set(expected))
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
