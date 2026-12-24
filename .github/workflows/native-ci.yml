@@ -43,9 +43,7 @@ jobs:
       - name: Identify the compiler cache
         id: compiler
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            echo "XCODE_RUNNER_CACHE_CONFIG=" >> "$GITHUB_ENV"
-          elif [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
+          if [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
             echo "managed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -59,7 +57,7 @@ jobs:
           path: ${{ runner.temp }}/PackageCAS
           # Start each new main cache from the VM seed so PRs don't download
           # compiler outputs accumulated across previous revisions.
-          lookup-only: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+          lookup-only: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
           key: package-cas-v2-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
           restore-keys: |
             package-cas-v2-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
@@ -79,7 +77,11 @@ jobs:
           COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/PackageCAS
           CONFIG
           fi
-          XCODE_XCCONFIG_FILE="$config" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
+          if ! XCODE_XCCONFIG_FILE="$config" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost" 2>&1 |
+              tee "$RUNNER_TEMP/host-build.log" | awk -f Scripts/build-progress.awk; then
+            sed 's/^/[build log] /' "$RUNNER_TEMP/host-build.log"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/bin"
           cp "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$RUNNER_TEMP/bin/xcode-runner"
       - name: Run macOS tests alongside CLI and XcodeHomeRunner checks
@@ -98,7 +100,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: >-
           steps.checks.outcome == 'success' && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          github.event_name == 'push' &&
           steps.compiler.outputs.managed != 'true' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/PackageCAS

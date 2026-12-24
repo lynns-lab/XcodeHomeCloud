@@ -23,26 +23,33 @@ probe_temp="$RUNNER_TEMP"
 "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2 &
 # If setup fails, fail the tests but still run all six standalone checks.
 wait "$!" || probe_temp=
-(
+derived="$RUNNER_TEMP/PackageTests"
+package_test() {
+    local action=$1 start=$SECONDS
+    local -a cache=()
     trap cancel_jobs TERM
-    [[ -n "$probe_temp" ]] || exit 1
-    cache=()
+    [[ -n "$probe_temp" ]] || return 1
     if [[ -z "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
         cache=(--compilation-cache "$RUNNER_TEMP/PackageCAS")
     fi
-    "$cli" test --local \
+    echo "Running $action for XcodeRunnerKit-Package"
+    "$cli" "$action" --local \
         --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
         --destination 'platform=macOS,arch=arm64' \
-        --pool-directory "$RUNNER_TEMP/Pool" \
-        ${cache[@]+"${cache[@]}"} --map-source-directory --cache-diagnostics \
+        --pool-directory "$RUNNER_TEMP/Pool" --derived-data "$derived" \
+        ${cache[@]+"${cache[@]}"} --map-source-directory \
         --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
         -- -onlyUsePackageVersionsFromResolvedFile -skipMacroValidation \
-        -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log" &
-    wait "$!"
-    echo "- macOS library and CLI tests passed in ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
-    grep -Eo '[0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY" || true
-) &
-tests=$!
+        -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/$action.log" | awk -f Scripts/build-progress.awk &
+    if ! wait "$!"; then
+        sed 's/^/[build log] /' "$RUNNER_TEMP/$action.log"
+        return 1
+    fi
+    echo "- $action passed in $((SECONDS - start))s" >> "$GITHUB_STEP_SUMMARY"
+}
+
+package_test build-for-testing &
+build=$!
 
 failed=0
 check() {
@@ -64,10 +71,21 @@ check check-execution-pool.py
 check check-pool-cli.py "$cli"
 check check-settings-mcp.py "$cli"
 check check-cancellation.py "$cli"
-check check-runner-host.py "$app" "$app/Contents/Helpers/xcode-runner"
 
-if ! wait "$tests"; then
+# The package scheme already links RunnerHostProbe. Wait for the completed
+# build so the host checks can use it while the test bundles run.
+if wait "$build"; then
+    grep -Eo '[0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)' "$RUNNER_TEMP/build-for-testing.log" >> "$GITHUB_STEP_SUMMARY" || true
+    package_test test-without-building &
+    tests=$!
+    check check-runner-host.py "$app" "$app/Contents/Helpers/xcode-runner" "$derived/Build/Products/Debug/RunnerHostProbe"
+    if ! wait "$tests"; then
+        echo "tests_failed=true" >> "$GITHUB_OUTPUT"
+        failed=1
+    fi
+else
     echo "tests_failed=true" >> "$GITHUB_OUTPUT"
     failed=1
+    check check-runner-host.py "$app" "$app/Contents/Helpers/xcode-runner"
 fi
 exit "$failed"

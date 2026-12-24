@@ -1,0 +1,40 @@
+name: Warm package test cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Package.swift
+      - Package.resolved
+      - Sources/**
+      - skills/**
+      - Tests/**
+      - Scripts/check-native-ci.sh
+      - .github/workflows/compilation-cache.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    if: github.repository_id == '1413330724' && github.repository_owner_id == '350999201'
+    runs-on: xcode-runnerkit-public
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Keep the package's Debug objects out of the release build's upload buffer.
+      - name: Warm the shared compilation cache for package tests
+        run: |
+          : "${XCODE_RUNNER_CACHE_CONFIG:?This job needs the coordinator cache to share results across VMs}"
+          exec xcode-runner build-for-testing --local --warm-cache \
+            --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
+            --destination 'platform=macOS,arch=arm64' --map-source-directory \
+            --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
+            -- -onlyUsePackageVersionsFromResolvedFile -skipMacroValidation \
+            -parallel-testing-enabled NO -jobs 3
