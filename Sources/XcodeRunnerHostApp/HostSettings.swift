@@ -556,14 +556,14 @@ final class HostSettingsDraft {
     enum Field { case jobOptions, repositories }
 
     let save = SettingsSave<Field>()
-    var jobOptions: HostJobOptions.Edits = [:]
+    var jobOptions = HostJobOptions.Edits()
     var jobOptionsError: String?
 
     func saveJobOptions(using write: (HostJobOptions.Edits) async throws -> Void) async {
         let edits = jobOptions
         do {
             try await write(edits)
-            if jobOptions == edits { jobOptions = [:] }
+            if jobOptions == edits { jobOptions = .init() }
             jobOptionsError = nil
         } catch { jobOptionsError = error.localizedDescription }
     }

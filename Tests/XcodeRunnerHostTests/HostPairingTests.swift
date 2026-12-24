@@ -268,7 +268,7 @@ struct HostPairingTests {
             .github(.read), .github(.selectRepositoriesWithPrivateRunners([])), .actions(repository: 17, attempt: nil),
             .repositoryEntries(.init(repository: repository, kind: .secret, action: .set("TOKEN", "value", replacing: false))),
             .repositoryEntries(.init(repository: repository, kind: .variable, action: .list)),
-            .settings(.saveJobOptions([:])), .macs(.read(refreshing: nil)), .activity(mac: mac.id, after: nil),
+            .settings(.saveJobOptions(.init())), .macs(.read(refreshing: nil)), .activity(mac: mac.id, after: nil),
             .simulatorRuntimes(.list(available: false), mac: mac.id), .runs, .operation(.start(build)),
             .operation(.dispatch(build, allowRuntimeDownload: false)),
             .operation(.workflow(workflow, dispatch: true)), .distribution(.list)
@@ -1457,7 +1457,7 @@ struct HostPairingTests {
         let value = HostJobOptions.Entry(name: "REGION", value: "local")
         let draft = HostJobOptions.Entry(name: "SWIFT_VERSION", value: "6.0")
         panes.environments[jobOptions: .buildSettings] = [draft]
-        _ = try coordinator.installation.parameters.update([.environment: [value]])
+        _ = try coordinator.installation.parameters.update(.init([.environment: [value]]))
         window.refresh()
         #expect(panes.environments[jobOptions: .environment] == [value])
         #expect(panes.environments[jobOptions: .buildSettings] == [draft])
@@ -1468,7 +1468,7 @@ struct HostPairingTests {
         var remote = value
         remote.value = "west"
         remote.isEnabled = false
-        _ = try coordinator.installation.parameters.update([.environment: [remote], .buildSettings: [draft]])
+        _ = try coordinator.installation.parameters.update(.init([.environment: [remote], .buildSettings: [draft]]))
         window.refresh()
         #expect(environments[jobOptions: .environment] == [value])
         #expect(environments[jobOptions: .buildSettings].isEmpty)
@@ -1480,7 +1480,7 @@ struct HostPairingTests {
         environments.editingOption = remote
         var edit = remote
         edit.name = "ZONE"
-        _ = try coordinator.installation.parameters.update([.environment: [value]])
+        _ = try coordinator.installation.parameters.update(.init([.environment: [value]]))
         window.refresh()
         #expect(environments[jobOptions: .environment] == [remote])
         environments.updateJobOption(edit, in: .environment)
@@ -1554,7 +1554,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
-        _ = await host.answer(.saveJobOptions([.environment: [.init(name: "TOKEN", value: "private-default")]]))
+        _ = await host.answer(.saveJobOptions(.init([.environment: [.init(name: "TOKEN", value: "private-default")]])))
         _ = await host.answer(.saveBuildService(path: "/private/path/to/service"))
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "configuration"))) else {
             Issue.record("No settings changes")
@@ -2173,7 +2173,7 @@ struct HostPairingTests {
         let worker = managedMac(at: root.appending(path: "Worker"))
         let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        try coordinator.saveJobOptions([.environment: [.init(name: "LANG", value: "fr")]])
+        try coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
         let reads = Mutex(0)
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
             switch request {
@@ -2204,7 +2204,7 @@ struct HostPairingTests {
         let worker = managedMac(at: root.appending(path: "Worker"))
         let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        try coordinator.saveJobOptions([.environment: [.init(name: "LANG", value: "en")]])
+        try coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "en")]]))
 
         @Sendable @MainActor func answer(_ request: HostLinkRequest) async throws -> HostLinkReply {
             if case .syncJobOptions(let options) = request { try worker.applyJobOptions(options, from: mac.id) }
@@ -2226,7 +2226,7 @@ struct HostPairingTests {
         let first = Task { await macs.checkStatus(of: mac.id, at: old.endpoint) }
         var arrivals = requested.stream.makeAsyncIterator()
         _ = await arrivals.next()
-        try coordinator.saveJobOptions([.environment: []])
+        try coordinator.saveJobOptions(.init([.environment: []]))
         let moved = Task { await macs.checkStatus(of: mac.id, at: replacement.endpoint) }
         try await waitUntil { macs.endpoint(for: mac) == replacement.endpoint }
         // The old write completes after the endpoint changes. The new read must observe that write.
@@ -2280,7 +2280,7 @@ struct HostPairingTests {
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
         let options = [HostJobOptions.Entry(name: "DEVELOPER_DIR", value: "")]
-        try coordinator.saveJobOptions([.environment: options])
+        try coordinator.saveJobOptions(.init([.environment: options]))
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
         #expect(concurrentReads.withLock { $0 } == 1)
@@ -6325,7 +6325,7 @@ struct HostPairingTests {
         let mountedVolumes = try #require(runner.externalVolumes)
         var ownDefaults = HostJobOptions()
         ownDefaults.environment = [.init(name: "RUN_GROUP", value: "local")]
-        try runner.saveJobOptions([.environment: ownDefaults.environment])
+        try runner.saveJobOptions(.init([.environment: ownDefaults.environment]))
         let managed = try await pair(host.managedMacs, with: runner.management)
         try await waitUntil { runner.management.managementPort != nil }
         runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
@@ -6357,17 +6357,21 @@ struct HostPairingTests {
         let batchMode = HostJobOptions.Entry(name: "SWIFT_ENABLE_BATCH_MODE", value: "NO")
         let enabled = HostJobOptions.Entry(name: "TEST_RUNNER_LANGUAGE", value: "ja")
         let disabled = HostJobOptions.Entry(name: "EXTRA", value: "off", isEnabled: false)
+        overview.swiftBatchCount = 10
         overview[jobOptions: .buildSettings] = [batchMode]
         overview[jobOptions: .environment] = [enabled, disabled]
         overview.save()
         try await waitUntil { !overview.isSaving }
         #expect(overview.jobOptionsError == nil)
         #expect(host.jobOptions?.environment == [enabled, disabled])
+        #expect(runner.jobOptions?.swiftBatchCount == 10)
+        overview.swiftBatchCount = nil
         #expect(runner.jobOptions?.environment == [enabled])
         #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id).buildSettings == [batchMode])
         overview[jobOptions: .environment] = []
         overview.revert()
         #expect(overview[jobOptions: .environment] == [enabled, disabled])
+        #expect(overview.swiftBatchCount == 10)
 
         // The settings report carries only the latest sample. Opening Activity also retrieves the runner's history.
         let pane = MacPaneModel(macs: macs, id: managed.id, relay: (client, shown.id), removed: {})
@@ -6534,6 +6538,10 @@ struct HostPairingTests {
             /usr/bin/python3 -c 'import sys, json; data = json.load(sys.stdin); print(data["variables"]["REGION"], data["secrets"]["API_KEY"])' || exit 1
         fi
         echo "arguments: $*"
+        echo "xcconfig: $XCODE_XCCONFIG_FILE"
+        if [[ $XCODE_XCCONFIG_FILE == */SwiftBatching.xcconfig ]]; then
+            grep -Fx 'OTHER_SWIFT_FLAGS = -driver-batch-count 9 $(inherited)' "$XCODE_XCCONFIG_FILE"
+        fi
         echo "cache namespace: $XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"
         echo "Cache hit"
         echo "note: 243 hits / 268 cacheable tasks (91%)"
@@ -8208,6 +8216,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        try host.saveJobOptions(.init(swiftBatching: .fixed(12)))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
@@ -8233,6 +8242,9 @@ struct HostPairingTests {
               "you might encounter issues while running act. If so, try running it with '--container-architecture linux/amd64'. ⚠ \\n")
         if 'XCODE_RUNNER_PLAN' in os.environ:
             sys.exit(0)
+        assert not any(arg.startswith('XCODE_XCCONFIG_FILE=') for arg in sys.argv)
+        config = os.environ['XCODE_XCCONFIG_FILE']
+        assert open(config).read() == 'OTHER_SWIFT_FLAGS = -driver-batch-count 12 $(inherited)'
         print(json.dumps({'level': 'warning', 'msg': 'Another warning'}))
         print(json.dumps({'level': 'info', 'msg': 'Start server on http://127.0.0.1:1234'}))
         print(json.dumps({'job': 'check', 'raw_output': True, 'msg': "\(warning)"}))
@@ -8499,6 +8511,7 @@ struct HostPairingTests {
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root,
             githubRepository: knownRepository ? repository : nil)
+        try host.saveJobOptions(.init(swiftBatching: .fixed(9)))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 3)
         await host.refreshPoolStatus()
@@ -8534,6 +8547,11 @@ struct HostPairingTests {
         #expect(lines.contains("Log: \(outputDirectory.path(percentEncoded: false))/Job/xcodebuild.log"))
         #expect(lines.contains("arguments: build --output-directory=\(outputDirectory.path(percentEncoded: false)) --scheme=App -- -quiet"))
         #expect(lines.contains("checkout root: \(local)"))
+        if let inherited = ProcessInfo.processInfo.environment["XCODE_XCCONFIG_FILE"] {
+            #expect(lines.contains("xcconfig: \(inherited)"))
+        } else {
+            #expect(lines.contains("OTHER_SWIFT_FLAGS = -driver-batch-count 9 $(inherited)"))
+        }
         if knownRepository {
             #expect(lines.contains("cache namespace: 101"))
         } else {

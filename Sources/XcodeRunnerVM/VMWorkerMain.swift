@@ -56,12 +56,12 @@ import XcodeRunnerHostProtocol
                     switch task {
                     case .sealCache:
                         throw HostSettingsError("Cache authoring is unavailable in a worker.")
-                    case .networkJob(let jit, _, _, let cache), .run(let jit, let cache):
-                        if case .networkJob(_, let repository, let policy, _) = task {
+                    case .networkJob(let jit, _, _, let cache, let batches), .run(let jit, let cache, let batches):
+                        if case .networkJob(_, let repository, let policy, _, _) = task {
                             try await listener.configure(repository: repository, policy: policy)
                         }
                         relay = cache == true ? cacheWire : nil
-                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil))
+                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches))
                         awaitingGuestReport = true
                         // The control stream expects one response per request. Wait for
                         // the receipt before writing a potentially immediate exit report.

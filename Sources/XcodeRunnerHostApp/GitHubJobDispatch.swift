@@ -34,6 +34,7 @@ struct GitHubRunnerJob: Codable, Sendable {
     let runnerID: Int
     let jit: String
     let policy: VMNetworkPolicy?
+    var swiftBatchCount: Int?
 }
 
 struct PublicRunnerPlan: Codable, Sendable {
@@ -628,7 +629,8 @@ final class GitHubJobDispatch {
                 try Task.checkCancellation()
                 let policy = native == nil ? try await intake.authorize() : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
-                                  runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy)
+                                  runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
+                                  swiftBatchCount: host?.jobOptions?.swiftBatchCount)
             } catch {
                 if !Task.isCancelled { intake.failure = error }
                 throw error

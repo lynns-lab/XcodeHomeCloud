@@ -1313,7 +1313,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
-                                         measurements: measurements, repository: job.repositoryID,
+                                         measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount,
                                          audit: audit, launched: { record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
@@ -1511,7 +1511,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
                            slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
-                           measurements: GitHubBuildCache?, repository: Int, audit: RunnerAudit,
+                           measurements: GitHubBuildCache?, repository: Int, swiftBatchCount: Int?, audit: RunnerAudit,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1565,7 +1565,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             jobEnvironment["XCODE_XCCONFIG_FILE"] = ProcessInfo.processInfo.environment["XCODE_XCCONFIG_FILE"]
             measurements.configure(&jobEnvironment, cache: lease == nil ? nil : directory,
-                                   socket: jobEnvironment[CompilerService.variable] == nil ? nil : cache?.socket)
+                                   socket: jobEnvironment[CompilerService.variable] == nil ? nil : cache?.socket,
+                                   swiftBatchCount: swiftBatchCount)
         }
         defer {
             if measurements?.usedManagedCache == true { lease?.recordUse() }

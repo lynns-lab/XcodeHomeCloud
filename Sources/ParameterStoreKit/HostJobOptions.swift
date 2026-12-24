@@ -20,7 +20,24 @@ package struct HostJobOptions: Codable, Equatable, Sendable {
 
     package enum Kind: String, Codable, Sendable { case buildSettings, environment }
 
-    package typealias Edits = [Kind: [Entry]]
+    package enum SwiftBatching: Codable, Equatable, Sendable {
+        case automatic
+        case fixed(Int)
+    }
+
+    package struct Edits: Codable, Equatable, Sendable {
+        package var entries: [Kind: [Entry]]
+        package var swiftBatching: SwiftBatching?
+
+        package init(_ entries: [Kind: [Entry]] = [:], swiftBatching: SwiftBatching? = nil) {
+            self.entries = entries
+            self.swiftBatching = swiftBatching
+        }
+
+        package var isEmpty: Bool { entries.isEmpty && swiftBatching == nil }
+    }
+
+    package var swiftBatchCount: Int?
 
     package var buildSettings: [Entry] = []
     package var environment: [Entry] = []
@@ -43,6 +60,7 @@ package struct HostJobOptions: Codable, Equatable, Sendable {
 
     package var enabledEntries: Self {
         var result = Self()
+        result.swiftBatchCount = swiftBatchCount
         result.buildSettings = buildSettings.filter(\.isEnabled)
         result.environment = environment.filter(\.isEnabled)
         return result

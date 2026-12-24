@@ -101,23 +101,30 @@ package final class GitHubBuildCache: Sendable {
         catch { NSLog("Could not remove the GitHub build measurement directory: %@", error.localizedDescription) }
     }
 
-    package func configure(_ environment: inout [String: String], cache: URL?, socket: URL?) {
+    // Keep the driver's parallelism on each Mac. Only the grouping of Swift inputs needs to match.
+    package static func swiftBatchSetting(_ count: Int) -> String {
+        "OTHER_SWIFT_FLAGS = -driver-batch-count \(count) $(inherited)"
+    }
+
+    package func configure(_ environment: inout [String: String], cache: URL?, socket: URL?, swiftBatchCount: Int? = nil) {
         let search = environment["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
         environment["PATH"] = path + ":" + search
         environment[Self.binVariable] = path
-        guard let cache, environment["XCODE_XCCONFIG_FILE"] == nil else { return }
+        guard environment["XCODE_XCCONFIG_FILE"] == nil, cache != nil || swiftBatchCount != nil else { return }
 
         // The environment xcconfig outranks even command-line assignments. Inherit
         // explicit settings, including NO. Only the wrapper can tell whether a
         // command selected a custom CAS and must stay off the coordinator's socket.
         let config = directory.appending(component: "Defaults.xcconfig")
-        let defaults = """
-        COMPILATION_CACHE_ENABLE_CACHING = $(inherited:default=YES)
-        """
-        if let socket { environment["XCODE_RUNNER_CACHE_SOCKET"] = socket.path(percentEncoded: false) }
+        var defaults: [String] = []
+        if cache != nil { defaults.append("COMPILATION_CACHE_ENABLE_CACHING = $(inherited:default=YES)") }
+        if let swiftBatchCount { defaults.append(Self.swiftBatchSetting(swiftBatchCount)) }
         do {
-            try defaults.write(to: config, atomically: true, encoding: .utf8)
-            environment["XCODE_RUNNER_JOB_CAS"] = cache.path(percentEncoded: false)
+            try defaults.joined(separator: "\n").write(to: config, atomically: true, encoding: .utf8)
+            if let cache {
+                environment["XCODE_RUNNER_JOB_CAS"] = cache.path(percentEncoded: false)
+                environment["XCODE_RUNNER_CACHE_SOCKET"] = socket?.path(percentEncoded: false)
+            }
             environment["XCODE_XCCONFIG_FILE"] = config.path(percentEncoded: false)
         } catch {
             NSLog("Could not configure the GitHub compilation cache: %@", error.localizedDescription)

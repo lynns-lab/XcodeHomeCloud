@@ -30,8 +30,8 @@ package struct SigningFrame: Codable, Sendable {
 #if arch(arm64)
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
-    case run(jit: String, cache: Bool? = nil)
-    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: Bool? = nil)
+    case run(jit: String, cache: Bool? = nil, swiftBatchCount: Int? = nil)
+    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: Bool? = nil, swiftBatchCount: Int? = nil)
 }
 
 package enum VMCacheRequest: Codable, Sendable {

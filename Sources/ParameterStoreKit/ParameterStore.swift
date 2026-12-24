@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerHostProtocol
 
 /// Shared xcodebuild defaults. The current pairing determines which snapshot applies.
 package struct ParameterStore: Sendable {
@@ -46,7 +47,14 @@ package struct ParameterStore: Sendable {
         var snapshot = try read()
         snapshot.coordinator = nil
         snapshot.inherited = HostJobOptions()
-        for (kind, entries) in edits {
+        switch edits.swiftBatching {
+        case .automatic: snapshot.local.swiftBatchCount = nil
+        case .fixed(let count):
+            guard count > 0 else { throw HostSettingsError("Enter a Swift batch count greater than zero.") }
+            snapshot.local.swiftBatchCount = count
+        case nil: break
+        }
+        for (kind, entries) in edits.entries {
             snapshot.local[kind] = entries
             _ = try snapshot.local.values(for: kind)
         }

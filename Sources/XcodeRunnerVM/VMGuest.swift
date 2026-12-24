@@ -162,12 +162,12 @@ package enum VMGuest {
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
             case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
-            case .run(let jit, let access):
+            case .run(let jit, let access, let swiftBatchCount):
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
                 let compiler = access == true ? await GuestCompilerCache.start() : nil
                 let measurements = GitHubBuildCache()
-                let status = try runListener(jit: jit, service: compiler?.service, measurements: measurements)
+                let status = try runListener(jit: jit, service: compiler?.service, measurements: measurements, swiftBatchCount: swiftBatchCount)
                 if status.code == 0 { await compiler?.bridge.finish() }
                 var result = VMReport(usage: measurements?.usage(), exitStatus: status.code)
                 result.signaled = status.signaled
@@ -257,7 +257,7 @@ package enum VMGuest {
         try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
     }
 
-    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?) throws -> (code: Int32, signaled: Bool) {
+    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?, swiftBatchCount: Int?) throws -> (code: Int32, signaled: Bool) {
         let process = Process()
         let directory = home.appending(path: "actions-runner")
         process.currentDirectoryURL = directory
@@ -293,7 +293,8 @@ package enum VMGuest {
             process.environment?[CompilerService.variable] = service.socket.path
         }
         if var environment = process.environment {
-            measurements?.configure(&environment, cache: cache.appending(path: "CAS"), socket: service?.socket)
+            measurements?.configure(&environment, cache: cache.appending(path: "CAS"), socket: service?.socket,
+                                    swiftBatchCount: swiftBatchCount)
             process.environment = environment
         }
         defer { withExtendedLifetime(service) {} }

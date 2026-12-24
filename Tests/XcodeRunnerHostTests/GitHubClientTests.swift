@@ -1633,7 +1633,7 @@ struct GitHubClientTests {
     ])
     func onlyTheSingleJobConfigurationCrossesTheGuestSocket(report: VMReport, expectedError: String?) async throws {
         let activities = RunActivityCounter()
-        let job = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "example/project", runnerID: 9, jit: "one-job", policy: nil)
+        let job = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "example/project", runnerID: 9, jit: "one-job", policy: nil, swiftBatchCount: 8)
         var sockets: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         defer { for fd in sockets { close(fd) } }
@@ -1649,7 +1649,7 @@ struct GitHubClientTests {
         let agent = Task {
             defer { shutdown(guest.fd, SHUT_WR) }
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
-            guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
+            guard case .run("one-job", let access, 8) = job else { throw HostLinkError.unexpectedReply }
             if report.error == nil || report.lostGuestReport == true {
                 var forwarded = VMReport()
                 forwarded.forwarded = true
