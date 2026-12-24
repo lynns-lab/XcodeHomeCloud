@@ -67,6 +67,7 @@ let package = Package(name: "FixtureDependency",
     # Use the same Xcode build service in every job, including a clean workflow environment.
     for key in ("XCBBUILDSERVICE_PATH", "SWBBUILDSERVICE_PATH", "XCODE_RUNNER_GITHUB_JOB",
                 "XCODE_RUNNER_WORKFLOW_DIRECTORY", "XCODE_RUNNER_REMOTE_OPERATION_LEASE",
+                "XCODE_RUNNER_CACHE_SOCKET", "XCODE_RUNNER_PUBLIC_CACHE",
                 "XCODE_RUNNER_CLIENT_CACHE_NAMESPACE", "XCODE_RUNNER_CLIENT_CHECKOUT", "XCODE_RUNNER_PACKAGE_WORKSPACES"):
         environment.pop(key, None)
 

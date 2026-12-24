@@ -62,6 +62,7 @@ package struct CacheKey: Hashable, Codable, Sendable {
 }
 
 package enum CacheOperation: Codable, Sendable {
+    case checkAccess
     case read(CacheKey)
     case stage(CacheKey, Data)
     case discard
@@ -101,7 +102,9 @@ private actor Pickup {
 
     func message(_ operation: CacheOperation) -> CacheMessage? {
         guard let job = current() else { return nil }
-        if case .stage = operation, !job.branchPush { return nil }
+        if !job.branchPush {
+            guard case .read = operation else { return nil }
+        }
         return CacheMessage(operation, runID: job.run)
     }
 }
@@ -109,18 +112,20 @@ private actor Pickup {
 /// A local socket owned by a single job. No TCP endpoint or extra listening port on the Mac.
 package final class CompilerService: Sendable {
     package static let variable = "XCODE_RUNNER_CACHE_SOCKET"
+    package static let guestRequestTimeout: Duration = .seconds(6)
     package let socket: URL
     package var startHook: URL { socket.deletingLastPathComponent().appending(component: "started.sh") }
     private let server: GRPCServer<HTTP2ServerTransport.Posix>
     private let serving: Task<Void, Error>
 
-    private init(folder: URL, root: URL, acceptsWrites: @escaping @Sendable () async -> Bool, exchange: @escaping CacheExchange) {
+    private init(folder: URL, root: URL, github: Bool, acceptsWrites: @escaping @Sendable () async -> Bool, exchange: @escaping CacheExchange) {
         socket = folder.appending(path: "cache.sock")
         let server = GRPCServer(
             transport: .http2NIOPosix(address: .unixDomainSocket(path: socket.path), transportSecurity: .plaintext,
                                      // Leave room for the key and protobuf framing before enforcing the object limit.
                                      config: .defaults { $0.rpc.maxRequestPayloadSize = 2 * CacheKey.maxBytes }),
-            services: [Endpoints(plugin: root.appending(path: "plugin"), acceptsWrites: acceptsWrites, exchange: exchange)]
+            services: [Endpoints(root: root, warm: github ? folder.appending(component: "warm") : nil,
+                                 acceptsWrites: acceptsWrites, exchange: exchange)]
         )
         self.server = server
         serving = Task { try await server.serve() }
@@ -134,7 +139,7 @@ package final class CompilerService: Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = folder.appending(component: "job")
         let pickup = github ? Pickup(file: file) : nil
-        let service = CompilerService(folder: folder, root: root, acceptsWrites: {
+        let service = CompilerService(folder: folder, root: root, github: github, acceptsWrites: {
             if let pickup, await pickup.current()?.branchPush != true { return false }
             return await acceptsWrites()
         }) { request in
@@ -159,6 +164,25 @@ package final class CompilerService: Sendable {
         return service
     }
 
+    /// Ask the job's own cache service before bypassing the persistent compiler cache.
+    package static func warmCache(at socket: String) async throws -> String? {
+        try await withGRPCClient(
+            transport: .http2NIOPosix(target: .unixDomainSocket(path: socket), transportSecurity: .plaintext)
+        ) { client in
+            var options = CallOptions.defaults
+            // A VM may wait for one outstanding request and then for its own reply.
+            options.timeout = guestRequestTimeout * 2 + .seconds(1)
+            return try await client.unary(
+                request: ClientRequest(message: CompilerBlob()), descriptor: Endpoints.warmup,
+                serializer: Endpoints.Codec<CompilerBlob>(), deserializer: Endpoints.Codec<CompilerBlob>(),
+                options: options
+            ) { response in
+                guard case .filePath(let path) = try response.message.contents else { return nil }
+                return path
+            }
+        }
+    }
+
     deinit {
         server.beginGracefulShutdown()
         serving.cancel()
@@ -173,11 +197,13 @@ package final class CompilerService: Sendable {
 }
 
 private struct Endpoints: RegistrableRPCService {
-    let plugin: URL
+    static let warmup = MethodDescriptor(fullyQualifiedService: "xcode_runner.CompilerCache", method: "WarmCache")
+    let root: URL
+    let warm: URL?
     let acceptsWrites: @Sendable () async -> Bool
     let exchange: CacheExchange
 
-    private struct Codec<Message: SwiftProtobuf.Message>: MessageSerializer, MessageDeserializer {
+    struct Codec<Message: SwiftProtobuf.Message>: MessageSerializer, MessageDeserializer {
         func serialize<Bytes: GRPCContiguousBytes>(_ message: Message) throws -> Bytes {
             try Bytes(message.serializedBytes() as [UInt8])
         }
@@ -198,6 +224,14 @@ private struct Endpoints: RegistrableRPCService {
                 let result = try await handler(request.message)
                 return StreamingServerResponse(single: ServerResponse(message: result, metadata: [:]))
             }
+        }
+        router.registerHandler(forMethod: Self.warmup, deserializer: Codec<CompilerBlob>(), serializer: Codec<CompilerBlob>()) { stream, _ in
+            _ = try await ServerRequest(stream: stream)
+            var response = CompilerBlob()
+            if let warm, await exchange(CacheMessage(.checkAccess)) != nil {
+                response.filePath = warm.path
+            }
+            return StreamingServerResponse(single: ServerResponse(message: response, metadata: [:]))
         }
         register("keyvalue.v1.KeyValueDB", "GetValue", action)
         register("keyvalue.v1.KeyValueDB", "PutValue", record)
@@ -244,9 +278,11 @@ private struct Endpoints: RegistrableRPCService {
         // Xcode passes large outputs as temporary files. A path never leaves this machine.
         if case .filePath(let path) = object.blob.contents {
             let file = URL(filePath: path)
-            let parent = plugin.resolvingSymlinksInPath()
-            guard file.deletingLastPathComponent().resolvingSymlinksInPath().path == parent.path,
-                  file.lastPathComponent.hasPrefix("temp-") else { throw POSIXError(.EACCES) }
+            let parent = file.deletingLastPathComponent().resolvingSymlinksInPath()
+            let plugins = [root, warm].compactMap { $0?.appending(component: "plugin") }
+            guard file.lastPathComponent.hasPrefix("temp-"),
+                  let plugin = plugins.first(where: { $0.resolvingSymlinksInPath().path == parent.path })
+            else { throw POSIXError(.EACCES) }
             let directory = open(plugin.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard directory >= 0 else { throw POSIXError(.EACCES) }
             defer { close(directory) }

@@ -229,6 +229,8 @@ struct BuildOptions: ParsableArguments {
         // The namespace isolates repositories. Remap paths within each namespace, including private client checkouts.
         let publicCache = processEnvironment["XCODE_RUNNER_PUBLIC_CACHE"]
         let socket = processEnvironment["XCODE_RUNNER_CACHE_SOCKET"]
+        let hostExecutable = processEnvironment["XCODE_RUNNER_HOST_EXECUTABLE"].map { URL(filePath: $0) }
+            ?? HostApp.executable()
         let usesPublicCache = host == nil && publicCache != nil && (compilationCache == nil || compilationCache == publicCache)
         let usesRepositoryMapping = isClientJob ? clientNamespace != nil : host != nil || usesPublicCache
         let checkoutRoot: URL?
@@ -258,8 +260,50 @@ struct BuildOptions: ParsableArguments {
         } else {
             cache = nil
         }
+        request.environment = try Self.assignments(environment)
+        // The worker provides the same default Xcode as its routing labels. Workflow and CLI overrides
+        // still apply, even if the coordinator's job defaults changed after it registered the labels.
+        let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
+        let explicitXcode = request.environment["DEVELOPER_DIR"]
+        request.buildSettings = try Self.assignments(settings)
+        // xcodebuild starts beside the project. Resolve the path here, after any checkout transfer.
+        if let xcconfig { request.arguments = ["-xcconfig", Self.url(xcconfig).path(percentEncoded: false)] }
+        for (option, filters) in [("-only-testing", onlyTesting), ("-skip-testing", skipTesting)] {
+            for filter in filters {
+                let value = filter.hasPrefix("@") && filter.count > 1
+                    ? "@" + Self.url(String(filter.dropFirst())).path(percentEncoded: false) : filter
+                request.arguments += [option, value]
+            }
+        }
+        request.arguments += xcodeArguments
+        if let host, host.jobOptions.hasEnabledEntries {
+            // The live pairing owns these defaults. Disk state alone cannot establish who manages a runner.
+            guard let app = hostExecutable else { throw ValidationError("XcodeHomeRunner must identify the owner of its build settings.") }
+            let owner = try await Subprocess.run(
+                .path(.init(app.path(percentEncoded: false))),
+                arguments: ["--job-options-owner", host.hostRoot.path(percentEncoded: false)],
+                output: .bytes(limit: 1024), error: .string(limit: 4096)
+            )
+            guard owner.terminationStatus.isSuccess else { throw ValidationError(owner.standardError) }
+            let coordinator = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
+            try host.jobOptions.options(managedBy: coordinator).apply(to: &request)
+            if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
+        }
+        if clientCheckout != nil, processEnvironment["XCODE_RUNNER_REPOSITORY_INPUT"] == "1" {
+            unsetenv("XCODE_RUNNER_REPOSITORY_INPUT")
+            let input = try FileHandle.standardInput.readToEnd() ?? Data()
+            let values = try JSONDecoder().decode(RepositoryValues.self, from: input)
+            values.apply(to: &request)
+        }
         if var cache {
             if usesPublicCache || (host != nil && publicCache == nil && compilationCache == nil) {
+                // Xcode never offers local hits to the coordinator. Select the CAS after
+                // applying job overrides, once the service has permission to contribute.
+                if warmCache, !isClientJob, compilationCache == nil, let socket, let hostExecutable,
+                   GitHubBuildCache.managesCache(for: request, environment: processEnvironment),
+                   let path = await Self.warmCacheDirectory(app: hostExecutable, socket: socket) {
+                    cache = CompilationCache(directory: Self.url(path))
+                }
                 cache.serviceSocket = socket
             }
             cache.enablesDiagnosticRemarks = cacheDiagnostics
@@ -279,43 +323,6 @@ struct BuildOptions: ParsableArguments {
             throw ValidationError("Use a runner or specify --compilation-cache to warm a local cache.")
         } else if cacheDiagnostics || mapSourceDirectory == true || !prefixMappings.isEmpty {
             throw ValidationError("Specify --compilation-cache with cache diagnostics, source directory mapping, or prefix mappings.")
-        }
-        request.environment = try Self.assignments(environment)
-        // The worker provides the same default Xcode as its routing labels. Workflow and CLI overrides
-        // still apply, even if the coordinator's job defaults changed after it registered the labels.
-        let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
-        let explicitXcode = request.environment["DEVELOPER_DIR"]
-        request.buildSettings = try Self.assignments(settings)
-        // xcodebuild starts beside the project. Resolve the path here, after any checkout transfer.
-        if let xcconfig { request.arguments = ["-xcconfig", Self.url(xcconfig).path(percentEncoded: false)] }
-        for (option, filters) in [("-only-testing", onlyTesting), ("-skip-testing", skipTesting)] {
-            for filter in filters {
-                let value = filter.hasPrefix("@") && filter.count > 1
-                    ? "@" + Self.url(String(filter.dropFirst())).path(percentEncoded: false) : filter
-                request.arguments += [option, value]
-            }
-        }
-        request.arguments += xcodeArguments
-        if let host, host.jobOptions.hasEnabledEntries {
-            // The live pairing owns these defaults. Disk state alone cannot establish who manages a runner.
-            let app = ProcessInfo.processInfo.environment["XCODE_RUNNER_HOST_EXECUTABLE"].map { URL(filePath: $0) }
-                ?? HostApp.executable()
-            guard let app else { throw ValidationError("XcodeHomeRunner must identify the owner of its build settings.") }
-            let owner = try await Subprocess.run(
-                .path(.init(app.path(percentEncoded: false))),
-                arguments: ["--job-options-owner", host.hostRoot.path(percentEncoded: false)],
-                output: .bytes(limit: 1024), error: .string(limit: 4096)
-            )
-            guard owner.terminationStatus.isSuccess else { throw ValidationError(owner.standardError) }
-            let coordinator = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
-            try host.jobOptions.options(managedBy: coordinator).apply(to: &request)
-            if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
-        }
-        if clientCheckout != nil, processEnvironment["XCODE_RUNNER_REPOSITORY_INPUT"] == "1" {
-            unsetenv("XCODE_RUNNER_REPOSITORY_INPUT")
-            let input = try FileHandle.standardInput.readToEnd() ?? Data()
-            let values = try JSONDecoder().decode(RepositoryValues.self, from: input)
-            values.apply(to: &request)
         }
         if warmCache {
             // This mode displays its own summary. Keep Xcode's text metrics in the log
@@ -342,7 +349,7 @@ struct BuildOptions: ParsableArguments {
             executableURL: jobTool ?? URL(filePath: "/usr/bin/xcodebuild"),
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
-        if let host, let cache {
+        if let host, let cache = request.compilationCache {
             let maintenance = CompilationCacheMaintenance(directory: host.cacheStorage.compilationCacheDirectory, storage: host.cacheStorage)
             runner.prepareHostedCompilationCache = {
                 await maintenance.stageBeforeBuild(cache.directory)
@@ -489,6 +496,20 @@ struct BuildOptions: ParsableArguments {
             deadline?.cancel()
         }
         try await task.value
+    }
+
+    private static func warmCacheDirectory(app: URL, socket: String) async -> String? {
+        do {
+            let result = try await Subprocess.run(
+                .path(.init(app.path(percentEncoded: false))), arguments: ["--warm-cache-socket", socket],
+                output: .bytes(limit: 4096), error: .string(limit: 4096)
+            )
+            guard result.terminationStatus.isSuccess else { throw ValidationError(result.standardError) }
+            return try JSONDecoder().decode(String?.self, from: Data(result.standardOutput))
+        } catch {
+            FileHandle.standardError.write(Data("Shared cache unavailable. Warming the local cache.\n".utf8))
+            return nil
+        }
     }
 
     /// Replaces this process with the app, which sends the checkout to the coordinator and shows the operation's output.

@@ -24,6 +24,7 @@ struct HostOptions: ParsableCommand {
     @Flag(help: .hidden) var settingsService = false
     /// The embedded app has access to its pairing in the Keychain. The CLI needs only the coordinator's ID.
     @Option(help: .hidden) var jobOptionsOwner: String?
+    @Option(help: .hidden) var warmCacheSocket: String?
     @Option(help: .hidden) var fetchPackage: String?
     @Option(help: .hidden) var packageCoordinator: String?
     @Option(help: .hidden) var packageRoot: String?
@@ -115,6 +116,16 @@ public enum RunnerHostApplication {
                 Task {
                     do {
                         try await fetch.run(coordinator: coordinator, root: URL(filePath: root), input: .standardInput, output: .standardOutput)
+                        Darwin.exit(EXIT_SUCCESS)
+                    } catch { HostOptions.exit(withError: error) }
+                }
+                dispatchMain()
+            }
+            if let socket = options.warmCacheSocket {
+                Task {
+                    do {
+                        let path = try await CompilerService.warmCache(at: socket)
+                        try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(path))
                         Darwin.exit(EXIT_SUCCESS)
                     } catch { HostOptions.exit(withError: error) }
                 }

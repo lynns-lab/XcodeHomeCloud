@@ -291,6 +291,7 @@ package enum VMGuest {
                 NSLog("Cannot prepare the optional compiler configuration: %@", error.localizedDescription)
             }
             process.environment?[CompilerService.variable] = service.socket.path
+            process.environment?["XCODE_RUNNER_HOST_EXECUTABLE"] = Bundle.main.executableURL?.path
         }
         if var environment = process.environment {
             measurements?.configure(&environment, cache: cache.appending(path: "CAS"), socket: service?.socket,
@@ -374,6 +375,7 @@ package actor GuestCompilerCache {
     private let connection: FileHandle
     private var closed = false
     private var acceptsWrites = true
+    private var accessCheck: Task<Data?, Never>?
     private var busy = false
     private var waiting: [(id: UUID, turn: CheckedContinuation<Bool, Never>)] = []
 
@@ -438,15 +440,30 @@ package actor GuestCompilerCache {
         return try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
     }
 
-    package func request(_ operation: CacheMessage, timeout: Duration = .seconds(6)) async -> Data? {
+    package func request(_ operation: CacheMessage, timeout: Duration = CompilerService.guestRequestTimeout) async -> Data? {
         guard !closed else { return nil }
+        guard case .checkAccess = operation.operation else { return await send(operation, timeout: timeout) }
+        // A slow admission can occupy the whole stream. Share the check across
+        // concurrent warm-ups so a queued caller cannot time out mid-reply.
+        if let accessCheck { return await accessCheck.value }
+        let check = Task { await send(operation, timeout: timeout) }
+        accessCheck = check
+        defer { accessCheck = nil }
+        return await check.value
+    }
+
+    private func send(_ operation: CacheMessage, timeout: Duration) async -> Data? {
         let deadline = ContinuousClock.now + timeout
         guard await acquire(until: deadline) else { return nil }
         defer { release() }
         guard !closed, ContinuousClock.now < deadline else { return nil }
         if case .stage = operation.operation, !canStage { return nil }
         do {
-            let reply = try await exchange(operation, until: deadline)
+            // A lookup ahead of the access check can itself be waiting for admission.
+            let replyDeadline: ContinuousClock.Instant
+            if case .checkAccess = operation.operation { replyDeadline = .now + timeout }
+            else { replyDeadline = deadline }
+            let reply = try await exchange(operation, until: replyDeadline)
             closed = !reply.available
             acceptsWrites = reply.acceptsWrites
             return reply.value

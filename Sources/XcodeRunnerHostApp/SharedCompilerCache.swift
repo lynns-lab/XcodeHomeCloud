@@ -281,6 +281,9 @@ actor CompilerSession {
     func handle(_ operation: CacheOperation) async -> Data? {
         guard !ended, !failed else { return nil }
         switch operation {
+        case .checkAccess:
+            // A non-nil reply authorizes the temporary CAS for this job only.
+            return acceptsWrites ? Data() : nil
         case .read(let key):
             guard key.digest.count == 32 else { return nil }
             do {
@@ -392,15 +395,18 @@ actor CompilerJobSession {
     }
 
     func handle(_ message: CacheMessage) async -> Data? {
-        guard available, opening == nil else { return nil }
-        if let open, session == nil {
+        guard available else { return nil }
+        if opening != nil {
+            // Concurrent warm-ups need the same grant. Ordinary lookups can
+            // compile locally while the coordinator checks the job.
+            guard case .checkAccess = message.operation else { return nil }
+        } else if let open, session == nil {
             guard let run = message.runID, run > 0 else { return nil }
             opening = Task { [weak self] in
                 let result = await open(run)
                 await self?.opened(result, writable: result?.acceptsWrites == true)
             }
         }
-        // Only the first request waits for admission. Further requests can compile locally until it completes.
         let (responses, continuation) = AsyncStream<(Data?, Bool, Bool)>.makeStream()
         let task = Task { [opening] in
             await opening?.value

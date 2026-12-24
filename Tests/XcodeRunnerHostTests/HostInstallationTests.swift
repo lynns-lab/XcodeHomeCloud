@@ -45,6 +45,16 @@ struct HostInstallationTests {
                            "SHELLOPTS": "errexit:nounset:pipefail"]
         job.configure(&environment, cache: root.appending(component: "My Cache"), socket: root.appending(component: "cache.sock"), swiftBatchCount: 10)
         let config = try #require(environment["XCODE_XCCONFIG_FILE"])
+        var request = XcodeBuildRequest(source: .package(root), scheme: "Package", outputDirectory: root)
+        #expect(GitHubBuildCache.managesCache(for: request, environment: environment))
+        request.buildSettings["COMPILATION_CACHE_ENABLE_PLUGIN"] = "NO"
+        #expect(!GitHubBuildCache.managesCache(for: request, environment: environment))
+        request.buildSettings = [:]
+        request.arguments = ["COMPILATION_CACHE_REMOTE_SERVICE_PATH = other"]
+        #expect(!GitHubBuildCache.managesCache(for: request, environment: environment))
+        request.arguments = []
+        request.environment["XCODE_XCCONFIG_FILE"] = "custom"
+        #expect(!GitHubBuildCache.managesCache(for: request, environment: environment))
         #expect(try String(contentsOfFile: config, encoding: .utf8).contains("OTHER_SWIFT_FLAGS = -driver-batch-count 10 $(inherited)"))
         func build(_ settings: [String] = []) throws -> (Int32, String) {
             let child = Process()
@@ -118,9 +128,15 @@ struct HostInstallationTests {
         #expect(try action.references(in: lookup.serializedData()) == [key])
     }
 
-    @Test func compilerServiceKeepsItsJobSocketLocal() async throws {
+    @Test(arguments: [("workflow_dispatch", false), ("push", false), ("push", true)])
+    func compilerServiceKeepsItsJobSocketLocal(event: String, writable: Bool) async throws {
         let directory = URL.temporaryDirectory.appending(component: UUID().uuidString)
-        let service = try await CompilerService.start(root: directory, github: true) { _ in nil }
+        let job = CompilerJobSession { run in
+            #expect(run == 42)
+            if writable { return CompilerSession(read: { _ in nil }, submit: { _ in }) }
+            return CompilerSession(read: { _ in nil }, submit: nil)
+        }
+        let service = try await CompilerService.start(root: directory, github: true) { await job.handle($0) }
         defer { withExtendedLifetime(service) {} }
         let attributes = try FileManager.default.attributesOfItem(atPath: service.socket.deletingLastPathComponent().path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
@@ -129,12 +145,15 @@ struct HostInstallationTests {
 
         let hook = Process()
         hook.executableURL = service.startHook
-        hook.environment = ["GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "42"]
+        hook.environment = ["GITHUB_EVENT_NAME": event, "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "42"]
         try hook.run()
         hook.waitUntilExit()
         #expect(hook.terminationStatus == 0)
         let pickup = service.socket.deletingLastPathComponent().appending(component: "job")
-        #expect(try String(contentsOf: pickup, encoding: .utf8) == "42 read")
+        #expect(try String(contentsOf: pickup, encoding: .utf8) == (event == "push" ? "42 branch" : "42 read"))
+        let warm = try await CompilerService.warmCache(at: service.socket.path)
+        #expect(warm == (writable ? pickup.deletingLastPathComponent().appending(component: "warm").path : nil))
+        await job.finish()
     }
 
     @Test func sharedCompilerCacheIsolatesOwnersRepositoriesAndVisibility() async throws {
@@ -406,9 +425,8 @@ struct HostInstallationTests {
         #expect(await !job.acceptsWrites)
         #expect(await job.handle(message) == nil)
         release.finish()
-        try await HostLink.within(.seconds(2)) {
-            try await waitUntil { await job.handle(message) == value }
-        }
+        #expect(await job.handle(CacheMessage(.checkAccess, runID: 1)) != nil)
+        #expect(await job.handle(message) == value)
         #expect(await job.acceptsWrites)
         await job.finish()
     }

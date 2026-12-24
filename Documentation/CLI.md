@@ -167,6 +167,8 @@ xcode-runner build-for-testing --warm-cache --workspace App.xcworkspace --scheme
 
 The runner starts with fresh DerivedData and removes it when the build ends. It keeps the log and result bundle, prints the cache counts and shows the build log on failure. This mode captures plain text from Xcode even if you pass `-quiet` or `-json`. It fails if Xcode reports no cacheable tasks and never retries without caching. Omit `--warm-cache` when you need the products for `test-without-building`. To warm a local cache, supply `--local --compilation-cache PATH`.
 
+On native runners and public VMs, `--warm-cache` asks the coordinator whether the job can contribute results. With write access, it uses an empty temporary compiler cache. With read-only access or no connection, it keeps the usual local cache. Explicit cache or plugin settings and custom xcconfig files retain control of the cache directory. Xcode skips the shared service for local hits, so an empty cache lets the coordinator serve existing results and collect missing ones. The runner removes the temporary cache when the job ends. Normal builds keep using the persistent repository cache on a Mac or a fresh copy of the verified seed in a public VM. The coordinator still verifies the job and branch before publishing any results.
+
 Cache preparation follows the [normal sharing rules](#shared-compilation-cache). The coordinator verifies a successful job before accepting any contributions.
 
 ### Run locally
