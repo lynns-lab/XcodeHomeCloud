@@ -1,4 +1,5 @@
 import CompilerCacheKit
+import Darwin
 import Foundation
 import Network
 import OSLog
@@ -150,28 +151,87 @@ final class CompilerBuffer: Sendable {
 
     private let state = Mutex(State())
     fileprivate let capacity: Int
-    init(capacity: Int = SharedCompilerCache.batchLimit) { self.capacity = capacity }
+    fileprivate let batchLimit: Int
+    private let memoryLimit: Int
+    private let mapTemporary: @Sendable (Data) throws -> Data
+    private let temporaryWriteRetry = Mutex<ContinuousClock.Instant?>(nil)
 
-    var full: Bool { state.withLock { $0.used >= capacity } }
+    // The package test build alone produces about 900 MiB of distinct results.
+    // Limit staging across simultaneous jobs and leave memory for the transfer itself.
+    init(capacity: Int = 4 * SharedCompilerCache.batchLimit, batchLimit: Int = SharedCompilerCache.batchLimit,
+         memoryLimit: Int = 128 * 1024 * 1024, mapTemporary: @escaping @Sendable (Data) throws -> Data = CompilerBuffer.mappedData) {
+        self.capacity = capacity
+        self.batchLimit = batchLimit
+        self.memoryLimit = memoryLimit
+        self.mapTemporary = mapTemporary
+    }
+
+    var hasFullBatch: Bool { state.withLock { $0.used >= min(batchLimit, capacity) } }
 
     func canReserve(_ key: CacheKey, _ data: Data) -> Bool {
         let record = Record(key: key, data: data)
         return state.withLock { $0.used + record.size <= capacity || $0.counts[record] != nil }
     }
 
-    func reserve(_ key: CacheKey, _ data: Data) -> Entry? {
+    func reserve(_ key: CacheKey, _ data: Data, now: ContinuousClock.Instant = .now) -> Entry? {
         let record = Record(key: key, data: data)
-        return state.withLock { state in
-            if let index = state.counts.index(forKey: record) {
-                let stored = state.counts[index].key
-                state.counts[stored, default: 0] += 1
-                return Entry(stored, in: self, reused: true)
-            }
-            guard state.used + record.size <= capacity else { return nil }
-            state.used += record.size
-            state.counts[record] = 1
-            return Entry(record, in: self, reused: false)
+        // Never hold the shared lock over file I/O. Another job may have reserved
+        // this result, or used the remaining budget, before the mapping is ready.
+        enum Reservation {
+            case finished(Entry?)
+            case needsFile
         }
+        func insert(_ record: Record, mapped: Bool) -> Reservation {
+            state.withLock { state in
+                if let index = state.counts.index(forKey: record) {
+                    let stored = state.counts[index].key
+                    state.counts[stored, default: 0] += 1
+                    return .finished(Entry(stored, in: self, reused: true))
+                }
+                guard state.used + record.size <= capacity else { return .finished(nil) }
+                if !mapped && state.used + record.size > memoryLimit { return .needsFile }
+                state.used += record.size
+                state.counts[record] = 1
+                return .finished(Entry(record, in: self, reused: false))
+            }
+        }
+        if case .finished(let result) = insert(record, mapped: false) { return result }
+        // Serialize the space check, write and publication. A job queued behind
+        // another writer can reuse its entry even when new files cannot be created.
+        return temporaryWriteRetry.withLock { retry in
+            if case .finished(let result) = insert(record, mapped: false) { return result }
+            if let retry, now < retry { return nil }
+            let reservation: Reservation
+            do {
+                let mapped = try mapTemporary(data)
+                retry = nil
+                reservation = insert(Record(key: key, data: mapped), mapped: true)
+            } catch {
+                retry = now + .seconds(1)
+                // A job may have freed enough memory to keep this result in RAM.
+                reservation = insert(record, mapped: false)
+            }
+            if case .finished(let result) = reservation { return result }
+            return nil
+        }
+    }
+
+    // tmpfile unlinks the file immediately. Closing the descriptor leaves just
+    // the mapping, which is released along with the last copy of the result.
+    private static func mappedData(_ data: Data) throws -> Data {
+        guard let file = tmpfile() else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { fclose(file) }
+        let fd = fileno(file)
+        var volume = statfs()
+        guard fstatfs(fd, &volume) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard volume.f_bavail * UInt64(volume.f_bsize) >= UInt64(RunnerStorageSample.lowSpaceBytes) + UInt64(data.count) else {
+            throw POSIXError(.ENOSPC)
+        }
+        try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: data)
+        guard let start = mmap(nil, data.count, PROT_READ, MAP_PRIVATE, fd, 0), start != MAP_FAILED else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        return Data(bytesNoCopy: start, count: data.count, deallocator: .unmap)
     }
 
     private func release(_ record: Record) {
@@ -189,8 +249,10 @@ final class CompilerBuffer: Sendable {
 actor CompilerSession {
     private let read: @Sendable (CacheKey) async throws -> Data?
     private let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
-    private var pending: [CacheKey: CompilerBuffer.Entry] = [:]
-    private var unreferenced: [CacheKey: CompilerBuffer.Entry] = [:]
+    private var pending: Set<CacheKey> = []
+    private var batches: [[CacheKey: CompilerBuffer.Entry]] = []
+    private var batchBytes = 0
+    private var unreferenced: [CacheKey: (entry: CompilerBuffer.Entry, hasReferences: Bool)] = [:]
     private var resolvedObjects: Set<CacheKey> = []
     private let buffer: CompilerBuffer
     private let onPressure: @Sendable () async -> Void
@@ -230,17 +292,17 @@ actor CompilerSession {
             } catch {
                 failed = true
                 unreferenced.removeAll()
-                pending.removeAll()
+                batches.removeAll()
                 SharedCompilerCache.log.notice("Compiler cache disconnected. Using the local cache for this job.")
                 return nil
             }
         case .discard:
             discarded = true
             unreferenced.removeAll()
-            pending.removeAll()
+            batches.removeAll()
             return nil
         case .stage(let key, let data):
-            guard acceptsWrites, pending[key] == nil, unreferenced[key] == nil,
+            guard acceptsWrites, !pending.contains(key), unreferenced[key] == nil,
                   key.digest.count + data.count <= buffer.capacity - committedBytes else { return nil }
             // Reservations deduplicate against other jobs even if no free bytes remain.
             guard !underPressure || buffer.canReserve(key, data) else {
@@ -249,7 +311,7 @@ actor CompilerSession {
             }
             // Xcode gets an object ID from a save before referencing that output.
             guard key.accepts(data), let references = try? key.references(in: data),
-                  references.allSatisfy({ pending[$0] != nil || unreferenced[$0] != nil || resolvedObjects.contains($0) })
+                  references.allSatisfy({ pending.contains($0) || unreferenced[$0] != nil || resolvedObjects.contains($0) })
             else { return nil }
             guard let entry = buffer.reserve(key, data) else {
                 unreferenced.removeAll()
@@ -260,19 +322,33 @@ actor CompilerSession {
             }
             if !entry.reused { underPressure = false }
             if key.kind == .object {
-                unreferenced[key] = entry
+                unreferenced[key] = (entry, !references.isEmpty)
             } else {
                 // Promote each object once, when the first complete action needs it.
+                var group = [key: entry]
+                var bytes = entry.size
+                guard bytes <= buffer.batchLimit else { return nil }
                 var needed = references
                 while let object = needed.popLast() {
-                    guard let output = unreferenced.removeValue(forKey: object) else { continue }
-                    guard let children = try? object.references(in: output.data) else { return nil }
-                    pending[object] = output
-                    committedBytes += output.size
-                    needed.append(contentsOf: children)
+                    guard group[object] == nil, let output = unreferenced[object] else { continue }
+                    bytes += output.entry.size
+                    guard bytes <= buffer.batchLimit else { return nil }
+                    group[object] = output.entry
+                    if output.hasReferences {
+                        guard let children = try? object.references(in: output.entry.data) else { return nil }
+                        needed.append(contentsOf: children)
+                    }
                 }
-                pending[key] = entry
-                committedBytes += entry.size
+                // Commit an action's outputs in this or an earlier offer.
+                if batches.isEmpty || batchBytes + bytes > buffer.batchLimit {
+                    batches.append([:])
+                    batchBytes = 0
+                }
+                for object in group.keys where object.kind == .object { unreferenced[object] = nil }
+                pending.formUnion(group.keys)
+                batches[batches.count - 1].merge(group) { existing, _ in existing }
+                batchBytes += bytes
+                committedBytes += bytes
             }
             if !acceptsWrites || pending.count + unreferenced.count >= SharedCompilerCache.entryLimit {
                 unreferenced.removeAll()
@@ -285,8 +361,9 @@ actor CompilerSession {
         guard !ended else { return }
         ended = true
         unreferenced.removeAll()
-        defer { pending.removeAll() }
-        if !failed, !pending.isEmpty { await submit?(pending) }
+        pending.removeAll()
+        defer { batches.removeAll() }
+        for batch in batches { await submit?(batch) }
     }
 }
 
@@ -396,11 +473,30 @@ final class SharedCompilerCache {
     private var timer: Task<Void, Never>?
     private var sending = false
 
-    private struct Batch {
+    struct Batch {
         let coordinator: HostPairing?
         let scope: CompilerScope
-        var values: [CacheKey: CompilerBuffer.Entry] = [:]
-        var manifests: [CompilerManifest] = []
+        private(set) var values: [CacheKey: CompilerBuffer.Entry] = [:]
+        private(set) var manifests: [CompilerManifest] = []
+        private(set) var bytes = 0
+
+        // Equal entries need verification for each job but travel only once.
+        mutating func append(_ entries: [CacheKey: CompilerBuffer.Entry], from job: CompilerJobID,
+                             limit: Int = SharedCompilerCache.batchLimit) -> Bool {
+            var total = bytes
+            for (key, entry) in entries {
+                if let existing = values[key] {
+                    guard existing.data == entry.data else { return false }
+                } else {
+                    total += entry.size
+                    guard total <= limit else { return false }
+                }
+            }
+            manifests.append(.init(job: job, keys: Set(entries.keys)))
+            values.merge(entries) { existing, _ in existing }
+            bytes = total
+            return true
+        }
     }
 
     init(settings: HostSettingsModel) {
@@ -559,18 +655,15 @@ final class SharedCompilerCache {
             }
         }
         let wasEmpty = queue.isEmpty
-        // Different payloads for one action need separate offers until both jobs are verified.
-        let index = queue.firstIndex { batch in
-            batch.coordinator == coordinator && batch.scope == scope &&
-                values.allSatisfy { key, entry in
-                    guard let existing = batch.values[key] else { return true }
-                    return existing.data == entry.data
-                }
-        } ?? queue.count
-        if index == queue.count { queue.append(.init(coordinator: coordinator, scope: scope)) }
-        queue[index].manifests.append(.init(job: job, keys: Set(values.keys)))
-        queue[index].values.merge(values) { existing, _ in existing }
-        if buffer.full { flush() }
+        // Only extend the last offer for a scope so dependent batches stay in order.
+        let last = queue.lastIndex { $0.coordinator == coordinator && $0.scope == scope }
+        let merged = last.map { queue[$0].append(values, from: job) } ?? false
+        if !merged {
+            var batch = Batch(coordinator: coordinator, scope: scope)
+            guard batch.append(values, from: job) else { return }
+            queue.append(batch)
+        }
+        if buffer.hasFullBatch { flush() }
         else if wasEmpty {
             timer = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(CompilerStore.batchInterval)) } catch { return }
