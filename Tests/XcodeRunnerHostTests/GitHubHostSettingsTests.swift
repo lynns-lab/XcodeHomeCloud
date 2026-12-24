@@ -160,6 +160,7 @@ struct GitHubHostSettingsTests {
                              body: #"{"jobs":[{"runner_id":11,"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#))
         let (github, _) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: replies)
         let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
         defer { withExtendedLifetime(host) {} }
         let cache = host.sharedCompilerCache
         cache.attach(try host.installation.initializeStorage(at: root.appending(path: "Storage"))) { _ in
@@ -220,6 +221,7 @@ struct GitHubHostSettingsTests {
         var now = ContinuousClock.now
         let (model, transport) = try await actionsHost(at: root, replies: replies(queued) + replies(queued + "," + dependent), now: { now })
         let host = try coordinator(at: root, github: model, peers: [peer])
+        defer { await closeAuditLogs(host) }
         func row(_ name: String, repository: Int = 1) -> RunnerSettingsRow {
             .init(directory: root.appending(path: "local"), name: "bootstrap", state: .listening,
                   configurationError: nil, jobName: name, jobRepositoryID: repository)
@@ -284,6 +286,7 @@ struct GitHubHostSettingsTests {
             ])
         ] + admission)
         let host = try coordinator(at: root, github: model, peers: [peer])
+        defer { await closeAuditLogs(host) }
         host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
                               jobName: "listener", jobRepositoryID: 1)]
         func accept() async throws {
@@ -355,6 +358,7 @@ struct GitHubHostSettingsTests {
         ]
         let (model, _) = try await actionsHost(at: root, replies: admission + first + admission + retry + admission + next)
         let host = try coordinator(at: root, github: model)
+        defer { await closeAuditLogs(host) }
         host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
                               jobName: "listener", jobRepositoryID: 1)]
         let durations = host.operations.history.durations
@@ -410,6 +414,7 @@ struct GitHubHostSettingsTests {
         ])
         let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Asleep", key: Data()), hostID: UUID())
         let host = try coordinator(at: root, github: model, peers: [peer])
+        defer { await closeAuditLogs(host) }
         let jobs = try #require(model.native[.simulator])
         try jobs.restore(in: host.installation.hostRoot)
         let service = UUID()
@@ -551,6 +556,7 @@ struct GitHubHostSettingsTests {
             .init(path: "/repositories/1", body: #"{"message":"Access denied"}"#, status: 403)
         ])
         let host = try coordinator(at: root, github: model, peers: [peer])
+        defer { await closeAuditLogs(host) }
         let report = NativeReport(service: UUID(), labels: [.checks: [1: ["xcode-27.3"]]])
         _ = try await model.nativePlan(report, from: peer.id)
         let jobs = try #require(model.native[.checks])
@@ -581,6 +587,7 @@ struct GitHubHostSettingsTests {
             .init(path: sets + "/73", body: "", status: 204)
         ])
         let host = try coordinator(at: root, github: model)
+        defer { await closeAuditLogs(host) }
         let jobs = GitHubJobDispatch(workload: .macOS)
         try jobs.restore(in: host.installation.hostRoot)
         let name = PublicRunnerStatus.scaleSetName(coordinator: host.management.hostID, workload: .macOS)
@@ -668,6 +675,7 @@ struct GitHubHostSettingsTests {
             throw URLError(.timedOut)
         })
         let host = try coordinator(at: root, github: model)
+        defer { await closeAuditLogs(host) }
         let timeline = GitHubJobTimeline(logsDirectory: root)
         try model.saveSelection([1])
         let listener = Task { await model.listen(for: model.dispatch, timeline: timeline) }
@@ -734,6 +742,7 @@ struct GitHubHostSettingsTests {
         ]
         let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: replies)
         let host = try coordinator(at: root, github: model)
+        defer { await closeAuditLogs(host) }
         let listener = Task { await host.github.listen(for: host.github.dispatch, timeline: GitHubJobTimeline(logsDirectory: root)) }
         defer { listener.cancel() }
         try await waitUntil { model.publicPlan(for: UUID()).errors[1] != nil }
@@ -1010,6 +1019,7 @@ struct GitHubHostSettingsTests {
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         let coordinator = try #require(serviceWindow(settings).coordinator)
         let listing = try await coordinator.actions(in: 1, attempt: nil)
         guard case .actionRuns(let runs, _, _) = listing else { throw HostLinkError.unexpectedReply }
@@ -2592,6 +2602,7 @@ struct GitHubHostSettingsTests {
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         let window = serviceWindow(settings, pane: .general)
         let pane = try #require(window.panes?.repositories(.privateRunners))
         window.start()
@@ -3047,6 +3058,7 @@ struct GitHubHostSettingsTests {
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         let panes = try #require(serviceWindow(settings).panes)
         if visibility == "private" {
             await model.synchronize()
@@ -3151,6 +3163,7 @@ struct GitHubHostSettingsTests {
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         let window = serviceWindow(settings)
         let panes = try #require(window.panes)
         let pane = panes.repositories(.privateRunners)
@@ -3353,6 +3366,7 @@ struct GitHubHostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let model = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(model) }
         model.github.storageIsReady = true
         await model.refreshPoolStatus()
         model.runnerDraft.pool.capacityInput = "24"

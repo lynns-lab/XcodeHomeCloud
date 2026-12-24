@@ -498,6 +498,7 @@ struct RunnerProvisionerTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
         _ = try installation.saveDeveloperDirectory(developer)
         let host = HostSettingsModel(installation: installation)
+        defer { await closeAuditLogs(host) }
         func inventory() async throws -> RunnerEnvironment.Detection {
             guard case .runners = await host.github.answer(.inventory) else { throw HostLinkError.unexpectedReply }
             return try #require(host.runnerEnvironment)

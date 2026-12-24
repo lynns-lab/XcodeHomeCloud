@@ -187,6 +187,11 @@ private actor AuditStore {
         self.now = now
     }
 
+    func close() throws {
+        try database?.close()
+        database = nil
+    }
+
     func open(since start: Date = .now) throws -> DatabaseQueue {
         if let database { return database }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -808,6 +813,12 @@ final class AuditLog {
         }
         await pending?.value
         await store.persistGap()
+    }
+
+    /// Finish pending writes and close the database before removing the host directory.
+    func close() async throws {
+        await flush()
+        try await store.close()
     }
 
     func maintain() async {

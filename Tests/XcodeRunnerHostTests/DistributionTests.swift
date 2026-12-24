@@ -448,9 +448,12 @@ struct DistributionTests {
                 managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
                 installedXcodes: { [] })
         }
-        let coordinator = CoordinatorSource.local(settings())
+        let original = settings()
+        defer { await closeAuditLogs(original) }
+        let coordinator = CoordinatorSource.local(original)
         _ = try await coordinator.distribution(.list)
         let reopened = settings()
+        defer { await closeAuditLogs(reopened) }
         #expect(reopened.management.clients.isEmpty)
         #expect(reopened.authorizesClient(coordinator.submitterID))
         #expect(!reopened.authorizesClient(UUID()))
@@ -465,6 +468,7 @@ struct DistributionTests {
         let service = Service()
         service.pause = .waiting
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), installedXcodes: { [] })
+        defer { await closeAuditLogs(settings) }
         settings.distribution = DistributionManager(root: root, service: service)
         let coordinator = settings.distribution
         let host = Host()
@@ -575,7 +579,11 @@ struct DistributionTests {
             confirmation = runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs())
             #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
         }
-        defer { listener.cancel() }
+        defer {
+            listener.cancel()
+            _ = await listener.result
+            await closeAuditLogs(runner)
+        }
         try await runner.pool.configureHosted(.init(vmCount: 1, shareSimulatorSlots: true))
         var guest = try await runner.pool.reserveVM(1, forJob: false)
         try #require(guest != nil)
@@ -656,7 +664,11 @@ struct DistributionTests {
         echo "$$ $!" > '\(pids.path)'
         wait
         """)
-        defer { listener.cancel() }
+        defer {
+            listener.cancel()
+            _ = await listener.result
+            await closeAuditLogs(runner)
+        }
         let key = try mac.pairing.symmetricKey
         let job = ArchiveJob(run().plan)
         #expect(activities.started == 0)
@@ -766,7 +778,7 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         let runnerActivity = RunActivityCounter()
-        let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: runnerActivity, script: """
+        let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: runnerActivity, script: """
         pwd > '\(workspace.path)'
         echo "First line"
         printf 'TOKEN=%070000d\\n' 0
@@ -805,7 +817,11 @@ struct DistributionTests {
         echo '/Sources/TokenStore.swift:12:5: error: missing return' >&2
         exit 65
         """)
-        defer { listener.cancel() }
+        defer {
+            listener.cancel()
+            _ = await listener.result
+            await closeAuditLogs(runner)
+        }
         let ledger = DistributionLedger(environments: [environment()])
         let file = root.appending(path: "Distribution.json")
         try JSONEncoder().encode(ledger).write(to: file)
@@ -874,11 +890,15 @@ struct DistributionTests {
     func truncatedTokenWithoutAnotherLineHasNoOutput(trailingNewline: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: """
+        let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: """
         printf 'TOKEN=%070000d\(trailingNewline ? "\\n" : "")' 0
         exit 65
         """)
-        defer { listener.cancel() }
+        defer {
+            listener.cancel()
+            _ = await listener.result
+            await closeAuditLogs(runner)
+        }
         do {
             _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
                                                           mac: mac, endpoint: endpoint) {}
@@ -960,7 +980,7 @@ struct DistributionTests {
         let settingsHost = HostSettingsModel(installation: HostInstallation(homeDirectory: root),
             management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false), installedXcodes: { [] })
-        defer { await settingsHost.audit.flush() }
+        defer { await closeAuditLogs(settingsHost) }
         let coordinator = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let host = Host()
         let client = UUID()
@@ -1005,10 +1025,13 @@ struct DistributionTests {
         #expect(trace.events.contains { $0.event == "distribution.runnerSelected" && $0.actor == client.uuidString })
         #expect(trace.events.contains { $0.reason == "beforeTransfer" && $0.actor == uploader.uuidString })
         #expect(trace.events.contains { $0.reason == "transferUnconfirmed" && $0.details["attempt"] == "2" })
-        let access = settingsHost.auditEvent("audit.read", category: "audit")
-        let hidden = try await settingsHost.audit.answer(.list(filter), administrator: true, access: access, distributions: []) { true }
+        func read(administrator: Bool, distributions: Set<String>) async throws -> AuditPage {
+            let access = settingsHost.auditEvent("audit.read", category: "audit")
+            return try await settingsHost.audit.answer(.list(filter), administrator: administrator, access: access, distributions: distributions) { true }
+        }
+        let hidden = try await read(administrator: true, distributions: [])
         #expect(hidden.events.isEmpty)
-        let visible = try await settingsHost.audit.answer(.list(filter), administrator: false, access: access, distributions: ["17"]) { true }
+        let visible = try await read(administrator: false, distributions: ["17"])
         #expect(visible.events.count == pending.events.count)
         #expect(!String(decoding: try JSONEncoder().encode(visible), as: UTF8.self).contains("No certificate"))
         service.status = .init(id: "build", processing: "VALID", beta: "MISSING_EXPORT_COMPLIANCE")
