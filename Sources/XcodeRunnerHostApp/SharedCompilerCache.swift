@@ -70,9 +70,9 @@ final class CompilerReader: Sendable {
                             lookup.reply.yield(nil)
                             continue
                         }
-                        // The compiler may stop waiting while a reply is in flight.
-                        // Drain it before sending the next key on this connection.
-                        let value = try await HostLink.within(CompilerStore.coordinatorTimeout) {
+                        // A lookup can expire while its reply is still in flight. Give the
+                        // connection its normal deadline to drain that reply before the next key.
+                        let value = try await HostLink.within(HostLink.requestTimeout) {
                             try await exchange.send(.compilerCache(.read(scope, lookup.key)))
                             guard case .compilerCache(.data(let value)) = try await exchange.receive() else {
                                 throw HostLinkError.unexpectedReply
