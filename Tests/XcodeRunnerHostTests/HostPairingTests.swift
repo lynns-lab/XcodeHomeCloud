@@ -21,7 +21,7 @@ import XcodeRunnerKit
 import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
-private final class ManualClock: HostDeadlineClock {
+final class ManualClock: HostDeadlineClock {
     typealias Instant = ContinuousClock.Instant
     private struct State {
         var now = Instant.now

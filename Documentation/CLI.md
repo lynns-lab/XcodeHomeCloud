@@ -216,7 +216,7 @@ Public VMs discard their writable disk overlays after every job. After the coord
 
 Each runner stages up to 1 GiB of results across jobs. After 128 MiB it uses temporary files, provided the temporary volume has at least 16 GB free. The files are unlinked immediately and released with the last reference to their contents. If staging fills up or temporary storage is unavailable, the build continues locally.
 
-The runner sends only entries missing from the coordinator, in batches of up to 256 MiB. It keeps each action with the outputs it first uses and sends the batches in order. Smaller contributions can wait up to ten minutes for other jobs. Restarting a runner loses any unsent results. Use the cache hit counts above to measure reuse.
+The runner sends only entries missing from the coordinator, in batches of up to 256 MiB. It keeps each action with the outputs it first uses and sends the batches in order. Uploads start in the background when a job ends, even for a single result. The coordinator verifies the completed job before publishing its results. If GitHub still shows that runner’s job as in progress, the coordinator checks again after ten seconds. It skips results without a confirmed success. Jobs that finish during a transfer can share the next batch. Restarting a runner loses any unsent results. Use the cache hit counts above to measure reuse.
 
 Source mapping changes the paths in debug information, coverage, `#filePath` and `__FILE__`. For a test that opens a source fixture, pass `--test-source-root-variable MY_SOURCE_ROOT` and read that variable in the test. To preserve real paths, use `--no-map-source-directory` and omit explicit prefix mappings. For a standalone local operation, select a cache with `--compilation-cache <directory>`.
 

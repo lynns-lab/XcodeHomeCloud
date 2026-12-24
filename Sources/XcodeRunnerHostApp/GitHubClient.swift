@@ -699,7 +699,7 @@ struct GitHubClient: Sendable {
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
     }
 
-    enum CompilerAccess { case denied, read, contribute }
+    enum CompilerAccess { case denied, read, pending, contribute }
 
     /// Never infer write access from a workflow's environment or a scale set's predicted workload.
     func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, quota: QueueQuota, completed: Bool) async throws -> CompilerAccess {
@@ -775,9 +775,9 @@ struct GitHubClient: Sendable {
                                          previous: [:], saving: &unused) {
             try JSONDecoder().decode(Jobs.self, from: $0).jobs
         }
-        return jobs.contains {
-            $0.runner_id == job.runner && $0.runner_name == job.name && $0.status == "completed" && $0.conclusion == "success"
-        } ? .contribute : .read
+        guard let match = jobs.first(where: { $0.runner_id == job.runner && $0.runner_name == job.name }) else { return .read }
+        if match.status == "in_progress" { return .pending }
+        return match.status == "completed" && match.conclusion == "success" ? .contribute : .read
     }
 
     func verifyPrivateRepository(id: Int, name: String, accessToken: String) async throws {

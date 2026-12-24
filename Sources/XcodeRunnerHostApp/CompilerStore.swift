@@ -21,7 +21,6 @@ struct CompilerScope: Codable, Hashable, Sendable {
 /// or creating a large rollback journal on a nearly full disk.
 actor CompilerStore {
     static let log = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Shared compiler cache")
-    static let batchInterval: TimeInterval = 600
     @TaskLocal static var lookupStartedAt: ContinuousClock.Instant?
     static let lookupTimeout = Duration.seconds(5)
     static let coordinatorTimeout = Duration.seconds(4)
@@ -328,7 +327,7 @@ actor CompilerStore {
             _ operation: @escaping @Sendable (isolated CompilerStore) throws -> Data?
         ) async throws -> Data? {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline, access.withLock({ state in
+            guard HostLink.clock.now < deadline, access.withLock({ state in
                 guard !state.busy, state.read, !write || state.write else { return false }
                 state.busy = true
                 return true
@@ -354,14 +353,14 @@ actor CompilerStore {
         return { key in
             // Budget reads before the coordinator request and writes after its
             // response. Both share the time already spent waiting for admission.
-            let started = Self.lookupStartedAt ?? .now
+            let started = Self.lookupStartedAt ?? HostLink.clock.now
             let hit = try await local(until: started + Self.diskTimeout, write: false) { store in
                 try store.read(key, in: scope, from: pairing)
             }
             if let hit { return hit }
             try Task.checkCancellation()
             guard let value = try await fetch(key), key.accepts(value) else { return nil }
-            let writeDeadline = min(ContinuousClock.now + Self.diskTimeout, started + Self.lookupTimeout - Self.diskTimeout)
+            let writeDeadline = min(HostLink.clock.now + Self.diskTimeout, started + Self.lookupTimeout - Self.diskTimeout)
             _ = try await local(until: writeDeadline, write: true) { store in
                 try store.saveCopy(value, for: key, in: scope, from: pairing)
                 return nil
@@ -384,7 +383,7 @@ actor CompilerStore {
         }
         let timeout = deadline.map { limit in
             Task {
-                do { try await Task.sleep(until: limit) } catch { return }
+                do { try await HostLink.clock.sleep(until: limit, tolerance: nil) } catch { return }
                 reply.finish(throwing: POSIXError(.ETIMEDOUT))
             }
         }
