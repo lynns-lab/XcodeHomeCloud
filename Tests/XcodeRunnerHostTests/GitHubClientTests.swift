@@ -1597,6 +1597,46 @@ struct GitHubClientTests {
         #expect(sent.withLock { $0 } == !interrupted)
     }
 
+    @Test func compilerBurstKeepsQueuedOutputsAndSmallWrites() async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[0]) }
+        let host = try VMWire(sockets[0])
+        let guest = try GuestCompilerCache(connection: FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true))
+        let output = Data("object".utf8)
+        let key = CacheKey(.object, hashing: output)
+        let count = ProcessInfo.processInfo.activeProcessorCount + 2
+
+        // Submit on the guest actor before the host can answer the first lookup.
+        func enqueue(on guest: isolated GuestCompilerCache) -> [Task<Data?, Never>] {
+            let reads = (0..<count).map { _ in
+                Task.immediate { await guest.request(CacheMessage(.read(key), runID: 18)) }
+            }
+            let cancelled = Task.immediate { await guest.request(CacheMessage(.read(key), runID: 18)) }
+            cancelled.cancel()
+            return reads + [Task.immediate { await guest.request(CacheMessage(.stage(key, output), runID: 18)) }]
+        }
+        let requests = await enqueue(on: guest)
+        let replies = Task {
+            var received = 0
+            while true {
+                let request = try await host.receive(VMCacheRequest.self, timeout: .seconds(6), limit: VMWire.cacheLimit)
+                guard case .exchange(let message) = request else {
+                    try await host.send(VMCacheReply(nil, available: false, acceptsWrites: false))
+                    return received
+                }
+                let reply: Data? = if case .read = message.operation { output } else { nil }
+                try await host.send(VMCacheReply(reply, available: true, acceptsWrites: true))
+                received += 1
+            }
+        }
+        for (index, task) in requests.enumerated() {
+            #expect(await task.value == (index < count ? output : nil))
+        }
+        await guest.finish()
+        #expect(try await replies.value == requests.count)
+    }
+
     @Test func aMissedWriteKeepsOtherCompilerResults() async throws {
         var sockets: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)

@@ -28,7 +28,7 @@ struct CompilerManifest: Codable, Sendable {
 
     static func fits(_ manifests: [CompilerManifest], adding entries: Int? = nil) -> Bool {
         manifests.count + (entries == nil ? 0 : 1) <= 64
-            && manifests.reduce(entries ?? 0) { $0 + $1.keys.count } <= SharedCompilerCache.entryLimit
+            && manifests.reduce(entries ?? 0) { $0 + $1.keys.count } <= CacheKey.maxEntries
     }
 }
 
@@ -46,42 +46,38 @@ enum CompilerReply: Codable, Sendable {
 }
 
 /// Keep one authenticated connection for a job's misses. The stream serializes concurrent Xcode lookups.
-private final class CompilerReader: Sendable {
-    private final class Lookup: Sendable {
+final class CompilerReader: Sendable {
+    private struct Lookup: Sendable {
         let key: CacheKey
         let reply: AsyncStream<Data?>.Continuation
-        private let waiting = Mutex(true)
-
-        init(key: CacheKey, reply: AsyncStream<Data?>.Continuation) {
-            self.key = key
-            self.reply = reply
-        }
-
-        // Only the connection or the queue deadline can claim a pending request.
-        func claim() -> Bool {
-            waiting.withLock { waiting in
-                defer { waiting = false }
-                return waiting
-            }
-        }
+        let deadline: ContinuousClock.Instant
     }
+
     private let requests: AsyncStream<Lookup>.Continuation
     private let connection: Task<Void, Never>
 
-    init(coordinator: HostPairing, scope: CompilerScope) {
-        let (stream, requests) = AsyncStream<Lookup>.makeStream(bufferingPolicy: .bufferingOldest(ProcessInfo.processInfo.activeProcessorCount))
+    init(coordinator: HostPairing, at endpoint: NWEndpoint, scope: CompilerScope) {
+        // Xcode can ask for every output of a Swift batch together. Queue the keys
+        // up to the job's entry limit. Dropping an output leaves a stale action in Xcode.
+        let (stream, requests) = AsyncStream<Lookup>.makeStream(bufferingPolicy: .bufferingOldest(CacheKey.maxEntries))
         self.requests = requests
         connection = Task {
-            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(coordinator.id), type: HostLink.managementService,
-                                              domain: "local.", interface: nil)
             do {
                 try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { exchange in
                     for await lookup in stream {
                         defer { lookup.reply.finish() }
-                        guard lookup.claim() else { continue }
-                        try await exchange.send(.compilerCache(.read(scope, lookup.key)))
-                        guard case .compilerCache(.data(let value)) = try await exchange.receive() else {
-                            throw HostLinkError.unexpectedReply
+                        guard HostLink.clock.now < lookup.deadline else {
+                            lookup.reply.yield(nil)
+                            continue
+                        }
+                        // The compiler may stop waiting while a reply is in flight.
+                        // Drain it before sending the next key on this connection.
+                        let value = try await HostLink.within(CompilerStore.coordinatorTimeout) {
+                            try await exchange.send(.compilerCache(.read(scope, lookup.key)))
+                            guard case .compilerCache(.data(let value)) = try await exchange.receive() else {
+                                throw HostLinkError.unexpectedReply
+                            }
+                            return value
                         }
                         lookup.reply.yield(value)
                     }
@@ -94,22 +90,24 @@ private final class CompilerReader: Sendable {
     }
 
     func read(_ key: CacheKey) async throws -> Data? {
+        let now = HostLink.clock.now
+        let lastReply = (CompilerStore.lookupStartedAt ?? now) + CompilerStore.lookupTimeout - CompilerStore.diskTimeout
+        let deadline = min(now + CompilerStore.coordinatorTimeout, lastReply)
+        guard now < deadline else { return nil }
         let (response, reply) = AsyncStream<Data?>.makeStream()
-        let lookup = Lookup(key: key, reply: reply)
+        let lookup = Lookup(key: key, reply: reply, deadline: deadline)
         switch requests.yield(lookup) {
         case .enqueued: break
         case .dropped: return nil
         default: throw HostLinkError.rejected
         }
         do {
-            return try await HostLink.within(CompilerStore.coordinatorTimeout) {
+            return try await HostLink.within(HostLink.clock.now.duration(to: deadline)) {
                 for await value in response { return value }
                 throw HostLinkError.unexpectedReply
             }
-        } catch {
-            if case HostLinkError.timedOut = error, lookup.claim() { return nil }
-            close()
-            throw error
+        } catch HostLinkError.timedOut {
+            return nil
         }
     }
 
@@ -274,7 +272,7 @@ actor CompilerSession {
     var available: Bool { !ended && !failed }
     // This flag is cached by the guest. Temporary pressure must not revoke a job's write access.
     var acceptsWrites: Bool {
-        available && !discarded && submit != nil && pending.count < SharedCompilerCache.entryLimit
+        available && !discarded && submit != nil && pending.count < CacheKey.maxEntries
             && buffer.capacity - committedBytes > 32 // A digest and its payload must both fit.
     }
 
@@ -288,7 +286,7 @@ actor CompilerSession {
             guard key.digest.count == 32 else { return nil }
             do {
                 let result = try await read(key)
-                if result != nil, key.kind == .object, acceptsWrites, resolvedObjects.count < SharedCompilerCache.entryLimit {
+                if result != nil, key.kind == .object, acceptsWrites, resolvedObjects.count < CacheKey.maxEntries {
                     resolvedObjects.insert(key)
                 }
                 return result
@@ -353,7 +351,7 @@ actor CompilerSession {
                 batchBytes += bytes
                 committedBytes += bytes
             }
-            if !acceptsWrites || pending.count + unreferenced.count >= SharedCompilerCache.entryLimit {
+            if !acceptsWrites || pending.count + unreferenced.count >= CacheKey.maxEntries {
                 unreferenced.removeAll()
             }
             return nil
@@ -471,7 +469,6 @@ actor CompilerJobSession {
 @MainActor
 final class SharedCompilerCache {
     nonisolated static let log = CompilerStore.log
-    nonisolated static let entryLimit = 100_000
     nonisolated static let batchLimit = 256 * 1024 * 1024
     private weak var settings: HostSettingsModel?
     private let dedicatedCoordinator: HostPairing?
@@ -552,7 +549,7 @@ final class SharedCompilerCache {
                 submit = { [weak self] values in await self?.enqueue(scope, coordinator: coordinator, job: job, values: values) }
             } else { submit = nil }
             let remoteRead = coordinator.map { pairing -> @Sendable (CacheKey) async throws -> Data? in
-                let reader = CompilerReader(coordinator: pairing, scope: scope)
+                let reader = CompilerReader(coordinator: pairing, at: pairing.coordinatorEndpoint, scope: scope)
                 // A writer must see coordinator misses, even when this Mac still has a copy.
                 if !writable, job != nil, scope.isPublic, let store {
                     return store.publicReader(in: scope, from: pairing.id) { try await reader.read($0) }

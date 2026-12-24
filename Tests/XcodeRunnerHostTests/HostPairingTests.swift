@@ -8060,6 +8060,54 @@ struct HostPairingTests {
         #expect(failure?.localizedDescription.contains("--include-path does not exist") == true)
     }
 
+    @Test func aLateCompilerReplyDoesNotDisconnectTheNextLookup() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let sent = AsyncStream<CacheKey>.makeStream()
+        let responses = AsyncStream<Data>.makeStream()
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            defer { sent.continuation.finish() }
+            var request = first
+            var values = responses.stream.makeAsyncIterator()
+            while case .compilerCache(.read(_, let key)) = request {
+                sent.continuation.yield(key)
+                guard let data = await values.next() else { return }
+                try await reply(.compilerCache(.data(data)))
+                request = try await next()
+            }
+        }
+        defer {
+            responses.continuation.finish()
+            server.task.cancel()
+        }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            var keys = sent.stream.makeAsyncIterator()
+            let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+            let first = CacheKey(.action, hashing: Data([1]))
+            let second = CacheKey(.action, hashing: Data([2]))
+            let third = CacheKey(.action, hashing: Data([3]))
+            let active = Task { try await reader.read(first) }
+            try #require(await keys.next() == first)
+            clock.advance(by: .seconds(1))
+            let waiting = Task { try await reader.read(second) }
+            try await clock.waitForTimer(after: CompilerStore.coordinatorTimeout)
+            clock.advance(by: .seconds(2))
+            responses.continuation.yield(Data([1]))
+            #expect(try await active.value == Data([1]))
+            try #require(await keys.next() == second)
+
+            // The second caller times out while the connection still has time to read its reply.
+            clock.advance(by: .seconds(2))
+            #expect(try await waiting.value == nil)
+            let following = Task { try await reader.read(third) }
+            responses.continuation.yield(Data([2]))
+            try #require(await keys.next() == third)
+            responses.continuation.yield(Data([3]))
+            #expect(try await following.value == Data([3]))
+        }
+    }
+
     @Test func cacheNotesCountOnlyCompleteXcodeSummaries() {
         var notes = CompilationCacheNotes()
         notes.append(Data("Cache hit\nremark: replay cache miss\nnote: 0 hits / 0 cacheable tasks (0%)\n".utf8))

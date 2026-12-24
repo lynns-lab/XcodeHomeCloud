@@ -459,10 +459,10 @@ struct HostInstallationTests {
         let manifest = CompilerManifest(job: job, keys: [CacheKey(.action, hashing: Data("task".utf8))])
         let waiting = Array(repeating: manifest, count: 64)
         #expect(CompilerManifest.fits(waiting))
-        #expect(!CompilerManifest.fits([manifest, manifest], adding: SharedCompilerCache.entryLimit - 1))
+        #expect(!CompilerManifest.fits([manifest, manifest], adding: CacheKey.maxEntries - 1))
         #expect(!CompilerManifest.fits(waiting, adding: 1))
-        #expect(!CompilerManifest.fits([manifest], adding: SharedCompilerCache.entryLimit))
-        #expect(CompilerManifest.fits([], adding: SharedCompilerCache.entryLimit))
+        #expect(!CompilerManifest.fits([manifest], adding: CacheKey.maxEntries))
+        #expect(CompilerManifest.fits([], adding: CacheKey.maxEntries))
     }
 
     @Test func compilerBufferCountsConcurrentAndInFlightPayloadsOnlyOnce() throws {
