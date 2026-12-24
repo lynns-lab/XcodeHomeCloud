@@ -299,14 +299,16 @@ struct HostInstallationTests {
         #expect(try await selected.read(key, in: scope, from: pairing) == bytes)
     }
 
-    @Test func aStalledPublicCacheDiskDoesNotBlockCoordinatorHits() async throws {
+    @Test(.timeLimit(.minutes(1))) func aStalledPublicCacheDiskDoesNotBlockCoordinatorHits() async throws {
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let storage = try HostInstallation(homeDirectory: root.appending(path: "Home"))
             .initializeStorage(at: root.appending(path: "Jobs"))
+        let saving = AsyncStream<Void>.makeStream()
         let stalled = DispatchGroup()
         stalled.enter()
         let store = CompilerStore(storage: storage) { _ in
+            saving.continuation.finish()
             if stalled.wait(timeout: .now() + 5) == .timedOut {
                 Issue.record("The guest waited for a stalled disk instead of using the coordinator reply.")
             }
@@ -319,10 +321,15 @@ struct HostInstallationTests {
         let key = CacheKey(.object, hashing: bytes)
         let pairing = UUID()
         let lookup = store.publicReader(in: scope, from: pairing) { _ in bytes }
-        do {
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
             defer { stalled.leave() }
             // The first save holds the store actor. The next read must still reach the coordinator.
-            #expect(try await lookup(key) == bytes)
+            let first = Task { try await lookup(key) }
+            for await _ in saving.stream {}
+            clock.advance(by: CompilerStore.diskTimeout)
+            let result = try await first.value
+            #expect(result == bytes)
             #expect(try await lookup(key) == bytes)
             let maintenance = Task {
                 try await store.onDisk { try $0.cleanIfNeeded(copiesOnly: true) }
@@ -481,14 +488,13 @@ struct HostInstallationTests {
             #expect(batch.manifests.map(\.job) == [a, b])
             #expect(batch.bytes == first.size)
             withExtendedLifetime((first, second)) {
-                #expect(buffer.hasFullBatch)
                 #expect(!first.reused && second.reused)
                 #expect(buffer.canReserve(key, value))
                 #expect(!buffer.canReserve(key, Data("new".utf8)))
                 #expect(buffer.reserve(key, Data("new".utf8)) == nil)
             }
         }
-        #expect(!buffer.hasFullBatch)
+        #expect(buffer.canReserve(key, Data("new".utf8)))
     }
 
     @Test func aFullTemporaryVolumeDoesNotBlockReuseOrRetryEverySave() throws {
@@ -547,10 +553,10 @@ struct HostInstallationTests {
         #expect(uploads.withLock { $0.isEmpty })
         await job.finish()
         #expect(uploads.withLock { $0 } == [[key: bytes, first: action], [other: extra, second: combined]])
-        #expect(!buffer.hasFullBatch)
+        #expect(buffer.canReserve(key, Data(repeating: 0, count: limit)))
     }
 
-    @Test func slowGitHubAdmissionOnlyMissesLookupsWhilePending() async throws {
+    @Test(.timeLimit(.minutes(1))) func slowGitHubAdmissionOnlyMissesLookupsWhilePending() async throws {
         let (waiting, release) = AsyncStream<Void>.makeStream()
         defer { release.finish() }
         let value = Data("result".utf8)
@@ -559,15 +565,21 @@ struct HostInstallationTests {
             for await _ in waiting { }
             return CompilerSession(read: { _ in value }, submit: { _ in })
         }
-        #expect(await job.handle(message) == nil)
-        try #require(await job.available)
-        #expect(await !job.acceptsWrites)
-        #expect(await job.handle(message) == nil)
-        release.finish()
-        #expect(await job.handle(CacheMessage(.checkAccess, runID: 1)) != nil)
-        #expect(await job.handle(message) == value)
-        #expect(await job.acceptsWrites)
-        await job.finish()
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            let first = Task { await job.handle(message) }
+            try await clock.waitForTimer(after: CompilerStore.lookupTimeout)
+            clock.advance(by: CompilerStore.lookupTimeout)
+            #expect(await first.value == nil)
+            try #require(await job.available)
+            #expect(await !job.acceptsWrites)
+            #expect(await job.handle(message) == nil)
+            release.finish()
+            #expect(await job.handle(CacheMessage(.checkAccess, runID: 1)) != nil)
+            #expect(await job.handle(message) == value)
+            #expect(await job.acceptsWrites)
+            await job.finish()
+        }
     }
 
     @Test func compilerSessionStagesOnlyCompleteJobsAndFallsBackOnDisconnect() async throws {
@@ -617,13 +629,10 @@ struct HostInstallationTests {
         _ = await writer.handle(.stage(missing, try lookup.serializedData()))
         _ = await writer.handle(.stage(orphan, data))
         let other = CacheKey(.action, hashing: Data("other".utf8))
-        let flushes = Mutex(0)
-        let concurrent = CompilerSession(buffer: budget, onPressure: { flushes.withLock { $0 += 1 } },
-                                         read: { _ in nil }, submit: submit)
+        let concurrent = CompilerSession(buffer: budget, read: { _ in nil }, submit: submit)
         _ = await concurrent.handle(.stage(other, value))
         _ = await concurrent.handle(.stage(output, bytes))
         _ = await concurrent.handle(.stage(missing, value))
-        #expect(flushes.withLock { $0 } == 1)
         #expect(await concurrent.acceptsWrites)
         _ = await writer.handle(.stage(other, value))
         #expect(budget.canReserve(other, value))
@@ -632,7 +641,6 @@ struct HostInstallationTests {
         _ = await concurrent.handle(.stage(other, value))
         await concurrent.finish()
         let small = CompilerSession(buffer: CompilerBuffer(capacity: key.digest.count + value.count),
-                                    onPressure: { Issue.record("Flushing cannot free this session's reserved bytes") },
                                     read: { _ in nil }, submit: submit)
         _ = await small.handle(.stage(orphan, data))
         _ = await small.handle(.stage(key, value))

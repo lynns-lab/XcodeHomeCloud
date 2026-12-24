@@ -164,8 +164,6 @@ final class CompilerBuffer: Sendable {
         self.mapTemporary = mapTemporary
     }
 
-    var hasFullBatch: Bool { state.withLock { $0.used >= min(batchLimit, capacity) } }
-
     func canReserve(_ key: CacheKey, _ data: Data) -> Bool {
         let record = Record(key: key, data: data)
         return state.withLock { $0.used + record.size <= capacity || $0.counts[record] != nil }
@@ -253,18 +251,16 @@ actor CompilerSession {
     private var unreferenced: [CacheKey: (entry: CompilerBuffer.Entry, hasReferences: Bool)] = [:]
     private var resolvedObjects: Set<CacheKey> = []
     private let buffer: CompilerBuffer
-    private let onPressure: @Sendable () async -> Void
     private var failed = false
     private var discarded = false
     private var committedBytes = 0
     private var underPressure = false
     private var ended = false
 
-    init(buffer: CompilerBuffer = CompilerBuffer(), onPressure: @escaping @Sendable () async -> Void = {},
+    init(buffer: CompilerBuffer = CompilerBuffer(),
          read: @escaping @Sendable (CacheKey) async throws -> Data?,
          submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?) {
         self.buffer = buffer
-        self.onPressure = onPressure
         self.read = read
         self.submit = submit
     }
@@ -316,9 +312,7 @@ actor CompilerSession {
             else { return nil }
             guard let entry = buffer.reserve(key, data) else {
                 unreferenced.removeAll()
-                guard !underPressure else { return nil }
                 underPressure = true
-                await onPressure()
                 return nil
             }
             if !entry.reused { underPressure = false }
@@ -394,7 +388,7 @@ actor CompilerJobSession {
 
     func handle(_ message: CacheMessage) async -> Data? {
         guard available else { return nil }
-        let started = ContinuousClock.now
+        let started = HostLink.clock.now
         if opening != nil {
             // Concurrent warm-ups need the same grant. Ordinary lookups can
             // compile locally while the coordinator checks the job.
@@ -420,7 +414,7 @@ actor CompilerJobSession {
             continuation.finish()
         }
         let timeout = Task {
-            do { try await Task.sleep(until: started + CompilerStore.lookupTimeout) } catch { return }
+            do { try await HostLink.clock.sleep(until: started + CompilerStore.lookupTimeout, tolerance: nil) } catch { return }
             continuation.finish()
         }
         defer {
@@ -476,8 +470,7 @@ final class SharedCompilerCache {
     private var store: CompilerStore?
     private var queue: [Batch] = []
     private let buffer = CompilerBuffer()
-    private var timer: Task<Void, Never>?
-    private var sending = false
+    private(set) var upload: Task<Void, Never>?
 
     struct Batch {
         let coordinator: HostPairing?
@@ -511,7 +504,10 @@ final class SharedCompilerCache {
     }
 
     init(coordinator: HostPairing) { dedicatedCoordinator = coordinator }
-    func attach(_ storage: HostInstallation.Storage) { store = CompilerStore(storage: storage) }
+    func attach(_ storage: HostInstallation.Storage,
+                volume: @escaping @Sendable (URL) throws -> CacheVolume = CacheVolume.read) {
+        store = CompilerStore(storage: storage, volume: volume)
+    }
 
     func cleanIfNeeded(continuing: Bool) async {
         guard let store else { return }
@@ -556,7 +552,7 @@ final class SharedCompilerCache {
                 }
                 return { try await reader.read($0) }
             }
-            return CompilerSession(buffer: buffer, onPressure: { [weak self] in await self?.flush() }, read: { [weak self] key in
+            return CompilerSession(buffer: buffer, read: { [weak self] key in
                 if let remoteRead {
                     guard await self?.currentCoordinator == coordinator else { throw HostLinkError.rejected }
                     return try await remoteRead(key)
@@ -635,15 +631,32 @@ final class SharedCompilerCache {
                          collect: (Set<CacheKey>) async throws -> [CacheKey: Data]) async throws {
         guard let settings, let store, accepts(scope), CompilerManifest.fits(manifests), paired() else { throw HostLinkError.rejected }
         var verified: [CompilerManifest] = []
-        for manifest in manifests where ownsRunner(manifest.job) {
-            do {
-                if try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) == .contribute {
-                    verified.append(manifest)
+        func verify(_ offers: [CompilerManifest]) async throws -> [CompilerManifest] {
+            var waiting: [CompilerManifest] = []
+            for manifest in offers where ownsRunner(manifest.job) {
+                do {
+                    switch try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) {
+                    case .contribute: verified.append(manifest)
+                    case .pending: waiting.append(manifest)
+                    case .read, .denied: break
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    if error is GitHubClient.QueueQuota.Pause { return [] }
+                    Self.log.notice("Skipping compiler results for unverified run \(manifest.job.run).")
                 }
-            } catch {
-                try Task.checkCancellation()
-                if error is GitHubClient.QueueQuota.Pause { break }
-                Self.log.notice("Skipping compiler results for unverified run \(manifest.job.run).")
+            }
+            return waiting
+        }
+        // The listener can exit before GitHub reports completion. Recheck only
+        // those runners, once per batch, at the coordinator's job refresh interval.
+        let pending = try await verify(manifests)
+        if !pending.isEmpty {
+            try await HostLink.clock.sleep(for: .seconds(GitHubHostSettings.runningJobRefreshSeconds))
+            guard paired(), accepts(scope) else { throw HostLinkError.rejected }
+            let remaining = try await verify(pending)
+            if !remaining.isEmpty {
+                Self.log.notice("Skipped compiler results for \(remaining.count) jobs still running on GitHub.")
             }
         }
         func eligible() -> Set<CacheKey> {
@@ -665,14 +678,10 @@ final class SharedCompilerCache {
     private func enqueue(_ scope: CompilerScope, coordinator: HostPairing?, job: CompilerJobID, values: [CacheKey: CompilerBuffer.Entry]) {
         guard currentCoordinator == coordinator else { return }
         // Identical payloads still need per-job keys. Bound the whole waiting queue while another upload runs.
-        if !CompilerManifest.fits(queue.flatMap(\.manifests), adding: values.count) {
-            flush()
-            guard queue.isEmpty else {
-                Self.log.notice("Skipped compiler results for run \(job.run) while the upload queue was full.")
-                return
-            }
+        guard CompilerManifest.fits(queue.flatMap(\.manifests), adding: values.count) else {
+            Self.log.notice("Skipped compiler results for run \(job.run) while the upload queue was full.")
+            return
         }
-        let wasEmpty = queue.isEmpty
         // Only extend the last offer for a scope so dependent batches stay in order.
         let last = queue.lastIndex { $0.coordinator == coordinator && $0.scope == scope }
         let merged = last.map { queue[$0].append(values, from: job) } ?? false
@@ -681,30 +690,21 @@ final class SharedCompilerCache {
             guard batch.append(values, from: job) else { return }
             queue.append(batch)
         }
-        if buffer.hasFullBatch { flush() }
-        else if wasEmpty {
-            timer = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(CompilerStore.batchInterval)) } catch { return }
-                self?.flush()
-            }
+        // Finish the job without waiting for the network. While the coordinator
+        // verifies one offer, later jobs can still share the next transfer.
+        guard upload == nil else { return }
+        func takeBatches() -> [Batch] {
+            defer { queue.removeAll() }
+            return Array(queue.reversed())
         }
-    }
-
-    private func flush() {
-        // A nonempty queue with no timer is due as soon as the current transfer finishes.
-        timer?.cancel()
-        timer = nil
-        guard !sending, !queue.isEmpty else { return }
-        sending = true
-        var batches = Array(queue.reversed())
-        queue.removeAll()
-        Task {
+        var batches = takeBatches()
+        upload = Task {
+            defer { upload = nil }
             while let batch = batches.popLast() {
                 do { try await send(batch) }
                 catch { Self.log.notice("Compiler cache upload failed for repository \(batch.scope.repository).") }
+                if batches.isEmpty { batches = takeBatches() }
             }
-            sending = false
-            if timer == nil, !queue.isEmpty { flush() }
         }
     }
 

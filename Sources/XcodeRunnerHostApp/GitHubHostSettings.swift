@@ -54,6 +54,8 @@ final class GitHubHostSettings {
 
     private typealias GraphRead = (graph: ActionJobGraph, retry: Bool)
 
+    nonisolated static let runningJobRefreshSeconds = 10
+
     private struct CachedActions {
         let snapshot: GitHubClient.ActionSnapshot
         let checked: ContinuousClock.Instant
@@ -69,7 +71,7 @@ final class GitHubHostSettings {
             case .jobs(_, let attempt, _):
                 // A rerun can change the latest attempt, even after the previous one finished.
                 if attemptNumber != nil, attempt.contents.status == "completed" { return nil }
-                interval = attempt.contents.status == "in_progress" ? 10 : 30
+                interval = attempt.contents.status == "in_progress" ? GitHubHostSettings.runningJobRefreshSeconds : 30
             }
             return now.duration(to: checked.advanced(by: .seconds(interval))) / .seconds(1)
         }

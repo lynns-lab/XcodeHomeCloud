@@ -1,3 +1,4 @@
+@testable import CompilerCacheKit
 @testable import DistributionKit
 import Foundation
 import Testing
@@ -88,7 +89,7 @@ struct GitHubHostSettingsTests {
 
     private func actionsHost(
         at root: URL, repositoryIDs: [Int] = [1], isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
-        replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
+        listing: String? = nil, replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
@@ -100,7 +101,7 @@ struct GitHubHostSettingsTests {
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
             refreshToken: refreshToken, expiresAt: nil, refreshExpiresAt: nil
         )))
-        let listing = String(decoding: try JSONEncoder().encode(["repositories": selected]), as: UTF8.self)
+        let listing = try listing ?? String(decoding: JSONEncoder().encode(["repositories": selected]), as: UTF8.self)
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: listing)
@@ -132,6 +133,58 @@ struct GitHubHostSettingsTests {
         {"id":\(id),"name":"\(name)","status":"completed","conclusion":"\(conclusion)","runner_name":"\(runner)",
          "started_at":"\(start.ISO8601Format())","completed_at":"\(end.ISO8601Format())"}
         """
+    }
+
+    @Test(arguments: [(false, "success"), (true, "success"), (true, "failure")])
+    func aSmallCompilerUpdateReachesTheCoordinatorAfterOneJob(pending: Bool, conclusion: String) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}]}"#
+        let path = "/repositories/1"
+        let grant: [GitHubTestTransport.Reply] = [
+            .init(path: path + "/actions/runs/8",
+                  body: #"{"id":8,"run_attempt":1,"event":"push","head_repository":{"id":1},"head_branch":"main","head_sha":"current"}"#),
+            .init(path: path, body: #"{"id":1,"visibility":"public","owner":{"id":42},"default_branch":"main"}"#),
+            .init(path: path + "/branches/main", body: #"{"name":"main","protected":true,"commit":{"sha":"current"}}"#),
+            .init(path: path + "/git/matching-refs/tags/main", body: "[]")
+        ]
+        let jobs = path + "/actions/runs/8/jobs"
+        var replies = grant + grant
+        if pending {
+            replies.append(.init(path: jobs, body: #"{"jobs":[{"runner_id":11,"runner_name":"vm","status":"in_progress"}]}"#))
+            replies += grant
+        }
+        replies.append(.init(path: jobs,
+                             body: #"{"jobs":[{"runner_id":11,"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#))
+        let (github, _) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: replies)
+        let host = try coordinator(at: root, github: github)
+        defer { withExtendedLifetime(host) {} }
+        let cache = host.sharedCompilerCache
+        cache.attach(try host.installation.initializeStorage(at: root.appending(path: "Storage"))) { _ in
+            CacheVolume(available: 30_000_000_000, total: 100_000_000_000)
+        }
+        let job = CompilerJobID(run: 8, runner: 11, name: "vm")
+        let session = try #require(await cache.open(repository: 1, isPublic: true, job: job))
+        try #require(await session.acceptsWrites)
+        let key = CacheKey(.action, hashing: Data("inputs".utf8))
+        var output = CompilerActionResult()
+        output.primary.embedded = Data("result".utf8)
+        var action = CompilerActionValue()
+        action.entries = ["value": try output.serializedData()]
+        let value = try action.serializedData()
+        _ = await session.handle(.stage(key, value))
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            await session.finish()
+            if pending {
+                let refresh = Duration.seconds(GitHubHostSettings.runningJobRefreshSeconds)
+                try await clock.waitForTimer(after: refresh)
+                clock.advance(by: refresh)
+            }
+            await cache.upload?.value
+        }
+        let reader = try #require(await cache.open(repository: 1, isPublic: true, job: nil))
+        #expect(await reader.handle(.read(key)) == (conclusion == "success" ? value : nil))
     }
 
     @Test func actionsRecordSuccessfulJobsOncePerMac() async throws {
