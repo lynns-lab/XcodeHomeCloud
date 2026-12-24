@@ -25,6 +25,7 @@ actor CompilerStore {
     @TaskLocal static var lookupStartedAt: ContinuousClock.Instant?
     static let lookupTimeout = Duration.seconds(5)
     static let coordinatorTimeout = Duration.seconds(4)
+    static let diskTimeout = (lookupTimeout - coordinatorTimeout) / 2
     private let storage: HostInstallation.Storage
     private let volume: @Sendable (URL) throws -> CacheVolume
     private var lastUse: [String: Date] = [:]
@@ -354,14 +355,13 @@ actor CompilerStore {
             // Budget reads before the coordinator request and writes after its
             // response. Both share the time already spent waiting for admission.
             let started = Self.lookupStartedAt ?? .now
-            let diskTimeout = (Self.lookupTimeout - Self.coordinatorTimeout) / 2
-            let hit = try await local(until: started + diskTimeout, write: false) { store in
+            let hit = try await local(until: started + Self.diskTimeout, write: false) { store in
                 try store.read(key, in: scope, from: pairing)
             }
             if let hit { return hit }
             try Task.checkCancellation()
             guard let value = try await fetch(key), key.accepts(value) else { return nil }
-            let writeDeadline = min(ContinuousClock.now + diskTimeout, started + Self.lookupTimeout - diskTimeout)
+            let writeDeadline = min(ContinuousClock.now + Self.diskTimeout, started + Self.lookupTimeout - Self.diskTimeout)
             _ = try await local(until: writeDeadline, write: true) { store in
                 try store.saveCopy(value, for: key, in: scope, from: pairing)
                 return nil

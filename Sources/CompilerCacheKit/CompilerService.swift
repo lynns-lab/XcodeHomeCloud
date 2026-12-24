@@ -21,6 +21,7 @@ package struct CacheKey: Hashable, Codable, Sendable {
     }
 
     package static let maxBytes = 16 * 1024 * 1024
+    package static let maxEntries = 100_000
 
     package func accepts(_ bytes: Data) -> Bool {
         guard digest.count == SHA256.byteCount, bytes.count <= Self.maxBytes else { return false }

@@ -377,7 +377,11 @@ package actor GuestCompilerCache {
     private var acceptsWrites = true
     private var accessCheck: Task<Data?, Never>?
     private var busy = false
-    private var waiting: [(id: UUID, turn: CheckedContinuation<Bool, Never>)] = []
+    private var waiting: [Int: CheckedContinuation<Bool, Never>] = [:]
+    private var firstTicket = 0
+    private var nextTicket = 0
+    private var waitingBytes = 0
+    private let byteLimit = CacheKey.maxBytes * ProcessInfo.processInfo.activeProcessorCount
 
     package init(connection: FileHandle) throws {
         self.connection = connection
@@ -401,26 +405,46 @@ package actor GuestCompilerCache {
 
     private var canStage: Bool { !closed && acceptsWrites }
 
-    private func acquire(until deadline: ContinuousClock.Instant) async -> Bool {
+    private func acquire(_ operation: CacheOperation, until deadline: ContinuousClock.Instant) async -> Bool {
         guard busy else {
             busy = true
             return true
         }
-        guard waiting.count < ProcessInfo.processInfo.activeProcessorCount else { return false }
-        let id = UUID()
+        // Keep room for one full-size output per vCPU. Lookups only retain a key
+        // and must still get through while a batch of writes is waiting.
+        let bytes = if case .stage(_, let data) = operation { data.count } else { 0 }
+        guard waiting.count < CacheKey.maxEntries, bytes <= byteLimit - waitingBytes else { return false }
+        waitingBytes += bytes
+        defer { waitingBytes -= bytes }
+        let ticket = nextTicket
+        nextTicket += 1
         let timeout = Task {
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-            if let index = waiting.firstIndex(where: { $0.id == id }) {
-                waiting.remove(at: index).turn.resume(returning: false)
-            }
+            withdraw(ticket)
         }
         defer { timeout.cancel() }
-        return await withCheckedContinuation { waiting.append((id, $0)) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiting[ticket] = $0 }
+        } onCancel: {
+            Task { await self.withdraw(ticket) }
+        }
+    }
+
+    private func withdraw(_ ticket: Int) {
+        waiting.removeValue(forKey: ticket)?.resume(returning: false)
     }
 
     private func release() {
-        if waiting.isEmpty { busy = false }
-        else { waiting.removeFirst().turn.resume(returning: true) }
+        // Expired or cancelled requests leave gaps. Visit each ticket only once.
+        while firstTicket < nextTicket {
+            let ticket = firstTicket
+            firstTicket += 1
+            if let turn = waiting.removeValue(forKey: ticket) {
+                turn.resume(returning: true)
+                return
+            }
+        }
+        busy = false
     }
 
     package func finish() async {
@@ -454,16 +478,16 @@ package actor GuestCompilerCache {
 
     private func send(_ operation: CacheMessage, timeout: Duration) async -> Data? {
         let deadline = ContinuousClock.now + timeout
-        guard await acquire(until: deadline) else { return nil }
+        guard await acquire(operation.operation, until: deadline) else { return nil }
         defer { release() }
-        guard !closed, ContinuousClock.now < deadline else { return nil }
+        guard !closed, !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
         if case .stage = operation.operation, !canStage { return nil }
         do {
-            // A lookup ahead of the access check can itself be waiting for admission.
-            let replyDeadline: ContinuousClock.Instant
-            if case .checkAccess = operation.operation { replyDeadline = .now + timeout }
-            else { replyDeadline = deadline }
-            let reply = try await exchange(operation, until: replyDeadline)
+            // Once admitted, drain the reply even if the caller cancels. A queued
+            // request may have spent its whole wait budget before reaching the wire.
+            let reply = try await Task.immediate {
+                try await self.exchange(operation, until: .now + timeout)
+            }.value
             closed = !reply.available
             acceptsWrites = reply.acceptsWrites
             return reply.value
