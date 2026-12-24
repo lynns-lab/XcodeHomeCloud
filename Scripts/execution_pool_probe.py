@@ -35,6 +35,17 @@ def build_probe(package, product, *, scheme=None, locked=False):
 
 
 def build_execution_pool_probe(destination):
+    if temporary := os.environ.get("XCODE_RUNNER_CI_TEMP"):
+        # The three checks run sequentially in one guest. Publish only a successful build.
+        probe = Path(temporary) / "bin/execution-pool-probe"
+        if not probe.is_file():
+            _build_execution_pool_probe().replace(probe)
+    else:
+        probe = _build_execution_pool_probe()
+    shutil.copy2(probe, destination)
+
+
+def _build_execution_pool_probe():
     package = REPO / ".build/ExecutionPoolProbe"
     sources = package / "Sources"
     sources.mkdir(parents=True, exist_ok=True)
@@ -56,5 +67,4 @@ let package = Package(
         manifest_path.write_text(manifest)
     shutil.copy2(REPO / "Tests/Fixtures/ExecutionPoolProbe.swift", sources)
     shutil.copy2(REPO / "Package.resolved", package)
-    probe = build_probe(package, "execution-pool-probe", scheme="ExecutionPoolProbe", locked=True)
-    shutil.copy2(probe, destination)
+    return build_probe(package, "execution-pool-probe", scheme="ExecutionPoolProbe", locked=True)
