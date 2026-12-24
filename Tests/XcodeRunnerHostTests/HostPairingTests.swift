@@ -44,10 +44,10 @@ final class ManualClock: HostDeadlineClock {
         throw CancellationError()
     }
 
-    func waitForTimer(after duration: Duration) async throws {
+    func waitForTimer(after duration: Duration, count: Int = 1) async throws {
         let deadline = now + duration
         func isScheduled() -> Bool {
-            state.withLock { $0.timers.values.contains { $0.deadline == deadline } }
+            state.withLock { $0.timers.values.count { $0.deadline == deadline } >= count }
         }
         if isScheduled() { return }
         for await _ in schedules.stream where isScheduled() { return }
@@ -88,11 +88,6 @@ final class ManualClock: HostDeadlineClock {
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostPairingTests {
-    private func waitForObservation(_ condition: @escaping @MainActor () -> Bool) async throws {
-        for await ready in Observations(condition) where ready { return }
-        throw CancellationError()
-    }
-
     private func waitToPair(_ management: HostManagement, as role: PairingRole = .coordinator) async throws -> NWEndpoint {
         switch role {
         case .coordinator: management.allowManagement()
@@ -5555,6 +5550,8 @@ struct HostPairingTests {
         defer {
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
+            await host.audit.flush()
+            await runner.audit.flush()
         }
         let key = try mac.pairing.coordinatorKey
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
@@ -5571,16 +5568,13 @@ struct HostPairingTests {
         try dispatch.restore(in: root)
         try dispatch.updateLabels([1: folder.labels], for: mac.id)
         dispatch.open(intake)
-        let waiting = Task {
-            try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
-                try await slot.receive(over: link) { try await slot.claim($0, on: runner) }
-            }
+        async let waiting = HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await slot.receive(over: link) { try await slot.claim($0, on: runner) }
         }
-        defer { waiting.cancel() }
-        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        try await waitForObservation { dispatch.capacity(for: 1) == 1 }
         #expect(host.github.native[.macOS]?.capacity(for: 1) == 0)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
-        let job = try await waiting.value
+        let job = try await waiting
         #expect(job.repositoryID == 1 && job.runnerID == 9)
         try dispatch.restore(in: root)
         await dispatch.reconnect(mac.id, service: service)
@@ -5595,11 +5589,22 @@ struct HostPairingTests {
         }
         var attempts = 0
         let usage = try #require(CompilationCacheUsage(hits: 0, cacheableTasks: 12))
-        try await slot.finish(job, error: nil, usage: usage, on: runner) { request in
-            attempts += 1
-            if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
-            if attempts == 1 { throw HostLinkError.timedOut }
-            return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+        let clock = ManualClock()
+        let interval = PairedMacs.settingsInterval
+        try await HostLink.$clock.withValue(clock) {
+            async let retry: Void = {
+                if pairing != .replacedBeforeFinish {
+                    try await clock.waitForTimer(after: interval)
+                    clock.advance(by: interval)
+                }
+            }()
+            try await slot.finish(job, error: nil, usage: usage, on: runner) { request in
+                attempts += 1
+                if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
+                if attempts == 1 { throw HostLinkError.timedOut }
+                return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+            }
+            try await retry
         }
         switch pairing {
         case .unchanged:
@@ -5611,7 +5616,7 @@ struct HostPairingTests {
         }
         if pairing != .unchanged {
             dispatch.unpair(mac.id)
-            try await waitUntil { dispatch.capacity(for: 1) == 0 }
+            try await waitForObservation { dispatch.capacity(for: 1) == 0 }
         }
         #expect(await transport.requests.last?.url?.path.hasSuffix("/agents/9") == true)
         #expect(dispatch.capacity(for: 1) == 0)
@@ -5812,6 +5817,8 @@ struct HostPairingTests {
         defer {
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
+            await host.audit.flush()
+            await runner.audit.flush()
         }
         let key = try mac.pairing.coordinatorKey
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
@@ -5835,29 +5842,34 @@ struct HostPairingTests {
         let failure = "The guest Actions listener ended with status 4."
         var attempts = 0
         let usage = try #require(CompilationCacheUsage(hits: 1, cacheableTasks: 3))
-        await #expect(throws: HostLinkError.timedOut) {
-            try await slot.reportFinish(id: job.id, error: failure, usage: usage) { request in
-                attempts += 1
-                if attempts == 1 { throw HostLinkError.timedOut }
-                return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+        let clock = ManualClock()
+        await HostLink.$clock.withValue(clock) {
+            await #expect(throws: HostLinkError.timedOut) {
+                try await slot.reportFinish(id: job.id, error: failure, usage: usage) { request in
+                    attempts += 1
+                    if attempts == 1 { throw HostLinkError.timedOut }
+                    return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+                }
             }
         }
-        let reuse = Task {
+        async let reuse: Void = HostLink.$clock.withValue(clock) {
             try await slot.runIfAvailable { Issue.record("A new VM would retire the outstanding cache report") }
         }
-        try await waitUntil { slot.state == .finishing }
+        // Both the retry and the attempt to reuse the slot wait for the same interval.
+        try await clock.waitForTimer(after: PairedMacs.settingsInterval, count: 2)
+        #expect(slot.state == .finishing)
         controls.hostedCount = 1
         #expect(slot.draining)
         let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
         let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
         try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
-        let waiting = Task { try await dispatch.offer(second, pinned: nil) { _ in } }
-        defer { waiting.cancel() }
-        try await waitUntil { dispatch.capacity(for: 1) == 2 }
-        try await waitUntil { attempts == 2 }
-        let next = try await waiting.value
-        try await reuse.value
+        async let waiting = dispatch.offer(second, pinned: nil) { _ in }
+        try await waitForObservation { dispatch.capacity(for: 1) == 2 }
+        clock.advance(by: PairedMacs.settingsInterval)
+        let next = try await waiting
+        try await reuse
+        #expect(attempts == 2)
         let action = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 9)
         #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[1] == usage)
         #expect(next.repositoryID == 1 && next.runnerID == 10)

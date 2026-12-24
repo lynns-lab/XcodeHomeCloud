@@ -1,3 +1,10 @@
+import Observation
+
+@MainActor func waitForObservation(_ condition: @escaping @MainActor () -> Bool) async throws {
+    for await ready in Observations(condition) where ready { return }
+    throw CancellationError()
+}
+
 /// Polls until the condition holds.
 ///
 /// There is no deadline because how long fake tools and processes take to

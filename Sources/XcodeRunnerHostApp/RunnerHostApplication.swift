@@ -618,7 +618,7 @@ extension NativeReport {
             let reply: HostLinkReply
             do { reply = try await send(message) }
             catch {
-                try await Task.sleep(for: PairedMacs.settingsInterval)
+                try await HostLink.clock.sleep(for: PairedMacs.settingsInterval)
                 continue
             }
             if case .refused(let reason) = reply { throw HostSettingsError(reason) }

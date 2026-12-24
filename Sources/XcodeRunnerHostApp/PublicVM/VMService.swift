@@ -180,7 +180,7 @@ final class PublicRunnerControls {
             finishRetry = Task { [weak self] in
                 defer { self?.finishRetry = nil }
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+                    do { try await HostLink.clock.sleep(for: PairedMacs.settingsInterval) } catch { return }
                     do { try await notify(); return }
                     catch let refusal as HostSettingsError {
                         self?.failure = refusal.localizedDescription
@@ -310,7 +310,7 @@ final class PublicRunnerControls {
         // new offers until the coordinator has received that registration's report.
         if finishRetry != nil {
             state = .finishing
-            try await Task.sleep(for: PairedMacs.settingsInterval)
+            try await HostLink.clock.sleep(for: PairedMacs.settingsInterval)
             return
         }
         guard let pool = controls.host?.pool else { return try await withFreshGuest(operation) }

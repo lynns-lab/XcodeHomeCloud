@@ -1701,7 +1701,7 @@ extension GitHubHostSettings {
                 }
                 try await set.close()
                 // An assigned job can keep GitHub from replacing a set with incompatible labels.
-                try await Task.sleep(for: PairedMacs.settingsInterval)
+                try await HostLink.clock.sleep(for: PairedMacs.settingsInterval)
             } catch {
                 if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                 dispatch.errors[id] = error.localizedDescription
