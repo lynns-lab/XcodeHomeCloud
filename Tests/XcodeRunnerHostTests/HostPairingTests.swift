@@ -8141,9 +8141,11 @@ struct HostPairingTests {
             #expect(try await active.value == Data([1]))
             try #require(await keys.next() == second)
 
-            // The second caller times out while the connection still has time to read its reply.
+            // The second caller stops waiting after four seconds including its time in the queue.
             clock.advance(by: .seconds(2))
             #expect(try await waiting.value == nil)
+            // Keep the reply in flight longer than a full lookup budget, even excluding the queue.
+            clock.advance(by: .seconds(3))
             let following = Task { try await reader.read(third) }
             responses.continuation.yield(Data([2]))
             try #require(await keys.next() == third)
