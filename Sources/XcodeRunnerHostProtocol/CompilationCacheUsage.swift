@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Xcode's compilation cache totals. Only tasks that Xcode counts as cacheable contribute to the denominator.
@@ -79,17 +80,30 @@ package struct CompilationCacheNotes {
 package final class GitHubBuildCache: Sendable {
     package static let binVariable = "XCODE_RUNNER_JOB_BIN"
     private let directory = URL.temporaryDirectory.appending(component: UUID().uuidString)
-    package var path: String { directory.path(percentEncoded: false) }
+    package let path: String
 
-    package init?() {
+    package init?(runnerDirectory: URL? = nil) {
+        // Xcode includes PATH in linker task signatures. Reuse the native listener's
+        // tool path, but never its measurements, configuration or temporary files.
+        let tools = runnerDirectory.map { root in
+            // The runner volume can be removable or have a colon in its name.
+            let id = SHA256.hash(data: Data(root.path(percentEncoded: false).utf8)).map { String(format: "%02x", $0) }.joined()
+            return URL.temporaryDirectory.appending(component: "xcode-runner-tools-\(id)")
+        } ?? directory
+        path = tools.path(percentEncoded: false)
+        let files = FileManager.default
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-            let tool = directory.appending(component: "xcodebuild")
+            try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            if runnerDirectory != nil {
+                // Nothing left by a previous job should be on the next job's PATH.
+                do { try files.removeItem(at: tools) } catch CocoaError.fileNoSuchFile { }
+                try files.createDirectory(at: tools, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            }
+            let tool = tools.appending(component: "xcodebuild")
             try Self.script.write(to: tool, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
-            try FileManager.default.linkItem(at: tool, to: directory.appending(component: "xcrun"))
-            try FileManager.default.linkItem(at: tool, to: directory.appending(component: "cli-xcodebuild"))
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+            try files.linkItem(at: tool, to: tools.appending(component: "xcrun"))
+            try files.linkItem(at: tool, to: tools.appending(component: "cli-xcodebuild"))
         } catch {
             NSLog("Could not prepare GitHub build measurements: %@", error.localizedDescription)
             return nil
@@ -110,6 +124,7 @@ package final class GitHubBuildCache: Sendable {
         let search = environment["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
         environment["PATH"] = path + ":" + search
         environment[Self.binVariable] = path
+        environment["XCODE_RUNNER_JOB_MEASUREMENTS"] = directory.path(percentEncoded: false)
         guard environment["XCODE_XCCONFIG_FILE"] == nil, cache != nil || swiftBatchCount != nil else { return }
 
         // The environment xcconfig outranks even command-line assignments. Inherit
@@ -151,18 +166,20 @@ package final class GitHubBuildCache: Sendable {
     private static let script = #"""
     #!/bin/bash -p
     # Ignore exported SHELLOPTS and startup files while forwarding the build.
-    xhr_dir=${0%/*}
+    xhr_bin=${0%/*}
+    xhr_dir=$XCODE_RUNNER_JOB_MEASUREMENTS
     xhr_name=${0##*/}
     # The CLI selects Xcode via DEVELOPER_DIR, even if PATH names another Xcode.
     if [[ $xhr_name == cli-xcodebuild ]]; then
         xhr_tool=/usr/bin/xcodebuild
     else
         xhr_search=:$PATH:
-        xhr_search=${xhr_search//":$xhr_dir:"/:}
+        xhr_search=${xhr_search//":$xhr_bin:"/:}
         xhr_search=${xhr_search#:}
         xhr_tool=$(PATH=${xhr_search%:} type -P "$xhr_name")
         if [[ -z $xhr_tool || $xhr_tool == "$0" ]]; then xhr_tool=/usr/bin/$xhr_name; fi
     fi
+    if [[ -z $xhr_dir ]]; then exec "$xhr_tool" "$@"; fi
     if [[ $xhr_name == xcrun ]]; then
         xhr_skip=false
         for xhr_arg in "$@"; do

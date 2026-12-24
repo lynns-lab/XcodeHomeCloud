@@ -38,7 +38,9 @@ struct HostInstallationTests {
         printf 'binary\0data\nnote: 0 hits / 2 cacheable tasks (0%%)\n'
         """#.write(to: tool, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
-        let job = try #require(GitHubBuildCache())
+        let runner = root.appending(component: "Disk: CI")
+        let job = try #require(GitHubBuildCache(runnerDirectory: runner))
+        defer { try? FileManager.default.removeItem(at: URL(filePath: job.path)) }
         var environment = ["PATH": root.path + ":/usr/bin:/bin", "name": "project", "dir": "source", "arg": "option",
                            "SHELLOPTS": "errexit:nounset:pipefail"]
         job.configure(&environment, cache: root.appending(component: "My Cache"), socket: root.appending(component: "cache.sock"), swiftBatchCount: 10)
@@ -64,12 +66,23 @@ struct HostInstallationTests {
         environment["XCODE_XCCONFIG_FILE"] = "custom"
         #expect(try build() == (65, "note: 1 hit / 1 cacheable task (100%)\n"))
         #expect(job.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 3))
-        let next = try #require(GitHubBuildCache())
+        let previousTool = URL(filePath: job.path).appending(component: "previous-job")
+        try Data().write(to: previousTool)
+        let next = try #require(GitHubBuildCache(runnerDirectory: runner))
+        #expect(!FileManager.default.fileExists(atPath: previousTool.path))
         #expect(next.usage() == nil)
-        var withoutCache: [String: String] = [:]
+        var withoutCache = ["PATH": root.path + ":/usr/bin:/bin", "name": "project", "dir": "source", "arg": "option"]
         next.configure(&withoutCache, cache: nil, socket: nil, swiftBatchCount: 10)
+        #expect(environment["PATH"] == withoutCache["PATH"])
         let batching = try #require(withoutCache["XCODE_XCCONFIG_FILE"])
+        #expect(batching != config)
+        #expect(!next.usedManagedCache)
         #expect(try String(contentsOfFile: batching, encoding: .utf8) == "OTHER_SWIFT_FLAGS = -driver-batch-count 10 $(inherited)")
+        environment = withoutCache
+        environment["XCODE_XCCONFIG_FILE"] = "custom"
+        #expect(try build().0 == 65)
+        #expect(next.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 1))
+        #expect(job.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 3))
     }
 
     @Test func compilerServiceRecognizesEmbeddedResultsAndRemoteReferences() throws {
