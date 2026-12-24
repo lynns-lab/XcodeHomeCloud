@@ -8104,6 +8104,27 @@ struct HostPairingTests {
         #expect(failure?.localizedDescription.contains("--include-path does not exist") == true)
     }
 
+    @Test func concurrentCompilerLookupsReceiveTheirOwnReplies() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            // Withhold the first reply until both keys have arrived on this connection.
+            guard case .compilerCache(.read(_, let a)) = first,
+                  case .compilerCache(.read(_, let b)) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(.compilerCache(.data(a.digest)))
+            try await reply(.compilerCache(.data(b.digest)))
+        }
+        defer { server.task.cancel() }
+        let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+        let action = CacheKey(.action, hashing: Data([1]))
+        let object = CacheKey(.object, hashing: Data([2]))
+        async let first = reader.read(action)
+        async let second = reader.read(object)
+        let values = try await (first, second)
+        #expect(values.0 == action.digest)
+        #expect(values.1 == object.digest)
+    }
+
     @Test func aLateCompilerReplyDoesNotDisconnectTheNextLookup() async throws {
         let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
@@ -8131,6 +8152,11 @@ struct HostPairingTests {
             let first = CacheKey(.action, hashing: Data([1]))
             let second = CacheKey(.action, hashing: Data([2]))
             let third = CacheKey(.action, hashing: Data([3]))
+            // A fast reply must not hide the following slowdown.
+            responses.continuation.yield(Data([0]))
+            #expect(try await reader.read(first) == Data([0]))
+            try #require(await keys.next() == first)
+
             let active = Task { try await reader.read(first) }
             try #require(await keys.next() == first)
             clock.advance(by: .seconds(1))
@@ -8141,11 +8167,14 @@ struct HostPairingTests {
             #expect(try await active.value == Data([1]))
             try #require(await keys.next() == second)
 
-            // The second caller stops waiting after four seconds including its time in the queue.
+            // The first reply took most of a lookup budget. Leave further requests
+            // in the queue so the coordinator won't have to serve them after expiry.
+            let queued = Task { try await reader.read(CacheKey(.object, hashing: Data([4]))) }
+            try await clock.waitForTimer(after: CompilerStore.coordinatorTimeout)
             clock.advance(by: .seconds(2))
             #expect(try await waiting.value == nil)
-            // Keep the reply in flight longer than a full lookup budget, even excluding the queue.
             clock.advance(by: .seconds(3))
+            #expect(try await queued.value == nil)
             let following = Task { try await reader.read(third) }
             responses.continuation.yield(Data([2]))
             try #require(await keys.next() == third)
