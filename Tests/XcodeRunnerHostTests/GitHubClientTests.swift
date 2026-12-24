@@ -1576,6 +1576,11 @@ struct GitHubClientTests {
             CompilerSession(read: { _ in nil }, submit: { _ in sent.withLock { $0 = true } })
         }
         async let serve: Void = VMImage.serveCompiler(session, on: host)
+        let check = CacheMessage(.checkAccess, runID: 18)
+        async let first = guest.request(check)
+        async let second = guest.request(check)
+        let grants = await (first, second)
+        #expect(grants.0 != nil && grants.1 != nil)
         let key = CacheKey(.action, hashing: Data("task".utf8))
         var value = CompilerActionValue()
         var result = CompilerActionResult()

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import XcodeRunnerKit
 
 /// Xcode's compilation cache totals. Only tasks that Xcode counts as cacheable contribute to the denominator.
 package struct CompilationCacheUsage: Codable, Equatable, Sendable {
@@ -120,6 +121,28 @@ package final class GitHubBuildCache: Sendable {
         "OTHER_SWIFT_FLAGS = -driver-batch-count \(count) $(inherited)"
     }
 
+    private static let pluginSettings = [
+        "COMPILATION_CACHE_ENABLE_PLUGIN", "COMPILATION_CACHE_REMOTE_SERVICE_PATH", "COMPILATION_CACHE_PLUGIN_PATH"
+    ]
+
+    /// As in the xcodebuild wrapper, custom configurations may select their own CAS or plugin.
+    package static func managesCache(for request: XcodeBuildRequest, environment: [String: String]) -> Bool {
+        let config = request.environment["XCODE_XCCONFIG_FILE"] ?? environment["XCODE_XCCONFIG_FILE"]
+        if let config, !config.isEmpty, config != environment["XCODE_RUNNER_JOB_MEASUREMENTS"].map({ $0 + "/Defaults.xcconfig" }) {
+            return false
+        }
+        func overridesCache(_ name: String) -> Bool {
+            let key = name.prefix { $0 != "[" }.trimmingCharacters(in: .whitespaces)
+            return key == "COMPILATION_CACHE_CAS_PATH" || pluginSettings.contains(key)
+        }
+        if request.buildSettings.keys.contains(where: overridesCache) { return false }
+        return !request.arguments.contains { argument in
+            if argument == "-xcconfig" { return true }
+            guard let separator = argument.firstIndex(of: "=") else { return false }
+            return overridesCache(String(argument[..<separator]))
+        }
+    }
+
     package func configure(_ environment: inout [String: String], cache: URL?, socket: URL?, swiftBatchCount: Int? = nil) {
         let search = environment["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
         environment["PATH"] = path + ":" + search
@@ -213,7 +236,7 @@ package final class GitHubBuildCache: Sendable {
                 xhr_key=${xhr_arg%%=*}
                 case "${xhr_key//[[:blank:]]/}" in
                     COMPILATION_CACHE_CAS_PATH) xhr_customCache=true ;;
-                    COMPILATION_CACHE_ENABLE_PLUGIN|COMPILATION_CACHE_REMOTE_SERVICE_PATH|COMPILATION_CACHE_PLUGIN_PATH)
+                    \#(pluginSettings.joined(separator: "|")))
                         xhr_customPlugin=yes ;;
                 esac ;;
         esac
