@@ -710,7 +710,7 @@ struct DistributionTests {
         #expect(activities.started == 1)
         #expect(!runner.management.stopManagementConsequence.contains("will stop"))
         let next = try await runner.archiveSlot()
-        try await next.withDescriptor { _ in }
+        try await next.reservation.withDescriptor { _ in }
     }
 
     @Test func remoteCancellationTimesOutWhenTheRunnerStopsReadingTheCheckout() async throws {

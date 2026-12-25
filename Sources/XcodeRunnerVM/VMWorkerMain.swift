@@ -56,12 +56,16 @@ import XcodeRunnerHostProtocol
                     switch task {
                     case .sealCache:
                         throw HostSettingsError("Cache authoring is unavailable in a worker.")
-                    case .networkJob(let jit, _, _, let cache, let batches), .run(let jit, let cache, let batches):
-                        if case .networkJob(_, let repository, let policy, _, _) = task {
+                    case .networkJob(let jit, _, _, let cache, let batches, let service), .run(let jit, let cache, let batches, let service):
+                        guard service == nil || listener.supportsSwiftBuild else {
+                            throw HostSettingsError("Update the public VM template to receive Swift Build.")
+                        }
+                        if case .networkJob(_, let repository, let policy, _, _, _) = task {
                             try await listener.configure(repository: repository, policy: policy)
                         }
                         relay = cache == true ? cacheWire : nil
-                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches))
+                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches, swiftBuild: service),
+                                            limit: VMWire.jobLimit)
                         awaitingGuestReport = true
                         // The control stream expects one response per request. Wait for
                         // the receipt before writing a potentially immediate exit report.

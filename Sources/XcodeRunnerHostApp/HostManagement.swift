@@ -330,7 +330,7 @@ final class HostManagement {
     private func managementChanged() {
         if settings?.auditDelivery != nil { settings?.bindAuditDestination() }
         clientPairing?.useGrant(grantedHost)
-        settings?.refreshJobOptions()
+        settings?.refreshJobOptions(managementChanged: true)
         settings?.github.managementChanged()
         updateGrantedListeners()
     }
@@ -429,7 +429,7 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
+                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
                         try await reply(.refused("Use the coordinator’s package service."))
                     case .deliverAudit(let batch):
                         guard role == .client, let settings = await self.settings else { throw HostLinkError.rejected }
@@ -442,20 +442,20 @@ final class HostManagement {
                         }
                         let slots = await settings.readRunnerSlots()
                         try await reply(.runnerSlots(slots, publicVM: await settings.publicVM))
-                    case .syncJobOptions(let options):
+                    case .syncJobOptions(let options, let archive):
                         guard role == .coordinator, let settings = await self.settings else {
                             try await reply(.refused("Only the coordinator can supply job defaults."))
                             return
                         }
                         do {
-                            try await settings.applyJobOptions(options, from: pairing.id)
+                            try await settings.applyJobOptions(options, from: pairing.id, archive: archive)
                             try await reply(.settings(await HostSettingsReport(settings)))
                         } catch { try await reply(.refused(error.localizedDescription)) }
                     case .applySettings(let request, let operation):
                         guard role == .coordinator, let settings = await self.settings, request.isChange else {
                             return try await reply(.refused("Only the coordinator can forward an edit."))
                         }
-                        if case .saveJobOptions = request { return try await reply(.refused("Edit job defaults on the coordinator.")) }
+                        if case .saveJobDefaults = request { return try await reply(.refused("Edit job defaults on the coordinator.")) }
                         try await AuditOperation.$current.withValue(.init(id: operation, requester: pairing.id, requesterName: pairing.name)) {
                             let answer = await settings.answer(request, requester: pairing.id)
                             let status = if case .refused = answer { "refused" } else { "acknowledged" }
@@ -470,7 +470,7 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) cannot share its settings."))
                             return
                         }
-                        if case .saveJobOptions = request, role != .client {
+                        if case .saveJobDefaults = request, role != .client {
                             try await reply(.refused("Edit job defaults on the coordinator."))
                             return
                         }

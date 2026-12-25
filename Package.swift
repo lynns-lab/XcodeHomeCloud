@@ -43,7 +43,9 @@ let package = Package(
         .target(name: "XcodeHomeCloudKit", dependencies: [
             "ComputeKit", "RunnerBuildKit", .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
-        .target(name: "XcodeRunnerHostProtocol", dependencies: ["XcodeRunnerKit"]),
+        .target(name: "XcodeRunnerHostProtocol", dependencies: [
+            "XcodeRunnerKit", .product(name: "Subprocess", package: "swift-subprocess"),
+        ]),
         .target(name: "ParameterStoreKit", dependencies: ["XcodeRunnerKit", "XcodeRunnerHostProtocol"]),
         .target(name: "SecretsManagerKit", dependencies: [
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),

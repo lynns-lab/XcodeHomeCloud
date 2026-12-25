@@ -35,6 +35,23 @@ struct GitHubRunnerJob: Codable, Sendable {
     let jit: String
     let policy: VMNetworkPolicy?
     var swiftBatchCount: Int?
+    var swiftBuild: SwiftBuildRelease?
+
+    /// A dedicated VM host only has this reverse connection. A native Mac may also
+    /// receive a job before the latest settings have reached it.
+    func acknowledge(over link: HostLink.Exchange, root: URL) async throws {
+        if let swiftBuild, !swiftBuild.isInstalled(in: root) {
+            try await link.send(.requestSwiftBuild(id))
+            let response = try await link.receive()
+            if case .refused(let message) = response { throw HostSettingsError(message) }
+            guard case .swiftBuild(let archive) = response else { throw HostLinkError.unexpectedReply }
+            do { try await swiftBuild.install(archive, in: root) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw HostSettingsError("Could not install Swift Build \(swiftBuild.version): \(error.localizedDescription)") }
+        }
+        try await link.send(.runnerReceived(id))
+        guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+    }
 }
 
 struct PublicRunnerPlan: Codable, Sendable {
@@ -648,6 +665,7 @@ final class GitHubJobDispatch {
             do {
                 if native != nil { _ = try await intake.authorize() }
                 try Task.checkCancellation()
+                let defaults = try host?.optionsForJobs()
                 // A disconnect during the POST must not discard the ID needed for DELETE.
                 let configuration = try await Task {
                     try await intake.set.configuration(name: target.name, workFolder: target.workFolder)
@@ -657,7 +675,7 @@ final class GitHubJobDispatch {
                 let policy = native == nil ? try await intake.authorize() : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                   runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
-                                  swiftBatchCount: host?.jobOptions?.swiftBatchCount)
+                                      swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild)
             } catch {
                 if !Task.isCancelled { intake.failure = error }
                 throw error
@@ -807,15 +825,16 @@ extension GitHubJobDispatch {
         next: @escaping @Sendable () async throws -> HostLinkRequest, paired: @escaping @MainActor @Sendable () -> Bool
     ) async throws {
         let (targets, prepared) = AsyncStream<RunnerTarget>.makeStream()
-        let (receipts, received) = AsyncStream<UUID>.makeStream()
+        let (receipts, received) = AsyncStream<HostLinkRequest>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 if native != nil {
                     guard case .nativePrepared(let target) = try await next() else { throw HostLinkError.rejected }
                     prepared.yield(target)
                 }
-                guard case .runnerReceived(let id) = try await next() else { throw HostLinkError.unexpectedReply }
-                received.yield(id)
+                let request = try await next()
+                received.yield(request)
+                if case .requestSwiftBuild = request { received.yield(try await next()) }
             }
             group.addTask {
                 let prepare: @MainActor @Sendable (Int) async throws -> RunnerTarget = { repository in
@@ -830,10 +849,25 @@ extension GitHubJobDispatch {
                 _ = try await self.offer(slot, pinned: pinned, native: native, prepare: native == nil ? nil : prepare) { job in
                     guard paired() else { throw HostLinkError.rejected }
                     try await reply(.runnerJob(job))
-                    try await HostLink.within(HostLink.requestTimeout) {
-                        var iterator = receipts.makeAsyncIterator()
-                        guard await iterator.next() == job.id else { throw HostLinkError.unexpectedReply }
+                    @Sendable func receipt(within timeout: Duration) async throws -> HostLinkRequest? {
+                        try await HostLink.within(timeout) {
+                            var iterator = receipts.makeAsyncIterator()
+                            return await iterator.next()
+                        }
                     }
+                    var response = try await receipt(within: HostLink.requestTimeout)
+                    if case .requestSwiftBuild(job.id) = response {
+                        guard paired(), let release = job.swiftBuild, let host = self.host else { throw HostLinkError.rejected }
+                        let archive: Data
+                        do { archive = try release.archive(in: host.installation.hostRoot) }
+                        catch {
+                            try await reply(.refused("Could not read Swift Build \(release.version) on the coordinator: \(error.localizedDescription)"))
+                            throw error
+                        }
+                        try await reply(.swiftBuild(archive))
+                        response = try await receipt(within: PairedMacs.changeTimeout)
+                    }
+                    guard case .runnerReceived(job.id) = response else { throw HostLinkError.unexpectedReply }
                     guard paired() else { throw HostLinkError.rejected }
                     try await reply(.completed)
                 }

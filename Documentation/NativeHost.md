@@ -484,9 +484,21 @@ If a GitHub runner needs attention, check **GitHub Runners** on that Mac’s pan
 
 In **Environments**, select **Build Settings** or **Environment Variables** under **Shared · xcodebuild**. Click **+** in the toolbar to add a row, the pencil to edit it or the trash button to delete it. Choose **Done** in the editor, then **Save** in the toolbar to apply your changes to both shared tables. The coordinator shares these values with runners. Keep secrets out of both tables.
 
+In **Build Settings → Swift Build**, enter a [release tag](https://github.com/lynns-lab/swift-build/releases) or choose **Use Latest**, then **Save**. The coordinator pins the version and checksum at that time. Choose **Use Latest** again to update. **Use Runner Defaults** restores the previous selections on each Mac. You can also run these commands from a paired administrator Mac.
+
+```sh
+xcode-runner host configure --swift-build latest
+xcode-runner host configure --swift-build v0.6.1
+xcode-runner host configure --swift-build none
+```
+
+The coordinator downloads the arm64 package and sends it to paired runners. A disconnected runner receives the selection when it reconnects. A dedicated public runner requests a missing package at job pickup. Each public VM unpacks its own verified copy into its disposable home directory. Update the app on the coordinator, runners and guest templates before selecting a release.
+
+The release applies to submitted builds and tests, local workflow runs, GitHub Actions and unsigned archive builds. It does not change the login session or Xcode installation. For a submitted build, pass `--environment SWBBUILDSERVICE_PATH=/path/on/the/runner`. In a workflow, set `SWBBUILDSERVICE_PATH` on the step. You can also use `--build-service-path` with a local `xcode-runner` command on the runner. Check `jobOptions.swiftBuild.version` and `swiftBuildInstalled` in `host status` or print `XCODE_RUNNER_SWIFT_BUILD` in a job.
+
 Under **Build Settings → Compilation Cache**, leave **Swift batch count** on **Automatic** to let each Mac group Swift files for compilation. To reuse more results across Macs with different core counts, select **Fixed**, choose a count, then click **Save**. This sets the Swift driver's `-driver-batch-count` option for batch builds without changing how many jobs a Mac can run in parallel. This is an internal driver option. Switch back to **Automatic** if a toolchain no longer supports it.
 
-The coordinator sends the count to runners for submitted builds, tests, workflows and GitHub Actions. Only the count goes to public VMs. Update the coordinator, runners and guest images together. A job that supplies its own `XCODE_XCCONFIG_FILE` controls its own settings.
+The coordinator sends the count to runners for submitted builds, tests, workflows and GitHub Actions. Public VMs receive the count and the selected Swift Build package. They do not receive shared settings or environment rows. Update the coordinator, runners and guest images together. A job that supplies its own `XCODE_XCCONFIG_FILE` controls its own settings.
 
 `xcode-runner` commands started by the service use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 

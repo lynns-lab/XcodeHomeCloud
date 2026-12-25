@@ -126,6 +126,10 @@ final class GitHubHostSettings {
     }
     @ObservationIgnored private var workflowReads: [WorkflowKey: WorkflowRead] = [:]
     private let client: GitHubClient
+
+    func installSwiftBuild(_ selection: String) async throws -> SwiftBuildRelease {
+        try await client.installSwiftBuild(selection, in: installation.hostRoot)
+    }
     private let provisioner: RunnerProvisioner
     private let pool: HostExecutionPool
     private let openURL: @MainActor (URL) -> Bool
@@ -840,7 +844,8 @@ final class GitHubHostSettings {
         }
         // A Mac that does not answer keeps its runners until both sides are read again at the next synchronization.
         let report: HostSettingsReport
-        do { report = try await pairedMacs.readSettings(of: mac.id) }
+        // Inventory derives its Xcode labels from the runner's active job defaults.
+        do { report = try await pairedMacs.synchronizedSettings(beforeRegistering: mac.id) }
         catch { return Self.unreconciled(repositories, unlinked: unlinked, problem: .failed(error.localizedDescription)) }
         guard report.hasLoadedPoolStatus, report.poolError == nil else {
             let message = report.poolError ?? "The Mac has not read its job limit yet."

@@ -305,7 +305,7 @@ extension HostSettingsRequest {
         case .saveStorage: "storage"
         case .saveXcode: "xcode"
         case .saveBuildService: "buildService"
-        case .saveJobOptions: "jobDefaults"
+        case .saveJobDefaults: "jobDefaults"
         case .restart, .restartStoppingVMs: "restartRequested"
         case .prepareVM: "prepareVM"
         case .changeVM(.saveStorage, _): "vmStorage"
@@ -342,7 +342,8 @@ extension HostSettingsReport {
         case "jobDefaults":
             guard let jobOptions else { return [:] }
             return ["buildSettings": String(jobOptions.buildSettings.count), "environment": String(jobOptions.environment.count),
-                    "swiftBatchCount": jobOptions.swiftBatchCount.map(String.init) ?? "automatic"]
+                    "swiftBatchCount": jobOptions.swiftBatchCount.map(String.init) ?? "automatic",
+                    "swiftBuild": jobOptions.swiftBuild?.version ?? "runner default"]
         case "vmCount", "vmStorage": return publicVM?.details?.auditValues(field) ?? [:]
         default: return [:]
         }

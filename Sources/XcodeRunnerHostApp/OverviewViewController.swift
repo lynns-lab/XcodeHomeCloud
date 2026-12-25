@@ -409,6 +409,19 @@ private struct JobOptionsSection: View {
     var body: some View {
         let rows = Binding(get: { model[jobOptions: kind] }, set: { model[jobOptions: kind] = $0 })
         if kind == .buildSettings {
+            GroupBox("Swift Build") {
+                HStack {
+                    TextField("Release", text: $model.swiftBuildVersion, prompt: Text("Runner default"))
+                        .accessibilityIdentifier("swift-build-release")
+                    Button("Use Latest") { model.swiftBuildVersion = "latest" }
+                    Button("Use Runner Defaults") { model.swiftBuildVersion = "" }
+                        .disabled(model.swiftBuildVersion.isEmpty)
+                }
+                Text("Enter a tag such as v0.6.1. Saving downloads the selected release once and pins it for native jobs and public VMs.")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(model.isSavingJobOptions || !model.coordinator.canAdminister)
+            .padding([.horizontal, .top])
             GroupBox("Compilation Cache") {
                 HStack {
                     Picker("Swift batch count", selection: Binding(

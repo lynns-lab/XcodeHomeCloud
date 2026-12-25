@@ -119,6 +119,7 @@ enum HostLinkRequest: Codable, Sendable {
     case nativePrepared(RunnerTarget)
     case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
     case publicVMReady(slot: Int, repositoryID: Int?)
+    case requestSwiftBuild(UUID)
     case runnerReceived(UUID)
     case publicVMFinished(slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
     case publicRepositories
@@ -144,7 +145,7 @@ enum HostLinkRequest: Codable, Sendable {
     case simulatorRuntimes(SimulatorRuntimeRequest, mac: HostPairing.ID?)
     case settings(HostSettingsRequest)
     case applySettings(HostSettingsRequest, operation: UUID)
-    case syncJobOptions(HostJobOptions)
+    case syncJobOptions(HostJobOptions, archive: Data? = nil)
     case installClientGrant(ClientGrant)
     case github(GitHubRequest)
     case macs(ManagedMacsRequest)
@@ -165,7 +166,7 @@ enum HostLinkRequest: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .signingFrame, .compilerCache(.upload), .packageData, .operation(.files), .archiveChunk: true
+        case .syncJobOptions(_, .some), .signingFrame, .compilerCache(.upload), .packageData, .operation(.files), .archiveChunk: true
         default: false
         }
     }
@@ -186,7 +187,7 @@ enum HostSettingsRequest: Codable, Sendable {
     /// Saves the build service that the Mac's jobs use when they name none, as the path of its executable, or `nil`
     /// to save none.
     case saveBuildService(path: String?)
-    case saveJobOptions(HostJobOptions.Edits)
+    case saveJobDefaults(HostJobOptions.Edits)
     /// Saves the labels that the Mac's runners get besides `xcode-runnerkit`. Whoever registers the Mac's runners
     /// puts them on the runners afterwards.
     case saveRunnerLabels([String])
@@ -427,6 +428,7 @@ enum HostLinkReply: Codable, Sendable {
     case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
     case publicRunnerPlan(PublicRunnerPlan, change: PublicRunnerChange?)
     case runnerJob(GitHubRunnerJob)
+    case swiftBuild(Data)
     case canRemoveRunner(Bool)
     case activity([RunnerMetricSample])
     case simulatorRuntimes(SimulatorRuntimeReply)
@@ -449,7 +451,7 @@ enum HostLinkReply: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .signingFrame, .compilerCache(.data(.some)), .packageData, .operation(.results),
+        case .swiftBuild, .signingFrame, .compilerCache(.data(.some)), .packageData, .operation(.results),
              .operation(.output(_, nil)), .archiveEvent(.bytes): true
         default: false
         }
@@ -604,7 +606,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 72
+    static let version = 73
 
     private struct Greeting: Codable, Sendable {
         let version: Int
