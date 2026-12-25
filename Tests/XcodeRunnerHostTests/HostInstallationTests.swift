@@ -212,8 +212,12 @@ struct HostInstallationTests {
         #expect(try await refetch(action) == replacement)
         #expect(try await first(key) == bytes)
         let second = CompilerStore(storage: storage).publicReader(in: scope, from: pairing) { _ in throw POSIXError(.ENOTCONN) }
-        #expect(try await second(action) == replacement)
-        #expect(try await second(key) == bytes)
+        // A guest can ask for the action and an output in the same exchange.
+        async let localAction = second(action)
+        async let localOutput = second(key)
+        let (cachedAction, cachedOutput) = try await (localAction, localOutput)
+        #expect(cachedAction == replacement)
+        #expect(cachedOutput == bytes)
 
         // A warm-up must see the coordinator's current action and any missing outputs.
         let warm = store.publicReader(in: scope, from: pairing, canContribute: true) { requested in
@@ -617,6 +621,29 @@ struct HostInstallationTests {
             #expect(await read.value == nil)
             #expect(await job.handle(CacheMessage(.read(next), runID: 1)) == (lateAdmission ? next.digest : nil))
             #expect(await job.acceptsWrites == lateAdmission)
+            await job.finish()
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aReadBehindOtherResultsKeepsTheCompilerSession() async throws {
+        let clock = ManualClock()
+        let slow = CacheKey(.action, hashing: Data("slow".utf8))
+        let fast = CacheKey(.action, hashing: Data("fast".utf8))
+        let job = CompilerJobSession { _ in
+            CompilerSession(read: { key in
+                if key == slow { try await clock.sleep(for: CompilerStore.lookupTimeout + .seconds(1)) }
+                return key.digest
+            }, submit: { _ in })
+        }
+        try await HostLink.$clock.withValue(clock) {
+            let blocked = Task { await job.handle(CacheMessage(.read(slow), runID: 1)) }
+            try await clock.waitForTimer(after: CompilerStore.lookupTimeout + .seconds(1))
+            clock.advance(by: CompilerStore.coordinatorTimeout)
+            #expect(await job.handle(CacheMessage(.read(fast), runID: 1)) == fast.digest)
+            clock.advance(by: CompilerStore.lookupTimeout - CompilerStore.coordinatorTimeout)
+            #expect(await blocked.value == nil)
+            #expect(await job.acceptsWrites)
+            #expect(await job.handle(CacheMessage(.read(fast), runID: 1)) == fast.digest)
             await job.finish()
         }
     }

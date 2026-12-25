@@ -22,8 +22,8 @@ struct CompilerScope: Codable, Hashable, Sendable {
 actor CompilerStore {
     static let log = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Shared compiler cache")
     @TaskLocal static var lookupStartedAt: ContinuousClock.Instant?
-    static let lookupTimeout = Duration.seconds(5)
-    static let coordinatorTimeout = Duration.seconds(4)
+    static let lookupTimeout = CompilerService.lookupTimeout
+    static let coordinatorTimeout = CompilerService.coordinatorTimeout
     static let diskTimeout = (lookupTimeout - coordinatorTimeout) / 2
     private let storage: HostInstallation.Storage
     private let volume: @Sendable (URL) throws -> CacheVolume
@@ -319,22 +319,26 @@ actor CompilerStore {
     nonisolated func publicReader(in scope: CompilerScope, from pairing: UUID, canContribute: Bool = false,
                                   fetch: @escaping @Sendable (CacheKey) async throws -> Data?) -> @Sendable (CacheKey) async throws -> Data? {
         guard scope.isPublic else { return fetch }
-        // The guest sends one request at a time. A disk operation can outlive its
-        // reply deadline. Let the next request use the coordinator until it returns.
-        let access = Mutex((busy: false, read: true, write: true))
+        // The store actor serializes the disk work for a group. Bypass the
+        // local copy only while an earlier operation has overrun its deadline.
+        let access = Mutex((pending: [UUID: ContinuousClock.Instant](), read: true, write: true))
         @Sendable func local(
             until deadline: ContinuousClock.Instant, write: Bool,
             _ operation: @escaping @Sendable (isolated CompilerStore) throws -> Data?
         ) async throws -> Data? {
             try Task.checkCancellation()
-            guard HostLink.clock.now < deadline, access.withLock({ state in
-                guard !state.busy, state.read, !write || state.write else { return false }
-                state.busy = true
+            let id = UUID()
+            let now = HostLink.clock.now
+            guard now < deadline, access.withLock({ state in
+                guard state.read, !write || state.write,
+                      !state.pending.values.contains(where: { $0 <= now }) else { return false }
+                state.pending[id] = deadline
                 return true
             }) else { return nil }
             do {
                 return try await self.onDisk(until: deadline) { store in
-                    defer { access.withLock { $0.busy = false } }
+                    defer { access.withLock { $0.pending[id] = nil } }
+                    try Task.checkCancellation()
                     return try operation(store)
                 }
             } catch is CancellationError {

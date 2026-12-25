@@ -113,7 +113,9 @@ private actor Pickup {
 /// A local socket owned by a single job. No TCP endpoint or extra listening port on the Mac.
 package final class CompilerService: Sendable {
     package static let variable = "XCODE_RUNNER_CACHE_SOCKET"
-    package static let guestRequestTimeout: Duration = .seconds(6)
+    package static let coordinatorTimeout = Duration.seconds(4)
+    package static let lookupTimeout = coordinatorTimeout + .seconds(1)
+    package static let guestRequestTimeout = lookupTimeout + .seconds(1)
     package let socket: URL
     package var startHook: URL { socket.deletingLastPathComponent().appending(component: "started.sh") }
     private let server: GRPCServer<HTTP2ServerTransport.Posix>

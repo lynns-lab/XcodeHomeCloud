@@ -1682,6 +1682,101 @@ struct GitHubClientTests {
         #expect(try await replies.value == requests.count)
     }
 
+    @Test(arguments: [false, true])
+    func groupedReadsKeepTheirTicketsAcrossCancellationAndPartialReplies(interrupted: Bool) async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[0]) }
+        let host = try VMWire(sockets[0])
+        let guest = try GuestCompilerCache(connection: FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true))
+        let keys = (0...5).map { CacheKey(.object, hashing: Data([UInt8($0)])) }
+        func enqueue(on guest: isolated GuestCompilerCache) -> [Task<Data?, Never>] {
+            keys.enumerated().map { index, key in
+                let operation: CacheOperation = index == 4 ? .stage(key, Data([4])) : .read(key)
+                return Task.immediate { await guest.request(CacheMessage(operation, runID: 18)) }
+            }
+        }
+        func receive() async throws -> VMCacheRequest {
+            try await host.receive(VMCacheRequest.self, timeout: .seconds(6), limit: VMWire.cacheLimit)
+        }
+        func answer(_ value: Data?, additional: [Data?] = []) async throws {
+            try await host.send(VMCacheReply(value, available: true, acceptsWrites: true, additionalValues: additional))
+        }
+
+        let requests = await enqueue(on: guest)
+        guard case .exchange(let first) = try await receive(), case .read(keys[0]) = first.operation else {
+            throw HostLinkError.unexpectedReply
+        }
+        try await answer(keys[0].digest)
+        guard case .read(let batch, 18) = try await receive() else { throw HostLinkError.unexpectedReply }
+        #expect(batch == Array(keys[1...3]))
+        requests[2].cancel()
+        #expect(await requests[2].value == nil)
+        try await answer(keys[1].digest, additional: interrupted ? [keys[2].digest] : [])
+        // The first caller gets its result before a later transfer can block or fail.
+        #expect(await requests[1].value == keys[1].digest)
+        guard case .next(let skipped) = try await receive() else { throw HostLinkError.unexpectedReply }
+        #expect(skipped == (interrupted ? 0 : 1))
+        if interrupted {
+            shutdown(host.fd, SHUT_RDWR)
+            for (index, task) in requests.enumerated() {
+                #expect(await task.value == (index < 2 ? keys[index].digest : nil))
+            }
+            return
+        }
+        try await answer(keys[3].digest)
+        guard case .exchange(let write) = try await receive(), case .stage(keys[4], _) = write.operation else {
+            throw HostLinkError.unexpectedReply
+        }
+        try await answer(nil)
+        guard case .exchange(let following) = try await receive(), case .read(keys[5]) = following.operation else {
+            throw HostLinkError.unexpectedReply
+        }
+        // The last caller can leave while the host is sending its result.
+        // Finish must drain that frame before submitting the preceding write.
+        requests[5].cancel()
+        #expect(await requests[5].value == nil)
+        async let finish: Void = guest.finish()
+        try await answer(keys[5].digest)
+        guard case .finish = try await receive() else { throw HostLinkError.unexpectedReply }
+        try await answer(nil)
+        await finish
+        for (index, task) in requests.enumerated() {
+            #expect(await task.value == ([0, 1, 3].contains(index) ? keys[index].digest : nil))
+        }
+    }
+
+    @available(macOS 27, *)
+    @Test func groupedCompilerRepliesPreserveOrderAndFitTheCacheFrame() async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { for fd in sockets { close(fd) } }
+        let host = try VMWire(sockets[0])
+        let guest = try VMWire(sockets[1])
+        let keys = (0...3).map { CacheKey(.object, hashing: Data([UInt8($0)])) }
+        let (waiting, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let session = CompilerJobSession(client: CompilerSession(read: { key in
+            if key == keys[0] { for await _ in waiting {} }
+            if key == keys[1] { release.finish(); return nil }
+            if key == keys[3] { return Data(repeating: 0, count: CacheKey.maxBytes) }
+            return key.digest
+        }, submit: nil))
+        async let serving: Void = VMImage.serveCompiler(session, on: host)
+        defer { shutdown(guest.fd, SHUT_RDWR) }
+        try await guest.send(VMCacheRequest.read(keys, runID: 18))
+        let result = try await guest.receive(VMCacheReply.self, timeout: .seconds(6), limit: VMWire.cacheLimit)
+        #expect(result.value == keys[0].digest)
+        #expect(result.additionalValues == [nil, keys[2].digest])
+        #expect(result.available && !result.acceptsWrites)
+        try await guest.send(VMCacheRequest.next(skipping: 0))
+        let last = try await guest.receive(VMCacheReply.self, timeout: .seconds(6), limit: VMWire.cacheLimit)
+        #expect(last.value?.count == CacheKey.maxBytes)
+        try await guest.send(VMCacheRequest.finish)
+        _ = try await guest.receive(VMCacheReply.self, timeout: .seconds(6))
+        await serving
+    }
+
     @Test func aMissedWriteKeepsOtherCompilerResults() async throws {
         var sockets: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
