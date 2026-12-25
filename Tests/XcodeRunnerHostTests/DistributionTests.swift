@@ -484,7 +484,7 @@ struct DistributionTests {
         host.holdCommit = true
         let start = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         let retry = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
-        try await waitUntil { host.activities.active == 2 }
+        try await waitForObservation { host.activities.active == 2 }
         let quitting = "1 archive will stop. Quitting stops runner services and public VMs on this Mac."
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 archive will stop. Laptop"))
@@ -595,7 +595,7 @@ struct DistributionTests {
         }
         #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
-        try await waitUntil { activities.active == 0 }
+        try await waitForObservation { activities.active == 0 }
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
     }
 
@@ -706,7 +706,7 @@ struct DistributionTests {
         try await waitUntil { processes.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
         try await waitUntil { try await runner.pool.status()?.activeJobCount == 0 }
         // The runner releases its slot before it finishes sending the archive or the failure.
-        try await waitUntil { activities.active == 0 }
+        try await waitForObservation { activities.active == 0 }
         #expect(activities.started == 1)
         #expect(!runner.management.stopManagementConsequence.contains("will stop"))
         let next = try await runner.archiveSlot()
@@ -840,7 +840,7 @@ struct DistributionTests {
         _ = try await coordinator.answer(.start(plan), from: client, settings: host)
         try await waitUntil { coordinator.ledger.runs.first?.stage == .buildFailed }
         #expect(host.activities.started == 1 && host.activities.active == 0)
-        try await waitUntil { runnerActivity.active == 0 }
+        try await waitForObservation { runnerActivity.active == 0 }
         #expect(runnerActivity.started == 1)
         let path = try String(contentsOf: workspace, encoding: .utf8).trimmingCharacters(in: .newlines)
         #expect(!FileManager.default.fileExists(atPath: path))

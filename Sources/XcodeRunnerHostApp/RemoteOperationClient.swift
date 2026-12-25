@@ -912,7 +912,7 @@ enum RemoteOperationClient {
                 guard let linkError, linkError.isConnectionFailure else { throw error }
                 try hold.check()
                 guard hold.canRetryDispatch(for: dispatchRetryTimeout) else { throw linkError }
-                try await Task.sleep(for: .seconds(1))
+                try await HostLink.clock.sleep(for: .seconds(1))
                 continue
             }
             _ = try await hold.connect(submission.id, to: host, at: address)
@@ -940,13 +940,13 @@ enum RemoteOperationClient {
             } catch HostAvailability.busy {
                 allowRuntimeDownload = false
                 reporter.show(.waitingForSlot)
-                try await Task.sleep(for: .seconds(1))
+                try await HostLink.clock.sleep(for: .seconds(1))
             } catch HostAvailability.retryDispatch(let reason) {
                 try hold.check()
                 guard hold.canRetryDispatch(for: dispatchRetryTimeout) else {
                     throw RemoteOperationFailure("\(host.name): \(reason)")
                 }
-                try await Task.sleep(for: .seconds(1))
+                try await HostLink.clock.sleep(for: .seconds(1))
             } catch HostAvailability.unavailable(let reason) {
                 throw RemoteOperationFailure("\(host.name): \(reason)")
             }

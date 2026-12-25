@@ -35,7 +35,7 @@ extension HostPairingTests {
         }
         #expect(activities.active == 1)
         clock.advance(by: .seconds(5))
-        try await waitUntil { activities.active == 0 }
+        try await waitForObservation { activities.active == 0 }
         #expect(try await host.pool.status()?.waitingJobCount == 0)
     }
 
@@ -123,7 +123,7 @@ extension HostPairingTests {
 
         let younger = successors.withLock { $0 }
         try await HostLink.within(.seconds(2)) {
-            try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
+            try await waitForObservation { coordinatorActivity.active == 0 && workerActivity.active == 0 }
             for (pool, next) in zip(pools, younger) {
                 try await waitUntil { try await pool.status()?.waitingJobCount == 1 }
                 let entries = try FileManager.default.contentsOfDirectory(atPath: pool.directory.path)
@@ -171,7 +171,7 @@ extension HostPairingTests {
                 guard case .completed = try await replacement.receive() else { throw HostLinkError.unexpectedReply }
                 #expect(activities.active == 1)
             }
-            try await HostLink.within(.seconds(2)) { try await waitUntil { activities.active == 0 } }
+            try await HostLink.within(.seconds(2)) { try await waitForObservation { activities.active == 0 } }
         }
         await host.management.shutDown()
     }
@@ -518,6 +518,7 @@ extension HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let clientActivity = RunActivityCounter()
         let coordinatorActivity = RunActivityCounter()
+        let clock = ManualClock()
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: coordinatorActivity)
         defer { await closeAuditLogs(host) }
         try await host.pool.configure(maximumConcurrentJobs: 1)
@@ -537,19 +538,37 @@ extension HostPairingTests {
                 }, dispatchRetryTimeout: .milliseconds(1500), beginActivity: clientActivity.begin
             ) { _ in }
         }
+        @Sendable func advanceRetry() async throws {
+            try await clock.waitForTimer(after: .seconds(1))
+            clock.advance(by: .seconds(1))
+        }
         try await host.pool.withSlot {
-            try await HostLink.within(.seconds(10)) {
-                let error = await #expect(throws: RemoteOperationFailure.self) {
+            try await HostLink.$clock.withValue(clock) {
+                async let unreachable = #expect(throws: RemoteOperationFailure.self) {
                     try await submit(failingWith: .unreachable("The endpoint is unavailable."))
                 }
+                try await advanceRetry()
+                try await clock.waitForTimer(after: .milliseconds(1500))
+                try await advanceRetry()
+                // Expire discovery while the client is waiting to retry. Wait for the
+                // coordinator to release the slot before waking the client again.
+                try await clock.waitForTimer(after: .seconds(1))
+                clock.advance(by: .milliseconds(500))
+                try await waitForObservation { coordinatorActivity.active == 0 }
+                #expect(try await host.pool.status()?.waitingJobCount == 0)
+                clock.advance(by: .milliseconds(500))
+                let error = await unreachable
                 #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
                 #expect(attempts.withLock { $0 } >= 2)
                 #expect(clientActivity.started == 1 && clientActivity.active == 0)
-                try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
-                try await waitUntil { coordinatorActivity.active == 0 }
 
-                await #expect(throws: HostLinkError.localNetworkDenied) { try await submit(failingWith: .localNetworkDenied) }
-                try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
+                async let denied = #expect(throws: HostLinkError.localNetworkDenied) {
+                    try await submit(failingWith: .localNetworkDenied)
+                }
+                try await advanceRetry()
+                _ = await denied
+                try await waitForObservation { coordinatorActivity.active == 0 }
+                #expect(try await host.pool.status()?.waitingJobCount == 0)
             }
         }
         await host.management.shutDown()

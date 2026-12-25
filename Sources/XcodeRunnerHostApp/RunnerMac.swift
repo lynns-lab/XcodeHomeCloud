@@ -132,8 +132,12 @@ struct XcodeJobImage: Sendable {
         }
         do {
             if !attached {
-                try await diskutil(["image", "attach", "--nobrowse", "--mountOptions", "owners", "--mountPoint", mount.path, image.path])
-                guard try await attachment()?.mounted == true else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
+                // hdiutil info can omit a mounted image while another image is being
+                // attached. The attach result identifies the volume that we just mounted.
+                let result = try await diskutil(["image", "attach", "--plist", "--nobrowse", "--mountOptions", "owners",
+                                                 "--mountPoint", mount.path, image.path])
+                let entry = try PropertyListDecoder().decode(Attachment.self, from: result)
+                guard try verified(entry).mounted else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
             }
             let uuid = try HostInstallation.Storage.protectedVolume(containing: jobs)
             let result = HostInstallation.Storage(directory: jobs, volumeUUID: uuid)
@@ -177,32 +181,47 @@ struct XcodeJobImage: Sendable {
         try files.removeItem(at: staging)
     }
 
-    // The device can survive an interrupted attach or an unmount without eject.
-    private func attachment() async throws -> (device: String, mounted: Bool)? {
-        struct Images: Decodable {
-            struct Image: Decodable {
-                let imagePath: String
-                struct Entity: Decodable {
-                    let device: String?
-                    let mountPoint: String?
-                    enum CodingKeys: String, CodingKey {
-                        case device = "dev-entry"
-                        case mountPoint = "mount-point"
-                    }
-                }
-                let entities: [Entity]
-                enum CodingKeys: String, CodingKey {
-                    case imagePath = "image-path"
-                    case entities = "system-entities"
-                }
+    private struct Attachment: Decodable {
+        struct Entity: Decodable {
+            let device: String?
+            let mountPoint: String?
+            enum CodingKeys: String, CodingKey {
+                case device = "dev-entry"
+                case mountPoint = "mount-point"
             }
-            let images: [Image]
+        }
+        let imagePath: String?
+        let entities: [Entity]
+        enum CodingKeys: String, CodingKey {
+            case imagePath = "image-path"
+            case entities = "system-entities"
+        }
+    }
+
+    private func lookup() async throws -> Attachment? {
+        struct Images: Decodable {
+            let images: [Attachment]
         }
         let result = try await Subprocess.run(.path("/usr/bin/hdiutil"), arguments: ["info", "-plist"],
                                               output: .bytes(limit: 4 * 1024 * 1024), error: .string(limit: 2048))
         guard result.terminationStatus.isSuccess else { throw HostSettingsError(result.standardError) }
         let attached = try PropertyListDecoder().decode(Images.self, from: Data(result.standardOutput))
-        guard let entry = attached.images.first(where: { $0.imagePath == image.path }) else { return nil }
+        return attached.images.first { $0.imagePath == image.path }
+    }
+
+    // The device can survive an interrupted attach or an unmount without eject.
+    private func attachment() async throws -> (device: String, mounted: Bool)? {
+        if let entry = try await lookup() { return try verified(entry) }
+        // Recheck an incomplete snapshot only if the filesystem still has a volume here.
+        guard FileManager.default.fileExists(atPath: mount.path),
+              try mount.resourceValues(forKeys: [.isVolumeKey]).isVolume == true else { return nil }
+        guard let entry = try await lookup() else {
+            throw HostSettingsError("Could not identify the image mounted at \(mount.path).")
+        }
+        return try verified(entry)
+    }
+
+    private func verified(_ entry: Attachment) throws -> (device: String, mounted: Bool) {
         let mounts = entry.entities.compactMap(\.mountPoint)
         // DiskImages reports the physical path, including /private for a home under /var.
         guard let device = entry.entities.first?.device,

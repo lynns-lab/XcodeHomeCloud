@@ -4,6 +4,7 @@ import CryptoKit
 import DistributionKit
 import Foundation
 import Network
+import Observation
 import ParameterStoreKit
 import SecretsManagerKit
 import Synchronization
@@ -1548,14 +1549,19 @@ struct HostPairingTests {
     }
 }
 
-final class RunActivityCounter: Sendable {
+@Observable final class RunActivityCounter: Sendable {
     private let counts = Mutex((started: 0, ended: 0))
 
     var started: Int { counts.withLock { $0.started } }
-    var active: Int { counts.withLock { $0.started - $0.ended } }
+    var active: Int {
+        access(keyPath: \.active)
+        return counts.withLock { $0.started - $0.ended }
+    }
 
     func begin() -> () -> Void {
-        counts.withLock { $0.started += 1 }
-        return { self.counts.withLock { $0.ended += 1 } }
+        withMutation(keyPath: \.active) { counts.withLock { $0.started += 1 } }
+        return {
+            self.withMutation(keyPath: \.active) { self.counts.withLock { $0.ended += 1 } }
+        }
     }
 }

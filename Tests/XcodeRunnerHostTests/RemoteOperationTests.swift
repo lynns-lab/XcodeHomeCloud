@@ -58,7 +58,7 @@ extension HostPairingTests {
             #expect(log.text.contains("runner storage: \(expected.directory.path(percentEncoded: false))"))
             try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
             try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
-            try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
+            try await waitForObservation { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         }
 
         let received = Output()
@@ -97,7 +97,7 @@ extension HostPairingTests {
             #expect(try await host.pool.status()?.waitingJobCount == 0)
             #expect(try await worker.pool.status()?.waitingJobCount == 0)
         }
-        try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
+        try await waitForObservation { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         let submissions = coordinatorActivity.started
         let viewer = PairedMacs(store: MemorySecretStore(), name: "Viewer", role: .client, browses: false)
         let shared = try await pair(viewer, with: host.management)
@@ -147,6 +147,7 @@ extension HostPairingTests {
         #expect(nextStatus == 3)
         #expect(rerouted.text.contains("runner storage: \(workerStorage.directory.path(percentEncoded: false))"))
 
+        try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
         host.setPaused(true)
         let testing = Output()
         let clientClock = ManualClock()
@@ -177,7 +178,7 @@ extension HostPairingTests {
         await #expect(throws: (any Error).self) { try await test.value }
         #expect(clientActivity.started == 2 && clientActivity.active == 0)
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
-        try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
+        try await waitForObservation { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         #expect(remoteFolders(in: workerStorage).isEmpty)
 
         await worker.management.shutDown()
@@ -430,14 +431,14 @@ extension HostPairingTests {
             overlapping.append($0)
         }
         #expect(overlapping.text.contains("folder: 1\n"))
-        try await waitUntil { activities.active == 1 }
+        try await waitForObservation { activities.active == 1 }
         #expect(activities.started == 2)
 
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
         let stopped = root.appending(path: "Home/Library/Application Support/XcodeRunnerKit/stopped")
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
-        try await waitUntil { activities.active == 0 }
+        try await waitForObservation { activities.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)
 
         await host.management.shutDown()
@@ -505,7 +506,7 @@ extension HostPairingTests {
                 try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
             }
         }
-        try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
+        try await waitForObservation { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)
         #expect(!worker.management.stopManagementConsequence.contains("will stop"))
         await worker.operations.timeline.flush()
