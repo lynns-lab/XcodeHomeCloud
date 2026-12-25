@@ -99,13 +99,15 @@ public enum RunnerHostApplication {
     /// that reads or changes a service when launched with `--control`. Opened without them, the app starts the service that
     /// the installer set up on this Mac, or opens the paired Mac for its paired coordinator when this Mac has none.
     @MainActor public static func main() {
-        main(authorization: nil, transport: { try await URLSession.shared.data(for: $0) })
+        main(probe: nil)
     }
 
     package typealias Authorization = @MainActor @Sendable (Int, Bool) async throws -> GitHubRunnerScaleSet.Grant?
     package typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
-    @MainActor package static func main(authorization: Authorization?, transport: @escaping Transport) {
+    package typealias Probe = (authorize: Authorization, transport: Transport, waitForRetry: @Sendable (Int) async throws -> Void)
+
+    @MainActor package static func main(probe: Probe?) {
         do {
             let options = try HostOptions.parse(HostOptions.ownArguments(in: Array(CommandLine.arguments.dropFirst())))
             if let json = options.fetchPackage {
@@ -238,7 +240,7 @@ public enum RunnerHostApplication {
             }
             if options.settingsService, options.homeDirectory == nil { ClientLogin.retireLoginItemForHost() }
             let application = NSApplication.shared
-            let host = try RunnerHost(installation: installation, settingsService: options.settingsService, authorization: authorization, transport: transport)
+            let host = try RunnerHost(installation: installation, settingsService: options.settingsService, probe: probe)
             application.setActivationPolicy(.accessory)
             application.delegate = host
             withExtendedLifetime(host) { application.run() }
@@ -786,7 +788,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var terminationReplyPending = false
     private var quitRequested = false
 
-    init(installation: HostInstallation, settingsService: Bool, authorization: RunnerHostApplication.Authorization?, transport: @escaping RunnerHostApplication.Transport) throws {
+    init(installation: HostInstallation, settingsService: Bool, probe: RunnerHostApplication.Probe?) throws {
         let logs = installation.logsDirectory
         self.logs = logs
         self.installation = installation
@@ -810,7 +812,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let settings = HostSettingsModel(installation: installation)
         githubTimeline = settings.operations.timeline
         self.settings = settings
-        if let authorization { settings.github.probe = (authorization, transport) }
+        settings.github.probe = probe
         clientPairing = PairedMacs(clientOf: installation)
         settings.management.attachClient(clientPairing)
         super.init()
