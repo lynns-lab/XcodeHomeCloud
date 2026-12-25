@@ -553,7 +553,7 @@ extension HostPairingTests {
         pane.setPaused(false)
         #expect(!runner.isPaused)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
         client.browsingStateChanged(.ready)
         await client.checkStatus(of: shown.id, at: endpoint)
@@ -1262,7 +1262,7 @@ extension HostPairingTests {
         other.save()
         let reopened = OverviewModel(coordinator: .remote(client, shown), pane: .repositories(.other))
         #expect(reopened.isSaving)
-        try await waitUntil { !reopened.isSaving }
+        try await waitForObservation { !reopened.isSaving }
         // The reply acknowledges the write before the paired Mac has read the result of runner registration.
         #expect(settings.github?.isSavingSelection == true)
         #expect(settings.githubError == nil)
@@ -1274,7 +1274,7 @@ extension HostPairingTests {
         // The coordinator's own window shows the selection, as it does for any change it did not make.
         #expect(host.github.selectedRepositoryIDs == [organizationRepository.id])
         // The coordinator reports what registering the runners waits for, as its own Apply does.
-        try await waitUntil { !host.github.isSavingSelection }
+        try await waitForObservation { !host.github.isSavingSelection }
         await client.checkStatus(of: shown.id, at: endpoint)
         #expect(settings.github?.errorMessage?.contains("pending until storage is ready") == true)
 
@@ -1290,7 +1290,7 @@ extension HostPairingTests {
         let latest: Set<Int> = [repository.id, organizationRepository.id]
         try host.github.saveSelection(latest)
         reopened.retryRegistration()
-        try await waitUntil { !reopened.isSaving && !host.github.isSavingSelection }
+        try await waitForObservation { !reopened.isSaving && !host.github.isSavingSelection }
         #expect(host.github.savedRepositoryIDs == latest)
         let option = HostJobOptions.Entry(name: "LANG", value: "en_US.UTF-8")
         let environments = panes.environments
@@ -1298,10 +1298,10 @@ extension HostPairingTests {
         environments[jobOptions: .environment] = [option]
         #expect(!reopened.canSave)
         environments.save()
-        try await waitUntil { !environments.isSaving }
+        try await waitForObservation { !environments.isSaving }
         #expect(host.github.savedRepositoryIDs == latest)
         #expect(reopened.selection == latest)
-        try await waitUntil { !host.github.isSavingSelection }
+        try await waitForObservation { !host.github.isSavingSelection }
         #expect(host.jobOptions?.environment == [option])
         await client.checkStatus(of: shown.id, at: endpoint)
 
@@ -1315,7 +1315,7 @@ extension HostPairingTests {
         try host.github.saveSelection([repository.id])
         try #require(isolated.canSave)
         isolated.save()
-        try await waitUntil { !isolated.isSaving && !host.github.isSavingSelection }
+        try await waitForObservation { !isolated.isSaving && !host.github.isSavingSelection }
         await client.checkStatus(of: shown.id, at: endpoint)
         #expect(host.github.savedRepositoryIDs == [repository.id, publicRepo.id])
         #expect(native.selection == [privateRepo.id] && native.hasEdits)
@@ -1326,7 +1326,7 @@ extension HostPairingTests {
         // Saving Private leaves a pending change in Other alone.
         other.selection.insert(organizationRepository.id)
         native.save()
-        try await waitUntil { !native.isSaving && !host.github.isSavingSelection }
+        try await waitForObservation { !native.isSaving && !host.github.isSavingSelection }
         #expect(settings.githubError == nil && !native.hasEdits)
         #expect(host.github.savedRepositoryIDs == [repository.id, privateRepo.id, publicRepo.id])
         #expect(host.github.selectedPublicRepositories == [publicRepo])

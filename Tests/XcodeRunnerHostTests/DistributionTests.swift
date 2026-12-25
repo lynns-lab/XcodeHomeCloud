@@ -612,12 +612,7 @@ struct DistributionTests {
         try await runner.pool.configure(maximumConcurrentJobs: 1)
         let source = root.appending(path: "Source.tar.gz")
         try FileManager.default.createDirectory(at: root.appending(path: "Project/Project.xcodeproj"), withIntermediateDirectories: true)
-        let tar = Process()
-        tar.executableURL = URL(filePath: "/usr/bin/tar")
-        tar.arguments = ["-czf", source.path, "-C", root.path, "Project"]
-        try tar.run()
-        tar.waitUntilExit()
-        try #require(tar.terminationStatus == 0)
+        try await runFixtureTool("/usr/bin/tar", ["-czf", source.path, "-C", root.path, "Project"])
         let tool = root.appending(path: "xcodebuild")
         try Data("#!/bin/sh\n\(script)\n".utf8).write(to: tool)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
@@ -1634,14 +1629,8 @@ struct DistributionTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
-        func openssl(_ arguments: [String]) throws {
-            let command = Process()
-            command.executableURL = URL(filePath: "/usr/bin/openssl")
-            command.arguments = arguments
-            command.currentDirectoryURL = root
-            try command.run()
-            command.waitUntilExit()
-            try #require(command.terminationStatus == 0)
+        func openssl(_ arguments: [String]) async throws {
+            try await runFixtureTool("/usr/bin/openssl", arguments, in: root)
         }
         try """
         [req]
@@ -1653,9 +1642,9 @@ struct DistributionTests {
         keyUsage=critical,digitalSignature
         extendedKeyUsage=critical,codeSigning
         """.write(to: root.appending(path: "fixture.cnf"), atomically: true, encoding: .utf8)
-        try openssl(["req", "-config", "fixture.cnf", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Fixture",
+        try await openssl(["req", "-config", "fixture.cnf", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Fixture",
                      "-keyout", "key.pem", "-out", "certificate.pem"])
-        try openssl(["pkcs12", "-export", "-in", "certificate.pem", "-inkey", "key.pem", "-out", "fixture.p12",
+        try await openssl(["pkcs12", "-export", "-in", "certificate.pem", "-inkey", "key.pem", "-out", "fixture.p12",
                      "-passout", "pass:fixture"])
         // SecItemExport requires an installed identity. Keep the test key out of the login keychain.
         let password = UUID().uuidString
@@ -2133,20 +2122,15 @@ struct DistributionTests {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .xml
         try encoder.encode(["com.apple.security.cs.allow-dyld-environment-variables": true]).write(to: entitlements)
-        func codesign(_ arguments: [String]) throws {
-            let command = Process()
-            command.executableURL = URL(filePath: "/usr/bin/codesign")
-            command.arguments = arguments + [app.path]
-            try command.run()
-            command.waitUntilExit()
-            try #require(command.terminationStatus == 0)
+        func codesign(_ arguments: [String]) async throws {
+            try await runFixtureTool("/usr/bin/codesign", arguments + [app.path])
         }
-        try codesign(["--force", "--sign", "-", "--identifier", "org.example.signed", "--entitlements", entitlements.path])
+        try await codesign(["--force", "--sign", "-", "--identifier", "org.example.signed", "--entitlements", entitlements.path])
         let lease = try FileHandle(forReadingFrom: entitlements)
         defer { try? lease.close() }
         let signer = ReleaseSigner(root: root, lease: lease.fileDescriptor, identity: "-", keyID: "", issuer: UUID(), privateKey: Data())
         try await signer.signTargets(.init(url: app, targets: [app]), keychain: root.appending(path: "adhoc.keychain-db")) { _ in }
-        try codesign(["--verify", "--strict", "-R",
+        try await codesign(["--verify", "--strict", "-R",
                       #"=identifier "org.example.signed" and entitlement["com.apple.security.cs.allow-dyld-environment-variables"] exists"#])
     }
 
@@ -2158,21 +2142,16 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let file = payload.appending(path: "file")
         try Data("sample".utf8).write(to: file)
-        func run(_ tool: String, _ arguments: [String]) throws {
-            let command = Process()
-            command.executableURL = URL(filePath: tool)
-            command.arguments = arguments + [image.path]
-            try command.run()
-            command.waitUntilExit()
-            try #require(command.terminationStatus == 0)
+        func run(_ tool: String, _ arguments: [String]) async throws {
+            try await runFixtureTool(tool, arguments + [image.path])
         }
-        try run("/usr/bin/hdiutil", ["create", "-srcfolder", payload.path, "-fs", "HFS+", "-format", "UDZO", "-o"])
-        try run("/usr/bin/codesign", ["--sign", "-", "--identifier", "org.example.signed.dmg"])
+        try await run("/usr/bin/hdiutil", ["create", "-srcfolder", payload.path, "-fs", "HFS+", "-format", "UDZO", "-o"])
+        try await run("/usr/bin/codesign", ["--sign", "-", "--identifier", "org.example.signed.dmg"])
         let lease = try FileHandle(forReadingFrom: file)
         defer { try? lease.close() }
         let signer = ReleaseSigner(root: root, lease: lease.fileDescriptor, identity: "-", keyID: "", issuer: UUID(), privateKey: Data())
         try await signer.signTargets(.init(url: image, targets: [image]), keychain: root.appending(path: "adhoc.keychain-db")) { _ in }
-        try run("/usr/bin/codesign", ["--verify", "--strict", "-R", #"=identifier "org.example.signed.dmg""#])
+        try await run("/usr/bin/codesign", ["--verify", "--strict", "-R", #"=identifier "org.example.signed.dmg""#])
     }
 
     @Test func notaryLogMatchesTheImageBeforeStapling() throws {

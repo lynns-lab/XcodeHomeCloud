@@ -480,7 +480,7 @@ struct HostSettingsTests {
         #expect(pane.canSave)
         settings.runnerDraft.pool.capacityInput = "-1"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(settings.runnerDraft.errors[.pool] != nil)
         pane.revert()
         #expect(settings.runnerDraft.errors[.pool] == nil)
@@ -488,7 +488,7 @@ struct HostSettingsTests {
         #expect(!pane.hasEdits)
         #expect(pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
         #expect(pane.report?.defaultPoolError == nil)
         #expect(!pane.canSave)
@@ -504,7 +504,7 @@ struct HostSettingsTests {
         #expect(!pane.canSave)
         settings.runnerDraft.runnerLabels = "fast"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
         #expect(try settings.installation.runnerLabels() == ["fast"])
         #expect(!pane.canSave)
@@ -1150,7 +1150,7 @@ struct HostSettingsTests {
         MacPaneModel(settings: settings).save()
         let runnerPane = MacPaneModel(settings: settings)
         #expect(runnerPane.isSaving(.pool))
-        try await waitUntil { !runnerPane.isSaving }
+        try await waitForObservation { !runnerPane.isSaving }
 
         #expect(settings.poolStatus?.configuration.simulatorRetention == .forever)
         #expect(settings.runnerDraft.errors[.pool] == nil)
@@ -1528,7 +1528,7 @@ struct HostSettingsTests {
         #expect(pane.hasEdits && pane.canSave)
         settings.hostState = .stopping
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors[.runnerLabels] != nil)
         #expect(pane.report?.runnerLabelsReadError != nil)
         #expect(try Data(contentsOf: installation.hostRoot.appending(path: "runner-labels")) == Data([0xff]))
@@ -1538,7 +1538,7 @@ struct HostSettingsTests {
         settings.hostState = .running
         #expect(pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try installation.runnerLabels().isEmpty)
         #expect(pane.report?.runnerLabelsReadError == nil)
         #expect(draft.errors.isEmpty)
@@ -1554,7 +1554,7 @@ struct HostSettingsTests {
         let draft = settings.runnerDraft
         draft.selectedXcode = "relative"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors[.xcode] != nil)
         let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
         draft.selectedXcode = keep.id
@@ -1563,7 +1563,7 @@ struct HostSettingsTests {
         #expect(!pane.hasEdits && !pane.canSave)
         draft.pool.capacityInput = "3"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 3)
         #expect(try Data(contentsOf: settings.installation.hostRoot.appending(path: "developer-directory")) == Data([0xff]))
         let restored = try settings.installation.saveDeveloperDirectory(root.appending(path: "Developer"))
@@ -1624,7 +1624,7 @@ struct HostSettingsTests {
         draft.buildService = "relative"
         draft.storageDirectory = "relative"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors.count == RunnerSetting.allCases.count)
         #expect(pane.canSave)
         pane.revert()
@@ -1651,7 +1651,7 @@ struct HostSettingsTests {
         #expect(!pane.canSave)
         settings.runnerDraft.runnerLabels = "fast"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try installation.runnerLabels() == ["fast"])
         #expect(try Data(contentsOf: pending) == unreadable)
         #expect(!pane.canSave)

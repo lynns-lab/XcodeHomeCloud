@@ -289,12 +289,7 @@ extension HostPairingTests {
                                       jobs: [.init(name: "Test", status: skipped ? "skipped" : "success")])
         try JSONEncoder().encode(summary).write(to: job.appending(path: "summary.json"))
         let archive = root.appending(path: "results.tar")
-        let tar = Process()
-        tar.executableURL = URL(filePath: "/usr/bin/tar")
-        tar.arguments = ["-cf", archive.path, "-C", root.path, "Job"]
-        try tar.run()
-        tar.waitUntilExit()
-        try #require(tar.terminationStatus == 0)
+        try await runFixtureTool("/usr/bin/tar", ["-cf", archive.path, "-C", root.path, "Job"])
         let results = try Data(contentsOf: archive)
 
         let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))

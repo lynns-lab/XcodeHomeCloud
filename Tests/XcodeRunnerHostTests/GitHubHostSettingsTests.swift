@@ -3112,7 +3112,7 @@ struct GitHubHostSettingsTests {
             #expect(unlisted.id == row.id && unlisted.selected == nil && unlisted.status == "Removing…")
         } else if visibility == "public" {
             model.applyRepositorySelection(nil)
-            try await waitUntil { !model.isSavingSelection }
+            try await waitForObservation { !model.isSavingSelection }
             let pane = panes.repositories(.publicRunners)
             let row = try #require(pane.repositoryRows.first)
             let problem = try #require(model.runnerStatuses.first?.errorMessage)
@@ -3248,7 +3248,7 @@ struct GitHubHostSettingsTests {
         pane.selection = [choice.id]
         try #require(pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving && !model.isSavingSelection }
+        try await waitForObservation { !pane.isSaving && !model.isSavingSelection }
         #expect(!pane.hasEdits && other.hasEdits)
         expected.repositories.append(choice)
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
@@ -3257,7 +3257,7 @@ struct GitHubHostSettingsTests {
         #expect(window.title == "Other Repositories")
         try #require(other.canSave)
         other.save()
-        try await waitUntil { !other.isSaving && !model.isSavingSelection }
+        try await waitForObservation { !other.isSaving && !model.isSavingSelection }
         expected.repositories = [choice]
         expected.viewOnly = []
         expected.unlinkedRepositories = [saved, removed]
@@ -3391,7 +3391,7 @@ struct GitHubHostSettingsTests {
         #expect(model.report.errorMessage?.contains("Could not save the repository selection") == true)
         let removal = RepositoryEdits(scope: .other, login: "owner", added: [], removed: [repository.id])
         model.applyRepositorySelection(removal)
-        try await waitUntil { !model.isSavingSelection }
+        try await waitForObservation { !model.isSavingSelection }
         #expect(try GitHubHostConfiguration.load(from: record).repositories.isEmpty)
         let message = try #require(model.report.errorMessage)
         #expect(!message.contains("Could not save the repository selection"))

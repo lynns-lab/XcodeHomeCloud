@@ -37,7 +37,7 @@ extension HostPairingTests {
         #expect(!pane.canSave)
         draft.pool.capacityInput = "2"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
         #expect((try? Data(contentsOf: labels)) == unreadable)
         #expect((try? Data(contentsOf: developer)) == unreadable)
@@ -46,7 +46,7 @@ extension HostPairingTests {
         draft.runnerLabels = "self-hosted"
         draft.selectedXcode = "relative"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors[.runnerLabels] != nil)
         #expect(draft.errors[.xcode] != nil)
         pane.revert()
@@ -64,7 +64,7 @@ extension HostPairingTests {
         draft.selectedXcode = xcode.developerDirectory.path(percentEncoded: false)
         #expect(pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try installation.runnerLabels() == ["fast"])
         #expect(try installation.developerDirectory() == xcode.developerDirectory)
         #expect(pane.report?.runnerLabelsReadError == nil)
@@ -83,7 +83,7 @@ extension HostPairingTests {
         try await refresh()
         #expect(pane.hasEdits && pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try installation.developerDirectory() == xcode.developerDirectory)
         #expect(pane.report?.xcodeError == nil)
         #expect(!pane.canSave)
@@ -106,7 +106,7 @@ extension HostPairingTests {
         #expect(!pane.canSave)
         draft.selectedXcode = "relative"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors[.xcode] != nil)
         draft.selectedXcode = keep.id
         #expect(draft.errors[.xcode] == nil)
@@ -156,7 +156,7 @@ extension HostPairingTests {
         #expect(!pane.hasEdits && !pane.canSave)
         draft.runnerLabels = "fast"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try installation.runnerLabels() == ["fast"])
         #expect(try Data(contentsOf: pending) == unreadable)
         #expect(try Data(contentsOf: executable) == unreadable)
@@ -168,7 +168,7 @@ extension HostPairingTests {
         let report = try #require(pane.report)
         #expect(draft.editedFields(in: report) == [.storage, .buildService])
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(pane.report?.storageReadError == nil && pane.report?.buildServiceError == nil)
         #expect(try installation.requestedStorageDirectory() == storage)
         #expect(try installation.buildServiceExecutableURL() == service)
@@ -178,7 +178,7 @@ extension HostPairingTests {
         draft.storageDirectory = "relative"
         draft.buildService = "relative"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors[.storage] != nil && draft.errors[.buildService] != nil)
         reselectPaths()
         try await corruptRecords()
@@ -219,7 +219,7 @@ extension HostPairingTests {
         try unreadable.write(to: pending)
         pane.draft?.pool.capacityInput = "2"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
         #expect(try Data(contentsOf: pending) == unreadable)
         #expect(pane.report?.storageReadError != nil)
@@ -240,7 +240,7 @@ extension HostPairingTests {
         let draft = try #require(pane.draft)
         draft.runnerLabels = "fast"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try runner.installation.runnerLabels() == ["fast"])
 
         draft.runnerLabels += ", "
@@ -251,7 +251,7 @@ extension HostPairingTests {
         draft.runnerLabels += "slow"
         #expect(pane.hasEdits && pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try runner.installation.runnerLabels() == ["fast", "slow"])
     }
 
@@ -287,7 +287,7 @@ extension HostPairingTests {
 
         draft.pool.capacityInput = "2"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(try restarted.pool.configuration()?.maximumConcurrentJobs == 2)
         #expect(try Data(contentsOf: labels) == unreadable)
     }
@@ -315,7 +315,7 @@ extension HostPairingTests {
         draft.selectedXcode = "relative"
         draft.runnerLabels = "self-hosted"
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(draft.errors[.xcode] != nil && draft.errors[.runnerLabels] != nil)
         // Only the field being cleared is still edited when the runner restarts.
         draft.selectedXcode = field == .xcode ? nil : xcode.developerDirectory.path(percentEncoded: false)
@@ -345,7 +345,7 @@ extension HostPairingTests {
         #expect(draft.editedFields(in: report) == [field])
         #expect(pane.hasEdits && pane.canSave)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         if field == .xcode {
             #expect(try installation.developerDirectory() == nil)
             #expect(try Data(contentsOf: labels) == unreadable)
@@ -395,7 +395,7 @@ extension HostPairingTests {
         draft.buildService = root.appending(path: "BuildService").path(percentEncoded: false)
         draft.storageDirectory = root.path(percentEncoded: false)
         pane.save()
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(pane.report?.savedDeveloperDirectory == xcode.developerDirectory)
         #expect(pane.report?.xcodeError != nil)
         #expect(pane.report?.buildServiceError != nil)

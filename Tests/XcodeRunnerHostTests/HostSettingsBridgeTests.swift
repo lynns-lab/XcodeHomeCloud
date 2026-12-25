@@ -433,7 +433,7 @@ struct HostSettingsBridgeTests {
         #expect(added["fullName"] as? String == "team/Project")
         #expect(added["selected"] as? Bool == true)
         #expect(added["requiresReauthorization"] as? Bool == false)
-        try await waitUntil { !github.isSavingSelection }
+        try await waitForObservation { !github.isSavingSelection }
 
         // The error from synchronizing after the add is still in the reply to the next successful save.
         let failure = try #require(github.errorMessage)
@@ -455,7 +455,7 @@ struct HostSettingsBridgeTests {
         #expect(removed["fullName"] as? String == saved.fullName)
         #expect(removed["selected"] as? Bool == false)
         #expect(removed["requiresReauthorization"] as? Bool == false)
-        try await waitUntil { !github.isSavingSelection }
+        try await waitForObservation { !github.isSavingSelection }
         // GitHub no longer lists the removed repository, so only the newly selected one remains.
         let listed = try #require(try await output("list") as? [NSDictionary])
         #expect(listed == [added as NSDictionary])
