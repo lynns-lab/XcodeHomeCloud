@@ -618,12 +618,12 @@ extension NativeReport {
         return try await host.github.native[offer.workload]!.offer(location, pinned: nil, native: offer, prepare: prepare) { _ in }
     }
 
-    func receive(over link: HostLink.Exchange, root: URL = HostInstallation().hostRoot, timeout: Duration = PairedMacs.changeTimeout,
+    func receive(over link: HostLink.Exchange, root: URL = HostInstallation().hostRoot,
                  prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
         try await link.send(.nativeReady(offer))
         guard case .prepareNative(let repository) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
         let target = try await prepare(repository)
-        return try await HostLink.within(timeout) {
+        return try await HostLink.within(PairedMacs.changeTimeout) {
             try await link.send(.nativePrepared(target))
             guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
             try await job.acknowledge(over: link, root: root)
