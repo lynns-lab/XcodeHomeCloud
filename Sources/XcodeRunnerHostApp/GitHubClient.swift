@@ -110,7 +110,9 @@ struct GitHubClient: Sendable {
         struct Pause: Error { let until: Date }
 
         private(set) var resumeAfter = Date.distantPast
-        private var tail: Task<Void, Never>?
+        private var reading = false
+        private var admissions: [CheckedContinuation<Void, Never>] = []
+        private var pages: [CheckedContinuation<Void, Never>] = []
         private var accountDelay: TimeInterval = 0
         private var secondaryDelays: [Int: TimeInterval] = [:]
         private let now: @Sendable () -> Date
@@ -121,21 +123,30 @@ struct GitHubClient: Sendable {
             guard now() >= resumeAfter else { throw Pause(until: resumeAfter) }
         }
 
-        func read(_ request: URLRequest, repository: Int,
-                  transport: @escaping Transport) async throws -> (Data, HTTPURLResponse) {
-            try Task.checkCancellation()
-            let previous = tail
-            let page = Task {
-                await previous?.value
+        func read(_ request: URLRequest, repository: Int, compilerAdmission: Bool = false,
+                  transport: Transport) async throws -> (Data, HTTPURLResponse) {
+            // Initial cache lookups share a five-second deadline. Let the active page
+            // finish, but don't wait for an entire dashboard refresh before admitting a build.
+            if reading {
                 try Task.checkCancellation()
-                try check()
-                let (data, rawResponse) = try await transport(request)
-                guard let response = rawResponse as? HTTPURLResponse else { throw GitHubError.invalidResponse }
-                try observe(response, data: data, repository: repository)
-                return (data, response)
+                await withCheckedContinuation { waiter in
+                    if compilerAdmission { admissions.append(waiter) }
+                    else { pages.append(waiter) }
+                }
+            } else {
+                reading = true
             }
-            tail = Task { _ = await page.result }
-            return try await withTaskCancellationHandler { try await page.value } onCancel: { page.cancel() }
+            defer {
+                if !admissions.isEmpty { admissions.removeFirst().resume() }
+                else if !pages.isEmpty { pages.removeFirst().resume() }
+                else { reading = false }
+            }
+            try Task.checkCancellation()
+            try check()
+            let (data, rawResponse) = try await transport(request)
+            guard let response = rawResponse as? HTTPURLResponse else { throw GitHubError.invalidResponse }
+            try observe(response, data: data, repository: repository)
+            return (data, response)
         }
 
         private func observe(_ response: HTTPURLResponse, data: Data, repository: Int) throws {
@@ -661,6 +672,7 @@ struct GitHubClient: Sendable {
     private struct ReadSource {
         let quota: QueueQuota
         let repository: Int
+        var compilerAdmission = false
     }
 
     private func pages<Element: Sendable>(
@@ -702,7 +714,7 @@ struct GitHubClient: Sendable {
         if let source {
             request.setValue(previous?.etag, forHTTPHeaderField: "If-None-Match")
             (data, response) = try await source.quota.read(request, repository: source.repository,
-                                                         transport: transport)
+                                                         compilerAdmission: source.compilerAdmission, transport: transport)
         } else {
             (data, response) = try await self.request(request)
         }
@@ -854,7 +866,7 @@ struct GitHubClient: Sendable {
         let checkSession = session.map { URLSession(configuration: $0.configuration) }
         defer { checkSession?.finishTasksAndInvalidate() }
         let client = checkSession.map(GitHubClient.init(session:)) ?? self
-        let source = ReadSource(quota: quota, repository: scope.repository)
+        let source = ReadSource(quota: quota, repository: scope.repository, compilerAdmission: !completed)
         func load<T: Decodable & Sendable>(_ path: String) async throws -> T {
             let url = URL(string: "https://api.github.com/")!.appending(path: path)
             let page = try await client.page(url, accessToken: token, source: source, cachePolicy: fresh, previous: nil) {
