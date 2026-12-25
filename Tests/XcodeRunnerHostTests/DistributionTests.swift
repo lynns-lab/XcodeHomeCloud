@@ -1122,6 +1122,12 @@ struct DistributionTests {
         #expect(manager.ledger.runs.first?.removed == false)
         #expect(manager.ledger.runs.first?.cleanupWarning != nil)
         #expect(!files.fileExists(atPath: storage.directory.path))
+        // The empty mount point can outlive the disk.
+        try files.createDirectory(at: storage.directory, withIntermediateDirectories: false)
+        await manager.maintain()
+        #expect(manager.ledger.runs.first?.removed == false)
+        #expect(!files.fileExists(atPath: zip.deletingLastPathComponent().path))
+        try files.removeItem(at: storage.directory)
         try files.moveItem(at: offline, to: storage.directory)
         await manager.maintain()
         #expect(manager.ledger.runs.first?.removed == true)

@@ -12,7 +12,6 @@ public struct XcodeRunner: Sendable {
     /// require a launchd environment setting or restarting the calling process.
     public var buildServiceExecutableURL: URL?
     package var packageWorkspacesDirectory: URL?
-    package var packageWorkspacesMoveWithStorage = false
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
@@ -190,13 +189,10 @@ public struct XcodeRunner: Sendable {
                     || $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
             }), let pins = try? Data(contentsOf: request.source.resolvedVersionsFile),
                let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins) {
-                // Git alternates can contain absolute paths. When the job image moves,
-                // retire its old generation alongside other obsolete checkouts.
+                // Git alternates and origin URLs can point into the original package workspace.
                 var generation = pins
-                if packageWorkspacesMoveWithStorage {
-                    generation.append(0)
-                    generation.append(contentsOf: packageWorkspacesDirectory.path(percentEncoded: false).utf8)
-                }
+                generation.append(0)
+                generation.append(contentsOf: packageWorkspacesDirectory.path(percentEncoded: false).utf8)
                 let key = SHA256.hash(data: generation).map { String(format: "%02x", $0) }.joined()
                 if graph.pins.allSatisfy({ $0.state.revision != nil }) {
                     packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory, key: key, pins: graph)

@@ -4,7 +4,7 @@
 
 **Upgrading to the `.noindex` layout requires a coordinated stop.** After draining jobs, stop the host service, clients and component downloads, including tools linked to XcodeRunnerKit. Update the tools together so they share the Simulator registry and the download lock.
 
-Before installing, rename the `XcodeRunnerKit` folders under `~/Library/Application Support`, `~/Library` and `~/Library/Caches` to `XcodeRunnerKit.noindex`. Update saved absolute paths in storage selections, runner registrations and hooks. Move retained ZIPs from `Distribution` to `Archives.noindex` on the job disk. Keep `Distribution.json` in place. The installer starts with an empty configuration if the new root is missing. Keychain accounts stay the same.
+Before installing, rename the `XcodeRunnerKit` folders under `~/Library/Application Support`, `~/Library` and `~/Library/Caches` to `XcodeRunnerKit.noindex`. Update saved absolute paths in storage selections, runner registrations and hooks. As the runner account, create `Archives.noindex` on the job disk with mode `0700` and move retained ZIPs there from `Distribution`. Keep `Distribution.json` in place. The installer starts with an empty configuration if the new root is missing. Keychain accounts stay the same.
 
 1. Turn off **Take new jobs** and wait for running jobs and cleanup to finish.
 2. On runners that execute submitted workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [service installation](NativeHost.md#install) with an app signed by the same team. Update the coordinator first, then its runners and clients. The installer keeps `XcodeHomeRunner.previous.app`. On a paired Mac, replace the app in Applications.

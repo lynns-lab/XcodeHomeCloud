@@ -222,8 +222,18 @@ package struct HostInstallation: Sendable {
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
         package var runnersDirectory: URL { directory.appending(path: "Runners") }
 
+        package func jobDirectoriesAvailable() throws -> Bool {
+            try checkSelectedVolume()
+            // A mount point can remain on the startup disk after the job disk disconnects.
+            return [workDirectory, buildDirectory].allSatisfy { url in
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path(percentEncoded: false), isDirectory: &isDirectory)
+                    && isDirectory.boolValue
+            }
+        }
+
         @concurrent package func archiveDirectory() async throws -> URL {
-            try requireAvailableParent()
+            guard try jobDirectoriesAvailable() else { throw ConfigurationError.wrongVolume(directory) }
             let folder = directory.appending(path: "Archives.noindex")
             try createManagedDirectory(folder)
             var info = stat()

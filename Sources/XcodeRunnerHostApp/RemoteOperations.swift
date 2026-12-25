@@ -637,16 +637,10 @@ final class RemoteOperations {
     }
 
     @concurrent nonisolated static func requireStorage(_ storage: HostInstallation.Storage) async throws {
-        try storage.checkSelectedVolume()
-        // Creating the folders of storage that is not mounted would run the operation on the startup volume.
-        for location in [storage.workDirectory, storage.buildDirectory] {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: location.path(percentEncoded: false), isDirectory: &isDirectory),
-                  isDirectory.boolValue else {
-                throw RemoteOperationFailure(
-                    "\(HostPane.macName)'s storage is not available at \(storage.directory.path(percentEncoded: false))."
-                )
-            }
+        guard try storage.jobDirectoriesAvailable() else {
+            throw RemoteOperationFailure(
+                "\(HostPane.macName)'s storage is not available at \(storage.directory.path(percentEncoded: false))."
+            )
         }
     }
 
