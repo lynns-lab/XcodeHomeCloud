@@ -4,6 +4,7 @@ import CryptoKit
 import DistributionKit
 import Foundation
 import Network
+import Observation
 import ParameterStoreKit
 import SecretsManagerKit
 import Synchronization
@@ -111,13 +112,17 @@ struct HostPairingTests {
     /// Pairs the Macs as a person does after seeing the same code on both.
     func pair(_ macs: PairedMacs, with management: HostManagement, access: MacAccess = .developer) async throws -> PairedMac {
         let endpoint = try await waitToPair(management, as: macs.role)
-        let pairing = Task { try await macs.pair(at: endpoint, access: access) }
-        try await waitForObservation { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
-        #expect(management.pairingWindow?.request?.access == access)
-        #expect(macs.codeConfirmation?.code == management.pairingWindow?.request?.code)
-        macs.confirmCode()
-        management.allowPairing()
-        return try await pairing.value
+        @MainActor func confirm() async throws {
+            try await waitForObservation { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
+            #expect(management.pairingWindow?.request?.access == access)
+            #expect(macs.codeConfirmation?.code == management.pairingWindow?.request?.code)
+            macs.confirmCode()
+            management.allowPairing()
+        }
+        async let confirmation: Void = confirm()
+        let paired = try await macs.pair(at: endpoint, access: access)
+        try await confirmation
+        return paired
     }
 
     /// A connection that sends pairing messages without the coordinator's checks.
@@ -1000,19 +1005,9 @@ struct HostPairingTests {
         return tool
     }
 
-    /// Runs Git and suspends until it exits. Every test of this suite runs on the main actor, so blocking it for a
-    /// process holds up the replies that the other tests wait for.
     func git(_ arguments: String..., in directory: URL) async throws {
-        let git = Process()
-        git.executableURL = URL(filePath: "/usr/bin/git")
-        git.arguments = ["-C", directory.path(percentEncoded: false), "-c", "user.name=Test", "-c", "user.email=test@example.com"] + arguments
-        git.standardOutput = FileHandle.nullDevice
-        // A cancelled test waits for Git too: reading the status of a process that is still running raises an exception.
-        try await withCheckedThrowingContinuation { (exit: CheckedContinuation<Void, any Error>) in
-            git.terminationHandler = { _ in exit.resume() }
-            do { try git.run() } catch { exit.resume(throwing: error) }
-        }
-        #expect(git.terminationStatus == 0)
+        try await runFixtureTool("/usr/bin/git", ["-C", directory.path(percentEncoded: false),
+            "-c", "user.name=Test", "-c", "user.email=test@example.com"] + arguments)
     }
 
     /// A coordinator that a paired Mac paired with, and a checkout on the paired Mac with a file for each state that Git
@@ -1548,14 +1543,19 @@ struct HostPairingTests {
     }
 }
 
-final class RunActivityCounter: Sendable {
+@Observable final class RunActivityCounter: Sendable {
     private let counts = Mutex((started: 0, ended: 0))
 
     var started: Int { counts.withLock { $0.started } }
-    var active: Int { counts.withLock { $0.started - $0.ended } }
+    var active: Int {
+        access(keyPath: \.active)
+        return counts.withLock { $0.started - $0.ended }
+    }
 
     func begin() -> () -> Void {
-        counts.withLock { $0.started += 1 }
-        return { self.counts.withLock { $0.ended += 1 } }
+        withMutation(keyPath: \.active) { counts.withLock { $0.started += 1 } }
+        return {
+            self.withMutation(keyPath: \.active) { self.counts.withLock { $0.ended += 1 } }
+        }
     }
 }

@@ -397,7 +397,7 @@ extension HostPairingTests {
         details.repositories = [.init(id: repository.id, fullName: repository.fullName, error: "Approval missing")]
         let receipt = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .finishing, details: details, activity: [])
         _ = try await HostLink.send(receipt, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
-        try await waitUntil { !pane.isSaving }
+        try await waitForObservation { !pane.isSaving }
         #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
         #expect(!pane.showsSave && !pane.canEditPublicStorage && !pane.hasEdits)
         let hostModel = serviceWindow(host)
@@ -666,7 +666,7 @@ extension HostPairingTests {
         changed.environment = []
         overview[jobOptions: .environment] = []
         overview.save()
-        try await waitUntil { !overview.isSaving }
+        try await waitForObservation { !overview.isSaving }
         #expect(!overview.hasEdits)
         #expect(host.jobOptions == changed)
         #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id).environment == [enabled])

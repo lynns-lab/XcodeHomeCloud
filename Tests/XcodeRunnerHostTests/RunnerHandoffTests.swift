@@ -167,9 +167,7 @@ extension HostPairingTests {
         await #expect(throws: (any Error).self) { try await host.installation.prepareStorageForLaunch() }
         #expect(try host.installation.storage()?.directory == storage.directory)
         // Leave the backing device attached, as can happen on an interrupted mount.
-        let unmount = try Process.run(URL(filePath: "/usr/sbin/diskutil"), arguments: ["unmount", host.installation.macOSJobMount.path])
-        unmount.waitUntilExit()
-        try #require(unmount.terminationStatus == 0)
+        try await runFixtureTool("/usr/sbin/diskutil", ["unmount", host.installation.macOSJobMount.path])
         await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
         #expect(slot.selected == nil)
         let installation = host.installation

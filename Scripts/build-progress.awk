@@ -1,5 +1,5 @@
 # Keep test events and the timing summary. The full build log is replayed on failure.
-/^(Test Suite |◇ Test run started|Build Timing Summary)/ { detail = 1 }
+/^(Test [Ss]uite |◇ Test run started|Build Timing Summary)/ { detail = 1 }
 detail || /^(Resolve Package Graph|Resolved source packages:|CreateBuildDescription|Testing started|note: [0-9]+ hits? \/ |\*\*)/ || /: (error|warning): / {
     print
     fflush()

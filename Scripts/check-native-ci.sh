@@ -28,21 +28,27 @@ probe_temp="$RUNNER_TEMP"
 wait "$!" || probe_temp=
 package_test() {
     local action=$1 start=$SECONDS
-    local -a cache=()
+    local -a options=() parallel=(-parallel-testing-enabled NO)
     trap cancel_jobs TERM
     [[ -n "$probe_temp" ]] || return 1
     if [[ -z "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
-        cache=(--compilation-cache "$RUNNER_TEMP/PackageCAS")
+        options=(--compilation-cache "$RUNNER_TEMP/PackageCAS")
+    fi
+    if [[ "$action" == test-without-building ]]; then
+        # Each host test can launch processes and local listeners. Limit Swift Testing
+        # inside one worker so the CLI checks can still run alongside it.
+        options+=(--environment TEST_RUNNER_SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=8)
+        parallel=(-parallel-testing-enabled YES -parallel-testing-worker-count 1)
     fi
     echo "Running $action for XcodeRunnerKit-Package"
     "$cli" "$action" --local \
         --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
         --destination 'platform=macOS,arch=arm64' \
         --pool-directory "$RUNNER_TEMP/Pool" --derived-data "$derived" \
-        ${cache[@]+"${cache[@]}"} --map-source-directory \
+        ${options[@]+"${options[@]}"} --map-source-directory \
         --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
         -- -onlyUsePackageVersionsFromResolvedFile -skipMacroValidation \
-        -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/$action.log" | awk -f Scripts/build-progress.awk &
+        "${parallel[@]}" -jobs 3 2>&1 | tee "$RUNNER_TEMP/$action.log" | awk -f Scripts/build-progress.awk &
     if ! wait "$!"; then
         sed 's/^/[build log] /' "$RUNNER_TEMP/$action.log"
         return 1

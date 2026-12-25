@@ -118,14 +118,7 @@ extension HostPairingTests {
         try Data("platform".utf8).write(to: plugin.appending(component: "Info.plist"))
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         let file = root.appending(component: "service.tar.gz")
-        let tar = Process()
-        tar.executableURL = URL(filePath: "/usr/bin/tar")
-        tar.arguments = ["-czf", file.path, "-C", source.path, "libexec", "manifest.json"]
-        try await withCheckedThrowingContinuation { (exit: CheckedContinuation<Void, any Error>) in
-            tar.terminationHandler = { _ in exit.resume() }
-            do { try tar.run() } catch { exit.resume(throwing: error) }
-        }
-        try #require(tar.terminationStatus == 0)
+        try await runFixtureTool("/usr/bin/tar", ["-czf", file.path, "-C", source.path, "libexec", "manifest.json"])
         let archive = try Data(contentsOf: file)
         let checksum = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
         let release = """
