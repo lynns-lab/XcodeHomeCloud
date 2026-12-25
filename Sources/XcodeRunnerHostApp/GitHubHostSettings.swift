@@ -41,6 +41,17 @@ final class GitHubHostSettings {
 
     @ObservationIgnored private let queueNow: @MainActor () -> ContinuousClock.Instant
     @ObservationIgnored private var queueQuotas: [Int: GitHubClient.QueueQuota] = [:]
+    private struct CompilerRun: Hashable {
+        let generation: Int
+        let scope: CompilerScope
+        let run: Int64
+    }
+    private struct CompilerCheck {
+        let task: Task<GitHubClient.CompilerAccess, any Error>
+        var waiters = 0
+    }
+    @ObservationIgnored private var compilerChecks: [CompilerRun: CompilerCheck] = [:]
+
     private final class CompletedRuns {
         var page: GitHubClient.Page<[GitHubClient.CompletedRun]>?
         var read: [ActionAttempt: Date] = [:]
@@ -907,11 +918,43 @@ final class GitHubHostSettings {
 
     func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, completed: Bool) async throws -> GitHubClient.CompilerAccess {
         guard let account, compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        try Task.checkCancellation()
+        let key = CompilerRun(generation: accountGeneration, scope: scope, run: job.run)
         let quota = quota(for: account.id)
-        let allowed = try await authenticated { token in
-            try await client.compilerAccess(job, in: scope, token: token, quota: quota, completed: completed)
+        func verify() async throws -> GitHubClient.CompilerAccess {
+            try await authenticated { token in
+                try await client.compilerAccess(job, in: scope, token: token, quota: quota, completed: completed)
+            }
         }
-        return compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope ? allowed : .denied
+
+        // Initial access depends on the run. Publication also depends on the
+        // particular runner and its conclusion, even on a rerun of the same SHA.
+        let allowed: GitHubClient.CompilerAccess
+        if completed {
+            allowed = try await verify()
+        } else {
+            let check = compilerChecks[key]?.task ?? Task {
+                defer { if !Task.isCancelled { compilerChecks[key] = nil } }
+                return try await verify()
+            }
+            compilerChecks[key, default: CompilerCheck(task: check)].waiters += 1
+            allowed = try await withTaskCancellationHandler {
+                try await check.value
+            } onCancel: {
+                Task { @MainActor in
+                    guard self.compilerChecks[key]?.task == check else { return }
+                    self.compilerChecks[key]?.waiters -= 1
+                    if self.compilerChecks[key]?.waiters == 0 {
+                        self.compilerChecks[key] = nil
+                        check.cancel()
+                    }
+                }
+            }
+        }
+        try Task.checkCancellation()
+        guard accountGeneration == key.generation,
+              compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        return allowed
     }
 
     func selectedPrivateRepository(_ id: Int) -> GitHubRepository? {

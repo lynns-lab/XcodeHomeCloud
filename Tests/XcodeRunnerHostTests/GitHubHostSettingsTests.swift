@@ -137,6 +137,47 @@ struct GitHubHostSettingsTests {
         """
     }
 
+    @Test func onlyOverlappingLookupsShareTheRunCheck() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}]}"#
+        let path = "/repositories/1"
+        let run = GitHubTestTransport.Reply(path: path + "/actions/runs/8", body: #"{"id":8,"event":"pull_request","head_sha":"current"}"#)
+        let (github, _) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: [
+            run, .init(path: path, body: #"{"id":1,"visibility":"public","owner":{"id":42},"default_branch":"main"}"#),
+            run, .init(path: path, body: #"{"id":1,"visibility":"private","owner":{"id":42},"default_branch":"main"}"#),
+        ])
+        let scope = CompilerScope(repository: 1, owner: 42, isPublic: true)
+        let first = CompilerJobID(run: 8, runner: 11, name: "vm-1")
+        let second = CompilerJobID(run: 8, runner: 12, name: "vm-2")
+        let a = Task.immediate { try await github.compilerAccess(first, in: scope, completed: false) }
+        let b = Task.immediate { try await github.compilerAccess(second, in: scope, completed: false) }
+        a.cancel()
+        await #expect(throws: CancellationError.self) { try await a.value }
+        #expect(try await b.value == .read)
+        #expect(try await github.compilerAccess(first, in: scope, completed: false) == .denied)
+    }
+
+    @Test func cancellingTheLastCompilerLookupStopsTheGitHubCheck() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}]}"#
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let (github, _) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: [
+            .init(path: "/repositories/1/actions/runs/8", body: #"{"id":8,"event":"pull_request","head_sha":"current"}"#, beforeReply: {
+                signal.finish()
+                for await _ in pending {}
+            })
+        ])
+        let scope = CompilerScope(repository: 1, owner: 42, isPublic: true)
+        let task = Task { try await github.compilerAccess(.init(run: 8, runner: 11, name: "vm"), in: scope, completed: false) }
+        for await _ in started {}
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test(arguments: [(false, "success"), (true, "success"), (true, "failure")])
     func aSmallCompilerUpdateReachesTheCoordinatorAfterOneJob(pending: Bool, conclusion: String) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

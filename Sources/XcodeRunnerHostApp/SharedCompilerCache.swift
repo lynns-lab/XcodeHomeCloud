@@ -342,6 +342,7 @@ actor CompilerSession {
                 }
                 return result
             } catch {
+                guard !Task.isCancelled else { return nil }
                 failed = true
                 unreferenced.removeAll()
                 batches.removeAll()
@@ -420,7 +421,8 @@ actor CompilerSession {
 /// The first lookup binds the job to one authenticated scope until the listener exits.
 actor CompilerJobSession {
     private let open: (@Sendable (Int64) async -> CompilerSession?)?
-    private var opening: Task<Void, Never>?
+    private var opening: (task: Task<Void, Never>, started: ContinuousClock.Instant)?
+    private var admittedAt: ContinuousClock.Instant?
     private var session: CompilerSession?
     private var disconnected = false
     private var canUpload = true
@@ -437,27 +439,41 @@ actor CompilerJobSession {
         opening = nil
         guard !ended else { return }
         session = result
+        admittedAt = HostLink.clock.now
         canUpload = writable
         disconnected = result == nil
     }
 
     func handle(_ message: CacheMessage) async -> Data? {
         guard available else { return nil }
-        let started = HostLink.clock.now
-        if opening != nil {
-            // Concurrent warm-ups need the same grant. Ordinary lookups can
-            // compile locally while the coordinator checks the job.
-            guard case .checkAccess = message.operation else { return nil }
-        } else if let open, session == nil {
-            guard let run = message.runID, run > 0 else { return nil }
-            opening = Task { [weak self] in
-                let result = await open(run)
-                await self?.opened(result, writable: result?.acceptsWrites == true)
+        let started: ContinuousClock.Instant
+        if let opening {
+            switch message.operation {
+            case .read:
+                // Xcode asks for many keys at once. They share the first lookup's
+                // deadline, so a slow GitHub check costs at most one wait.
+                started = opening.started
+                guard HostLink.clock.now < started + CompilerStore.lookupTimeout else { return nil }
+            case .checkAccess:
+                started = HostLink.clock.now
+            case .stage, .discard:
+                return nil
+            }
+        } else {
+            started = HostLink.clock.now
+            if let open, session == nil {
+                guard let run = message.runID, run > 0 else { return nil }
+                let task = Task { [weak self] in
+                    let result = await open(run)
+                    await self?.opened(result, writable: result?.acceptsWrites == true)
+                }
+                opening = (task, started)
             }
         }
+        let deadline = started + CompilerStore.lookupTimeout
         let (responses, continuation) = AsyncStream<(Data?, Bool, Bool)>.makeStream()
         let task = Task { [opening] in
-            await opening?.value
+            await opening?.task.value
             guard !Task.isCancelled, !ended else {
                 continuation.finish()
                 return
@@ -469,7 +485,7 @@ actor CompilerJobSession {
             continuation.finish()
         }
         let timeout = Task {
-            do { try await HostLink.clock.sleep(until: started + CompilerStore.lookupTimeout, tolerance: nil) } catch { return }
+            do { try await HostLink.clock.sleep(until: deadline, tolerance: nil) } catch { return }
             continuation.finish()
         }
         defer {
@@ -481,8 +497,10 @@ actor CompilerJobSession {
             canUpload = canUpload && writable
             return disconnected || ended ? nil : value
         }
-        // GitHub checks share the coordinator's API queue and can outlast a compiler lookup.
-        guard opening == nil, available else { return nil }
+        guard !Task.isCancelled, opening == nil, available else { return nil }
+        // A check that left less than one full coordinator read can explain this
+        // miss. A stalled read with the full budget should fall back for the job.
+        if let admittedAt, admittedAt + CompilerStore.coordinatorTimeout > deadline { return nil }
         disconnected = true
         if let session {
             self.session = nil
@@ -498,7 +516,7 @@ actor CompilerJobSession {
 
     func finish() async {
         ended = true
-        opening?.cancel()
+        opening?.task.cancel()
         if !disconnected { await session?.finish() }
     }
 

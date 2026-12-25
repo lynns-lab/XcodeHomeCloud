@@ -565,6 +565,62 @@ struct HostInstallationTests {
         #expect(buffer.canReserve(key, Data(repeating: 0, count: limit)))
     }
 
+    @Test(.timeLimit(.minutes(1))) func concurrentCompilerReadsUseTheSameGitHubCheck() async throws {
+        let (waiting, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let job = CompilerJobSession { _ in
+            for await _ in waiting {}
+            return CompilerSession(read: { $0.digest }, submit: nil)
+        }
+        let first = CacheKey(.action, hashing: Data("first".utf8))
+        let next = CacheKey(.action, hashing: Data("next".utf8))
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            let a = Task { await job.handle(CacheMessage(.read(first), runID: 1)) }
+            try await clock.waitForTimer(after: CompilerStore.lookupTimeout)
+            clock.advance(by: .milliseconds(1))
+            let b = Task { await job.handle(CacheMessage(.read(next), runID: 1)) }
+            try await clock.waitForCurrentTimeRead()
+            release.finish()
+            #expect(await a.value == first.digest)
+            #expect(await b.value == next.digest)
+            #expect(await !job.acceptsWrites)
+            await job.finish()
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aStalledReadDisablesTheCacheOnlyAfterAFullTransferWindow(lateAdmission: Bool) async throws {
+        let clock = ManualClock()
+        let (waiting, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let slow = CacheKey(.action, hashing: Data("slow".utf8))
+        let next = CacheKey(.action, hashing: Data("next".utf8))
+        let job = CompilerJobSession { _ in
+            for await _ in waiting {}
+            return CompilerSession(read: { key in
+                if key == slow { try await clock.sleep(for: CompilerStore.lookupTimeout + .seconds(1)) }
+                return key.digest
+            }, submit: { _ in })
+        }
+        try await HostLink.$clock.withValue(clock) {
+            let check = Task { await job.handle(CacheMessage(.checkAccess, runID: 1)) }
+            try await clock.waitForTimer(after: CompilerStore.lookupTimeout)
+            let remaining = lateAdmission ? Duration.milliseconds(50) : CompilerStore.lookupTimeout
+            clock.advance(by: CompilerStore.lookupTimeout - remaining)
+            let read = Task { await job.handle(CacheMessage(.read(slow), runID: 1)) }
+            try await clock.waitForTimer(after: remaining, count: 2)
+            release.finish()
+            #expect(await check.value != nil)
+            try await clock.waitForTimer(after: CompilerStore.lookupTimeout + .seconds(1))
+            clock.advance(by: remaining)
+            #expect(await read.value == nil)
+            #expect(await job.handle(CacheMessage(.read(next), runID: 1)) == (lateAdmission ? next.digest : nil))
+            #expect(await job.acceptsWrites == lateAdmission)
+            await job.finish()
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func slowGitHubAdmissionOnlyMissesLookupsWhilePending() async throws {
         let (waiting, release) = AsyncStream<Void>.makeStream()
         defer { release.finish() }
@@ -578,8 +634,12 @@ struct HostInstallationTests {
         try await HostLink.$clock.withValue(clock) {
             let first = Task { await job.handle(message) }
             try await clock.waitForTimer(after: CompilerStore.lookupTimeout)
-            clock.advance(by: CompilerStore.lookupTimeout)
+            clock.advance(by: .seconds(1))
+            let concurrent = Task { await job.handle(message) }
+            try await clock.waitForCurrentTimeRead()
+            clock.advance(by: CompilerStore.lookupTimeout - .seconds(1))
             #expect(await first.value == nil)
+            #expect(await concurrent.value == nil)
             try #require(await job.available)
             #expect(await !job.acceptsWrites)
             #expect(await job.handle(message) == nil)

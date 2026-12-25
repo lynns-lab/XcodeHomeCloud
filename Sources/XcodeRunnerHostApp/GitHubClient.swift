@@ -103,6 +103,7 @@ struct GitHubClient: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     let transport: Transport
     private let logTransport: Transport
+    private let session: URLSession?
 
     /// One account's background pages. Authorization uses the normal transport directly.
     actor QueueQuota {
@@ -173,11 +174,13 @@ struct GitHubClient: Sendable {
     }
 
     init(session: URLSession = URLSession(configuration: .ephemeral)) {
+        self.session = session
         transport = { try await session.data(for: $0) }
         logTransport = { try await session.data(for: $0, delegate: LogRedirect()) }
     }
 
     init(transport: @escaping Transport) {
+        session = nil
         self.transport = transport
         logTransport = transport
     }
@@ -736,12 +739,18 @@ struct GitHubClient: Sendable {
         let base = "repositories/\(scope.repository)"
         let runPath = "\(base)/actions/runs/\(job.run)"
         let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
+        // An idle connection from an earlier job can spend the entire compiler
+        // lookup budget waiting for a retry. Reuse connections within this check.
+        let checkSession = session.map { URLSession(configuration: $0.configuration) }
+        defer { checkSession?.finishTasksAndInvalidate() }
+        let client = checkSession.map(GitHubClient.init(session:)) ?? self
         let source = ReadSource(quota: quota, repository: scope.repository)
         func load<T: Decodable & Sendable>(_ path: String) async throws -> T {
             let url = URL(string: "https://api.github.com/")!.appending(path: path)
-            return try await page(url, accessToken: token, source: source, cachePolicy: fresh, previous: nil) {
+            let page = try await client.page(url, accessToken: token, source: source, cachePolicy: fresh, previous: nil) {
                 try JSONDecoder().decode(T.self, from: $0)
-            }.contents
+            }
+            return page.contents
         }
         let run: Run = try await load(runPath)
         guard run.id == job.run, ["push", "pull_request", "workflow_dispatch"].contains(run.event) else { return .denied }
@@ -770,9 +779,11 @@ struct GitHubClient: Sendable {
         if !completed { return .contribute }
         // A rerun may have started since this one-job listener exited. Its runner ID is unique across attempts.
         var unused: [URL: Page<[Job]>] = [:]
-        let jobs: [Job] = try await pages(path: "\(runPath)/jobs", accessToken: token,
-                                         query: [.init(name: "filter", value: "all")], source: source, cachePolicy: fresh,
-                                         previous: [:], saving: &unused) {
+        let jobs: [Job] = try await client.pages(
+            path: "\(runPath)/jobs", accessToken: token,
+            query: [.init(name: "filter", value: "all")], source: source, cachePolicy: fresh,
+            previous: [:], saving: &unused
+        ) {
             try JSONDecoder().decode(Jobs.self, from: $0).jobs
         }
         guard let match = jobs.first(where: { $0.runner_id == job.runner && $0.runner_name == job.name }) else { return .read }
