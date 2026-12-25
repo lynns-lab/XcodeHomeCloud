@@ -265,8 +265,8 @@ struct GitHubHostSettingsTests {
                 """#),
              .init(path: path, body: #"{"id":1,"visibility":"\#(visibility)","owner":{"id":42},"default_branch":"trunk"}"#)]
         }
-        let open = #"{\#(refs),"state":"open","merged_at":null,"merge_commit_sha":null}"#
-        let merged = #"{\#(refs),"state":"closed","merged_at":"2026-01-01T01:00:00Z","merge_commit_sha":"accepted"}"#
+        let open = #"{\#(refs),"state":"open","merged_at":null}"#
+        let merged = #"{\#(refs),"state":"closed","merged_at":"2026-01-01T01:00:00Z"}"#
         let pull = path + "/pulls/5"
         var replies = grant() + grant()
         replies.append(.init(path: path + "/actions/runs/8/jobs", body: #"""
@@ -280,8 +280,16 @@ struct GitHubHostSettingsTests {
             .init(path: pull, body: "", status: 304),
             .init(path: pull, body: merged)
         ]
-        replies += grant(1, merged: true) + [
-            .init(path: path + "/branches/" + target, body: #"{"name":"\#(target)","protected":true,"commit":{"sha":"later"}}"#),
+        let verified = grant(1, merged: true) + [
+            .init(path: path + "/branches/" + target, body: #"{"name":"\#(target)","protected":true,"commit":{"sha":"later"}}"#)
+        ]
+        let events = path + "/issues/5/events"
+        if isPrivate {
+            replies += verified + [.init(path: events, body: "[]"), .init(path: pull, body: merged)]
+        }
+        replies += verified + [
+            .init(path: events, body: #"[{"event":"referenced","commit_id":"later"}]"#, headers: ["Link": "<next>; rel=\"next\""]),
+            .init(path: events, body: #"[{"event":"merged","commit_id":"accepted"}]"#),
             .init(path: path + "/compare/accepted...later", body: #"{"status":"ahead"}"#),
             .init(path: pull, body: "{}", status: isPrivate ? 403 : 404),
             .init(path: pull, body: open, headers: ["ETag": "still-open"]),
@@ -334,6 +342,14 @@ struct GitHubHostSettingsTests {
         #expect(await reader.handle(.read(key)) == nil)
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "If-None-Match") == "open")
         await cache.publishMergedReviews()
+        if isPrivate {
+            #expect(await reader.handle(.read(key)) == nil)
+            let pending = await transport.requests.count
+            await cache.publishMergedReviews()
+            #expect(await transport.requests.count == pending)
+            clock.advance(by: .seconds(30))
+            await cache.publishMergedReviews()
+        }
         #expect(await reader.handle(.read(key)) == value)
         let scope = CompilerScope(repository: 1, owner: 42, isPublic: !isPrivate)
         let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 40_000_000_000, total: 100_000_000_000) }

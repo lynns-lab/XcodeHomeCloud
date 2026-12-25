@@ -1026,7 +1026,7 @@ final class GitHubHostSettings {
               compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
         compilerPulls[scope.repository, default: [:]][review] = page.map { poll in
             var read = CompilerPullRead(page: poll)
-            if poll.attempt.contents.status != "completed" {
+            if poll.attempt.contents.status != "completed" || poll.pull.contents.state == "closed" {
                 let delay = min((previous?.retry?.delay ?? .seconds(15)) * 2, .seconds(5 * 60))
                 read.retry = (delay, queueNow().advanced(by: delay))
             }

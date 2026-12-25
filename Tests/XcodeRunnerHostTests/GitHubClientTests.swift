@@ -127,7 +127,7 @@ struct GitHubClientTests {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let review = CompilerReview(run: 8, attempt: 1, number: 33, head: "current", branch: "develop")
         func access(head: String = "current", base: String = "develop", target: String? = "develop",
-                    merged: Bool = true, protected: Bool = true, conclusion: String = "success",
+                    merged: Bool = true, eventAvailable: Bool = true, protected: Bool = true, conclusion: String = "success",
                     linked: Int = 33, ambiguous: Bool = false, attempt: Int = 1, tip: String = "accepted") async throws -> GitHubClient.CompilerAccess {
             let time = merged ? #""2026-01-01T01:00:00Z""# : "null"
             let refs = #"""
@@ -137,7 +137,7 @@ struct GitHubClientTests {
             let also = ambiguous ? #",{"number":37,\#(refs)}"# : ""
             let transport = GitHubTestTransport([
                 .init(path: path + "/pulls/33",
-                      body: #"{"number":33,"state":"closed","merged_at":\#(time),"merge_commit_sha":"accepted",\#(refs)}"#),
+                      body: #"{"number":33,"state":"closed","merged_at":\#(time),\#(refs)}"#),
                 .init(path: path + "/actions/runs/8/attempts/1", body: #"""
                     {"id":8,"run_attempt":\#(attempt),"event":"pull_request","status":"completed","conclusion":"\#(conclusion)",
                      "head_repository":{"id":7},"head_branch":"work","head_sha":"current",
@@ -145,6 +145,8 @@ struct GitHubClientTests {
                     """#),
                 .init(path: path, body: #"{"id":7,"visibility":"public","owner":{"id":2},"default_branch":"main"}"#),
                 .init(path: path + "/branches/develop", body: #"{"name":"develop","protected":\#(protected),"commit":{"sha":"\#(tip)"}}"#),
+                .init(path: path + "/issues/33/events", body: eventAvailable
+                      ? #"[{"event":"merged","commit_id":"accepted"}]"# : "[]"),
                 .init(path: path + "/compare/accepted..." + tip, body: #"{"status":"diverged"}"#)
             ])
             let (access, _) = try await transport.client.compilerAccess(for: review, in: scope, token: "fixture", quota: .init(), branch: target)
@@ -155,6 +157,7 @@ struct GitHubClientTests {
         #expect(try await access(base: "other") == .read)
         #expect(try await access(target: nil) == .read)
         #expect(try await access(merged: false) == .read)
+        #expect(try await access(eventAvailable: false) == .pending)
         #expect(try await access(protected: false) == .read)
         #expect(try await access(conclusion: "failure") == .read)
         #expect(try await access(attempt: 2) == .read)
