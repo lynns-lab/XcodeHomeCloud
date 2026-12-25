@@ -202,6 +202,8 @@ struct HostInstallationTests {
         let reopened = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
         #expect(try await reopened.reviews(in: scope) == [review])
         #expect(try await reopened.missing(manifest, in: scope) == manifest)
+        #expect(try await reopened.missing(manifest, in: scope, review: review).isEmpty)
+        #expect(try await reopened.missing(manifest, in: scope, review: unrelated) == manifest)
         #expect(try await reopened.read(action, in: scope) == nil)
         #expect(try await reopened.read(key, in: scope) == nil)
         let full = CompilerStore(storage: storage) { _ in CacheVolume(available: 0, total: 100_000_000_000) }
@@ -615,8 +617,8 @@ struct HostInstallationTests {
             var batch = SharedCompilerCache.Batch(coordinator: nil, scope: .init(repository: 1, owner: 2, isPublic: true))
             let a = CompilerJobID(run: 1, runner: 1, name: "first")
             let b = CompilerJobID(run: 2, runner: 2, name: "second")
-            let accepted = batch.append([key: first], from: a, limit: first.size)
-            let reused = batch.append([key: second], from: b, limit: first.size)
+            let accepted = batch.append(.init(entries: [key: first]), from: a, limit: first.size)
+            let reused = batch.append(.init(entries: [key: second]), from: b, limit: first.size)
             #expect(accepted && reused)
             #expect(batch.manifests.map(\.job) == [a, b])
             #expect(batch.bytes == first.size)
@@ -672,10 +674,19 @@ struct HostInstallationTests {
         lookup.entries = ["value": try result.serializedData()]
         let combined = try lookup.serializedData()
         let limit = extra.count + combined.count + 2 * key.digest.count
-        let buffer = CompilerBuffer(capacity: 2 * limit, batchLimit: limit)
+        let buffer = CompilerBuffer(capacity: 3 * limit, batchLimit: limit)
         let uploads = Mutex<[[CacheKey: Data]]>([])
-        let job = CompilerSession(buffer: buffer, read: { _ in nil }) { entries in
-            uploads.withLock { $0.append(entries.mapValues(\.data)) }
+        let job = CompilerSession(buffer: buffer, read: { _ in nil }) { offer in
+            let manifest = CompilerManifest(job: CompilerJobID(run: 1, runner: 7, name: "test"),
+                                            keys: Set(offer.entries.keys), soleConsumers: offer.soleConsumers)
+            if offer.entries[first] != nil {
+                // Both actions use this object. The first is cached, the next batch still needs it.
+                #expect(manifest.requested(from: [key]) == [key])
+            } else {
+                #expect(manifest.requested(from: [other]).isEmpty)
+                #expect(manifest.requested(from: [second, other]) == [second, other])
+            }
+            uploads.withLock { $0.append(offer.entries.mapValues(\.data)) }
         }
         _ = await job.handle(.stage(key, bytes))
         _ = await job.handle(.stage(other, extra))
@@ -683,6 +694,15 @@ struct HostInstallationTests {
         _ = await job.handle(.stage(CacheKey(.action, hashing: Data("oversized".utf8)), combined))
         _ = await job.handle(.stage(first, action))
         _ = await job.handle(.stage(second, combined))
+
+        // A rejected action must not make the second output look shared.
+        object.blob.data.append(0)
+        let larger = try object.serializedData()
+        let third = CacheKey(.object, hashing: larger)
+        result.primary.reference.id = third.digest
+        lookup.entries = ["value": try result.serializedData()]
+        _ = await job.handle(.stage(third, larger))
+        _ = await job.handle(.stage(CacheKey(.action, hashing: Data("late".utf8)), try lookup.serializedData()))
         #expect(uploads.withLock { $0.isEmpty })
         await job.finish()
         #expect(uploads.withLock { $0 } == [[key: bytes, first: action], [other: extra, second: combined]])
@@ -806,7 +826,9 @@ struct HostInstallationTests {
         let value = try lookup.serializedData()
         let key = CacheKey(.action, hashing: Data("key".utf8))
         let uploads = Mutex<[[CacheKey: Data]]>([])
-        let submit: @Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void = { entries in uploads.withLock { $0.append(entries.mapValues(\.data)) } }
+        let submit: @Sendable (CompilerSession.Offer) async -> Void = { offer in
+            uploads.withLock { $0.append(offer.entries.mapValues(\.data)) }
+        }
         let unavailable = CompilerJobSession { _ in nil }
         #expect(await unavailable.handle(CacheMessage(.read(key), runID: 1)) == nil)
         #expect(await !unavailable.available)

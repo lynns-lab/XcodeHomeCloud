@@ -25,6 +25,17 @@ struct CompilerJobID: Codable, Hashable, Sendable {
 struct CompilerManifest: Codable, Sendable {
     let job: CompilerJobID
     let keys: Set<CacheKey>
+    // Only direct outputs with a single consumer can be omitted with that action.
+    // Other objects can be needed through another output or a later batch.
+    var soleConsumers: [CacheKey: CacheKey]?
+
+    func requested(from missing: Set<CacheKey>) -> Set<CacheKey> {
+        keys.filter { key in
+            guard missing.contains(key) else { return false }
+            guard let action = soleConsumers?[key] else { return true }
+            return missing.contains(action)
+        }
+    }
 
     static func fits(_ manifests: [CompilerManifest], adding entries: Int? = nil) -> Bool {
         manifests.count + (entries == nil ? 0 : 1) <= 64
@@ -356,11 +367,16 @@ final class CompilerBuffer: Sendable {
 
 /// A session belongs to one listener job. Guest messages have no authority to select a scope or grant write access.
 actor CompilerSession {
+    struct Offer: Sendable {
+        var entries: [CacheKey: CompilerBuffer.Entry] = [:]
+        var soleConsumers: [CacheKey: CacheKey] = [:]
+    }
+
     private let usesReplica: Bool
     private let read: @Sendable (CacheKey) async throws -> Data?
-    private let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
-    private var pending: Set<CacheKey> = []
-    private var batches: [[CacheKey: CompilerBuffer.Entry]] = []
+    private let submit: (@Sendable (Offer) async -> Void)?
+    private var batchForKey: [CacheKey: Int] = [:]
+    private var batches: [Offer] = []
     private var batchBytes = 0
     private var unreferenced: [CacheKey: (entry: CompilerBuffer.Entry, hasReferences: Bool)] = [:]
     private var resolvedObjects: Set<CacheKey> = []
@@ -373,7 +389,7 @@ actor CompilerSession {
 
     init(buffer: CompilerBuffer = CompilerBuffer(), usesReplica: Bool = false,
          read: @escaping @Sendable (CacheKey) async throws -> Data?,
-         submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?) {
+         submit: (@Sendable (Offer) async -> Void)?) {
         self.buffer = buffer
         self.usesReplica = usesReplica
         self.read = read
@@ -383,7 +399,7 @@ actor CompilerSession {
     var available: Bool { !ended && !failed }
     // This flag is cached by the guest. Temporary pressure must not revoke a job's write access.
     var acceptsWrites: Bool {
-        available && !discarded && submit != nil && pending.count < CacheKey.maxEntries
+        available && !discarded && submit != nil && batchForKey.count < CacheKey.maxEntries
             && buffer.capacity - committedBytes > 32 // A digest and its payload must both fit.
     }
 
@@ -415,7 +431,7 @@ actor CompilerSession {
             batches.removeAll()
             return nil
         case .stage(let key, let data):
-            guard acceptsWrites, !pending.contains(key), unreferenced[key] == nil,
+            guard acceptsWrites, batchForKey[key] == nil, unreferenced[key] == nil,
                   key.digest.count + data.count <= buffer.capacity - committedBytes else { return nil }
             // Reservations deduplicate against other jobs even if no free bytes remain.
             guard !underPressure || buffer.canReserve(key, data) else {
@@ -424,7 +440,7 @@ actor CompilerSession {
             }
             // Xcode gets an object ID from a save before referencing that output.
             guard key.accepts(data), let references = try? key.references(in: data),
-                  references.allSatisfy({ pending.contains($0) || unreferenced[$0] != nil || resolvedObjects.contains($0) })
+                  references.allSatisfy({ batchForKey[$0] != nil || unreferenced[$0] != nil || resolvedObjects.contains($0) })
             else { return nil }
             guard let entry = buffer.reserve(key, data) else {
                 unreferenced.removeAll()
@@ -439,40 +455,60 @@ actor CompilerSession {
                 var group = [key: entry]
                 var bytes = entry.size
                 guard bytes <= buffer.batchLimit else { return nil }
+                var exclusive = Set(references)
+                var shared: [CacheKey: Int] = [:]
                 var needed = references
                 while let object = needed.popLast() {
-                    if group[object] != nil || pending.contains(object) { continue }
+                    if let earlier = batchForKey[object] {
+                        shared[object] = earlier
+                        continue
+                    }
+                    if group[object] != nil { continue }
                     if let output = unreferenced[object] {
                         group[object] = output.entry
                         bytes += output.entry.size
                         if output.hasReferences {
                             guard let children = try? object.references(in: output.entry.data) else { return nil }
+                            exclusive.subtract(children)
                             needed.append(contentsOf: children)
                         }
                     } else if usesReplica {
                         // A public Mac can retain an object after the coordinator evicts it.
                         // Offer only dependencies of new actions. The coordinator asks for missing bytes.
-                        guard let data = try? await read(object), acceptsWrites, !pending.contains(key),
+                        guard let data = try? await read(object), acceptsWrites, batchForKey[key] == nil,
                               object.accepts(data), let children = try? object.references(in: data),
                               let cached = buffer.reserve(object, data) else { return nil }
                         group[object] = cached
                         bytes += cached.size
+                        exclusive.subtract(children)
                         needed.append(contentsOf: children)
                     } else if !resolvedObjects.contains(object) { return nil }
-                    guard bytes <= buffer.batchLimit, pending.count + group.count <= CacheKey.maxEntries else { return nil }
+                    guard bytes <= buffer.batchLimit, batchForKey.count + group.count <= CacheKey.maxEntries else { return nil }
                 }
                 // Commit an action's outputs in this or an earlier offer.
                 if batches.isEmpty || batchBytes + bytes > buffer.batchLimit {
-                    batches.append([:])
+                    batches.append(Offer())
                     batchBytes = 0
                 }
-                for object in group.keys where object.kind == .object { unreferenced[object] = nil }
-                pending.formUnion(group.keys)
-                batches[batches.count - 1].merge(group) { existing, _ in existing }
+                let index = batches.count - 1
+                for (id, output) in group {
+                    if let earlier = batchForKey[id] {
+                        // A replica read can yield to another action in this session.
+                        shared[id] = earlier
+                        bytes -= output.size
+                        continue
+                    }
+                    unreferenced[id] = nil
+                    batchForKey[id] = index
+                    batches[index].entries[id] = output
+                    if exclusive.contains(id) { batches[index].soleConsumers[id] = key }
+                }
+                // Only an accepted action can need a previous batch's output.
+                for (object, earlier) in shared { batches[earlier].soleConsumers[object] = nil }
                 batchBytes += bytes
                 committedBytes += bytes
             }
-            if !acceptsWrites || pending.count + unreferenced.count >= CacheKey.maxEntries {
+            if !acceptsWrites || batchForKey.count + unreferenced.count >= CacheKey.maxEntries {
                 unreferenced.removeAll()
             }
             return nil
@@ -483,7 +519,7 @@ actor CompilerSession {
         guard !ended else { return }
         ended = true
         unreferenced.removeAll()
-        pending.removeAll()
+        batchForKey.removeAll()
         defer { batches.removeAll() }
         for batch in batches { await submit?(batch) }
     }
@@ -625,8 +661,9 @@ final class SharedCompilerCache {
         private(set) var bytes = 0
 
         // Equal entries need verification for each job but travel only once.
-        mutating func append(_ entries: [CacheKey: CompilerBuffer.Entry], from job: CompilerJobID,
+        mutating func append(_ offer: CompilerSession.Offer, from job: CompilerJobID,
                              limit: Int = SharedCompilerCache.batchLimit) -> Bool {
+            let entries = offer.entries
             var total = bytes
             for (key, entry) in entries {
                 if let existing = values[key] {
@@ -636,7 +673,7 @@ final class SharedCompilerCache {
                     guard total <= limit else { return false }
                 }
             }
-            manifests.append(.init(job: job, keys: Set(entries.keys)))
+            manifests.append(.init(job: job, keys: Set(entries.keys), soleConsumers: offer.soleConsumers))
             values.merge(entries) { existing, _ in existing }
             bytes = total
             return true
@@ -735,9 +772,9 @@ final class SharedCompilerCache {
             default: return nil
             }
             guard scope.repository == repository, isPublic == nil || scope.isPublic == isPublic else { return nil }
-            let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
+            let submit: (@Sendable (CompilerSession.Offer) async -> Void)?
             if writable, let job {
-                submit = { [weak self] values in await self?.enqueue(scope, coordinator: coordinator, job: job, values: values) }
+                submit = { [weak self] offer in await self?.enqueue(scope, coordinator: coordinator, job: job, offer: offer) }
             } else { submit = nil }
             let remoteRead = coordinator.map { pairing -> @Sendable (CacheKey) async throws -> Data? in
                 let reader = CompilerReader(coordinator: pairing, at: pairing.coordinatorEndpoint, scope: scope)
@@ -862,16 +899,26 @@ final class SharedCompilerCache {
                 Self.log.notice("Skipped compiler results for \(remaining.count) jobs still running on GitHub.")
             }
         }
-        func eligible() -> Set<CacheKey> {
-            verified.values.joined().reduce(into: Set<CacheKey>()) { keys, manifest in
-                if ownsRunner(manifest.job) { keys.formUnion(manifest.keys) }
+        // A verified upload can reuse earlier batches of its own attempt. Other
+        // attempts in the same transfer still need their own complete manifest.
+        var requested: [CompilerReview?: [CompilerManifest]] = [:]
+        var missing: Set<CacheKey> = []
+        for (review, group) in verified {
+            guard authorized() else { throw HostLinkError.rejected }
+            let jobs = group.filter { ownsRunner($0.job) }
+            let keys = jobs.reduce(into: Set<CacheKey>()) { $0.formUnion($1.keys) }
+            let absent = try await store.missing(keys, in: scope, review: review)
+            for job in jobs {
+                let needed = job.requested(from: absent)
+                guard !needed.isEmpty else { continue }
+                missing.formUnion(needed)
+                requested[review, default: []].append(.init(job: job.job, keys: needed))
             }
         }
         guard authorized() else { throw HostLinkError.rejected }
-        let missing = try await store.missing(eligible(), in: scope)
         let entries = try await collect(missing)
         guard authorized(), missing == Set(entries.keys) else { throw HostLinkError.rejected }
-        for (review, manifests) in verified {
+        for (review, manifests) in requested {
             guard authorized() else { throw HostLinkError.rejected }
             let jobs = manifests.filter { ownsRunner($0.job) }
             let rejected = try await store.commit(entries, jobs: jobs.map(\.keys), in: scope, review: review) {
@@ -883,19 +930,19 @@ final class SharedCompilerCache {
         }
     }
 
-    private func enqueue(_ scope: CompilerScope, coordinator: HostPairing?, job: CompilerJobID, values: [CacheKey: CompilerBuffer.Entry]) {
+    private func enqueue(_ scope: CompilerScope, coordinator: HostPairing?, job: CompilerJobID, offer: CompilerSession.Offer) {
         guard currentCoordinator == coordinator else { return }
         // Identical payloads still need per-job keys. Bound the whole waiting queue while another upload runs.
-        guard CompilerManifest.fits(queue.flatMap(\.manifests), adding: values.count) else {
+        guard CompilerManifest.fits(queue.flatMap(\.manifests), adding: offer.entries.count) else {
             Self.log.notice("Skipped compiler results for run \(job.run) while the upload queue was full.")
             return
         }
         // Only extend the last offer for a scope so dependent batches stay in order.
         let last = queue.lastIndex { $0.coordinator == coordinator && $0.scope == scope }
-        let merged = last.map { queue[$0].append(values, from: job) } ?? false
+        let merged = last.map { queue[$0].append(offer, from: job) } ?? false
         if !merged {
             var batch = Batch(coordinator: coordinator, scope: scope)
-            guard batch.append(values, from: job) else { return }
+            guard batch.append(offer, from: job) else { return }
             queue.append(batch)
         }
         // Finish the job without waiting for the network. While the coordinator
