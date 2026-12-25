@@ -1,5 +1,5 @@
 import AppKit
-import CompilerCacheKit
+@testable import CompilerCacheKit
 import ComputeKit
 import CryptoKit
 import Dispatch
@@ -8288,6 +8288,93 @@ struct HostPairingTests {
             try #require(await keys.next() == third)
             responses.continuation.yield(Data([3]))
             #expect(try await following.value == Data([3]))
+        }
+    }
+
+    @Test func aStalledCompilerConnectionKeepsTheRestOfTheJob() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        let hit = CacheKey(.action, hashing: Data([1]))
+        let slow = CacheKey(.object, hashing: Data([2]))
+        let queued = CacheKey(.object, hashing: Data([3]))
+        let nextKey = CacheKey(.action, hashing: Data([4]))
+        let sent = AsyncStream<CacheKey>.makeStream()
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            guard case .compilerCache(.read(scope, let key)) = first else { throw HostLinkError.unexpectedReply }
+            if key == slow {
+                sent.continuation.yield(key)
+                // Read the next request but hold both replies until the client closes this stream.
+                guard case .compilerCache(.read(scope, let second)) = try await next() else { throw HostLinkError.unexpectedReply }
+                sent.continuation.yield(second)
+                _ = try await next()
+            } else {
+                try await reply(.compilerCache(.data(key.digest)))
+            }
+        }
+        defer { server.task.cancel() }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            var keys = sent.stream.makeAsyncIterator()
+            let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+            let submitted = Mutex<[CacheKey: Data]>([:])
+            let job = CompilerSession(read: { try await reader.read($0) }) { entries in
+                submitted.withLock { $0 = entries.mapValues(\.data) }
+            }
+            #expect(await job.handle(.read(hit)) == hit.digest)
+            var result = CompilerActionResult()
+            result.primary.embedded = Data("output".utf8)
+            var action = CompilerActionValue()
+            action.entries = ["value": try result.serializedData()]
+            let bytes = try action.serializedData()
+            let staged = CacheKey(.action, hashing: Data("inputs".utf8))
+            _ = await job.handle(.stage(staged, bytes))
+            let first = Task { await job.handle(.read(slow)) }
+            try #require(await keys.next() == slow)
+            try await clock.waitForTimer(after: HostLink.requestTimeout)
+            clock.advance(by: HostLink.requestTimeout - .seconds(1))
+            #expect(await first.value == nil)
+            let second = Task { await job.handle(.read(queued)) }
+            try #require(await keys.next() == queued)
+            clock.advance(by: .seconds(1))
+            #expect(await second.value == queued.digest)
+            #expect(await job.handle(.read(nextKey)) == nextKey.digest)
+            #expect(await job.acceptsWrites)
+            await job.finish()
+            #expect(submitted.withLock { $0 } == [staged: bytes])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aBlockedTeardownPreservesRefusalsAndLookupDeadlines(refused: Bool) async throws {
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let clock = ManualClock()
+        let (closing, started) = AsyncStream<Void>.makeStream()
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        try await HostLink.$clock.withValue(clock) {
+            let reader = CompilerReader(scope: scope) { serve in
+                do {
+                    try await serve(.init(send: { _ in }, receive: {
+                        if refused { return .refused("Compiler cache unavailable.") }
+                        throw HostLinkError.timedOut
+                    }))
+                } catch {
+                    started.finish()
+                    for await _ in pending {}
+                    throw error
+                }
+            }
+            let job = CompilerSession(read: { try await reader.read($0) }, submit: { _ in })
+            let read = Task { await job.handle(.read(CacheKey(.action, hashing: Data([1])))) }
+            for await _ in closing {}
+            if !refused {
+                try await clock.waitForTimer(after: CompilerStore.coordinatorTimeout)
+                clock.advance(by: CompilerStore.coordinatorTimeout)
+            }
+            #expect(await read.value == nil)
+            #expect(await job.available == !refused)
+            #expect(await job.acceptsWrites == !refused)
+            await job.finish()
         }
     }
 

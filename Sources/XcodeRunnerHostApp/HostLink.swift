@@ -1123,8 +1123,14 @@ enum HostLink {
     static func within<Result: Sendable>(
         _ timeout: Duration, _ operation: @escaping @Sendable () async throws -> Result
     ) async throws -> Result {
-        let deadline = clock.now + timeout
-        return try await withThrowingTaskGroup { group in
+        try await before(clock.now + timeout, operation)
+    }
+
+    /// Keep one deadline across several steps of the same request.
+    static func before<Result: Sendable>(
+        _ deadline: ContinuousClock.Instant, _ operation: @escaping @Sendable () async throws -> Result
+    ) async throws -> Result {
+        try await withThrowingTaskGroup { group in
             group.addTask { try await operation() }
             group.addTask {
                 try await clock.sleep(until: deadline, tolerance: nil)

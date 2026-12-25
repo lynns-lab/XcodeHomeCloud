@@ -45,102 +45,137 @@ enum CompilerReply: Codable, Sendable {
     case missing(Set<CacheKey>)
 }
 
-/// Pipeline a job's concurrent Xcode lookups over one authenticated connection.
-final class CompilerReader: Sendable {
+/// Pipeline a job's concurrent Xcode lookups over one authenticated connection at a time.
+actor CompilerReader {
+    private typealias Response = AsyncStream<Data?>.Continuation
+
     private struct Lookup: Sendable {
         let key: CacheKey
-        let reply: AsyncStream<Data?>.Continuation
+        let reply: Response
         let deadline: ContinuousClock.Instant
     }
 
-    private let requests: AsyncStream<Lookup>.Continuation
-    private let connection: Task<Void, Never>
+    private struct Connection: Sendable {
+        let requests: AsyncStream<Lookup>.Continuation
+        let task: Task<Void, Never>
+    }
+
+    private final class Window: Sendable {
+        let state = Mutex((active: 0, limit: 2, responded: false))
+    }
+
+    typealias Exchange = @Sendable (@escaping @Sendable (HostLink.Exchange) async throws -> Void) async throws -> Void
+    private let exchange: Exchange
+    private let scope: CompilerScope
+    private var current: Connection?
+    private var waiting: [UUID: Response] = [:]
+    private var failure: (any Error)?
 
     init(coordinator: HostPairing, at endpoint: NWEndpoint, scope: CompilerScope) {
-        // Xcode can ask for every output of a Swift batch together. Queue the keys
-        // up to the job's entry limit. Dropping an output leaves a stale action in Xcode.
-        let (stream, requests) = AsyncStream<Lookup>.makeStream(bufferingPolicy: .bufferingOldest(CacheKey.maxEntries))
-        self.requests = requests
-        connection = Task {
-            do {
-                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { exchange in
-                    try await Self.transfer(stream, in: scope, over: exchange)
-                }
-            } catch {
-                requests.finish()
-                for await lookup in stream { lookup.reply.finish() }
-            }
+        self.init(scope: scope) { serve in
+            try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString, serve)
         }
     }
 
+    init(scope: CompilerScope, exchange: @escaping Exchange) {
+        self.scope = scope
+        self.exchange = exchange
+    }
+
+    private func requests() -> AsyncStream<Lookup>.Continuation {
+        if let current { return current.requests }
+        // Xcode can ask for every output of a Swift batch together. Dropping
+        // an output leaves a stale action in Xcode.
+        let (stream, requests) = AsyncStream<Lookup>.makeStream(bufferingPolicy: .bufferingOldest(CacheKey.maxEntries))
+        let reject: @Sendable (HostLinkError) async -> Void = { [weak self] error in
+            await self?.disconnected(error)
+        }
+        let task = Task { [weak self, exchange, scope] in
+            let window = Window()
+            do {
+                try await exchange { link in
+                    try await Self.transfer(stream, in: scope, over: link, window: window, reject: reject)
+                }
+            } catch {
+                // Only reconnect after a real reply. An unreachable coordinator
+                // must not cause a fresh connection attempt for each key.
+                let recover = (error as? HostLinkError)?.isConnectionFailure == true && window.state.withLock { $0.responded }
+                await self?.disconnected(recover ? nil : error)
+            }
+        }
+        current = Connection(requests: requests, task: task)
+        return requests
+    }
+
+    private func disconnected(_ error: (any Error)?) {
+        guard failure == nil else { return }
+        failure = error
+        current?.requests.finish()
+        current = nil
+        for reply in waiting.values { reply.finish() }
+        waiting.removeAll()
+    }
+
     private static func transfer(
-        _ stream: AsyncStream<Lookup>, in scope: CompilerScope, over exchange: HostLink.Exchange
+        _ stream: AsyncStream<Lookup>, in scope: CompilerScope, over exchange: HostLink.Exchange,
+        window: Window, reject: @escaping @Sendable (HostLinkError) async -> Void
     ) async throws {
         // The coordinator replies in request order. Grow the window only while
         // a full window of reads fits in the caller's budget at the observed latency.
         let maximum = 16
         let (inFlight, pending) = AsyncStream<(Lookup, ContinuousClock.Instant)>.makeStream()
-        let window = Mutex((active: 0, limit: 2))
         let (changes, changed) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    defer { pending.finish() }
-                    var capacity = changes.makeAsyncIterator()
-                    for await lookup in stream {
-                        while !window.withLock({ state in
-                            guard state.active < state.limit else { return false }
-                            state.active += 1
-                            return true
-                        }) {
-                            guard await capacity.next() != nil else {
-                                lookup.reply.finish()
-                                return
-                            }
-                        }
-                        let now = HostLink.clock.now
-                        guard now < lookup.deadline else {
-                            window.withLock { $0.active -= 1 }
-                            lookup.reply.yield(nil)
-                            lookup.reply.finish()
-                            continue
-                        }
-                        pending.yield((lookup, now))
-                        try await exchange.send(.compilerCache(.read(scope, lookup.key)))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                defer { pending.finish() }
+                var capacity = changes.makeAsyncIterator()
+                for await lookup in stream {
+                    while !window.state.withLock({ state in
+                        guard state.active < state.limit else { return false }
+                        state.active += 1
+                        return true
+                    }) {
+                        guard await capacity.next() != nil else { return }
                     }
-                }
-                group.addTask {
-                    defer { changed.finish() }
-                    for await (lookup, sent) in inFlight {
-                        defer { lookup.reply.finish() }
-                        // Even an expired caller owns the next reply. Drain it before
-                        // delivering a later one to another caller.
-                        let value = try await HostLink.within(HostLink.requestTimeout) {
-                            guard case .compilerCache(.data(let value)) = try await exchange.receive() else {
-                                throw HostLinkError.unexpectedReply
-                            }
-                            return value
-                        }
-                        // Only the wake-up can coalesce. Apply the latest latency before
-                        // the caller can submit its next burst of reads.
-                        let latency = sent.duration(to: HostLink.clock.now)
-                        window.withLock { state in
-                            if latency * maximum >= CompilerStore.coordinatorTimeout {
-                                state.limit = 1
-                            } else if state.active == state.limit {
-                                state.limit = min(state.limit + 1, maximum)
-                            }
-                            state.active -= 1
-                        }
-                        changed.yield(())
-                        lookup.reply.yield(value)
+                    let now = HostLink.clock.now
+                    guard now < lookup.deadline else {
+                        window.state.withLock { $0.active -= 1 }
+                        lookup.reply.yield(nil)
+                        continue
                     }
+                    pending.yield((lookup, now))
+                    try await exchange.send(.compilerCache(.read(scope, lookup.key)))
                 }
-                while try await group.next() != nil {}
             }
-        } catch {
-            for await (lookup, _) in inFlight { lookup.reply.finish() }
-            throw error
+            group.addTask {
+                defer { changed.finish() }
+                for await (lookup, sent) in inFlight {
+                    // Even an expired caller owns the next reply. Drain it before
+                    // delivering a later one to another caller.
+                    let reply = try await HostLink.within(HostLink.requestTimeout, exchange.receive)
+                    guard case .compilerCache(.data(let value)) = reply else {
+                        // Refusal is final even if a concurrent send is still unwinding.
+                        let error: HostLinkError = if case .refused(let reason) = reply { .refused(reason) } else { .unexpectedReply }
+                        await reject(error)
+                        throw error
+                    }
+                    // Only the wake-up can coalesce. Apply the latest latency before
+                    // the caller can submit its next burst of reads.
+                    let latency = sent.duration(to: HostLink.clock.now)
+                    window.state.withLock { state in
+                        state.responded = true
+                        if latency * maximum >= CompilerStore.coordinatorTimeout {
+                            state.limit = 1
+                        } else if state.active == state.limit {
+                            state.limit = min(state.limit + 1, maximum)
+                        }
+                        state.active -= 1
+                    }
+                    changed.yield(())
+                    lookup.reply.yield(value)
+                }
+            }
+            while try await group.next() != nil {}
         }
     }
 
@@ -148,30 +183,35 @@ final class CompilerReader: Sendable {
         let now = HostLink.clock.now
         let lastReply = (CompilerStore.lookupStartedAt ?? now) + CompilerStore.lookupTimeout - CompilerStore.diskTimeout
         let deadline = min(now + CompilerStore.coordinatorTimeout, lastReply)
-        guard now < deadline else { return nil }
-        let (response, reply) = AsyncStream<Data?>.makeStream()
-        let lookup = Lookup(key: key, reply: reply, deadline: deadline)
-        switch requests.yield(lookup) {
-        case .enqueued: break
-        case .dropped: return nil
-        default: throw HostLinkError.rejected
-        }
-        do {
-            return try await HostLink.within(HostLink.clock.now.duration(to: deadline)) {
-                for await value in response { return value }
-                throw HostLinkError.unexpectedReply
+        let id = UUID()
+        defer { waiting[id] = nil }
+        while true {
+            try Task.checkCancellation()
+            if let failure { throw failure }
+            guard HostLink.clock.now < deadline else { return nil }
+            let (response, reply) = AsyncStream<Data?>.makeStream()
+            waiting[id] = reply
+            let lookup = Lookup(key: key, reply: reply, deadline: deadline)
+            if case .dropped = requests().yield(lookup) { return nil }
+            do {
+                let result = try await HostLink.before(deadline) {
+                    var iterator = response.makeAsyncIterator()
+                    return await iterator.next()
+                }
+                if let result { return result }
+                // A closed stream wakes all remaining callers. The next iteration
+                // sees the refusal or opens one new stream with the same deadline.
+            } catch HostLinkError.timedOut {
+                if let failure { throw failure }
+                return nil
             }
-        } catch HostLinkError.timedOut {
-            return nil
         }
     }
 
-    private func close() {
-        requests.finish()
-        connection.cancel()
+    deinit {
+        current?.requests.finish()
+        current?.task.cancel()
     }
-
-    deinit { close() }
 }
 
 /// Reservations stay alive through staging, queuing and transfer. Equal payloads share one reservation.
