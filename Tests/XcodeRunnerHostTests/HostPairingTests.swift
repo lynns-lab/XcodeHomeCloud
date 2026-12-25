@@ -6138,6 +6138,8 @@ struct HostPairingTests {
             let storage = try host.initializeStorage(at: destination)
             let expected = (destination ?? host.defaultStorageDirectory).resolvingSymlinksInPath()
             let image = try VMStorage.createImageDirectory(at: nil, storage: storage.directory)
+            #expect(expected.pathComponents.contains { $0.hasSuffix(".noindex") })
+            #expect(image.pathExtension == "noindex")
             #expect(image.deletingLastPathComponent().path == expected.path)
             #expect(storage.compilationCacheDirectory.deletingLastPathComponent().resolvingSymlinksInPath().path == expected.path)
         }
@@ -8067,7 +8069,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try await git("init", "--quiet", in: root)
-        let nested = root.appending(path: "App/XcodeRunnerOutput/" + UUID().uuidString)
+        let nested = root.appending(path: "App/XcodeRunnerOutput/" + UUID().uuidString + ".noindex")
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         try Data().write(to: nested.appending(path: "xcodebuild.log"))
         let manifest = nested.appending(path: "Package.swift")
@@ -9043,7 +9045,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         // A freely chosen storage path can end with the same components as a mounted job disk.
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit/JobVolume/Jobs"))
+        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit.noindex/JobVolume/Jobs"))
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         let build = storage.buildDirectory.appending(path: "Remote")
         let files = FileManager.default
@@ -10299,7 +10301,7 @@ struct HostPairingTests {
 
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
-        let stopped = root.appending(path: "Home/Library/Application Support/XcodeRunnerKit/stopped")
+        let stopped = root.appending(path: "Home/Library/Application Support/XcodeRunnerKit.noindex/stopped")
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
         try await waitUntil { activities.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)

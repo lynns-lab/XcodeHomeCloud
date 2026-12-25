@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 script, operation, *arguments = sys.argv[1:]
-host_root = Path.home() / "Library/Application Support/XcodeRunnerKit"
+host_root = Path.home() / "Library/Application Support/XcodeRunnerKit.noindex"
 host_root.mkdir(mode=0o700, parents=True, exist_ok=True)
 lock = host_root / "storage.lock"
 inherited = os.environ.get("XCODE_RUNNER_STORAGE_LOCK_DESCRIPTOR")

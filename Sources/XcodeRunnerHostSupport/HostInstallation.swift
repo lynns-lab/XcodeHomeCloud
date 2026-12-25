@@ -27,12 +27,12 @@ package struct HostInstallation: Sendable {
     /// The limit a service's pool starts with until its settings change it.
     package static let defaultMaximumConcurrentJobs = 4
 
-    package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit") }
+    package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit.noindex") }
     /// Runner installations of storage folders whose path contains whitespace.
-    package var legacyRunnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/runners") }
+    package var legacyRunnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit.noindex/runners") }
     // Disk Arbitration checks the owner of a custom mount point. On a disk
     // that ignores ownership diskutil can ask for admin access on every attach.
-    package var macOSJobMount: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/JobVolume") }
+    package var macOSJobMount: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit.noindex/JobVolume") }
 
     package func prepareJobMount() throws {
         let mount = macOSJobMount
@@ -221,6 +221,21 @@ package struct HostInstallation: Sendable {
         package var macOSJobImage: URL { buildDirectory.appending(path: "XcodeHomeRunner.asif") }
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
         package var runnersDirectory: URL { directory.appending(path: "Runners") }
+
+        @concurrent package func archiveDirectory() async throws -> URL {
+            try requireAvailableParent()
+            let folder = directory.appending(path: "Archives.noindex")
+            try createManagedDirectory(folder)
+            var info = stat()
+            guard lstat(folder.path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            var parent = stat()
+            guard stat(directory.path, &parent) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == parent.st_dev,
+                  info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+                throw ConfigurationError.unsafeStorage("Choose a private folder for archives at \(folder.path).")
+            }
+            return folder
+        }
 
         package static let jobImageAttribute = "com.xcodehomerunner.job-image"
 

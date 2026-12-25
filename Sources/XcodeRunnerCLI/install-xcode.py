@@ -40,7 +40,7 @@ def publish(staged, app):
 @functools.lru_cache(maxsize=1)
 def catalog_mappings():
     url = "https://devimages-cdn.apple.com/downloads/xcode/simulators/index2.dvtdownloadableindex"
-    cache = Path.home() / "Library/Caches/XcodeRunnerKit/SimulatorRuntimeMappings.plist"
+    cache = Path.home() / "Library/Caches/XcodeRunnerKit.noindex/SimulatorRuntimeMappings.plist"
 
     def decode(data):
         # Index only complete SDK/build mappings. A damaged response must not replace the working cache.
@@ -117,7 +117,7 @@ def install_platform(platform, environment):
                      if item["isAvailable"] and matches(item["identifier"], item["buildversion"], item["version"], targets)), None)
 
     # Share XcodeComponentTool's per-user lock with builds and runtime installs on this Mac.
-    lock_path = Path.home() / "Library/Caches/XcodeRunnerKit/ComponentDownloads.lock"
+    lock_path = Path.home() / "Library/Caches/XcodeRunnerKit.noindex/ComponentDownloads.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -156,7 +156,7 @@ def install_platform(platform, environment):
 
 def main(mode, name, build, first_launch, *platforms):
     app = Path("/Applications") / name
-    runner = Path.home() / "Library/Application Support/XcodeRunnerKit/bin/xcode-runner"
+    runner = Path.home() / "Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner"
     if not os.access(runner, os.X_OK):
         raise ValueError("Connect as the account where XcodeHomeRunner is installed.")
     if mode == "select" and not os.path.lexists(app):

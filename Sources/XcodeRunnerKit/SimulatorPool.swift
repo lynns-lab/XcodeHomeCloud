@@ -20,7 +20,7 @@ public struct SimulatorPool: Sendable {
     /// The registry XcodeRunner uses when no execution pool is configured.
     public static var defaultDirectory: URL {
         let home = ProcessInfo.processInfo.environment["HOME"].map { URL(filePath: $0) } ?? .homeDirectory
-        let pool = home.appending(path: "Library/Application Support/XcodeRunnerKit/Pool")
+        let pool = home.appending(path: "Library/Application Support/XcodeRunnerKit.noindex/Pool")
         return HostExecutionPool(directory: pool).simulatorPoolDirectory
     }
 

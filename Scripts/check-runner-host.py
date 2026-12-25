@@ -183,7 +183,7 @@ def fixture(root, name):
     directory = root / name
     directory.mkdir()
     home = root.parents[2]
-    work = home/'Library/Application Support/XcodeRunnerKit/Storage/Work'/name
+    work = home/'Library/Application Support/XcodeRunnerKit.noindex/Storage/Work'/name
     work.mkdir(parents=True, exist_ok=True)
     (directory / '.runner').write_text(json.dumps({'agentId': zlib.crc32(name.encode()), 'agentName': name,
                                                         'gitHubUrl': 'https://github.com/fixture/Project', 'workFolder': str(work.resolve())}))
@@ -259,11 +259,11 @@ executable = str(Path(sys.argv[3]).resolve()) if len(sys.argv) == 4 else str(bui
 with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as temporary:
     root = Path(temporary)
     home = root / 'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     installed_cli = host_root/'bin/xcode-runner'
     installed_cli.parent.mkdir(parents=True)
     shutil.copy2(cli, installed_cli)
-    runners = home/'Library/XcodeRunnerKit/runners'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     first = fixture(runners, '.hidden-first')
     excluded = fixture(runners, 'individual')
@@ -383,8 +383,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as tempora
 with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     idle = fixture(runners, 'idle')
     busy = fixture(runners, 'busy')
@@ -411,8 +411,8 @@ for remove_xcode, wide_environment in ((None, False), (None, True), ('before-acq
     with tempfile.TemporaryDirectory(prefix='RunnerHost Xcode ') as temporary:
         root = Path(temporary)
         home = root/'home'
-        host_root = home/'Library/Application Support/XcodeRunnerKit'
-        runners = home/'Library/XcodeRunnerKit/runners'
+        host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+        runners = home/'Library/XcodeRunnerKit.noindex/runners'
         runners.mkdir(parents=True)
         tools = root/'Fixture Xcode.app/Contents/Developer/usr/bin'
         tools.mkdir(parents=True)
@@ -515,14 +515,14 @@ printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
 with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     job = fixture(runners, 'github')
     (job/'offer').touch()
     malformed = fixture(runners, 'damaged')
     (malformed/'.xcode-home-runner-job.json').write_text('{')
     (job/'expire-credentials').touch()
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     pool = host_root/'Pool'
     timeline = host_root/'logs/github-job-timeline.jsonl'
     request_id = json.loads((job/'.runner').read_text())['agentId']
@@ -613,8 +613,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
 with tempfile.TemporaryDirectory(prefix='RunnerHost blocked storage ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     environment = {**os.environ, 'HOME':str(home)}
     subprocess.run([str(cli), 'host', 'storage', 'configure', '--json'],
@@ -678,8 +678,8 @@ with open(sys.argv[1], 'a+b') as coordinator:
 with tempfile.TemporaryDirectory(prefix='RunnerHost stalled filesystem ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     environment = {**os.environ, 'HOME': str(home)}
     subprocess.run([str(cli), 'host', 'storage', 'configure', '--json'],
@@ -741,8 +741,8 @@ static const struct { const void *replacement; const void *original; } entry = {
 with tempfile.TemporaryDirectory(prefix='RunnerHost unavailable storage ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     environment = {**os.environ, 'HOME':str(home)}
     subprocess.run([str(cli), 'host', 'storage', 'configure', '--json'],
@@ -774,8 +774,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost unavailable storage ') as te
 with tempfile.TemporaryDirectory(prefix='RunnerHost blocked pool ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     pool = host_root/'Pool'
     pool.mkdir(parents=True)
@@ -816,8 +816,8 @@ with open(sys.argv[1], 'a+b') as coordinator:
 with tempfile.TemporaryDirectory(prefix='RunnerHost storage change ') as temporary:
     root = Path(temporary)
     home = root/'home'
-    host_root = home/'Library/Application Support/XcodeRunnerKit'
-    runners = home/'Library/XcodeRunnerKit/runners'
+    host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
+    runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
     first = fixture(runners, 'first')
     credential = b'unchanged registration credentials'

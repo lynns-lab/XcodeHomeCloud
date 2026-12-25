@@ -1492,7 +1492,7 @@ struct HostSettingsTests {
         ])
         #expect(arguments == ["--home-directory", "/tmp/Fixture home", "--", "test", "-quiet"])
         let options = try HostOptions.parse(Array(arguments.prefix(2)))
-        #expect(options.installation.hostRoot == URL(filePath: "/tmp/Fixture home/Library/Application Support/XcodeRunnerKit"))
+        #expect(options.installation.hostRoot == URL(filePath: "/tmp/Fixture home/Library/Application Support/XcodeRunnerKit.noindex"))
         #expect(options.installation.logsDirectory == options.installation.hostRoot.appending(path: "logs/runners"))
     }
 

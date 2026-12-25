@@ -272,7 +272,8 @@ package struct Checkout: Equatable, Sendable {
                         FileManager.default.fileExists(atPath: staging.appending(component: $0).path)
                     }) { return true }
                 }
-                guard UUID(uuidString: String(component)) != nil else { continue }
+                let id = component.hasSuffix(".noindex") ? component.dropLast(".noindex".count) : component
+                guard UUID(uuidString: String(id)) != nil else { continue }
                 if resultFolders[folder] == nil {
                     let url = repository.appending(path: folder)
                     resultFolders[folder] = ["workflow.log", "xcodebuild.log"].contains {

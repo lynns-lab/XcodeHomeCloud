@@ -143,7 +143,7 @@ def has_open(process, path):
 
 
 def install_cli(home):
-    installed = home / "Library/Application Support/XcodeRunnerKit/bin/xcode-runner"
+    installed = home / "Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner"
     installed.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, installed)
 
@@ -551,7 +551,7 @@ with tempfile.TemporaryDirectory(prefix="XcodeRunnerKit host setup ") as tempora
         tool.write_text("#!/bin/bash\n" + body + "\n")
         tool.chmod(0o755)
     environment = {**os.environ, "HOME": str(home), "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
-    host = home / "Library/Application Support/XcodeRunnerKit"
+    host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     storage = root / "External disk" / "Job data"
     cache = storage / "CompilationCache"
     cache.mkdir(parents=True)
@@ -862,7 +862,7 @@ Path('.credentials').write_text('registered credentials')
             info.mode = 0o755
             target.addfile(info, io.BytesIO(data))
     environment = {**os.environ, "HOME": str(root), "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
-    installation_root = root / "Library/XcodeRunnerKit/runners"
+    installation_root = root / "Library/XcodeRunnerKit.noindex/runners"
     physical_work = root / "External work data"
     physical_work.mkdir()
     work_alias = root / "work-alias"
@@ -1049,7 +1049,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      start_new_session=True)
         wait_for(started.exists, "Storage preparation did not start")
-        lock_path = first_home / "Library/Application Support/XcodeRunnerKit/storage.lock"
+        lock_path = first_home / "Library/Application Support/XcodeRunnerKit.noindex/storage.lock"
         with lock_path.open("r+") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1064,7 +1064,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
         assert registration.returncode == 0, (stdout, stderr)
         stdout, stderr = migration.communicate(timeout=HANG_LIMIT)
         assert migration.returncode == 0, (stdout, stderr)
-        runner = first_home / "Library/XcodeRunnerKit/runners" / runner_name
+        runner = first_home / "Library/XcodeRunnerKit.noindex/runners" / runner_name
         record = json.loads((runner / ".runner").read_text(encoding="utf-8-sig"))
         assert record["workFolder"] == str((target / "Work" / runner_name).resolve())
         assert (runner / ".xcode-runner-host").exists()
@@ -1087,7 +1087,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
     request_storage(second_home, target)
     runner_name = "migration-first"
     second_environment = {**environment, "HOME": str(second_home)}
-    unhosted = second_home / "Library/XcodeRunnerKit/runners/unhosted"
+    unhosted = second_home / "Library/XcodeRunnerKit.noindex/runners/unhosted"
     unhosted.mkdir(parents=True)
     old_work = source / "Work" / unhosted.name
     old_work.mkdir()
@@ -1123,7 +1123,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
             fcntl.flock(lock, fcntl.LOCK_UN)
             stdout, stderr = registration.communicate(timeout=HANG_LIMIT)
             assert registration.returncode == 0, (stdout, stderr)
-            runner = second_home / "Library/XcodeRunnerKit/runners" / runner_name
+            runner = second_home / "Library/XcodeRunnerKit.noindex/runners" / runner_name
             record = json.loads((runner / ".runner").read_text(encoding="utf-8-sig"))
             assert record["workFolder"] == str((target / "Work" / runner_name).resolve())
             assert (runner / ".xcode-runner-host").exists()
@@ -1186,8 +1186,8 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     (setup / "install-github-runner.sh").write_text("first setup script")
     env = {**os.environ, "HOME": str(home), "PATH": str(tools) + os.pathsep + os.environ["PATH"],
            "LAUNCHCTL_LOG": str(launchctl_log)}
-    runners = home / "Library/XcodeRunnerKit/runners"
-    host = home / "Library/Application Support/XcodeRunnerKit"
+    runners = home / "Library/XcodeRunnerKit.noindex/runners"
+    host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
     subprocess.run(command, env=env, check=True, capture_output=True)

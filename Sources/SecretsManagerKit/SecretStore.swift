@@ -17,7 +17,9 @@ package struct KeychainSecretStore: SecretStore {
 
     private init(service: String, hostRoot: URL, name: String) {
         self.service = service
-        account = SHA256.hash(data: Data(hostRoot.standardizedFileURL.path(percentEncoded: false).utf8))
+        // The Spotlight suffix is a storage attribute, not part of the Keychain account.
+        let installation = hostRoot.pathExtension == "noindex" ? hostRoot.deletingPathExtension() : hostRoot
+        account = SHA256.hash(data: Data(installation.standardizedFileURL.path(percentEncoded: false).utf8))
             .map { String(format: "%02x", $0) }.joined() + "." + name
     }
 

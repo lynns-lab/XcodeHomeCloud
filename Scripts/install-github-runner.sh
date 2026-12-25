@@ -20,7 +20,7 @@ install_github_runner() {
         echo "Runner archive checksum does not match the expected release digest." >&2
         exit 1
     fi
-    layout=$("$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host storage configure --json)
+    layout=$("$HOME/Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner" host storage configure --json)
     runners_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["runnersRoot"])' <<< "$layout")
     work_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["workDirectory"])' <<< "$layout")
     directory="$runners_root/$runner_name"
@@ -90,7 +90,7 @@ POLICY
     work_directory="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$work_path")"
     probe=$(mktemp "$work_directory/.xcode-runnerkit-setup.XXXXXX")
     rm "$probe"
-    hooks_directory="$HOME/Library/XcodeRunnerKit/hooks/$runner_name"
+    hooks_directory="$HOME/Library/XcodeRunnerKit.noindex/hooks/$runner_name"
     case "$hooks_directory" in *[[:space:]]*) echo "Hook paths must not contain whitespace." >&2; exit 1;; esac
     mkdir -p "$hooks_directory"
     install -m 755 "$script_directory/cleanup-runner-temp.sh" "$hooks_directory/cleanup-runner-temp.sh"

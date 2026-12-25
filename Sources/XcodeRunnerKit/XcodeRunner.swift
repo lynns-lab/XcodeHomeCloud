@@ -145,7 +145,7 @@ public struct XcodeRunner: Sendable {
         inheritedLeaseDescriptor: Int32? = nil,
         onOutput: (@Sendable (Data) throws -> Void)?
     ) async -> XcodeBuildOutcome {
-        let directory = request.outputDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let directory = request.outputDirectory.appending(path: UUID().uuidString + ".noindex", directoryHint: .isDirectory)
         let derived = request.derivedDataDirectory ?? directory.appending(path: "DerivedData", directoryHint: .isDirectory)
         let logURL = directory.appending(path: "xcodebuild.log")
         let bundleURL = directory.appending(path: "Results.xcresult")

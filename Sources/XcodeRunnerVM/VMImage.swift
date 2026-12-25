@@ -175,6 +175,7 @@ extension VZMacOSRestoreImage {
             try await Task { try await Self.diskutil(["image", "attach", "--nobrowse", "--mountPoint", mount.path, staged.path]) }.value
             let cas = mount.appending(path: "CAS")
             try await Self.withCleanup {
+                try Data().write(to: mount.appending(path: ".metadata_never_index"))
                 try files.createDirectory(at: cas, withIntermediateDirectories: false)
                 // The enclosing disk is private. The builder's UID can differ from the physical Mac user's.
                 try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: cas.path)

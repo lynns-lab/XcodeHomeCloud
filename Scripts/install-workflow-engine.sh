@@ -15,7 +15,7 @@ case "$(uname -m)" in
         node_hash=977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7 ;;
     *) echo "Unsupported workflow engine architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-root="$HOME/Library/Application Support/XcodeRunnerKit/WorkflowEngine"
+root="$HOME/Library/Application Support/XcodeRunnerKit.noindex/WorkflowEngine"
 target="$root/act-0.2.98-xrk9"
 if [[ -x "$target/xrk-act" && -x "$target/node" ]]; then exit 0; fi
 mkdir -p "$root"

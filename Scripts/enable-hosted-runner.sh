@@ -6,7 +6,7 @@ enable_hosted_runner() {
     directory=${1:?Usage: enable-hosted-runner.sh RUNNER_DIRECTORY}
     cd "$directory"
     test -f .runner
-    layout=$("$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host storage configure --json)
+    layout=$("$HOME/Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner" host storage configure --json)
     python3 - "$layout" <<'PY'
 import json, os, sys
 with open('.runner', encoding='utf-8-sig') as file:

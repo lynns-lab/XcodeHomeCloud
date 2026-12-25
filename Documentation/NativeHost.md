@@ -16,7 +16,7 @@ To install from Terminal, run the installer as the runner account in the folder 
 bash XcodeHomeRunner.app/Contents/Resources/HostSetup/install-runner-host.sh XcodeHomeRunner.app
 ```
 
-The installer places the app in `~/Applications` and starts the XcodeHomeRunner service at login. Job data defaults to `~/Library/Application Support/XcodeRunnerKit/Storage`. To choose another folder on first install, pass its path as the last argument. To change an existing installation, use [Storage settings](HostOperations.md#move-storage).
+The installer places the app in `~/Applications` and starts the XcodeHomeRunner service at login. Job data defaults to `~/Library/Application Support/XcodeRunnerKit.noindex/Storage`. To choose another folder on first install, pass its path as the last argument. To change an existing installation, use [Storage settings](HostOperations.md#move-storage).
 
 ## Show the coordinator and its runners on another Mac
 
@@ -270,7 +270,7 @@ The simulated `github.event.repository` includes `full_name`, `name`, `owner.log
 
 If the coordinator cannot find an ID, the corresponding context value is empty. Other jobs can still run. If all jobs skip, the command exits with status 0 and reports `skipped`. The text result and the `message` field in `--json` and `summary.json` identify any missing IDs. Check the app’s access and [refresh the repository list](#connect-github) with ⌘R or `xcode-runner host github reload`. Update the coordinator and runners together and install the matching engine on each runner. Older runners can skip jobs without this message.
 
-Jobs run serially on one Mac against the submitted checkout. For local workflow inputs, see [Repository secrets and variables](#repository-secrets-and-variables). Use GitHub Actions for the `xcode-runnerkit-public` VM label, GitHub-stored secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>/`, including `summary.json`, `workflow.log` and uploaded artifacts.
+Jobs run serially on one Mac against the submitted checkout. For local workflow inputs, see [Repository secrets and variables](#repository-secrets-and-variables). Use GitHub Actions for the `xcode-runnerkit-public` VM label, GitHub-stored secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>.noindex/`, including `summary.json`, `workflow.log` and uploaded artifacts.
 
 ## Connect GitHub
 
@@ -420,7 +420,7 @@ The guest proxy permits HTTPS CONNECT to selected GitHub endpoints and Actions s
 
 Update the coordinator, paired Mac and runners together. For signing, provision the shared VM template with this version so that native Apple tools can use the destinations supplied by the host. All jobs use `runs-on: xcode-runnerkit-public` and get a fresh guest.
 
-On **the coordinator only**, create `~/Library/Application Support/XcodeRunnerKit/PublicVM/Network/<repositoryID>.json` as the service account. Use the numeric repository ID as the filename and the numeric owner ID inside. Keep the file private to that account. Move any per-runner custom settings to the coordinator before updating. Runners ignore local copies when they have a coordinator.
+On **the coordinator only**, create `~/Library/Application Support/XcodeRunnerKit.noindex/PublicVM/Network/<repositoryID>.json` as the service account. Use the numeric repository ID as the filename and the numeric owner ID inside. Keep the file private to that account. Move any per-runner custom settings to the coordinator before updating. Runners ignore local copies when they have a coordinator.
 
 ```json
 {

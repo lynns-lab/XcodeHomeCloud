@@ -163,6 +163,7 @@ struct XcodeRunnerKitTests {
         #expect(result.succeeded)
         #expect(log.contains("Scheme with spaces\n"))
         #expect(log.contains(root.path(percentEncoded: false)))
+        #expect(result.logURL.deletingLastPathComponent().pathExtension == "noindex")
         #expect(log.contains("stderr marker"))
         #expect(log.contains("environment value"))
         #expect(log.split(separator: "\n").filter { $0.hasPrefix("SWIFT_ENABLE_PREFIX_MAPPING=") }
