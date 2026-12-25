@@ -562,17 +562,19 @@ actor CompilerStore {
         try Task.checkCancellation()
     }
 
-    func finish(_ review: CompilerReview, in scope: CompilerScope, publish: Bool) async throws {
+    func finish(_ review: CompilerReview, in scope: CompilerScope, publish: Bool,
+                authorized: @Sendable () -> Bool = { true }) async throws {
         try await waitForPublication(in: scope)
+        guard authorized() else { throw HostLinkError.rejected }
         publications[scope] = []
         defer { publications.removeValue(forKey: scope)?.forEach { $0.resume() } }
         // Keep the entire transaction on a separate actor. Only requests for
         // this repository need to wait for its SQLite write lock.
         let writer = CompilerStore(storage: storage, volume: volume)
-        try await writer.apply(review, in: scope, publish: publish)
+        try await writer.apply(review, in: scope, publish: publish, authorized: authorized)
     }
 
-    private func apply(_ review: CompilerReview, in scope: CompilerScope, publish: Bool) throws {
+    private func apply(_ review: CompilerReview, in scope: CompilerScope, publish: Bool, authorized: @Sendable () -> Bool) throws {
         let key = try review.key()
         try database(scope, access: publish ? .publish : .maintenance) { db in
             try execute(db, "BEGIN IMMEDIATE")
@@ -598,6 +600,8 @@ actor CompilerStore {
                     guard sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
                 }
             }
+            try Task.checkCancellation()
+            guard authorized() else { throw HostLinkError.rejected }
             try execute(db, "COMMIT")
         }
     }

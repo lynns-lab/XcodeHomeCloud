@@ -5,6 +5,7 @@ import Network
 import Observation
 import RunnerBuildKit
 import Subprocess
+import Synchronization
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -55,8 +56,13 @@ final class GitHubHostSettings {
     }
     @ObservationIgnored private var compilerChecks: [CompilerRun: CompilerCheck] = [:]
 
+    private final class CompilerSelection: Sendable {
+        let active = Mutex(true)
+    }
+    @ObservationIgnored private var compilerSelections: [Int: CompilerSelection] = [:]
+
     private struct CompilerPullRead {
-        var page: GitHubClient.Page<GitHubClient.CompilerPull>?
+        var page: GitHubClient.CompilerPoll?
         var retry: (delay: Duration, after: ContinuousClock.Instant)?
     }
     @ObservationIgnored private var compilerPulls: [Int: [CompilerReview: CompilerPullRead]] = [:]
@@ -943,6 +949,19 @@ final class GitHubHostSettings {
         (cacheBranch(for: repository) ?? "").utf8.elementsEqual((branch ?? "").utf8)
     }
 
+    // SQLite can wait for storage after the coordinator approves a merge.
+    // Invalidate that approval synchronously when the selection changes.
+    func compilerAuthorization(for repository: Int) -> @Sendable () -> Bool {
+        let selection = compilerSelections[repository] ?? CompilerSelection()
+        compilerSelections[repository] = selection
+        return { selection.active.withLock { $0 } }
+    }
+
+    private func invalidateCompilerSelection(_ repository: Int) {
+        compilerSelections.removeValue(forKey: repository)?.active.withLock { $0 = false }
+        compilerPulls[repository] = nil
+    }
+
     func setCacheBranch(_ value: String?, repository: Int, login: String) async throws {
         let branch = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !branch.isEmpty {
@@ -960,6 +979,7 @@ final class GitHubHostSettings {
             branches[repository] = branch.isEmpty ? nil : branch
             settings.cacheBranches = branches.isEmpty ? nil : branches
         }
+        invalidateCompilerSelection(repository)
         management?.settings?.recordChange("github.cacheBranch", repository: repository)
     }
 
@@ -982,7 +1002,7 @@ final class GitHubHostSettings {
         let previous = compilerPulls[scope.repository]?[review]
         if let retry = previous?.retry, queueNow() < retry.after { return .pending }
         let result: GitHubClient.CompilerAccess
-        let page: GitHubClient.Page<GitHubClient.CompilerPull>?
+        let page: GitHubClient.CompilerPoll?
         do {
             (result, page) = try await authenticated { token in
                 try await client.compilerAccess(for: review, in: scope, token: token, quota: quota, branch: branch, previous: previous?.page)
@@ -1004,7 +1024,14 @@ final class GitHubHostSettings {
         try Task.checkCancellation()
         guard generation == accountGeneration, matchesCacheBranch(branch, for: scope.repository),
               compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
-        compilerPulls[scope.repository, default: [:]][review] = page.map { CompilerPullRead(page: $0) }
+        compilerPulls[scope.repository, default: [:]][review] = page.map { poll in
+            var read = CompilerPullRead(page: poll)
+            if poll.attempt.contents.status != "completed" {
+                let delay = min((previous?.retry?.delay ?? .seconds(15)) * 2, .seconds(5 * 60))
+                read.retry = (delay, queueNow().advanced(by: delay))
+            }
+            return read
+        }
         return result
     }
 
@@ -1470,7 +1497,9 @@ final class GitHubHostSettings {
     }
 
     private func clearActionReads(where matches: (Int) -> Bool = { _ in true }) {
-        compilerPulls = compilerPulls.filter { !matches($0.key) }
+        for id in Set(compilerSelections.keys).union(compilerPulls.keys) where matches(id) {
+            invalidateCompilerSelection(id)
+        }
         for repository in Array(completedRuns.keys) where matches(repository) {
             completionTasks.removeValue(forKey: repository)?.cancel()
             completedRuns[repository] = nil

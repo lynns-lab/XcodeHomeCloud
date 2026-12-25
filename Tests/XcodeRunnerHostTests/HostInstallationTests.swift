@@ -398,6 +398,16 @@ struct HostInstallationTests {
             return try #require(attributes[.size] as? NSNumber).intValue
         }
         let stagedSize = try size()
+        let current = Mutex(true)
+        let changing = CompilerStore(storage: storage) { _ in
+            current.withLock { $0 = false }
+            return available
+        }
+        await #expect(throws: HostLinkError.rejected) {
+            try await changing.finish(review, in: source, publish: true) { current.withLock { $0 } }
+        }
+        #expect(try await store.read(otherKey, in: source) == nil)
+        #expect(try await late.reviews(in: source) == [review])
         try await late.finish(review, in: source, publish: false)
         #expect(try size() < stagedSize)
         #expect(try await store.read(key, in: source) == bytes)

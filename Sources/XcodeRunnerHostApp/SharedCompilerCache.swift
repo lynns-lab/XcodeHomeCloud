@@ -683,7 +683,10 @@ final class SharedCompilerCache {
                         guard accepts(scope), self.store === store else { break }
                         switch access {
                         case .read, .contribute:
-                            try await store.onDisk { try await $0.finish(review, in: scope, publish: access == .contribute) }
+                            let authorized = settings.github.compilerAuthorization(for: repository)
+                            try await store.onDisk {
+                                try await $0.finish(review, in: scope, publish: access == .contribute, authorized: authorized)
+                            }
                             if access == .contribute {
                                 Self.log.info("Published compiler results for merged pull request \(review.number), run \(review.run).")
                             }

@@ -254,7 +254,7 @@ struct GitHubHostSettingsTests {
         let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":\#(isPrivate),"visibility":"\#(visibility)","owner":{"id":42}}]}"#
         let path = "/repositories/1"
         let refs = #"""
-            "number":5,"base":{"repo":{"id":1},"sha":"initial","ref":"\#(target)"},
+            "number":5,"base":{"repo":{"id":1,"default_branch":"trunk"},"sha":"initial","ref":"\#(target)"},
             "head":{"repo":{"id":9},"sha":"current","ref":"work"}
             """#
         func grant(_ attempt: Int? = nil, merged: Bool = false) -> [GitHubTestTransport.Reply] {
@@ -276,7 +276,7 @@ struct GitHubHostSettingsTests {
         replies += [
             .init(path: pull, body: "{}", status: 503),
             .init(path: pull, body: open, headers: ["ETag": "open"]),
-            .init(path: path + "/actions/runs/8/attempts/1", body: #"{"id":8,"run_attempt":1,"status":"completed","conclusion":"success"}"#),
+            try #require(grant(1).first),
             .init(path: pull, body: "", status: 304),
             .init(path: pull, body: merged)
         ]
@@ -284,11 +284,16 @@ struct GitHubHostSettingsTests {
             .init(path: path + "/branches/" + target, body: #"{"name":"\#(target)","protected":true,"commit":{"sha":"later"}}"#),
             .init(path: path + "/compare/accepted...later", body: #"{"status":"ahead"}"#),
             .init(path: pull, body: "{}", status: isPrivate ? 403 : 404),
-            .init(path: pull, body: open),
-            .init(path: path + "/actions/runs/9/attempts/1", body: #"{"id":9,"run_attempt":1,"status":"in_progress"}"#),
-            .init(path: pull, body: open),
-            .init(path: path + "/actions/runs/9/attempts/1", body: #"{"id":9,"run_attempt":1,"status":"completed","conclusion":"failure"}"#)
+            .init(path: pull, body: open, headers: ["ETag": "still-open"]),
+            .init(path: path + "/actions/runs/9/attempts/1", body: #"""
+                {"id":9,"event":"pull_request","head_sha":"current","run_attempt":1,"status":"in_progress"}
+                """#, headers: ["ETag": "active"]),
+            .init(path: pull, body: "", status: 304),
+            .init(path: path + "/actions/runs/9/attempts/1", body: #"""
+                {"id":9,"event":"pull_request","head_sha":"current","run_attempt":1,"status":"completed","conclusion":"failure"}
+                """#)
         ]
+        if isPrivate { replies.append(.init(path: pull, body: open)) }
         let clock = ManualClock()
         let (github, transport) = try await actionsHost(at: root, isPrivate: isPrivate, listing: listing, replies: replies, now: { clock.now })
         let host = try coordinator(at: root, github: github)
@@ -342,7 +347,12 @@ struct GitHubHostSettingsTests {
         try await store.commit([other: value], expecting: [other], in: scope, review: candidate)
         await cache.publishMergedReviews()
         #expect(try await store.reviews(in: scope) == [candidate])
+        let waiting = await transport.requests.count
         await cache.publishMergedReviews()
+        #expect(await transport.requests.count == waiting)
+        clock.advance(by: .seconds(30))
+        await cache.publishMergedReviews()
+        #expect(await transport.requests.suffix(2).map { $0.value(forHTTPHeaderField: "If-None-Match") } == ["still-open", "active"])
         #expect(try await store.reviews(in: scope).isEmpty)
         #expect(await reader.handle(.read(other)) == nil)
         if isPrivate {
@@ -350,8 +360,12 @@ struct GitHubHostSettingsTests {
                 try await github.setCacheBranch("release//candidate", repository: 1, login: "owner")
             }
             #expect(github.report.cacheBranches?[1] == target)
+            let authorized = github.compilerAuthorization(for: 1)
+            #expect(authorized())
             try await github.setCacheBranch(nil, repository: 1, login: "owner")
+            #expect(!authorized())
             #expect(github.report.cacheBranches?[1] == nil)
+            #expect(try await github.compilerAccess(for: candidate, in: scope) == .read)
         }
     }
 
