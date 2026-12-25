@@ -314,11 +314,19 @@ actor CompilerStore {
         return nil
     }
 
+    func readForRunner(_ key: CacheKey, in scope: CompilerScope, hasObject: Bool?) throws -> CompilerReply {
+        let data = try read(key, in: scope)
+        // Only a verified object is identified by its bytes. Action keys
+        // identify inputs, so they always need the coordinator's result.
+        if hasObject == true, key.kind == .object, data != nil { return .objectPresent }
+        return .data(data)
+    }
+
     /// Only replies from the coordinator enter this Mac's copy. Each guest has its own
     /// overlay and still needs a new grant. Missing objects are fetched independently.
     nonisolated func publicReader(in scope: CompilerScope, from pairing: UUID, canContribute: Bool = false,
-                                  fetch: @escaping @Sendable (CacheKey) async throws -> Data?) -> @Sendable (CacheKey) async throws -> Data? {
-        guard scope.isPublic else { return fetch }
+                                  fetch: @escaping @Sendable (CacheKey, Data?) async throws -> Data?) -> @Sendable (CacheKey) async throws -> Data? {
+        guard scope.isPublic else { return { try await fetch($0, nil) } }
         // The store actor serializes the disk work for a group. Bypass the
         // local copy only while an earlier operation has overrun its deadline.
         let access = Mutex((pending: [UUID: ContinuousClock.Instant](), read: true, write: true))
@@ -359,14 +367,18 @@ actor CompilerStore {
             // response. Both share the time already spent waiting for admission.
             let started = Self.lookupStartedAt ?? HostLink.clock.now
             // A contributor must see coordinator misses even when this Mac has a copy.
-            if !canContribute {
-                let hit = try await local(until: started + Self.diskTimeout, write: false) { store in
+            // Only content-addressed objects can be confirmed without transferring them.
+            let copy: Data?
+            if !canContribute || key.kind == .object {
+                copy = try await local(until: started + Self.diskTimeout, write: false) { store in
                     try store.read(key, in: scope, from: pairing)
                 }
-                if let hit { return hit }
-            }
+                if !canContribute, let copy { return copy }
+            } else { copy = nil }
             try Task.checkCancellation()
-            guard let value = try await fetch(key), key.accepts(value) else { return nil }
+            guard let value = try await fetch(key, copy) else { return nil }
+            if let copy, copy == value { return copy }
+            guard key.accepts(value) else { return nil }
             let writeDeadline = min(HostLink.clock.now + Self.diskTimeout, started + Self.lookupTimeout - Self.diskTimeout)
             _ = try await local(until: writeDeadline, write: true) { store in
                 try store.saveCopy(value, for: key, in: scope, from: pairing)

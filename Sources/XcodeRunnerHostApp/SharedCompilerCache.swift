@@ -34,7 +34,7 @@ struct CompilerManifest: Codable, Sendable {
 
 enum CompilerRequest: Codable, Sendable {
     case open(repository: Int, isPublic: Bool?, job: CompilerJobID?)
-    case read(CompilerScope, CacheKey)
+    case read(CompilerScope, CacheKey, hasObject: Bool? = nil)
     case offer(CompilerScope, [CompilerManifest])
     case upload(CacheKey, Data)
 }
@@ -42,15 +42,21 @@ enum CompilerRequest: Codable, Sendable {
 enum CompilerReply: Codable, Sendable {
     case available(CompilerScope, writable: Bool)
     case data(Data?)
+    case objectPresent
     case missing(Set<CacheKey>)
 }
 
 /// Pipeline a job's concurrent Xcode lookups over one authenticated connection at a time.
 actor CompilerReader {
-    private typealias Response = AsyncStream<Data?>.Continuation
+    private enum Result: Sendable {
+        case data(Data?)
+        case objectPresent
+    }
+    private typealias Response = AsyncStream<Result>.Continuation
 
     private struct Lookup: Sendable {
         let key: CacheKey
+        let hasObject: Bool
         let reply: Response
         let deadline: ContinuousClock.Instant
     }
@@ -140,11 +146,11 @@ actor CompilerReader {
                     let now = HostLink.clock.now
                     guard now < lookup.deadline else {
                         window.state.withLock { $0.active -= 1 }
-                        lookup.reply.yield(nil)
+                        lookup.reply.yield(.data(nil))
                         continue
                     }
                     pending.yield((lookup, now))
-                    try await exchange.send(.compilerCache(.read(scope, lookup.key)))
+                    try await exchange.send(.compilerCache(.read(scope, lookup.key, hasObject: lookup.hasObject ? true : nil)))
                 }
             }
             group.addTask {
@@ -153,7 +159,11 @@ actor CompilerReader {
                     // Even an expired caller owns the next reply. Drain it before
                     // delivering a later one to another caller.
                     let reply = try await HostLink.within(HostLink.requestTimeout, exchange.receive)
-                    guard case .compilerCache(.data(let value)) = reply else {
+                    let result: Result
+                    switch reply {
+                    case .compilerCache(.data(let value)): result = .data(value)
+                    case .compilerCache(.objectPresent) where lookup.hasObject: result = .objectPresent
+                    default:
                         // Refusal is final even if a concurrent send is still unwinding.
                         let error: HostLinkError = if case .refused(let reason) = reply { .refused(reason) } else { .unexpectedReply }
                         await reject(error)
@@ -172,14 +182,14 @@ actor CompilerReader {
                         state.active -= 1
                     }
                     changed.yield(())
-                    lookup.reply.yield(value)
+                    lookup.reply.yield(result)
                 }
             }
             while try await group.next() != nil {}
         }
     }
 
-    func read(_ key: CacheKey) async throws -> Data? {
+    func read(_ key: CacheKey, localObject: Data? = nil) async throws -> Data? {
         let now = HostLink.clock.now
         let lastReply = (CompilerStore.lookupStartedAt ?? now) + CompilerStore.lookupTimeout - CompilerStore.diskTimeout
         let deadline = min(now + CompilerStore.coordinatorTimeout, lastReply)
@@ -189,16 +199,23 @@ actor CompilerReader {
             try Task.checkCancellation()
             if let failure { throw failure }
             guard HostLink.clock.now < deadline else { return nil }
-            let (response, reply) = AsyncStream<Data?>.makeStream()
+            let (response, reply) = AsyncStream<Result>.makeStream()
             waiting[id] = reply
-            let lookup = Lookup(key: key, reply: reply, deadline: deadline)
+            // Expired requests can remain in flight. Only the caller holds the bytes.
+            let hasObject = key.kind == .object && localObject != nil
+            let lookup = Lookup(key: key, hasObject: hasObject, reply: reply, deadline: deadline)
             if case .dropped = requests().yield(lookup) { return nil }
             do {
                 let result = try await HostLink.before(deadline) {
                     var iterator = response.makeAsyncIterator()
                     return await iterator.next()
                 }
-                if let result { return result }
+                if let result {
+                    switch result {
+                    case .data(let value): return value
+                    case .objectPresent: return localObject
+                    }
+                }
                 // A closed stream wakes all remaining callers. The next iteration
                 // sees the refusal or opens one new stream with the same deadline.
             } catch HostLinkError.timedOut {
@@ -661,7 +678,9 @@ final class SharedCompilerCache {
             let remoteRead = coordinator.map { pairing -> @Sendable (CacheKey) async throws -> Data? in
                 let reader = CompilerReader(coordinator: pairing, at: pairing.coordinatorEndpoint, scope: scope)
                 if job != nil, scope.isPublic, let store {
-                    return store.publicReader(in: scope, from: pairing.id, canContribute: writable) { try await reader.read($0) }
+                    return store.publicReader(in: scope, from: pairing.id, canContribute: writable) { key, copy in
+                        try await reader.read(key, localObject: copy)
+                    }
                 }
                 return { try await reader.read($0) }
             }
@@ -704,11 +723,11 @@ final class SharedCompilerCache {
                 writable = access == .contribute
             }
             return .available(scope, writable: writable)
-        case .read(let scope, let key):
+        case .read(let scope, let key, let hasObject):
             guard accepts(scope), key.digest.count == 32 else { throw HostLinkError.rejected }
-            let data = try await store.read(key, in: scope)
+            let reply = try await store.readForRunner(key, in: scope, hasObject: hasObject)
             guard accepts(scope) else { throw HostLinkError.rejected }
-            return .data(data)
+            return reply
         case .offer, .upload: throw HostLinkError.unexpectedReply
         }
     }

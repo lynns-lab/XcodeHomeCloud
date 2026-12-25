@@ -19,8 +19,8 @@ extension HostPairingTests {
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
         let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
             // Withhold the first reply until both keys have arrived on this connection.
-            guard case .compilerCache(.read(_, let a)) = first,
-                  case .compilerCache(.read(_, let b)) = try await next() else { throw HostLinkError.unexpectedReply }
+            guard case .compilerCache(.read(_, let a, nil)) = first,
+                  case .compilerCache(.read(_, let b, nil)) = try await next() else { throw HostLinkError.unexpectedReply }
             try await reply(.compilerCache(.data(a.digest)))
             try await reply(.compilerCache(.data(b.digest)))
         }
@@ -35,6 +35,50 @@ extension HostPairingTests {
         #expect(values.1 == object.digest)
     }
 
+    @Test func publicWarmUpConfirmsObjectsWithoutDownloadingThemAgain() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root).initializeStorage(at: root.appending(path: "Jobs"))
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        var object = CompilerObject()
+        object.blob.data = Data("compiled".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        try await store.commit([key: bytes], expecting: [key], in: scope)
+
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let transfers = Mutex<[Int]>([])
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            var request = first
+            while case .compilerCache(.read(scope, let key, let hasObject)) = request {
+                let result = try await store.readForRunner(key, in: scope, hasObject: hasObject)
+                switch result {
+                case .data(let data): transfers.withLock { $0.append(data?.count ?? 0) }
+                case .objectPresent: break
+                default: throw HostLinkError.unexpectedReply
+                }
+                try await reply(.compilerCache(result))
+                request = try await next()
+            }
+        }
+        defer { server.task.cancel() }
+        let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+        let warm = store.publicReader(in: scope, from: pairing.id, canContribute: true) { key, copy in
+            try await reader.read(key, localObject: copy)
+        }
+        #expect(try await warm(key) == bytes)
+        #expect(try await warm(key) == bytes)
+        // Another output survives on this runner only. The warm-up must rebuild it.
+        object.blob.data = Data("evicted".utf8)
+        let previous = try object.serializedData()
+        let evicted = CacheKey(.object, hashing: previous)
+        let seed = store.publicReader(in: scope, from: pairing.id) { _, _ in previous }
+        #expect(try await seed(evicted) == previous)
+        #expect(try await warm(evicted) == nil)
+        #expect(transfers.withLock { $0 } == [bytes.count, 0])
+    }
+
     @Test func aLateCompilerReplyDoesNotDisconnectTheNextLookup() async throws {
         let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
@@ -44,7 +88,7 @@ extension HostPairingTests {
             defer { sent.continuation.finish() }
             var request = first
             var values = responses.stream.makeAsyncIterator()
-            while case .compilerCache(.read(_, let key)) = request {
+            while case .compilerCache(.read(_, let key, nil)) = request {
                 sent.continuation.yield(key)
                 guard let data = await values.next() else { return }
                 try await reply(.compilerCache(.data(data)))
@@ -102,11 +146,11 @@ extension HostPairingTests {
         let nextKey = CacheKey(.action, hashing: Data([4]))
         let sent = AsyncStream<CacheKey>.makeStream()
         let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
-            guard case .compilerCache(.read(scope, let key)) = first else { throw HostLinkError.unexpectedReply }
+            guard case .compilerCache(.read(scope, let key, nil)) = first else { throw HostLinkError.unexpectedReply }
             if key == slow {
                 sent.continuation.yield(key)
                 // Read the next request but hold both replies until the client closes this stream.
-                guard case .compilerCache(.read(scope, let second)) = try await next() else { throw HostLinkError.unexpectedReply }
+                guard case .compilerCache(.read(scope, let second, nil)) = try await next() else { throw HostLinkError.unexpectedReply }
                 sent.continuation.yield(second)
                 _ = try await next()
             } else {

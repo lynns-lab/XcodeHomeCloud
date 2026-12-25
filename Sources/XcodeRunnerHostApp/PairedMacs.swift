@@ -844,7 +844,7 @@ final class PairedMacs: MacList {
         guard let mac = mac(pairing.id), mac.pairing == pairing else { return false }
         switch request {
         case .open(_, let isPublic, _): return isPublic == true || activeGrant(for: mac) != nil
-        case .read(let scope, _), .offer(let scope, _): return scope.isPublic || activeGrant(for: mac) != nil
+        case .read(let scope, _, _), .offer(let scope, _): return scope.isPublic || activeGrant(for: mac) != nil
         case .upload: return false // Only accepted inside the original offer.
         }
     }

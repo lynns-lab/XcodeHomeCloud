@@ -200,7 +200,7 @@ struct HostInstallationTests {
         #expect(try await store.commit([:], jobs: [manifest], in: scope) == 0)
         #expect(try await CompilerStore(storage: storage).read(key, in: scope) == bytes)
         let pairing = UUID()
-        let first = store.publicReader(in: scope, from: pairing) { try await store.read($0, in: scope) }
+        let first = store.publicReader(in: scope, from: pairing) { key, _ in try await store.read(key, in: scope) }
         #expect(try await first(action) == value)
         // A job can finish before it reads the output. An incomplete copy must take the new action.
         var embedded = CompilerActionResult()
@@ -208,10 +208,10 @@ struct HostInstallationTests {
         var update = CompilerActionValue()
         update.entries = ["value": try embedded.serializedData()]
         let replacement = try update.serializedData()
-        let refetch = store.publicReader(in: scope, from: pairing) { _ in replacement }
+        let refetch = store.publicReader(in: scope, from: pairing) { _, _ in replacement }
         #expect(try await refetch(action) == replacement)
         #expect(try await first(key) == bytes)
-        let second = CompilerStore(storage: storage).publicReader(in: scope, from: pairing) { _ in throw POSIXError(.ENOTCONN) }
+        let second = CompilerStore(storage: storage).publicReader(in: scope, from: pairing) { _, _ in throw POSIXError(.ENOTCONN) }
         // A guest can ask for the action and an output in the same exchange.
         async let localAction = second(action)
         async let localOutput = second(key)
@@ -220,8 +220,9 @@ struct HostInstallationTests {
         #expect(cachedOutput == bytes)
 
         // A warm-up must see the coordinator's current action and any missing outputs.
-        let warm = store.publicReader(in: scope, from: pairing, canContribute: true) { requested in
-            requested == action ? value : nil
+        let warm = store.publicReader(in: scope, from: pairing, canContribute: true) { requested, copy in
+            #expect(copy == (requested == key ? bytes : nil))
+            return requested == action ? value : nil
         }
         #expect(try await warm(key) == nil)
         #expect(try await warm(action) == value)
@@ -229,21 +230,21 @@ struct HostInstallationTests {
 
         // Admission consumed the time reserved for local I/O.
         let late = try await CompilerStore.$lookupStartedAt.withValue(.now - .seconds(4)) {
-            let lookup = store.publicReader(in: scope, from: pairing) { _ in nil }
+            let lookup = store.publicReader(in: scope, from: pairing) { _, _ in nil }
             return try await lookup(key)
         }
         #expect(late == nil)
         let otherMac = UUID()
-        let newPairing = store.publicReader(in: scope, from: otherMac) { _ in nil }
+        let newPairing = store.publicReader(in: scope, from: otherMac) { _, _ in nil }
         #expect(try await newPairing(action) == nil)
         // A late reply can still be saved for the next guest.
-        let slow = store.publicReader(in: scope, from: otherMac) { _ in bytes }
+        let slow = store.publicReader(in: scope, from: otherMac) { _, _ in bytes }
         _ = try await CompilerStore.$lookupStartedAt.withValue(.now - .seconds(1)) { try await slow(key) }
         #expect(try await newPairing(key) == bytes)
         let other = CompilerScope(repository: 3, owner: 2, isPublic: false)
         for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
             #expect(try await store.read(action, in: isolated) == nil)
-            let lookup = store.publicReader(in: isolated, from: pairing) { _ in nil }
+            let lookup = store.publicReader(in: isolated, from: pairing) { _, _ in nil }
             #expect(try await lookup(action) == nil)
         }
         #expect(try await store.read(action, in: scope) == value)
@@ -267,7 +268,7 @@ struct HostInstallationTests {
         object.blob.data = Data("verified".utf8)
         let bytes = try object.serializedData()
         let key = CacheKey(.object, hashing: bytes)
-        let reader = store.publicReader(in: scope, from: pairing) { _ in bytes }
+        let reader = store.publicReader(in: scope, from: pairing) { _, _ in bytes }
         let session = CompilerSession(read: reader, submit: nil)
         object.blob.data = Data("job output".utf8)
         let jobBytes = try object.serializedData()
@@ -286,7 +287,7 @@ struct HostInstallationTests {
         try await store.cleanIfNeeded(at: Date().addingTimeInterval(86_401), copiesOnly: true)
         #expect(FileManager.default.fileExists(atPath: backup.path))
         #expect(try await store.read(key, in: scope) == bytes)
-        let miss = store.publicReader(in: scope, from: pairing) { _ in nil }
+        let miss = store.publicReader(in: scope, from: pairing) { _, _ in nil }
         #expect(try await miss(key) == nil)
         #expect(try await miss(unverified) == nil)
         #expect(try await reader(key) == bytes)
@@ -296,7 +297,7 @@ struct HostInstallationTests {
         let previous = CompilerStore(storage: .init(directory: root)) { _ in
             CacheVolume(available: 40_000_000_000, total: 100_000_000_000)
         }
-        let standalone = previous.publicReader(in: scope, from: pairing) { _ in bytes }
+        let standalone = previous.publicReader(in: scope, from: pairing) { _, _ in bytes }
         #expect(try await standalone(key) == bytes)
         let earlier = root.appending(path: "CompilationCache/Shared/Public/\(pairing.uuidString).\(scope.filename)")
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: earlier.path)
@@ -304,7 +305,7 @@ struct HostInstallationTests {
             let free: Int64 = FileManager.default.fileExists(atPath: earlier.path) ? 40_000_000_000 : 50_000_000_000
             return CacheVolume(available: free, total: 100_000_000_000)
         }
-        let fetch = selected.publicReader(in: scope, from: pairing) { _ in bytes }
+        let fetch = selected.publicReader(in: scope, from: pairing) { _, _ in bytes }
         #expect(try await fetch(key) == bytes)
         try await selected.cleanIfNeeded(at: Date().addingTimeInterval(86_401), continuing: true,
                                          copiesOnly: true, standalone: .init(directory: root))
@@ -333,7 +334,7 @@ struct HostInstallationTests {
         let bytes = try object.serializedData()
         let key = CacheKey(.object, hashing: bytes)
         let pairing = UUID()
-        let lookup = store.publicReader(in: scope, from: pairing) { _ in bytes }
+        let lookup = store.publicReader(in: scope, from: pairing) { _, _ in bytes }
         let clock = ManualClock()
         try await HostLink.$clock.withValue(clock) {
             defer { stalled.leave() }
@@ -352,7 +353,7 @@ struct HostInstallationTests {
         }
         _ = try await store.read(key, in: scope, from: pairing)
         #expect(try await lookup(key) == bytes)
-        let next = store.publicReader(in: scope, from: pairing) { _ in nil }
+        let next = store.publicReader(in: scope, from: pairing) { _, _ in nil }
         #expect(try await next(key) == bytes)
     }
 
@@ -439,7 +440,7 @@ struct HostInstallationTests {
         lookup.entries = ["value": key.digest]
         try await store.commit([key: data, action: try lookup.serializedData()], expecting: [key, action], in: scope)
         let pairing = UUID()
-        let copy = store.publicReader(in: scope, from: pairing) { try await store.read($0, in: scope) }
+        let copy = store.publicReader(in: scope, from: pairing) { key, _ in try await store.read(key, in: scope) }
         #expect(try await copy(key) == data)
         let actionValue = try lookup.serializedData()
         #expect(try await copy(action) == actionValue)
@@ -451,7 +452,7 @@ struct HostInstallationTests {
         let payload = try object.serializedData().map { String(format: "%02x", $0) }.joined()
         try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'\(payload)' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
         sqlite3_close(connection)
-        let withoutUpstream = store.publicReader(in: scope, from: pairing) { _ in nil }
+        let withoutUpstream = store.publicReader(in: scope, from: pairing) { _, _ in nil }
         #expect(try await withoutUpstream(action) == nil)
         let database = cache.appending(path: "Shared/Public/\(scope.filename)")
         try #require(sqlite3_open(database.path, &connection) == SQLITE_OK)
@@ -755,19 +756,19 @@ struct HostInstallationTests {
         defer { try? files.removeItem(at: root) }
         let now = Date()
         let maintenance = CompilationCacheMaintenance(directory: root)
-        func generation(_ name: String, age: TimeInterval) throws -> URL {
+        func generation(_ name: String, age: TimeInterval, store: String = "builtin") throws -> URL {
             let folder = root.appending(path: name)
-            let generation = folder.appending(path: "builtin/v1.1")
+            let generation = folder.appending(path: "\(store)/v1.1")
             try files.createDirectory(at: generation, withIntermediateDirectories: true)
-            for marker in ["lock", "v1.validation"] {
-                try Data().write(to: folder.appending(path: "builtin/\(marker)"))
+            for marker in store == "plugin" ? ["lock"] : ["lock", "v1.validation"] {
+                try Data().write(to: folder.appending(path: "\(store)/\(marker)"))
             }
             for url in [generation, folder] {
                 try files.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
             }
             return generation
         }
-        let busy = try generation("remote", age: 95_000)
+        let busy = try generation("remote", age: 95_000, store: "plugin")
         let idle = try #require(try maintenance.reserve(root.appending(path: "remote")))
         let modified = try root.appending(path: "remote").resourceValues(forKeys: [.contentModificationDateKey])
         let lastUse = try #require(modified.contentModificationDate)
@@ -775,11 +776,26 @@ struct HostInstallationTests {
         try idle.handle.close()
         let lease = try #require(try maintenance.beginBuild(in: root.appending(path: "remote")))
         let old = try generation("101", age: 94_000)
-        let newer = try generation("102", age: 93_000)
+        let plugin = try generation("101", age: 94_000, store: "plugin")
+        let obsolete = plugin.deletingLastPathComponent().appending(path: "corrupt.0.v1.4")
+        try files.createDirectory(at: obsolete, withIntermediateDirectories: false)
+        maintenance.stage("101")
+        #expect(!files.fileExists(atPath: obsolete.path))
+        let newer = try generation("102", age: 93_000, store: "plugin")
+        let sameNamespace = try generation("102", age: 93_000)
         let recent = try generation("103", age: 86_399)
         let unrelated = try generation("unknown", age: 95_000)
         let unmarked = try generation("104", age: 95_000)
         try files.removeItem(at: unmarked.deletingLastPathComponent().appending(path: "v1.validation"))
+        let invalid = try generation("105", age: 95_000, store: "plugin")
+        let malformed = invalid.deletingLastPathComponent()
+        try files.createSymbolicLink(at: malformed.appending(path: "v1.validation"),
+                                     withDestinationURL: malformed.appending(path: "lock"))
+        let retired = malformed.appending(path: "corrupt.0.v1.1")
+        try files.createDirectory(at: retired, withIntermediateDirectories: false)
+        try files.setAttributes([.modificationDate: now.addingTimeInterval(-95_000)], ofItemAtPath: retired.path)
+        maintenance.stage("105")
+        #expect(files.fileExists(atPath: retired.path))
         let full = CacheVolume(available: 299_999_999_999, total: 1_000_000_000_000)
         let threshold = CacheVolume(available: 300_000_000_000, total: full.total)
         let recovered = CacheVolume(available: 500_000_000_000, total: full.total)
@@ -789,14 +805,24 @@ struct HostInstallationTests {
             files.fileExists(atPath: old.path) ? full : recovered
         }, now: now)
         #expect(!files.fileExists(atPath: old.path))
+        #expect(files.fileExists(atPath: plugin.path))
         #expect(files.fileExists(atPath: newer.path))
         let staged = root.appending(path: "101/.obsolete-generations/\(UUID().uuidString)")
         try files.createDirectory(at: staged, withIntermediateDirectories: true)
         try files.setAttributes([.modificationDate: now.addingTimeInterval(-94_000)], ofItemAtPath: staged.path)
+        let lock = newer.deletingLastPathComponent().appending(path: "lock")
+        let reader = open(lock.path, O_RDONLY | O_SHLOCK | O_NONBLOCK)
+        try #require(reader >= 0)
+        defer { close(reader) }
         let moreNeeded = try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
             files.fileExists(atPath: staged.path) ? full : threshold
         }, now: now)
         #expect(moreNeeded)
+        #expect(!files.fileExists(atPath: plugin.path))
+        #expect(files.fileExists(atPath: newer.path))
+        #expect(!files.fileExists(atPath: sameNamespace.path))
+        try #require(flock(reader, LOCK_UN) == 0)
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now)
         #expect(!files.fileExists(atPath: newer.path))
         #expect(files.fileExists(atPath: recent.path))
         try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now.addingTimeInterval(86_401))
@@ -808,6 +834,7 @@ struct HostInstallationTests {
         #expect(files.fileExists(atPath: busy.path))
         #expect(files.fileExists(atPath: unrelated.path))
         #expect(files.fileExists(atPath: unmarked.path))
+        #expect(files.fileExists(atPath: invalid.path))
     }
 
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
@@ -826,6 +853,16 @@ struct HostInstallationTests {
             try files.createDirectory(at: root.appending(path: "\(namespace)/generic/corrupt.0.v1.7"),
                                       withIntermediateDirectories: true)
         }
+        // Xcode's remote plugin uses the same generations but has no validation file.
+        let plugin = root.appending(path: "remote/plugin")
+        for name in ["v1.1", "v1.2", "v1.3", "unrecognized"] {
+            let folder = plugin.appending(path: name)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("plugin-\(name)".utf8).write(to: folder.appending(path: "data"))
+        }
+        let rotating = open(plugin.appending(path: "lock").path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+        try #require(rotating >= 0)
+        defer { close(rotating) }
         let validation = root.appending(path: "remote/builtin/v1.validation")
         let recovery = open(validation.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
         try #require(recovery >= 0)
@@ -837,12 +874,15 @@ struct HostInstallationTests {
         let maintenance = CompilationCacheMaintenance(directory: root) { _ in }
         #expect(!maintenance.stage("remote"))
         #expect(files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
-        let release = Task {
-            try await Task.sleep(for: .milliseconds(50))
-            try #require(flock(recovery, LOCK_UN) == 0)
+        #expect(files.fileExists(atPath: plugin.appending(path: "v1.1/data").path))
+        try #require(flock(recovery, LOCK_UN) == 0)
+        // The first attempt can stage the builtin store. Once it reports completion,
+        // allow the next attempt to stage the plugin alongside an active reader.
+        let retry = CompilationCacheMaintenance(directory: root) { _ in
+            _ = flock(rotating, LOCK_SH | LOCK_NB)
         }
-        await maintenance.stageBeforeBuild(root.appending(path: "remote"))
-        try await release.value
+        await retry.stageBeforeBuild(root.appending(path: "remote"))
+        #expect(Set(try files.contentsOfDirectory(atPath: plugin.path)) == ["lock", "v1.2", "v1.3", "unrecognized"])
         #expect(!files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
 
         for namespace in namespaces where namespace != "remote" {
@@ -853,7 +893,7 @@ struct HostInstallationTests {
             let queue = location.appending(path: ".obsolete-generations")
             let staged = try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil)
             let stagedNames = try staged.map { try String(contentsOf: $0.appending(path: "data"), encoding: .utf8) }
-            #expect(Set(stagedNames) == Set(obsolete))
+            #expect(Set(stagedNames) == Set(namespace == "remote" ? obsolete + ["plugin-v1.1"] : obsolete))
             let expected = Set(retained + ["lock", "v1.validation"])
             #expect(Set(try files.contentsOfDirectory(atPath: location.appending(path: "builtin").path)) == expected)
         }
