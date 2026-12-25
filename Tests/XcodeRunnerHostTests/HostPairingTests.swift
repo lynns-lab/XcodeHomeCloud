@@ -1463,19 +1463,50 @@ struct HostPairingTests {
         let connection = NetworkConnection(to: endpoint) { HostLink.clientTLS() }
         try await HostLink.authenticate(connection, key: key, identity: "listener", as: .client)
         let messages = HostLink.Messages<HostLinkRequest, HostLinkReply>(authenticated: connection)
-        for request in [HostLinkRequest.packageData(data), .compilerCache(.upload(object, data))] {
+        for request in [HostLinkRequest.packageData(data), .compilerCache(.upload(object, CompilerPayload(data)))] {
             #expect(request.isChunk)
             try await messages.send(request, isChunk: request.isChunk)
             let header = try await connection.receive(exactly: 4).content
             let count = header.reduce(0) { $0 << 8 | Int($1) }
             let bytes = try await connection.receive(exactly: count).content
             #expect(bytes.count < data.base64EncodedData().count)
+            if case .compilerCache = request {
+                let sent = try HostLink.payload(request, binary: true, limit: HostLink.messageLimit)
+                #expect(sent.count < data.count)
+                #expect(bytes.count < data.count)
+            }
             let answer = try PropertyListDecoder().decode(HostLinkReply.self, from: bytes)
             switch (request, answer) {
-            case (.packageData, .packageData(let returned)),
-                 (.compilerCache(.upload), .compilerCache(.data(let returned?))):
+            case (.packageData, .packageData(let returned)):
                 #expect(returned == data)
+            case (.compilerCache(.upload), .compilerCache(.data(let returned?))):
+                #expect(returned.bytes == data)
             default: Issue.record("Expected the uploaded payload.")
+            }
+        }
+    }
+
+    @Test func compilerCompressionAccountsForTheLengthHeader() throws {
+        var object = CompilerObject()
+        object.blob.data = Data(repeating: 7, count: 42)
+        let bytes = try object.serializedData()
+        let encoder = PropertyListEncoder()
+        let raw = try encoder.encode(["bytes": bytes])
+        let sent = try encoder.encode(CompilerPayload(bytes))
+        #expect(sent.count <= raw.count)
+        #expect(try PropertyListDecoder().decode(CompilerPayload.self, from: sent).bytes == bytes)
+    }
+
+    @Test func compressedCompilerOutputsMustFitTheDeclaredSize() throws {
+        let data = Data(repeating: 7, count: 65536)
+        let encoded = try PropertyListEncoder().encode(CompilerPayload(data))
+        let fields = try PropertyListDecoder().decode([String: Data].self, from: encoded)
+        let payload = try #require(fields["lzfse"]).dropFirst(MemoryLayout<UInt32>.size)
+        for size in [data.count - 1, data.count + 1, CacheKey.maxBytes + 1] {
+            let header = withUnsafeBytes(of: UInt32(size).bigEndian) { Data($0) }
+            let frame = try PropertyListEncoder().encode(["lzfse": header + payload])
+            #expect(throws: HostLinkError.unexpectedReply) {
+                try PropertyListDecoder().decode(CompilerPayload.self, from: frame)
             }
         }
     }

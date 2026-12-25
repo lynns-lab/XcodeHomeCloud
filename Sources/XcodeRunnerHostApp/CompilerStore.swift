@@ -346,7 +346,7 @@ actor CompilerStore {
         // Only a verified object is identified by its bytes. Action keys
         // identify inputs, so they always need the coordinator's result.
         if hasObject == true, key.kind == .object, data != nil { return .objectPresent }
-        return .data(data)
+        return .data(data.map(CompilerPayload.init))
     }
 
     /// Only replies from the coordinator enter this Mac's copy. Each guest has its own

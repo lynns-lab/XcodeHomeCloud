@@ -238,7 +238,7 @@ struct GitHubHostSettingsTests {
                 try await cache.respond(to: .offer(scope, [.init(job: job, keys: [other])]),
                                         paired: { true }, ownsRunner: { _, _ in true }, reply: { _ in }) {
                     try await github.setCacheBranch("release", repository: 1, login: "owner")
-                    return .compilerCache(.upload(other, value))
+                    return .compilerCache(.upload(other, CompilerPayload(value)))
                 }
             }
             #expect(await reader.handle(.read(other)) == nil)

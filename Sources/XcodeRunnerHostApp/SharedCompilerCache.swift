@@ -1,4 +1,5 @@
 import CompilerCacheKit
+import Compression
 import Darwin
 import Foundation
 import Network
@@ -43,17 +44,83 @@ struct CompilerManifest: Codable, Sendable {
     }
 }
 
+/// Compression lives on the paired Mac connection. Local reads return the
+/// original compiler bytes and all identities and budgets refer to those bytes.
+struct CompilerPayload: Codable, Sendable {
+    let bytes: Data
+
+    init(_ bytes: Data) {
+        self.bytes = bytes
+    }
+
+    // Equal-length keys keep the property list overhead the same. A compressed
+    // value also carries the original length as a big-endian UInt32.
+    private enum CodingKeys: CodingKey { case bytes, lzfse }
+    private static let headerSize = MemoryLayout<UInt32>.size
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        guard bytes.count <= CacheKey.maxBytes else { throw HostLinkError.messageTooLarge(limit: CacheKey.maxBytes) }
+        if bytes.count > Self.headerSize,
+           let compressed = Self.transform(bytes, capacity: bytes.count - Self.headerSize, using: compression_encode_buffer),
+           compressed.count + Self.headerSize < bytes.count {
+            let header = withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { Data($0) }
+            try container.encode(header + compressed, forKey: .lzfse)
+        } else {
+            try container.encode(bytes, forKey: .bytes)
+        }
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let key: CodingKeys = container.contains(.lzfse) ? .lzfse : .bytes
+        let payload = try container.decode(Data.self, forKey: key)
+        guard payload.count <= CacheKey.maxBytes else { throw HostLinkError.messageTooLarge(limit: CacheKey.maxBytes) }
+        guard key == .lzfse else {
+            bytes = payload
+            return
+        }
+        guard payload.count > Self.headerSize else { throw HostLinkError.unexpectedReply }
+        let size = payload.prefix(Self.headerSize).reduce(0) { $0 << 8 | Int($1) }
+        guard size > 0, size <= CacheKey.maxBytes else { throw HostLinkError.unexpectedReply }
+        // The decoder reports the buffer size for truncated output. Leave one
+        // extra byte so a longer expansion cannot look like an exact match.
+        guard let decoded = Self.transform(payload.dropFirst(Self.headerSize), capacity: size + 1,
+                                           using: compression_decode_buffer),
+              decoded.count == size else { throw HostLinkError.unexpectedReply }
+        bytes = decoded
+    }
+
+    private static func transform(
+        _ data: Data, capacity: Int,
+        using operation: (UnsafeMutablePointer<UInt8>, Int, UnsafePointer<UInt8>, Int,
+                          UnsafeMutableRawPointer?, compression_algorithm) -> Int
+    ) -> Data? {
+        var result = Data(count: capacity)
+        let written = result.withUnsafeMutableBytes { destination in
+            data.withUnsafeBytes { source in
+                guard let output = destination.bindMemory(to: UInt8.self).baseAddress,
+                      let input = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return operation(output, destination.count, input, source.count, nil, COMPRESSION_LZFSE)
+            }
+        }
+        guard written > 0 else { return nil }
+        result.count = written
+        return result
+    }
+}
+
 enum CompilerRequest: Codable, Sendable {
     case open(repository: Int, isPublic: Bool?, job: CompilerJobID?)
     case read(CompilerScope, CacheKey, hasObject: Bool? = nil)
     case offer(CompilerScope, [CompilerManifest])
-    case upload(CacheKey, Data)
+    case upload(CacheKey, CompilerPayload)
 }
 
 enum CompilerReply: Codable, Sendable {
     case available(CompilerScope, writable: Bool)
     case review(CompilerScope)
-    case data(Data?)
+    case data(CompilerPayload?)
     case objectPresent
     case missing(Set<CacheKey>)
 }
@@ -173,7 +240,7 @@ actor CompilerReader {
                     let reply = try await HostLink.within(HostLink.requestTimeout, exchange.receive)
                     let result: Result
                     switch reply {
-                    case .compilerCache(.data(let value)): result = .data(value)
+                    case .compilerCache(.data(let value)): result = .data(value?.bytes)
                     case .compilerCache(.objectPresent) where lookup.hasObject: result = .objectPresent
                     default:
                         // Refusal is final even if a concurrent send is still unwinding.
@@ -794,7 +861,7 @@ final class SharedCompilerCache {
                 guard let self, case .data(let result) = try await self.request(.read(scope, key), coordinator: coordinator) else {
                     throw HostLinkError.unexpectedReply
                 }
-                return result
+                return result?.bytes
             }, submit: submit)
         } catch {
             Self.log.notice("Shared cache unavailable for repository \(repository). Continuing locally.")
@@ -850,8 +917,9 @@ final class SharedCompilerCache {
             var received: [CacheKey: Data] = [:]
             var bytes = 0
             for _ in missing {
-                guard case .compilerCache(.upload(let key, let data)) = try await HostLink.within(.seconds(30), next),
+                guard case .compilerCache(.upload(let key, let payload)) = try await HostLink.within(.seconds(30), next),
                       missing.contains(key), received[key] == nil else { throw HostLinkError.unexpectedReply }
+                let data = payload.bytes
                 bytes += data.count + key.digest.count
                 guard bytes <= Self.batchLimit, key.accepts(data) else { throw HostLinkError.rejected }
                 received[key] = data
@@ -976,7 +1044,7 @@ final class SharedCompilerCache {
                     }
                     for key in keys {
                         guard let data = batch.values[key] else { throw HostLinkError.unexpectedReply }
-                        try await exchange.send(.compilerCache(.upload(key, data.data)))
+                        try await exchange.send(.compilerCache(.upload(key, CompilerPayload(data.data))))
                     }
                     guard case .completed = try await exchange.receive() else { throw HostLinkError.unexpectedReply }
                 }

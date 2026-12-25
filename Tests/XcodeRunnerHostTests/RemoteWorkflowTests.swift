@@ -21,8 +21,8 @@ extension HostPairingTests {
             // Withhold the first reply until both keys have arrived on this connection.
             guard case .compilerCache(.read(_, let a, nil)) = first,
                   case .compilerCache(.read(_, let b, nil)) = try await next() else { throw HostLinkError.unexpectedReply }
-            try await reply(.compilerCache(.data(a.digest)))
-            try await reply(.compilerCache(.data(b.digest)))
+            try await reply(.compilerCache(.data(CompilerPayload(a.digest))))
+            try await reply(.compilerCache(.data(CompilerPayload(b.digest))))
         }
         defer { server.task.cancel() }
         let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
@@ -54,7 +54,7 @@ extension HostPairingTests {
             while case .compilerCache(.read(scope, let key, let hasObject)) = request {
                 let result = try await store.readForRunner(key, in: scope, hasObject: hasObject)
                 switch result {
-                case .data(let data): transfers.withLock { $0.append(data?.count ?? 0) }
+                case .data(let data): transfers.withLock { $0.append(data?.bytes.count ?? 0) }
                 case .objectPresent: break
                 default: throw HostLinkError.unexpectedReply
                 }
@@ -91,7 +91,7 @@ extension HostPairingTests {
             while case .compilerCache(.read(_, let key, nil)) = request {
                 sent.continuation.yield(key)
                 guard let data = await values.next() else { return }
-                try await reply(.compilerCache(.data(data)))
+                try await reply(.compilerCache(.data(CompilerPayload(data))))
                 request = try await next()
             }
         }
@@ -154,7 +154,7 @@ extension HostPairingTests {
                 sent.continuation.yield(second)
                 _ = try await next()
             } else {
-                try await reply(.compilerCache(.data(key.digest)))
+                try await reply(.compilerCache(.data(CompilerPayload(key.digest))))
             }
         }
         defer { server.task.cancel() }
