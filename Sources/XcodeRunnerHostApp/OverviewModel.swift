@@ -204,14 +204,12 @@ enum CoordinatorSource {
         switch self {
         case .local(let settings):
             try await AuditOperation.$current.withValue(.init()) {
-                let before = HostSettingsReport(settings).auditValues("jobDefaults")
-                do { try settings.saveJobOptions(edits) }
+                do { try await settings.saveJobOptions(edits) }
                 catch {
                     settings.recordChange("configuration.jobDefaults", "failed")
                     throw error
                 }
-                settings.recordSetting("jobDefaults", previous: before, current: HostSettingsReport(settings).auditValues("jobDefaults"))
-                await settings.managedMacs.distributeJobOptions()
+                settings.managedMacs.distributeJobOptions()
                 if edits.entries[.environment] != nil { await settings.github.synchronize() }
             }
         case .remote(let hosts, let host):
@@ -492,6 +490,26 @@ final class OverviewModel: PaneSaving {
         get { draft?.jobOptions.entries[kind] ?? jobOptions?[kind] ?? [] }
         set {
             draft?.jobOptions.entries[kind] = newValue == jobOptions?[kind] ? nil : newValue
+            draft?.jobOptionsError = nil
+        }
+    }
+
+    var swiftBuildVersion: String {
+        get {
+            switch draft?.jobOptions.swiftBuild {
+            case .release(let version): version
+            case .runnerDefault: ""
+            case nil: jobOptions?.swiftBuild?.version ?? ""
+            }
+        }
+        set {
+            let version = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Re-entering the pinned tag repairs the package without first changing the fleet default.
+            if version.isEmpty {
+                draft?.jobOptions.swiftBuild = jobOptions?.swiftBuild == nil ? nil : .runnerDefault
+            } else {
+                draft?.jobOptions.swiftBuild = .release(version)
+            }
             draft?.jobOptionsError = nil
         }
     }

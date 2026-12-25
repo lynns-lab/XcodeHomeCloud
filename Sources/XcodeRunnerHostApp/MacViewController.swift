@@ -405,7 +405,11 @@ private struct XcodeSection: View {
             if let problem = model.savedXcodeProblem { ErrorText(problem) }
             if let error = report.xcodeError { ErrorText(error) }
             if let error = draft.errors[.xcode] { ErrorText(error) }
-            TextField("Build service", text: $draft.buildService, prompt: Text("None"))
+            if let version = report.jobOptions?.swiftBuild?.version {
+                LabeledContent("Coordinator Swift Build", value: version)
+                if report.swiftBuildInstalled != true { ErrorText("Waiting for the Swift Build package.") }
+            }
+            TextField("Default build service", text: $draft.buildService, prompt: Text("None"))
                 .help(draft.buildService)
                 .disabled(model.isSaving(.buildService))
                 .accessibilityIdentifier("build-service")

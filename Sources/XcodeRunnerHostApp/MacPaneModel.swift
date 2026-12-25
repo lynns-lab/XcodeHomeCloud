@@ -282,6 +282,9 @@ final class MacPaneModel: PaneSaving {
 
     var savedBuildServiceProblem: String? {
         guard report?.savedBuildServiceIsMissing == true else { return nil }
+        if report?.jobOptions?.swiftBuild != nil {
+            return "No file is at \(savedBuildService) on \(mac.object). Choose another file or clear this path before restoring runner defaults."
+        }
         return "No file is at \(savedBuildService) on \(mac.object). Jobs that name no build service fail until another one is saved."
     }
 

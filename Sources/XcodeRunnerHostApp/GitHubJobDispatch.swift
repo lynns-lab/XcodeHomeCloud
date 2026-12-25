@@ -27,6 +27,14 @@ struct NativePlan: Codable, Sendable {
     var withdrawn: Set<UUID> = []
 }
 
+extension HostLink.Exchange {
+    func receiveJobReply() async throws -> HostLinkReply {
+        let message = try await receive()
+        if case .runnerWithdrawn = message { throw CancellationError() }
+        return message
+    }
+}
+
 struct GitHubRunnerJob: Codable, Sendable {
     let id: UUID
     let repositoryID: Int
@@ -35,6 +43,23 @@ struct GitHubRunnerJob: Codable, Sendable {
     let jit: String
     let policy: VMNetworkPolicy?
     var swiftBatchCount: Int?
+    var swiftBuild: SwiftBuildRelease?
+
+    /// A dedicated VM host only has this reverse connection. A native Mac may also
+    /// receive a job before the latest settings have reached it.
+    func acknowledge(over link: HostLink.Exchange, root: URL) async throws {
+        if let swiftBuild, !swiftBuild.isInstalled(in: root) {
+            try await link.send(.requestSwiftBuild(id))
+            let response = try await link.receiveJobReply()
+            if case .refused(let message) = response { throw HostSettingsError(message) }
+            guard case .swiftBuild(let archive) = response else { throw HostLinkError.unexpectedReply }
+            do { try await swiftBuild.install(archive, in: root) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw HostSettingsError("Could not install Swift Build \(swiftBuild.version): \(error.localizedDescription)") }
+        }
+        try await link.send(.runnerReceived(id))
+        guard case .completed = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
+    }
 }
 
 struct PublicRunnerPlan: Codable, Sendable {
@@ -214,6 +239,7 @@ final class GitHubJobDispatch {
         let slot: Slot
         let repositories: Set<Int>?
         let service: UUID?
+        let supportsSwiftBuild: Bool
         let ready: AsyncStream<Void>.Continuation
     }
 
@@ -338,7 +364,8 @@ final class GitHubJobDispatch {
 
     func plan(_ repositories: [GitHubRepository], for mac: UUID) -> PublicRunnerPlan {
         let runs = active.filter { $0.key.mac == mac }.values
-        let ready = waiting.filter { $0.slot.mac == mac }.map { $0.slot.number }
+        let offers = waiting.filter { $0.slot.mac == mac }
+        let ready = offers.filter { canRunBuildService($0) }.map { $0.slot.number }
         let time = now()
         let withdrawn = withdrawals(at: time).intersection(runs.map(\.id))
         for (slot, run) in active where slot.mac == mac {
@@ -357,6 +384,11 @@ final class GitHubJobDispatch {
             }
         }
         var issues = errors
+        if ready.isEmpty, !offers.isEmpty {
+            for repository in repositories where issues[repository.id] == nil {
+                issues[repository.id] = host?.jobOptionsReadError ?? "Recreate this VM template to use the coordinator's Swift Build release."
+            }
+        }
         for (slot, failure) in guestErrors where slot.mac == mac && issues[failure.repository] == nil {
             issues[failure.repository] = failure.message
         }
@@ -419,7 +451,12 @@ final class GitHubJobDispatch {
         active.values.count { $0.repository == id && !$0.completed }
     }
 
+    private func canRunBuildService(_ offer: Waiting) -> Bool {
+        offer.supportsSwiftBuild || host?.jobOptions.map { $0.swiftBuild == nil } == true
+    }
+
     private func canUse(_ offer: Waiting, for id: Int) -> Bool {
+        guard canRunBuildService(offer) else { return false }
         if let repositories = offer.repositories, !repositories.contains(id) { return false }
         guard let workload, let intake = intakes[id] else { return true }
         guard let reported = labels[offer.slot.mac]?[id] else { return false }
@@ -534,7 +571,7 @@ final class GitHubJobDispatch {
         }
     }
 
-    private func schedule() {
+    func schedule() {
         defer { for intake in intakes.values { recordWait(intake) } }
         lazy var running = jobsPerMac
         lazy var measurements = durations?.estimates(route: workload == nil ? .publicVM : .runner)
@@ -595,7 +632,8 @@ final class GitHubJobDispatch {
                     fields["tieBreak"] = runnerOrder == nil ? "offerOrder" : "rotation"
                     let reason: String
                     if !canUse(options[candidate], for: intake.repository) {
-                        reason = options[candidate].repositories?.contains(intake.repository) == false ? "repository" : "labels"
+                        if !canRunBuildService(options[candidate]) { reason = "swiftBuild" }
+                        else { reason = options[candidate].repositories?.contains(intake.repository) == false ? "repository" : "labels" }
                     } else if rank == nil { reason = "previousPickupFailure" }
                     else if eligible.count == 1 { reason = "onlyEligible" }
                     else if cost(slot.mac) > fastest { reason = "slower" }
@@ -618,8 +656,16 @@ final class GitHubJobDispatch {
     }
 
     /// The offer lives exactly as long as the idle connection. Only the acknowledgement commits it.
-    func offer(_ slot: Slot, pinned: Int?, native: NativeOffer? = nil,
+    private func validateDelivery(_ id: UUID, at slot: Slot) throws {
+        guard let run = active[slot], run.id == id, let intake = run.intake,
+              intakes[run.repository] === intake, !withdrawals(at: now()).contains(id) else {
+            throw CancellationError()
+        }
+    }
+
+    func offer(_ slot: Slot, pinned: Int?, native: NativeOffer? = nil, supportsSwiftBuild: Bool = true,
                prepare: (@MainActor @Sendable (Int) async throws -> RunnerTarget)? = nil,
+               withdraw: (@MainActor @Sendable () async throws -> Void)? = nil,
                deliver: @MainActor (GitHubRunnerJob) async throws -> Void) async throws -> GitHubRunnerJob {
         // A new offer on the same slot proves its previous runner exited even if the report was lost.
         if let previous = active[slot], previous.delivered || previous.removal != nil {
@@ -630,7 +676,7 @@ final class GitHubJobDispatch {
         guestErrors[slot] = nil
         let (stream, ready) = AsyncStream<Void>.makeStream()
         waiting.append(.init(slot: slot, repositories: native?.repositories ?? pinned.map { [$0] },
-                             service: native?.service, ready: ready))
+                             service: native?.service, supportsSwiftBuild: supportsSwiftBuild, ready: ready))
         schedule()
         for await _ in stream { break }
         waiting.removeAll { $0.slot == slot }
@@ -648,6 +694,8 @@ final class GitHubJobDispatch {
             do {
                 if native != nil { _ = try await intake.authorize() }
                 try Task.checkCancellation()
+                let defaults = try host?.optionsForJobs()
+                guard supportsSwiftBuild || defaults?.swiftBuild == nil else { throw CancellationError() }
                 // A disconnect during the POST must not discard the ID needed for DELETE.
                 let configuration = try await Task {
                     try await intake.set.configuration(name: target.name, workFolder: target.workFolder)
@@ -657,15 +705,13 @@ final class GitHubJobDispatch {
                 let policy = native == nil ? try await intake.authorize() : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                   runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
-                                  swiftBatchCount: host?.jobOptions?.swiftBatchCount)
+                                      swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild)
             } catch {
-                if !Task.isCancelled { intake.failure = error }
+                if !Task.isCancelled, !(error is CancellationError) { intake.failure = error }
                 throw error
             }
             try Task.checkCancellation()
-            guard intakes[intake.repository] === intake, !withdrawals(at: now()).contains(run.id) else {
-                throw CancellationError()
-            }
+            try validateDelivery(run.id, at: slot)
             do { try saveRegistrations() }
             catch {
                 intake.failure = error
@@ -686,9 +732,16 @@ final class GitHubJobDispatch {
             observe("delivery", cancelled ? "cancelled" : "failed", run: run, slot: slot,
                     reason: cancelled ? "withdrawn" : run.runner == nil ? "provisioningFailed" : "deliveryFailed")
             run.record(.admissionEnded, slot: slot, outcome: cancelled ? .cancelled : .failed)
+            // A delayed or failed DELETE must not make a withdrawn job look like
+            // a failure of the runner installation.
+            var deliveryError = failure
+            if cancelled, !Task.isCancelled {
+                do { try await withdraw?() }
+                catch { deliveryError = error }
+            }
             do { try await remove(slot, run: run, failed: !cancelled && intake.failure == nil) }
-            catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
-            throw failure
+            catch { throw HostSettingsError("\(deliveryError.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
+            throw deliveryError
         }
     }
 
@@ -803,19 +856,21 @@ final class GitHubJobDispatch {
 extension GitHubJobDispatch {
     /// Read concurrently so a disconnected Mac stops contributing capacity even when GitHub is idle.
     func transfer(
-        _ slot: Slot, pinned: Int?, native: NativeOffer? = nil, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
+        _ slot: Slot, pinned: Int?, native: NativeOffer? = nil, supportsSwiftBuild: Bool = true,
+        reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest, paired: @escaping @MainActor @Sendable () -> Bool
     ) async throws {
         let (targets, prepared) = AsyncStream<RunnerTarget>.makeStream()
-        let (receipts, received) = AsyncStream<UUID>.makeStream()
+        let (receipts, received) = AsyncStream<HostLinkRequest>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 if native != nil {
                     guard case .nativePrepared(let target) = try await next() else { throw HostLinkError.rejected }
                     prepared.yield(target)
                 }
-                guard case .runnerReceived(let id) = try await next() else { throw HostLinkError.unexpectedReply }
-                received.yield(id)
+                let request = try await next()
+                received.yield(request)
+                if case .requestSwiftBuild = request { received.yield(try await next()) }
             }
             group.addTask {
                 let prepare: @MainActor @Sendable (Int) async throws -> RunnerTarget = { repository in
@@ -827,15 +882,37 @@ extension GitHubJobDispatch {
                         return target
                     }
                 }
-                _ = try await self.offer(slot, pinned: pinned, native: native, prepare: native == nil ? nil : prepare) { job in
-                    guard paired() else { throw HostLinkError.rejected }
-                    try await reply(.runnerJob(job))
-                    try await HostLink.within(HostLink.requestTimeout) {
-                        var iterator = receipts.makeAsyncIterator()
-                        guard await iterator.next() == job.id else { throw HostLinkError.unexpectedReply }
+                let withdraw: @MainActor @Sendable () async throws -> Void = {
+                    guard paired() else { return }
+                    try await HostLink.within(HostLink.requestTimeout) { try await reply(.runnerWithdrawn) }
+                }
+                _ = try await self.offer(slot, pinned: pinned, native: native, supportsSwiftBuild: supportsSwiftBuild,
+                                         prepare: native == nil ? nil : prepare, withdraw: withdraw) { job in
+                    // A stalled send must release the registration just like a missing receipt.
+                    try await HostLink.within(PairedMacs.changeTimeout) { @MainActor in
+                        guard paired() else { throw HostLinkError.rejected }
+                        var response = try await HostLink.within(HostLink.requestTimeout) {
+                            try await reply(.runnerJob(job))
+                            var iterator = receipts.makeAsyncIterator()
+                            return await iterator.next()
+                        }
+                        if case .requestSwiftBuild(job.id) = response {
+                            guard paired(), let release = job.swiftBuild, let host = self.host else { throw HostLinkError.rejected }
+                            let archive: Data
+                            do { archive = try release.archive(in: host.installation.hostRoot) }
+                            catch {
+                                try await reply(.refused("Could not read Swift Build \(release.version) on the coordinator: \(error.localizedDescription)"))
+                                throw error
+                            }
+                            try await reply(.swiftBuild(archive))
+                            var iterator = receipts.makeAsyncIterator()
+                            response = await iterator.next()
+                        }
+                        guard case .runnerReceived(job.id) = response else { throw HostLinkError.unexpectedReply }
+                        guard paired() else { throw HostLinkError.rejected }
+                        try self.validateDelivery(job.id, at: slot)
+                        try await reply(.completed)
                     }
-                    guard paired() else { throw HostLinkError.rejected }
-                    try await reply(.completed)
                 }
             }
             while let _ = try await group.next() {}

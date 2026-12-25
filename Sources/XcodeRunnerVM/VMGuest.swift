@@ -153,8 +153,9 @@ package enum VMGuest {
             var report = VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
                                          iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true)
             report.supportsReleaseRoutes = true
+            report.supportsSwiftBuild = true
             try await wire.send(report)
-            let job = try await wire.receive(VMTask.self, timeout: nil)
+            let job = try await wire.receive(VMTask.self, timeout: nil, limit: VMWire.jobLimit)
             switch job {
             case .sealCache:
                 // Also warm Xcode's built-in backend for workflows with no coordinator connection.
@@ -162,12 +163,13 @@ package enum VMGuest {
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
             case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
-            case .run(let jit, let access, let swiftBatchCount):
+            case .run(let jit, let access, let swiftBatchCount, let swiftBuild):
+                try await swiftBuild?.prepare(in: home)
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
                 let compiler = access == true ? await GuestCompilerCache.start() : nil
                 let measurements = GitHubBuildCache()
-                let status = try runListener(jit: jit, service: compiler?.service, measurements: measurements, swiftBatchCount: swiftBatchCount)
+                let status = try runListener(jit: jit, service: compiler?.service, measurements: measurements, swiftBatchCount: swiftBatchCount, swiftBuild: swiftBuild?.release)
                 if status.code == 0 { await compiler?.bridge.finish() }
                 var result = VMReport(usage: measurements?.usage(), exitStatus: status.code)
                 result.signaled = status.signaled
@@ -257,7 +259,7 @@ package enum VMGuest {
         try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
     }
 
-    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?, swiftBatchCount: Int?) throws -> (code: Int32, signaled: Bool) {
+    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?, swiftBatchCount: Int?, swiftBuild: SwiftBuildRelease?) throws -> (code: Int32, signaled: Bool) {
         let process = Process()
         let directory = home.appending(path: "actions-runner")
         process.currentDirectoryURL = directory
@@ -294,6 +296,7 @@ package enum VMGuest {
             process.environment?["XCODE_RUNNER_HOST_EXECUTABLE"] = Bundle.main.executableURL?.path
         }
         if var environment = process.environment {
+            try swiftBuild?.configure(&environment, in: home)
             measurements?.configure(&environment, cache: cache.appending(path: "CAS"), socket: service?.socket,
                                     swiftBatchCount: swiftBatchCount)
             process.environment = environment

@@ -108,7 +108,7 @@ struct LocalDistributionService: DistributionService {
                     } catch HostAvailability.busy { busy = true }
                     catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
                 } else {
-                    let slot: HostExecutionPool.Reservation
+                    let slot: HostSettingsModel.ArchiveSlot
                     do { slot = try await settings.archiveSlot() }
                     catch HostAvailability.busy { busy = true; continue }
                     catch { reasons.append("\(HostPane.macName): \(error.localizedDescription)"); continue }
@@ -297,7 +297,13 @@ extension HostSettingsModel {
         try optionsForJobs().values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
     }
 
-    func archiveSlot() async throws -> HostExecutionPool.Reservation {
+    struct ArchiveSlot {
+        let reservation: HostExecutionPool.Reservation
+        let developer: String?
+        let buildService: URL?
+    }
+
+    func archiveSlot() async throws -> ArchiveSlot {
         guard !isPaused, hostState == .running, let storage = operations.storage else {
             throw HostSettingsError("The runner is paused or unavailable.")
         }
@@ -307,19 +313,20 @@ extension HostSettingsModel {
             throw HostSettingsError("The runner has no iOS job slots.")
         }
         guard let slot = try await admission.reserveAvailableSlot() else { throw HostAvailability.busy }
-        return slot
+        let developer = try distributionDeveloperDirectory()
+        let service = try jobOptions?.swiftBuild?.executable(in: installation.hostRoot)
+        return ArchiveSlot(reservation: slot, developer: developer, buildService: service)
     }
 
-    func runArchive(_ job: ArchiveJob, slot: HostExecutionPool.Reservation, source: URL, result: URL,
+    func runArchive(_ job: ArchiveJob, slot: ArchiveSlot, source: URL, result: URL,
                     xcodebuild: String = "/usr/bin/xcodebuild") async throws {
         guard !isPaused else { throw HostSettingsError("Runner unavailable.") }
-        let developer = try distributionDeveloperDirectory()
         try await operations.withArchiveWorkspace { root, lease in
             do {
-                try await slot.withDescriptor { descriptor in
-                    try await slot.waitUntilReady()
-                    try await ArchiveTools(root: root, developer: developer, lease: lease)
-                        .archive(job, source: source, zip: result, slot: descriptor, xcodebuild: xcodebuild)
+                try await slot.reservation.withDescriptor { descriptor in
+                    try await slot.reservation.waitUntilReady()
+                    try await ArchiveTools(root: root, developer: slot.developer, lease: lease)
+                        .archive(job, source: source, zip: result, slot: descriptor, xcodebuild: xcodebuild, buildService: slot.buildService)
                 }
             } catch let failure as HostExecutionCleanupFailure {
                 throw ArchiveFailure(failure.operationError ?? failure, warnings: failure.cleanupErrors.map(\.localizedDescription))

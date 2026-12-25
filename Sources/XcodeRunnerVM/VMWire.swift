@@ -28,10 +28,25 @@ package struct SigningFrame: Codable, Sendable {
 }
 
 #if arch(arm64)
+/// Only the coordinator's archive crosses the guest boundary. No host path is sent.
+package struct VMSwiftBuild: Codable, Sendable {
+    let release: SwiftBuildRelease
+    let archive: Data
+
+    package init(_ release: SwiftBuildRelease, in root: URL) throws {
+        self.release = release
+        archive = try release.archive(in: root)
+    }
+
+    package func prepare(in home: URL) async throws {
+        try await release.install(archive, in: home)
+    }
+}
+
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
-    case run(jit: String, cache: Bool? = nil, swiftBatchCount: Int? = nil)
-    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: Bool? = nil, swiftBatchCount: Int? = nil)
+    case run(jit: String, cache: Bool? = nil, swiftBatchCount: Int? = nil, swiftBuild: VMSwiftBuild? = nil)
+    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: Bool? = nil, swiftBatchCount: Int? = nil, swiftBuild: VMSwiftBuild? = nil)
 }
 
 package enum VMCacheRequest: Codable, Sendable {
@@ -85,6 +100,7 @@ package struct VMReport: Codable, Sendable {
     package var supportsClockResync: Bool?
     package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?
+    package var supportsSwiftBuild: Bool?
 }
 
 #endif
@@ -119,8 +135,9 @@ package struct VMWire: Sendable {
     }
 
     package static let messageLimit = 256 * 1024
-    // Only the supervisor-to-worker frame carries both a full policy and a full GitHub JIT configuration.
-    package static let jobLimit = messageLimit * 2
+    // Only host-to-guest tasks carry a policy, GitHub configuration and a base64-encoded
+    // Swift Build archive from the authenticated Mac connection (up to 64 MiB).
+    package static let jobLimit = messageLimit * 2 + (64 * 1024 * 1024 + 2) / 3 * 4
     // Base64 may contain escaped slashes. Only the running job uses these larger frames.
     package static let cacheLimit = CacheKey.maxBytes * 2
 
@@ -165,7 +182,7 @@ package struct VMWire: Sendable {
 
     package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?, limit: Int = messageLimit) async throws -> T {
         var bytes = Data()
-        var buffer = [UInt8](repeating: 0, count: limit == Self.cacheLimit ? 65536 : 4096)
+        var buffer = [UInt8](repeating: 0, count: limit >= Self.cacheLimit ? 65536 : 4096)
         let deadline = timeout.map { ContinuousClock.now + $0 }
         while bytes.count < limit {
             if let deadline, ContinuousClock.now >= deadline { break }
@@ -175,7 +192,7 @@ package struct VMWire: Sendable {
                 bytes.append(contentsOf: buffer.prefix(n))
                 if bytes.last == 10 { return try JSONDecoder().decode(type, from: bytes) }
             } else if n < 0, errno == EAGAIN {
-                if limit == Self.cacheLimit {
+                if limit >= Self.cacheLimit {
                     // A compiler can issue hundreds of successive lookups. Wake when a reply arrives.
                     await waitFor(Int16(POLLIN))
                 } else {
@@ -274,6 +291,7 @@ package struct VMWire: Sendable {
     private var release: (repository: Int, policy: VMNetworkPolicy)?
     private var supportsPublishing = false
     private var supportsReleaseRoutes = false
+    private(set) var supportsSwiftBuild = false
 
     func configure(repository: Int, policy: VMNetworkPolicy) async throws {
         network = policy
@@ -439,6 +457,7 @@ package struct VMWire: Sendable {
         let report = try await wire.receive(VMReport.self, timeout: .seconds(600))
         if let failure = report.error { throw HostSettingsError("Guest preflight failed: \(failure)") }
         guard let usage = report.usage else { throw HostSettingsError("Missing guest cache diagnostics.") }
+        supportsSwiftBuild = report.supportsSwiftBuild == true
         if report.supportsClockResync == true {
             guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
             resumeClock = try VMWire(clock.fileDescriptor)

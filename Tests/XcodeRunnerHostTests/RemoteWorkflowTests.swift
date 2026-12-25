@@ -1,0 +1,905 @@
+@testable import CompilerCacheKit
+import ComputeKit
+import Dispatch
+import DistributionKit
+import Foundation
+import RunnerBuildKit
+import SecretsManagerKit
+import Synchronization
+import Testing
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
+import XcodeRunnerVM
+@testable import XcodeRunnerHostApp
+
+extension HostPairingTests {
+    @Test func concurrentCompilerLookupsReceiveTheirOwnReplies() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            // Withhold the first reply until both keys have arrived on this connection.
+            guard case .compilerCache(.read(_, let a, nil)) = first,
+                  case .compilerCache(.read(_, let b, nil)) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(.compilerCache(.data(a.digest)))
+            try await reply(.compilerCache(.data(b.digest)))
+        }
+        defer { server.task.cancel() }
+        let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+        let action = CacheKey(.action, hashing: Data([1]))
+        let object = CacheKey(.object, hashing: Data([2]))
+        async let first = reader.read(action)
+        async let second = reader.read(object)
+        let values = try await (first, second)
+        #expect(values.0 == action.digest)
+        #expect(values.1 == object.digest)
+    }
+
+    @Test func publicWarmUpConfirmsObjectsWithoutDownloadingThemAgain() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root).initializeStorage(at: root.appending(path: "Jobs"))
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        var object = CompilerObject()
+        object.blob.data = Data("compiled".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        try await store.commit([key: bytes], expecting: [key], in: scope)
+
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let transfers = Mutex<[Int]>([])
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            var request = first
+            while case .compilerCache(.read(scope, let key, let hasObject)) = request {
+                let result = try await store.readForRunner(key, in: scope, hasObject: hasObject)
+                switch result {
+                case .data(let data): transfers.withLock { $0.append(data?.count ?? 0) }
+                case .objectPresent: break
+                default: throw HostLinkError.unexpectedReply
+                }
+                try await reply(.compilerCache(result))
+                request = try await next()
+            }
+        }
+        defer { server.task.cancel() }
+        let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+        let warm = store.publicReader(in: scope, from: pairing.id, canContribute: true) { key, copy in
+            try await reader.read(key, localObject: copy)
+        }
+        #expect(try await warm(key) == bytes)
+        #expect(try await warm(key) == bytes)
+        // Another output survives on this runner only. The warm-up must rebuild it.
+        object.blob.data = Data("evicted".utf8)
+        let previous = try object.serializedData()
+        let evicted = CacheKey(.object, hashing: previous)
+        let seed = store.publicReader(in: scope, from: pairing.id) { _, _ in previous }
+        #expect(try await seed(evicted) == previous)
+        #expect(try await warm(evicted) == nil)
+        #expect(transfers.withLock { $0 } == [bytes.count, 0])
+    }
+
+    @Test func aLateCompilerReplyDoesNotDisconnectTheNextLookup() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let sent = AsyncStream<CacheKey>.makeStream()
+        let responses = AsyncStream<Data>.makeStream()
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            defer { sent.continuation.finish() }
+            var request = first
+            var values = responses.stream.makeAsyncIterator()
+            while case .compilerCache(.read(_, let key, nil)) = request {
+                sent.continuation.yield(key)
+                guard let data = await values.next() else { return }
+                try await reply(.compilerCache(.data(data)))
+                request = try await next()
+            }
+        }
+        defer {
+            responses.continuation.finish()
+            server.task.cancel()
+        }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            var keys = sent.stream.makeAsyncIterator()
+            let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+            let first = CacheKey(.action, hashing: Data([1]))
+            let second = CacheKey(.action, hashing: Data([2]))
+            let third = CacheKey(.action, hashing: Data([3]))
+            // A fast reply must not hide the following slowdown.
+            responses.continuation.yield(Data([0]))
+            #expect(try await reader.read(first) == Data([0]))
+            try #require(await keys.next() == first)
+
+            let active = Task { try await reader.read(first) }
+            try #require(await keys.next() == first)
+            clock.advance(by: .seconds(1))
+            let waiting = Task { try await reader.read(second) }
+            try await clock.waitForTimer(after: CompilerStore.coordinatorTimeout)
+            clock.advance(by: .seconds(2))
+            responses.continuation.yield(Data([1]))
+            #expect(try await active.value == Data([1]))
+            try #require(await keys.next() == second)
+
+            // The first reply took most of a lookup budget. Leave further requests
+            // in the queue so the coordinator won't have to serve them after expiry.
+            let queued = Task { try await reader.read(CacheKey(.object, hashing: Data([4]))) }
+            try await clock.waitForTimer(after: CompilerStore.coordinatorTimeout)
+            clock.advance(by: .seconds(2))
+            #expect(try await waiting.value == nil)
+            clock.advance(by: .seconds(3))
+            #expect(try await queued.value == nil)
+            let following = Task { try await reader.read(third) }
+            responses.continuation.yield(Data([2]))
+            try #require(await keys.next() == third)
+            responses.continuation.yield(Data([3]))
+            #expect(try await following.value == Data([3]))
+        }
+    }
+
+    @Test func aStalledCompilerConnectionKeepsTheRestOfTheJob() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        let hit = CacheKey(.action, hashing: Data([1]))
+        let slow = CacheKey(.object, hashing: Data([2]))
+        let queued = CacheKey(.object, hashing: Data([3]))
+        let nextKey = CacheKey(.action, hashing: Data([4]))
+        let sent = AsyncStream<CacheKey>.makeStream()
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            guard case .compilerCache(.read(scope, let key, nil)) = first else { throw HostLinkError.unexpectedReply }
+            if key == slow {
+                sent.continuation.yield(key)
+                // Read the next request but hold both replies until the client closes this stream.
+                guard case .compilerCache(.read(scope, let second, nil)) = try await next() else { throw HostLinkError.unexpectedReply }
+                sent.continuation.yield(second)
+                _ = try await next()
+            } else {
+                try await reply(.compilerCache(.data(key.digest)))
+            }
+        }
+        defer { server.task.cancel() }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            var keys = sent.stream.makeAsyncIterator()
+            let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
+            let submitted = Mutex<[CacheKey: Data]>([:])
+            let job = CompilerSession(read: { try await reader.read($0) }) { entries in
+                submitted.withLock { $0 = entries.mapValues(\.data) }
+            }
+            #expect(await job.handle(.read(hit)) == hit.digest)
+            var result = CompilerActionResult()
+            result.primary.embedded = Data("output".utf8)
+            var action = CompilerActionValue()
+            action.entries = ["value": try result.serializedData()]
+            let bytes = try action.serializedData()
+            let staged = CacheKey(.action, hashing: Data("inputs".utf8))
+            _ = await job.handle(.stage(staged, bytes))
+            let first = Task { await job.handle(.read(slow)) }
+            try #require(await keys.next() == slow)
+            try await clock.waitForTimer(after: HostLink.requestTimeout)
+            clock.advance(by: HostLink.requestTimeout - .seconds(1))
+            #expect(await first.value == nil)
+            let second = Task { await job.handle(.read(queued)) }
+            try #require(await keys.next() == queued)
+            clock.advance(by: .seconds(1))
+            #expect(await second.value == queued.digest)
+            #expect(await job.handle(.read(nextKey)) == nextKey.digest)
+            #expect(await job.acceptsWrites)
+            await job.finish()
+            #expect(submitted.withLock { $0 } == [staged: bytes])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aBlockedTeardownPreservesRefusalsAndLookupDeadlines(refused: Bool) async throws {
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let clock = ManualClock()
+        let (closing, started) = AsyncStream<Void>.makeStream()
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        try await HostLink.$clock.withValue(clock) {
+            let reader = CompilerReader(scope: scope) { serve in
+                do {
+                    try await serve(.init(send: { _ in }, receive: {
+                        if refused { return .refused("Compiler cache unavailable.") }
+                        throw HostLinkError.timedOut
+                    }))
+                } catch {
+                    started.finish()
+                    for await _ in pending {}
+                    throw error
+                }
+            }
+            let job = CompilerSession(read: { try await reader.read($0) }, submit: { _ in })
+            let read = Task { await job.handle(.read(CacheKey(.action, hashing: Data([1])))) }
+            for await _ in closing {}
+            if !refused {
+                try await clock.waitForTimer(after: CompilerStore.coordinatorTimeout)
+                clock.advance(by: CompilerStore.coordinatorTimeout)
+            }
+            #expect(await read.value == nil)
+            #expect(await job.available == !refused)
+            #expect(await job.acceptsWrites == !refused)
+            await job.finish()
+        }
+    }
+
+    @Test func cacheNotesCountOnlyCompleteXcodeSummaries() {
+        var notes = CompilationCacheNotes()
+        notes.append(Data("Cache hit\nremark: replay cache miss\nnote: 0 hits / 0 cacheable tasks (0%)\n".utf8))
+        #expect(notes.finish() == nil)
+        notes.append(Data("note: 0 hits / 8 cacheable tasks (0%)\r\n".utf8))
+        #expect(notes.finish() == .init(hits: 0, cacheableTasks: 8))
+        notes.append(Data("note: 1 hit / 1 cache".utf8))
+        notes.append(Data("able task (100%)".utf8))
+        #expect(notes.finish() == .init(hits: 1, cacheableTasks: 9))
+    }
+
+    @Test func compactWorkflowOutputKeepsTheFailedStepInALargeMatrix() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let successes = (1...20).map { WorkflowSummary.Job(name: "Build \($0)", status: "success") }
+        let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50, message: "Test failed")
+        let allowed = WorkflowSummary.Job(name: "Experiment", status: "failure", allowedFailure: true)
+        var jobs = successes + [failure, allowed]
+        jobs[0].compilationCache = .init(hits: 1, cacheableTasks: 1)
+        jobs[19].compilationCache = .init(hits: 0, cacheableTasks: 9)
+        let full = WorkflowSummary(status: "failed", runner: "Runner", jobs: jobs)
+        try JSONEncoder().encode(full).write(to: folder.appending(path: "summary.json"))
+        let json = try WorkflowSummary.report(in: folder, format: .json, exitCode: 1)
+        let report = try JSONDecoder().decode(WorkflowSummary.self, from: json)
+        let result = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(result.issues.isEmpty)
+        let displayed = try #require(result.workflow?.jobs)
+        try #require(displayed.count == 22)
+        #expect(displayed[20].step == "Run tests")
+        #expect(displayed[20].message == "Test failed")
+        #expect(displayed.suffix(2).map { ResultFolderView.jobStatus($0).title } == ["Failed", "Allowed failure"])
+        #expect(ResultFolderView.jobStatus(displayed[0]).title == "Succeeded")
+        #expect(ResultFolderView.jobStatus(.init(name: "Lint", status: "incomplete")).title == "Incomplete")
+        let skipped = WorkflowSummary(status: "skipped", runner: "Runner", jobs: [.init(name: "Test", status: "skipped")])
+        try JSONEncoder().encode(skipped).write(to: folder.appending(path: "summary.json"))
+        let workflow = try #require(try await ResultFolderView.contents(of: folder, failed: false).workflow)
+        #expect(workflow.status == "skipped")
+        #expect(workflow.jobs.map { ResultFolderView.jobStatus($0).title } == ["Skipped"])
+        #expect(report.compilationCache == .init(hits: 1, cacheableTasks: 10))
+        #expect(report.jobCount == 22)
+        #expect(report.jobs.count == 12)
+        #expect(report.jobs.first?.step == "Run tests")
+        #expect(report.jobs.first?.logLine == 50)
+    }
+
+    @Test(arguments: [("passed", false), ("passed", true), ("skipped", false)])
+    func remoteWorkflowProgressLeavesStdoutAsJSON(workflowStatus: String, connectionClosesAfterResults: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let directory = root.appending(path: "Checkout")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try await git("init", "--quiet", "-b", "main", in: directory)
+        try await git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: directory)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("jobs: {test: {runs-on: macOS, steps: []}}\n".utf8).write(to: directory.appending(path: "ci.yml"))
+        let checkout = try await Checkout.containing(directory)
+
+        let job = root.appending(path: "Job")
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: false)
+        let skipped = workflowStatus == "skipped"
+        let summary = WorkflowSummary(status: workflowStatus, runner: "Runner",
+                                      jobs: [.init(name: "Test", status: skipped ? "skipped" : "success")])
+        try JSONEncoder().encode(summary).write(to: job.appending(path: "summary.json"))
+        let archive = root.appending(path: "results.tar")
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.arguments = ["-cf", archive.path, "-C", root.path, "Job"]
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+        let results = try Data(contentsOf: archive)
+
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
+        let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let expectedMode = Mutex(WorkflowOutput.json)
+        let activities = RunActivityCounter()
+        let acknowledgedResults = DispatchSemaphore(value: 0)
+        let hold = Mutex<UUID?>(nil)
+        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
+            if case .operation(.monitorSubmission(_, let token)) = request {
+                hold.withLock { $0 = token }
+                try await reply(.completed)
+                while case .operation(.keepalive) = try await next() {}
+                throw HostLinkError.unexpectedReply
+            }
+            guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == expectedMode.withLock({ $0 }) else {
+                throw HostLinkError.unexpectedReply
+            }
+            if operation.workflow?.output == .json { #expect(activities.active == 1) }
+            let token = try #require(hold.withLock { $0 })
+            #expect(operation.submissionHold == token)
+            try await reply(.operation(.dispatching))
+            try await reply(.operation(.accepted(checkoutDirectory: "/Checkout", outputDirectory: "/Output", runner: "Runner")))
+            upload: while true {
+                switch try await next() {
+                case .operation(.files): continue
+                case .operation(.filesEnd): break upload
+                default: throw HostLinkError.unexpectedReply
+                }
+            }
+            try await reply(.operation(.output(Data(), startedOn: "Runner")))
+            try await reply(.operation(.output(Data("Workflow log line\n".utf8))))
+            try await reply(.operation(.exited(0, workflowSkipped: skipped)))
+            try await reply(.operation(.results(results)))
+            try await reply(.operation(.finished()))
+            if connectionClosesAfterResults { throw CancellationError() }
+            guard case .operation(.received) = try await next() else { throw HostLinkError.unexpectedReply }
+            acknowledgedResults.signal()
+        }
+        defer { server.cancel() }
+
+        let output = Output()
+        let progress = Output()
+        let status = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "push", "main", "json"], in: checkout, host: mac, outputDirectory: root.appending(path: "Output"),
+            endpoint: { _ in
+                #expect(activities.active == 1)
+                return endpoint
+            }, beginActivity: activities.begin, resultStage: { _ in
+                #expect(activities.active == 1)
+            }, received: { folders in
+                #expect(activities.active == 1)
+                #expect(folders.count == 1)
+            }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: {
+                // A blocked stdout must not delay the runner's acknowledgement and release of the slot.
+                if !connectionClosesAfterResults {
+                    #expect(acknowledgedResults.wait(timeout: .now() + 5) == .success)
+                }
+                output.append($0)
+            }
+        )
+        #expect(status == 0)
+        #expect(activities.started == 1 && activities.active == 0)
+        #expect(progress.text.contains("Running on Runner\n"))
+        let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
+        #expect(report.status == workflowStatus)
+        #expect(report.jobs.map(\.name) == ["Test"])
+        if !connectionClosesAfterResults {
+            expectedMode.withLock { $0 = .concise }
+            let plan = RunPlan(action: .workflow, source: directory.appending(path: "ci.yml"), event: "push")
+            let client = try pairedClient(host: mac)
+            let center = NotificationRecorder()
+            let notifications = try center.install(on: client)
+            await notifications.select(.all)
+            let run = client.clientJobs.submit(plan, to: mac, installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+            #expect(run.projectName == nil)
+            #expect(client.runMenu.inProgress.first?.title == "Workflow · ci.yml")
+            await run.task?.value
+            #expect(run.exitCode == 0)
+            #expect(center.posted.map(\.id) == [run.id])
+            #expect(center.posted.first?.body == (skipped ? "Skipped." : "Succeeded."))
+            let pending = RunBrowser.Item.pending(run)
+            #expect(pending.row.status == (skipped ? "Skipped" : "Success"))
+            #expect(RunBrowser.Filter.succeeded.includes(pending) == !skipped)
+            #expect(!RunBrowser.Filter.failed.includes(pending))
+            #expect(client.runMenu.icon == .idle && !run.isUnopenedFailure)
+            #expect(run.output.contains("Workflow \(workflowStatus) on Runner"))
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func aClientRunsAJobRestrictedToSameRepositoryPullRequests(listed: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: listed
+                ? #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":false}]}"#
+                : #"{"repositories":[]}"#)
+        ])
+        let client = await transport.client
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Developer"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        // The saved selection still names the compiler cache when the app loses access.
+        let saved = GitHubRepository(id: 202, fullName: "Owner/Project")
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: saved, github: { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                               client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+        })
+        defer { await closeAuditLogs(host) }
+        await host.github.restore()
+        host.hostState = .running
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 1))
+        try await git("switch", "-c", "feature", in: directory)
+        try Data("""
+        name: CI
+        on: pull_request
+        jobs:
+          check:
+            if: >-
+              github.repository == 'owner/project' &&
+              github.repository_id == '101' && github.repository_owner_id == '42' &&
+              (github.event_name != 'pull_request' ||
+               github.event.pull_request.head.repo.full_name == github.repository)
+            runs-on: [self-hosted, xcode-runnerkit-checks]
+            steps:
+              - run: echo verified
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
+        try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Verify what the workflow helper actually passes to the engine in both planning and execution.
+        try Data("""
+        #!/usr/bin/python3
+        import json
+        import os
+        from pathlib import Path
+        import sys
+        event = json.loads(Path(sys.argv[sys.argv.index('--eventpath') + 1]).read_text())
+        repository = {'full_name': 'owner/project', 'name': 'project', 'owner': {'login': 'owner'}}
+        listed = \(listed ? "True" : "False")
+        if listed:
+            repository.update(id=101, private=False)
+            repository['owner']['id'] = 42
+        assert event['repository'] == dict(repository, default_branch='main'), event
+        assert 'GITHUB_REPOSITORY_ID=' + ('101' if listed else '') in sys.argv
+        assert 'GITHUB_REPOSITORY_OWNER_ID=' + ('42' if listed else '') in sys.argv
+        if 'XCODE_RUNNER_PLAN' not in os.environ:
+            assert 'XCODE_RUNNER_CLIENT_CACHE_NAMESPACE=' + ('101' if listed else '202') in sys.argv
+        pull_request = event['pull_request']
+        for side, branch in [('head', 'feature'), ('base', 'main')]:
+            assert pull_request[side].get('repo') == repository, pull_request
+            assert pull_request[side].get('label') == 'owner:' + branch, pull_request
+        print(json.dumps({'jobID': 'check', 'job': 'Same repository', 'jobResult': 'success' if listed else 'skipped'}))
+        """.utf8).write(to: engine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let checkout = try await Checkout.containing(directory)
+        let output = Output()
+        let status = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "pull_request", "main", "json"], in: checkout, host: shown,
+            outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, output: { output.append($0) }
+        )
+        #expect(status == 0)
+        let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
+        #expect(report.jobs.first?.id == "check")
+        #expect(report.status == (listed ? "passed" : "skipped"))
+        if listed {
+            #expect(report.message == nil)
+        } else {
+            #expect(report.message?.contains("github.repository_id") == true)
+            #expect(report.message?.contains("github.repository_owner_id") == true)
+        }
+        await host.management.shutDown()
+    }
+
+    @Test func workflowDisablesVersionChecksAndOmitsOnlyDockerStartupWarnings() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.saveJobOptions(.init(swiftBatching: .fixed(12)))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("""
+        on: push
+        jobs:
+          check:
+            runs-on: self-hosted
+            steps:
+              - uses: docker://alpine
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
+        try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let warning = "Couldn't get a valid docker connection: DOCKER_HOST was not set, couldn't be found "
+            + "in the usual locations, and the container daemon socket ('-') is invalid"
+        try Data("""
+        #!/usr/bin/python3
+        import json, os, sys
+        assert os.environ.get('ACT_DISABLE_VERSION_CHECK') == '1'
+        print(json.dumps({'level': 'warning', 'msg': "\(warning)"}))
+        print("level=warning msg= ⚠ You are using Apple M-series chip and you have not specified container architecture, "
+              "you might encounter issues while running act. If so, try running it with '--container-architecture linux/amd64'. ⚠ \\n")
+        if 'XCODE_RUNNER_PLAN' in os.environ:
+            sys.exit(0)
+        assert not any(arg.startswith('XCODE_XCCONFIG_FILE=') for arg in sys.argv)
+        config = os.environ['XCODE_XCCONFIG_FILE']
+        assert open(config).read() == 'OTHER_SWIFT_FLAGS = -driver-batch-count 12 $(inherited)'
+        print(json.dumps({'level': 'warning', 'msg': 'Another warning'}))
+        print(json.dumps({'level': 'info', 'msg': 'Start server on http://127.0.0.1:1234'}))
+        print(json.dumps({'job': 'check', 'raw_output': True, 'msg': "\(warning)"}))
+        print(json.dumps({'job': 'check', 'step': 'docker://alpine', 'stepResult': 'failure', 'msg': 'Failure'}))
+        print(json.dumps({'job': 'check', 'level': 'error', 'msg': 'failed to connect to the docker API'}))
+        print(json.dumps({'job': 'check', 'jobResult': 'failure', 'msg': 'Job failed'}))
+        sys.exit(1)
+        """.utf8).write(to: engine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let checkout = try await Checkout.containing(directory)
+        let output = Output()
+        let transcript = """
+        Another warning
+        Start server on http://127.0.0.1:1234
+        [check] \(warning)
+        [check] Failure
+        [check] failed to connect to the docker API
+        [check] Job failed
+        """
+        let status = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "push", "main", "verbose"], in: checkout, host: shown,
+            outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, received: { folders in
+                let folder = try #require(folders.first)
+                let log = try String(contentsOf: folder.appending(path: "workflow.log"), encoding: .utf8)
+                #expect(log == transcript + "\n")
+                let data = try Data(contentsOf: folder.appending(path: "summary.json"))
+                let summary = try JSONDecoder().decode(WorkflowSummary.self, from: data)
+                #expect(summary.jobs.first?.logLine == 4)
+            }, output: { output.append($0) }
+        )
+        #expect(status == 1)
+        #expect(output.text.hasPrefix(transcript))
+        await host.management.shutDown()
+    }
+
+    @Test func clientWorkflowNamesFollowTheReservedSlot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        defer { await closeAuditLogs(host) }
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("""
+        on: [pull_request, push]
+        jobs:
+          check:
+            runs-on: [self-hosted, xcode-runnerkit-checks]
+            steps:
+              - run: |
+                  set -u
+                  echo "$RUNNER_NAME"
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+
+        let name = "client-xcode-runnerkit-checks-slot-0"
+        let registration = try host.installation.runnersRoot().appending(path: "legacy")
+        try FileManager.default.createDirectory(at: registration, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["agentName": name.uppercased()]).write(to: registration.appending(path: ".runner"))
+
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
+        try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("""
+        #!/usr/bin/python3
+        import json
+        import os
+        key = 'XCODE_RUNNER_WORKFLOW_RUNNER_NAME'
+        if 'XCODE_RUNNER_PLAN' in os.environ:
+            assert key not in os.environ
+        else:
+            for note in ['note: 0 hits / 3 cacheable tasks (0%)', 'note: 2 hits / 2 cacheable tasks (100%)']:
+                print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'raw_output': True, 'msg': note}))
+            print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'jobResult': 'success'}))
+        """.utf8).write(to: engine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let checkout = try await Checkout.containing(directory)
+        @Sendable func run(_ event: String) async throws -> String {
+            let output = Output()
+            let status = try await RemoteOperationClient.run(
+                ["workflow", "ci.yml", event, "main", "json"], in: checkout, host: shown,
+                outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, output: { output.append($0) }
+            )
+            try #require(status == 0)
+            let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
+            #expect(report.runner == shown.name)
+            #expect(report.jobs.first?.compilationCache == .init(hits: 2, cacheableTasks: 5))
+            #expect(await host.operations.history.report().runs.first?.compilationCache == report.compilationCache)
+            return try #require(report.jobs.first).name
+        }
+
+        // Without a separate checks pool, the workflow uses the main pool's slot.
+        #expect(try await run("pull_request") == "client-xcode-runnerkit-simulator-slot-0")
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 2))
+        let checks = RunnerWorkload.checks.pool(in: host.pool)
+        let occupied = try #require(try await checks.reserveAvailableSlot())
+        try await occupied.withDescriptor { _ in
+            let concurrentName = try await run("push")
+            #expect(concurrentName == "client-xcode-runnerkit-checks-slot-1")
+        }
+        #expect(try await run("push") == name + "-1")
+        #expect(try await run("pull_request") == name + "-1")
+        await host.management.shutDown()
+    }
+
+    @Test func workflowPreservesColonsInFlowCollections() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let workflows = root.appending(path: ".github/workflows")
+        try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await git("init", "--quiet", "-b", "main", in: root)
+        try await git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: root)
+        let caller = """
+        on: [push, workflow_dispatch]
+        env: {URL: https://example.com}
+        jobs:
+          check:
+            uses: ./.github/workflows/shared.yml
+            with: {image: ghcr.io/owner/app:1.2}
+          database:
+            if: github.event_name == 'push'
+            runs-on: ubuntu-latest
+            services: {db: {image: postgres:16}}
+            steps:
+              - uses: actions/checkout@v4
+                with: {persist-credentials: false}
+        """
+        let shared = """
+        on:
+          workflow_call:
+            inputs:
+              image: {"type":"string", "required" :true}
+        jobs:
+          test:
+            runs-on: ${{ matrix.a }}
+            env: {URL: "https://example.com"}
+            strategy:
+              matrix:
+                a: [refs/heads/main, x:y]
+                include:
+                  - a: '{image: postgres:16}'
+                  - a: "[x:y]"
+                  - a: |-
+                      {URL: https://example.com}
+            steps:
+              - run: echo "$URL"
+              - {run: echo 'tag':latest}
+        """
+        try Data(caller.utf8).write(to: workflows.appending(path: "ci.yml"))
+        try Data(shared.utf8).write(to: workflows.appending(path: "shared.yml"))
+        let checkout = try await Checkout.containing(root)
+        let workflow = try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        #expect(workflow.definition == caller)
+        #expect(workflow.localWorkflows == ["shared.yml": shared])
+        let labels = ["refs/heads/main", "x:y", "{image: postgres:16}", "[x:y]", "{URL: https://example.com}"]
+        #expect(workflow.routingLabels.contains(.init(axes: [labels], deferred: false)))
+
+        let query = caller.replacingOccurrences(of: "https://example.com", with: "https://example.com?q=1")
+        try Data(query.utf8).write(to: workflows.appending(path: "ci.yml"))
+        let error = await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        }
+        #expect(error?.message.contains("ci.yml") == true)
+        #expect(error?.message.contains("in quotes") == true)
+
+        try Data("on: [push,, workflow_dispatch]".utf8).write(to: workflows.appending(path: "ci.yml"))
+        let malformed = await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        }
+        #expect(malformed?.message.contains("in quotes") == false)
+    }
+
+    @Test func workflowUsesTheClientRefAndRepositoryFromASubdirectory() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let directory = root.appending(path: "Sources")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await git("init", "--quiet", "-b", "feature", in: root)
+        try await git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
+        try await git("remote", "add", "origin", "git@github.com:owner/project.git", in: root)
+        let workflows = root.appending(path: ".github/workflows")
+        try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
+        let shared = "jobs: {test: {runs-on: [macOS, xcode-runnerkit-checks], steps: []}}"
+        try Data(shared.utf8).write(to: workflows.appending(path: "shared.yml"))
+        try Data().write(to: workflows.appending(path: "unrelated.yml"))
+        let caller = #"""
+        env:
+          RELEASE_DATE: 2026-11-21
+          PATH_SUFFIX: :/opt/bin
+          LIMIT: !!float .inf
+        jobs: {test: {uses: "\x2e/.github/workflows/shared.yml"}}
+        """#
+        try Data(caller.utf8).write(to: root.appending(path: "ci.yml"))
+        let checkout = try await Checkout.containing(directory)
+        let result = directory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: result, withIntermediateDirectories: false)
+        try Data().write(to: result.appending(path: "workflow.log"))
+        try Data(shared.utf8).write(to: result.appending(path: "ci.yml"))
+        await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: result.lastPathComponent + "/ci.yml", event: "push")
+        }
+        let workflow = try await checkout.workflow(file: "../ci.yml", event: "push")
+        #expect(workflow.file == "ci.yml")
+        #expect(workflow.repository == "owner/project")
+        #expect(workflow.ref == "refs/heads/feature")
+        #expect(workflow.localWorkflows == ["shared.yml": shared])
+        #expect(workflow.minimumWorkload == .checks)
+        try Data("""
+        jobs:
+          build: {runs-on: xcode-runnerkit-checks, steps: []}
+          recovery:
+            needs: build
+            if: ${{ !(true && success()) }}
+            runs-on: ${{ vars.RECOVERY }}
+            steps: []
+          mainOnly:
+            needs: build
+            if: (github.ref == 'refs/heads/main' && (success()))
+            runs-on: xcode-runnerkit-simulator
+            steps: []
+          other:
+            needs: build
+            if: failure()
+            strategy:
+              matrix:
+                runner: [xcode-runnerkit-checks]
+                runtime: [macOS]
+            runs-on: ['${{ matrix.runner }}', '${{ matrix.runtime }}']
+            steps: []
+        """.utf8).write(to: workflows.appending(path: "shared.yml"))
+        var recovery = try await checkout.workflow(file: "../ci.yml", event: "push")
+        recovery.planningVariables = ["RECOVERY": "xcode-runnerkit-simulator"]
+        #expect(recovery.minimumWorkload == .simulator)
+        recovery.planningVariables = ["RECOVERY": "xcode-runnerkit-checks"]
+        #expect(recovery.minimumWorkload == .checks)
+        let expanded = try #require(recovery.localWorkflows["shared.yml"])
+            .replacingOccurrences(of: "runtime: [macOS]", with: "runtime: [macOS, ios-simulator-18.0]")
+        try Data(expanded.utf8).write(to: workflows.appending(path: "shared.yml"))
+        var simulator = try await checkout.workflow(file: "../ci.yml", event: "push")
+        simulator.planningVariables = recovery.planningVariables
+        #expect(simulator.minimumWorkload == .simulator)
+        try Data("""
+        jobs:
+          filtered:
+            strategy:
+              matrix:
+                runner: [xcode-runnerkit-checks, xcode-runnerkit-public]
+                exclude:
+                  - runner: xcode-runnerkit-public
+            runs-on: ${{ matrix.runner }}
+            steps: []
+        """.utf8).write(to: workflows.appending(path: "shared.yml"))
+        _ = try await checkout.workflow(file: "../ci.yml", event: "push")
+        try Data("shared.yml\n".utf8).write(to: root.appending(path: ".gitignore"))
+        await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: "../ci.yml", event: "push")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aClientRunsABuildOfItsCheckoutOnARunner(knownRepository: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root,
+            githubRepository: knownRepository ? repository : nil)
+        defer { await closeAuditLogs(host) }
+        try await host.saveJobOptions(.init(swiftBatching: .fixed(9)))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        await host.refreshPoolStatus()
+        guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
+            key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else {
+            Issue.record("The coordinator did not return its runners.")
+            return
+        }
+        #expect(inventory.macs.isEmpty)
+        #expect(inventory.runnerMacs == [
+            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)),
+        ])
+        let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
+        #expect(checkout.directory == "App/Empty")
+        #expect(checkout.name == "Project")
+        let outputDirectory = root.appending(path: "Output")
+
+        let received = Output()
+        let status = try await RemoteOperationClient.run(
+            .xcode(.init(.build, arguments: ["--scheme=App", "--", "-quiet"])), in: checkout, on: shown, at: endpoint,
+            outputDirectory: outputDirectory
+        ) { received.append($0) }
+        let lines = received.text.split(separator: "\n").map(String.init)
+
+        #expect(status == 3)
+        #expect(await host.operations.history.report().runs.first?.startedAt != nil)
+        // The working tree is sent as it is, without what Git ignores.
+        #expect(lines.contains("files: ../changed ../committed ../link ../untracked "))
+        #expect(lines.contains("link: committed"))
+        // The runner's folders are shown as this Mac's.
+        let local = checkout.root.path(percentEncoded: false)
+        #expect(lines.contains("directory: \(local)/App/Empty"))
+        #expect(lines.contains("Log: \(outputDirectory.path(percentEncoded: false))/Job/xcodebuild.log"))
+        #expect(lines.contains("arguments: build --output-directory=\(outputDirectory.path(percentEncoded: false)) --scheme=App -- -quiet"))
+        #expect(lines.contains("checkout root: \(local)"))
+        if let inherited = ProcessInfo.processInfo.environment["XCODE_XCCONFIG_FILE"] {
+            #expect(lines.contains("xcconfig: \(inherited)"))
+        } else {
+            #expect(lines.contains("OTHER_SWIFT_FLAGS = -driver-batch-count 9 $(inherited)"))
+        }
+        if knownRepository {
+            #expect(lines.contains("cache namespace: 101"))
+        } else {
+            #expect(lines.contains { $0.hasPrefix("cache namespace: remote-") })
+        }
+        #expect(try String(contentsOf: outputDirectory.appending(path: "Job/xcodebuild.log"), encoding: .utf8) == "the log of \(local)/App/Empty\n")
+        #expect(try String(contentsOf: outputDirectory.appending(path: "Job/Results.xcresult/Info.plist"), encoding: .utf8) == "the results\n")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outputDirectory.path(percentEncoded: false)).sorted() == ["Job"])
+        // The runner keeps the compiler cache and nothing else.
+        try await waitUntil { remoteFolders(in: storage).isEmpty }
+
+        await host.management.shutDown()
+    }
+
+    @Test(arguments: [("https://github.com/Owner/Project.git", "Owner/Project"),
+                      ("ssh://git@github.com/owner/project", "owner/project"),
+                      ("git+ssh://git@github.com/owner/project.git", "owner/project"),
+                      ("ssh+git://git@ssh.github.com:443/owner/project.git", "owner/project"),
+                      ("https://example.com/owner/project", nil),
+                      ("https://github.com/parent/owner/project", nil)] as [(String, String?)])
+    func cacheRepositoryComesFromGitHubOrigin(_ origin: String, expected: String?) {
+        #expect(Checkout.githubRepository(from: origin) == expected)
+    }
+
+    @Test func aClientKeepsResultsWhenRunnerCleanupFails() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        // A freely chosen storage path can end with the same components as a mounted job disk.
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit.noindex/JobVolume/Jobs"))
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let build = storage.buildDirectory.appending(path: "Remote")
+        let files = FileManager.default
+        defer {
+            for name in (try? files.contentsOfDirectory(atPath: build.path)) ?? [] {
+                chflags(build.appending(path: "\(name)/Job/CleanupBlocked").path, 0)
+            }
+            await closeAuditLogs(host)
+            try? files.removeItem(at: root)
+        }
+        let externalWork = root.appending(path: "External Work")
+        try files.moveItem(at: storage.workDirectory, to: externalWork)
+        try files.createSymbolicLink(at: storage.workDirectory, withDestinationURL: externalWork)
+        try Data().write(to: directory.appending(path: "block-cleanup"))
+        let checkout = try await Checkout.containing(directory)
+        let output = root.appending(path: "Output")
+        let warnings = Output()
+
+        let status = try await RemoteOperationClient.run(
+            .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: output,
+            warning: { warnings.append(Data($0.utf8)) }
+        ) { _ in }
+        #expect(status == 3)
+        #expect(warnings.text.contains("could not remove"))
+        #expect(try String(contentsOf: output.appending(path: "Job/xcodebuild.log"), encoding: .utf8).hasPrefix("the log of "))
+        #expect(try String(contentsOf: output.appending(path: "Job/Results.xcresult/Info.plist"), encoding: .utf8) == "the results\n")
+        let names = try files.contentsOfDirectory(atPath: build.path)
+        let leftover = build.appending(path: try #require(names.first))
+        let blocker = leftover.appending(path: "Job/CleanupBlocked")
+        try #require(files.fileExists(atPath: blocker.path))
+        await host.management.shutDown()
+
+        let restarted = managedMac(at: root)
+        defer { await closeAuditLogs(restarted) }
+        restarted.storageDidBecomeAvailable(storage)
+        await restarted.operations.recoverLeftovers()
+        #expect(files.fileExists(atPath: blocker.path))
+        try #require(chflags(blocker.path, 0) == 0)
+
+        let moved = root.appending(path: "MovedRemote")
+        try files.moveItem(at: build, to: moved)
+        try files.createSymbolicLink(at: build, withDestinationURL: moved)
+        await restarted.operations.recoverLeftovers()
+        #expect(files.fileExists(atPath: moved.appending(path: "\(leftover.lastPathComponent)/Job/CleanupBlocked").path))
+        try files.removeItem(at: build)
+        try files.moveItem(at: moved, to: build)
+
+        // A local build can also create a UUID directory at this output destination.
+        let unrelated = build.appending(path: UUID().uuidString)
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        try Data().write(to: unrelated.appending(path: "xcodebuild.log"))
+        await restarted.operations.recoverLeftovers()
+        #expect(!files.fileExists(atPath: leftover.path))
+        #expect(files.fileExists(atPath: unrelated.appending(path: "xcodebuild.log").path))
+        #expect(files.fileExists(atPath: output.appending(path: "Job/Results.xcresult/Info.plist").path))
+    }
+}

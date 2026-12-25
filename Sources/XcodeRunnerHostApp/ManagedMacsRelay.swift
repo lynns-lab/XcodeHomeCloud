@@ -354,7 +354,7 @@ final class ManagedMacsRelay {
                 inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
-                if let refreshing { await macs.refresh(refreshing) }
+                if let refreshing { await macs.refreshReport(refreshing) }
             case .configureRunner(let changes, let mac), .configureSharedRunner(let changes, let mac):
                 try await relay(.configureRunner(changes), to: mac)
                 // The paired Mac sends a limit only when it was edited. This coordinator's last read of the Mac may be older

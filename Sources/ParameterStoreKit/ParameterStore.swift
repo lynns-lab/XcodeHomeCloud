@@ -43,10 +43,18 @@ package struct ParameterStore: Sendable {
     }
 
     @discardableResult
-    package func update(_ edits: HostJobOptions.Edits) throws -> HostJobOptions {
+    package func update(_ edits: HostJobOptions.Edits, release: SwiftBuildRelease? = nil,
+                        validate: (HostJobOptions) throws -> Void = { _ in }) throws -> HostJobOptions {
         var snapshot = try read()
         snapshot.coordinator = nil
         snapshot.inherited = HostJobOptions()
+        switch edits.swiftBuild {
+        case .runnerDefault: snapshot.local.swiftBuild = nil
+        case .release:
+            guard let release else { throw HostSettingsError("Download Swift Build before selecting it.") }
+            snapshot.local.swiftBuild = release
+        case nil: break
+        }
         switch edits.swiftBatching {
         case .automatic: snapshot.local.swiftBatchCount = nil
         case .fixed(let count):
@@ -58,6 +66,7 @@ package struct ParameterStore: Sendable {
             snapshot.local[kind] = entries
             _ = try snapshot.local.values(for: kind)
         }
+        try validate(snapshot.local)
         try save(snapshot)
         return snapshot.local
     }

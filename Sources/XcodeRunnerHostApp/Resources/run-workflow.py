@@ -34,6 +34,9 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         env = {'PATH': str(Path(engine).parent) + ':/usr/bin:/bin:/usr/sbin:/sbin',
                'HOME': str(home), 'LANG': 'en_US.UTF-8', 'TMPDIR': tempfile.gettempdir(),
                'ACT_DISABLE_VERSION_CHECK': '1'}
+        if 'XCODE_RUNNER_SWIFT_BUILD' in os.environ:
+            env['XCODE_RUNNER_SWIFT_BUILD'] = os.environ['XCODE_RUNNER_SWIFT_BUILD']
+            env['SWBBUILDSERVICE_PATH'] = os.environ['SWBBUILDSERVICE_PATH']
         for key in ('DEVELOPER_DIR', 'XCODE_RUNNER_HOST_ROOT', 'XCODE_RUNNER_HOST_STORAGE_DIRECTORY',
                     'XCODE_RUNNER_HOST_CACHE_STORAGE_DIRECTORY', 'XCODE_RUNNER_HOST_CACHE_STORAGE_UUID',
                     'XCODE_RUNNER_HOST_STORAGE_UUID', 'XCODE_RUNNER_HOST_EXECUTABLE', 'XCODE_RUNNER_CACHE_SOCKET'):

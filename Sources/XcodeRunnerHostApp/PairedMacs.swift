@@ -382,7 +382,7 @@ struct PairedRunnerMac: RunnerMac {
     }
 
     func install(_ request: RunnerProvisioner.InstallationRequest) async throws {
-        try await macs.synchronizeSettings(beforeRegistering: id)
+        _ = try await macs.synchronizedSettings(beforeRegistering: id)
         try await change(.installPrivateRunner(request))
     }
 
@@ -554,8 +554,9 @@ final class PairedMacs: MacList {
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
+    @ObservationIgnored private var deliveries: [UUID: Task<Void, Never>] = [:]
     private typealias SettingsUpdate = (report: HostSettingsReport, syncError: (any Error)?, attempted: HostJobOptions?)
-    private var updates: [UUID: (endpoint: NWEndpoint, changeCount: Int?, task: Task<SettingsUpdate, any Error>)] = [:]
+    private var updates: [UUID: (endpoint: NWEndpoint, changeCount: Int?, requiresSwiftBuild: Bool, task: Task<SettingsUpdate, any Error>)] = [:]
     private var endpoints: [HostPairing.ID: NWEndpoint] = [:]
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
     /// Every management service found, by pairing ID. A Mac advertises its new pairing before this coordinator saves it.
@@ -904,10 +905,10 @@ final class PairedMacs: MacList {
             return try await reply(.completed)
         case .publicRepositories:
             return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: nil))
-        case .publicVMReady(let number, let pinned):
+        case .publicVMReady(let number, let pinned, let supportsSwiftBuild):
             guard PublicRunnerStatus.supportedVMCounts.contains(number) else { throw HostLinkError.rejected }
             let slot = GitHubJobDispatch.Slot(mac: pairing.id, number: number)
-            try await owner.github.dispatch.transfer(slot, pinned: pinned, reply: reply, next: next) {
+            try await owner.github.dispatch.transfer(slot, pinned: pinned, supportsSwiftBuild: supportsSwiftBuild, reply: reply, next: next) {
                 self.mac(pairing.id)?.pairing == pairing && owner.management.coordinator == nil
             }
             return
@@ -964,7 +965,8 @@ final class PairedMacs: MacList {
         clientUpdates?.stop()
         historyRead?.task.cancel()
         packageServiceStarted = false
-        let tasks = [browsing, pairableBrowsing].compactMap { $0 } + statusChecks.values + packageListeners.values + sendingAudit.values
+        var tasks = [browsing, pairableBrowsing].compactMap { $0 } + statusChecks.values + packageListeners.values + sendingAudit.values
+        tasks.append(contentsOf: deliveries.values)
         sendingAudit.removeAll()
         packageListeners.removeAll()
         let slots = slotReads.values
@@ -1340,13 +1342,13 @@ final class PairedMacs: MacList {
         }
     }
 
-    func synchronizeSettings(beforeRegistering id: HostPairing.ID) async throws {
+    func synchronizedSettings(beforeRegistering id: HostPairing.ID) async throws -> HostSettingsReport {
         guard let mac = mac(id), let endpoint = endpoints[id] else { throw HostLinkError.unreachable("The runner is offline.") }
-        _ = try await synchronizedSettings(of: mac, at: endpoint)
+        return try await synchronizedSettings(of: mac, at: endpoint)
     }
 
-    func synchronizedSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> HostSettingsReport {
-        let update = try await updateSettings(of: mac, at: endpoint)
+    func synchronizedSettings(of mac: PairedMac, at endpoint: NWEndpoint, for command: RemoteOperation.Command? = nil) async throws -> HostSettingsReport {
+        let update = try await updateSettings(of: mac, at: endpoint, requiresSwiftBuild: command?.overridesSwiftBuild != true)
         if let error = update.syncError { throw error }
         return update.report
     }
@@ -1437,13 +1439,24 @@ final class PairedMacs: MacList {
         }
     }
 
-    private func updateSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> SettingsUpdate {
+    private func updateSettings(of mac: PairedMac, at endpoint: NWEndpoint, requiresSwiftBuild: Bool = true) async throws -> SettingsUpdate {
         guard let owner = managingHost else {
             return (try await requestSettings(.read, from: mac, at: endpoint), nil, nil)
         }
         while let update = updates[mac.id] {
-            if update.endpoint == endpoint, update.changeCount == settings[mac.id]?.changeCount {
+            if update.endpoint == endpoint, update.changeCount == settings[mac.id]?.changeCount,
+               update.requiresSwiftBuild == requiresSwiftBuild {
                 return try await update.task.value
+            }
+            if !requiresSwiftBuild, update.requiresSwiftBuild, update.endpoint == endpoint {
+                // A command with its own service can start while the default package
+                // is downloading, provided the other defaults are already current.
+                let report = try await readNativeSettings(of: mac, at: endpoint, owner: owner)
+                guard !Task.isCancelled, !isShuttingDown, endpoints[mac.id] == endpoint else { throw CancellationError() }
+                if var desired = owner.jobOptions?.enabledEntries, let applied = report.jobOptions, report.jobOptionsReadError == nil {
+                    desired.swiftBuild = applied.swiftBuild
+                    if desired == applied { return (report, nil, nil) }
+                }
             }
             _ = await update.task.result
             guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
@@ -1456,25 +1469,37 @@ final class PairedMacs: MacList {
             do {
                 while true {
                     guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
-                    guard let desired = owner.jobOptions?.enabledEntries else {
+                    guard var desired = owner.jobOptions?.enabledEntries else {
                         throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the coordinator's job defaults.")
                     }
                     if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
-                    if current.jobOptions == desired { return (current, nil, attempted) }
+                    // An explicit service only needs the other defaults. Preserve the runner's
+                    // selection until the next normal sync, even if its package needs repair.
+                    if !requiresSwiftBuild { desired.swiftBuild = current.jobOptions?.swiftBuild }
+                    let sendPackage = requiresSwiftBuild && desired.swiftBuild != nil &&
+                        (current.jobOptions?.swiftBuild != desired.swiftBuild || current.swiftBuildInstalled != true)
+                    // The previous connection may still be unpacking a superseded release.
+                    // Confirm matching settings once to invalidate that pending write.
+                    if current.jobOptions == desired && !sendPackage && current.isInstallingSwiftBuild != true {
+                        return (current, nil, attempted)
+                    }
                     guard current.jobOptions != nil else {
                         throw HostSettingsError("Could not read job defaults on \(mac.name).")
                     }
                     attempted = desired
-                    let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
+                    let archive = sendPackage ? try desired.swiftBuild?.archive(in: owner.installation.hostRoot) : nil
+                    let request = HostLinkRequest.syncJobOptions(desired, archive: archive)
+                    let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
                     if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
-                    guard case .settings(let saved) = reply, saved.jobOptions == desired else { throw HostLinkError.unexpectedReply }
+                    guard case .settings(let saved) = reply, saved.jobOptions == desired,
+                          !requiresSwiftBuild || desired.swiftBuild == nil || saved.swiftBuildInstalled == true else { throw HostLinkError.unexpectedReply }
                     current = saved
                 }
             } catch {
                 return (current, error, attempted)
             }
         }
-        updates[mac.id] = (endpoint, settings[mac.id]?.changeCount, update)
+        updates[mac.id] = (endpoint, settings[mac.id]?.changeCount, requiresSwiftBuild, update)
         return try await update.value
     }
 
@@ -1518,8 +1543,10 @@ final class PairedMacs: MacList {
         return current == expected ? "pending" : "superseded"
     }
 
-    /// Disconnected runners receive the current settings when their regular status checks resume.
-    func distributeJobOptions() async {
+    // A settings reply acknowledges the local commit. Each Mac may need its own
+    // package transfer, which must not hold up that reply or another runner.
+    func distributeJobOptions() {
+        guard !isShuttingDown else { return }
         let expected = managingHost?.jobOptions?.enabledEntries
         for mac in macs {
             guard let endpoint = endpoints[mac.id] else {
@@ -1528,18 +1555,23 @@ final class PairedMacs: MacList {
                 }
                 continue
             }
-            var attempted: HostJobOptions?
-            do {
-                let report = try await deliverJobOptions(to: mac, at: endpoint, attempted: &attempted)
-                let outcome = report.jobOptions == expected ? "succeeded" : "superseded"
-                managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
-                settings[mac.id]?.jobOptionsSyncError = nil
-            } catch {
-                let refused: Bool = if case .refused = error as? HostLinkError { true } else { false }
-                let outcome = Self.deliveryFailure(expected: expected, attempted: attempted,
-                                                   current: managingHost?.jobOptions?.enabledEntries, refused: refused)
-                managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
-                settings[mac.id]?.jobOptionsSyncError = error.localizedDescription
+            let id = UUID()
+            deliveries[id] = Task {
+                defer { deliveries[id] = nil }
+                guard !Task.isCancelled else { return }
+                var attempted: HostJobOptions?
+                do {
+                    let report = try await deliverJobOptions(to: mac, at: endpoint, attempted: &attempted)
+                    let outcome = report.jobOptions == expected ? "succeeded" : "superseded"
+                    managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
+                    settings[mac.id]?.jobOptionsSyncError = nil
+                } catch {
+                    let refused: Bool = if case .refused = error as? HostLinkError { true } else { false }
+                    let outcome = Self.deliveryFailure(expected: expected, attempted: attempted,
+                                                       current: managingHost?.jobOptions?.enabledEntries, refused: refused)
+                    managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
+                    settings[mac.id]?.jobOptionsSyncError = error.localizedDescription
+                }
             }
         }
     }
@@ -1547,20 +1579,31 @@ final class PairedMacs: MacList {
     /// Reads the settings of the Mac at `endpoint`, which also shows whether it accepts this Mac. Browsing calls this
     /// when a paired Mac is found.
     func checkStatus(of id: HostPairing.ID, at endpoint: NWEndpoint) async {
-        guard !isShuttingDown, !Task.isCancelled, let mac = mac(id) else { return }
+        await startStatusCheck(of: id, at: endpoint)?.value
+    }
+
+    private func startStatusCheck(of id: HostPairing.ID, at endpoint: NWEndpoint) -> Task<Void, Never>? {
+        guard !isShuttingDown, !Task.isCancelled, let mac = mac(id) else { return nil }
         setEndpoint(endpoint, for: id)
-        if let check = statusChecks[id] { return await check.value }
+        if let check = statusChecks[id] { return check }
         if statuses[id] == nil || statuses[id] == .notFound { statuses[id] = .checking }
         // The shared read outlives individual callers.
         let task = Task {
-            await readStatus(of: mac, at: endpoint)
+            await readStatus(of: mac, at: endpoint, synchronize: true)
             if !Task.isCancelled { statusChecks[id] = nil }
         }
         statusChecks[id] = task
-        await task.value
+        return task
     }
 
-    private func readStatus(of mac: PairedMac, at endpoint: NWEndpoint) async {
+    // A client reading the pane has a settings deadline. Discovery and dispatch own
+    // synchronization, which may still be transferring a package on a separate connection.
+    func refreshReport(_ id: HostPairing.ID) async {
+        guard !isShuttingDown, !Task.isCancelled, let mac = mac(id), let endpoint = endpoints[id] else { return }
+        await readStatus(of: mac, at: endpoint, synchronize: false)
+    }
+
+    private func readStatus(of mac: PairedMac, at endpoint: NWEndpoint, synchronize: Bool) async {
         let id = mac.id
         let changeCount = settings[id]?.changeCount
         let status: Status
@@ -1569,6 +1612,8 @@ final class PairedMacs: MacList {
         var managed: ManagedMacsReport?
         do {
             switch role {
+            case .coordinator where !synchronize:
+                report = try await requestSettings(.read, from: mac, at: endpoint)
             case .coordinator:
                 let update = try await updateSettings(of: mac, at: endpoint)
                 guard !Task.isCancelled else { return }
@@ -1637,7 +1682,7 @@ final class PairedMacs: MacList {
     func saveJobOptions(_ edits: HostJobOptions.Edits, of id: HostPairing.ID) async throws {
         guard let mac = mac(id), let settings = settings[id] else { throw HostLinkError.unexpectedReply }
         try await settings.saveJobOptions {
-            try await self.requestSettings(.saveJobOptions(edits), from: mac)
+            try await self.requestSettings(.saveJobDefaults(edits), from: mac)
         }
     }
 
@@ -1917,12 +1962,6 @@ final class PairedMacs: MacList {
         return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).managedMacsReport()
     }
 
-    /// Reads a Mac's settings now, without showing them in its pane.
-    func readSettings(of id: HostPairing.ID) async throws -> HostSettingsReport {
-        guard let mac = mac(id) else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        return try await requestSettings(.read, from: mac)
-    }
-
     func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply {
         try await runtimes(request, on: nil, through: id)
     }
@@ -2035,7 +2074,7 @@ final class PairedMacs: MacList {
         for (id, endpoint) in current where previous[id] != endpoint {
             setEndpoint(endpoint, for: id)
             statuses[id] = .checking
-            Task { await refresh(id) }
+            _ = startStatusCheck(of: id, at: endpoint)
         }
     }
 
@@ -2067,13 +2106,10 @@ final class PairedMacs: MacList {
         return samples
     }
 
-    private func checkFoundMacs() async {
+    private func checkFoundMacs() {
         guard clientUpdates == nil else { return }
-        await withTaskGroup { group in
-            for id in endpoints.keys {
-                group.addTask { await self.refresh(id) }
-            }
-        }
+        // A Mac installing Swift Build must not set the refresh rate of the other Macs.
+        for (id, endpoint) in endpoints { _ = startStatusCheck(of: id, at: endpoint) }
     }
 
     /// Lists the Macs found waiting to pair. Browsing calls this, and tests call it in place of Bonjour.
@@ -2135,9 +2171,9 @@ extension HostLinkRequest {
     @MainActor var replyTimeout: Duration {
         switch self {
         case .applySettings, .deliverAudit, .audit(.retention): PairedMacs.changeTimeout
-        case .audit(.list), .runs, .settings(.read), .installClientGrant, .github(.read):
+        case .audit(.list), .runs, .settings(.read), .syncJobOptions(_, nil), .installClientGrant, .github(.read):
             HostLink.requestTimeout
-        case .keyRequest, .cancelPreparation, .cancelKeyJob, .access, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
+        case .keyRequest, .cancelPreparation, .cancelKeyJob, .access, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions(_, .some), .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The coordinator reads or changes one of its Macs before it answers, within its own time limits.

@@ -29,8 +29,12 @@ package struct CacheVolume: Sendable {
     package var aboveTarget: Bool { Double(available) < Double(total) * 0.50 }
 }
 
-/// Moves retired builtin LLVM CAS generations to a persistent queue on the same volume.
+/// Moves retired LLVM CAS generations to a persistent queue on the same volume.
 package struct CompilationCacheMaintenance: Sendable {
+    private enum Store: String, CaseIterable {
+        case builtin, plugin
+    }
+
     private static let queueName = ".obsolete-generations"
     private static let deleteLock = ".maintenance-delete.lock"
     private static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Compilation cache")
@@ -208,7 +212,7 @@ package struct CompilationCacheMaintenance: Sendable {
                             guard Self.isManagedNamespace(name) else { return }
                             if parts.count == 1 {
                                 enqueue(.changed(name))
-                            } else if parts[1] == "builtin" {
+                            } else if Store(rawValue: String(parts[1])) != nil {
                                 // Directory-level events can name either the CAS root or
                                 // the generation that was just renamed.
                                 if parts.count == 2 || (parts.count == 3 && Self.isGeneration(String(parts[2]))) {
@@ -267,46 +271,51 @@ package struct CompilationCacheMaintenance: Sendable {
         do {
             try storage?.checkSelectedVolume()
             guard let root = try Directory.open(directory.path),
-                  let location = try root.open(namespace),
-                  let builtin = try location.open("builtin"),
-                  !Self.obsolete(try builtin.directories()).isEmpty else { return true }
-            return try root.withDirectoryLock(LOCK_SH | LOCK_NB) {
-                // LLVM recovery takes validation before the CAS lock. The shared locks
-                // exclude recovery and rotation while allowing builds to keep reading.
-                try builtin.withLock("v1.validation", O_SHLOCK) {
-                    try builtin.withLock("lock", O_SHLOCK) {
-                        let obsolete = Self.obsolete(try builtin.directories())
-                        guard !obsolete.isEmpty else { return }
-                        try stage(obsolete, in: location, builtin: builtin, retiring: true, staged: &staged, failures: &failures)
+                  let location = try root.open(namespace) else { return true }
+            var completed = true
+            for store in Store.allCases {
+                do {
+                    guard let cas = try location.open(store.rawValue),
+                          !Self.obsolete(try cas.directories()).isEmpty else { continue }
+                    try root.withDirectoryLock(LOCK_SH | LOCK_NB) {
+                        try cas.withStoreLock(store, O_SHLOCK) {
+                            let obsolete = Self.obsolete(try cas.directories())
+                            guard !obsolete.isEmpty else { return }
+                            try stage(obsolete, in: location, from: cas, retiring: true, staged: &staged, failures: &failures)
+                        }
                     }
+                } catch LockBusy.busy {
+                    completed = false
+                } catch {
+                    failures.append("\(store.rawValue): \(error.localizedDescription)")
                 }
-                return true
             }
-        } catch LockBusy.busy {
-            if reportContention { report("Staging deferred in \(namespace) (1 cache with a busy lock).") }
-            return false
+            if !completed, reportContention { report("Staging deferred in \(namespace) (1 cache with a busy lock).") }
+            return completed
         } catch {
             failures.append(error.localizedDescription)
             return true
         }
     }
 
-    private func stage(_ names: [String], in location: Directory, builtin: Directory, retiring: Bool = false,
+    private func stage(_ names: [String], in location: Directory, from cas: Directory, retiring: Bool = false,
                        staged: inout Int, failures: inout [String]) throws {
-        if mkdirat(location.fd, Self.queueName, 0o700) != 0, errno != EEXIST { throw fileError(Self.queueName) }
+        if try location.open(Self.queueName, allowNonDirectory: false) == nil {
+            try location.createQueue(leasedExclusively: !retiring)
+        }
         guard let queue = try location.open(Self.queueName, allowNonDirectory: false) else { throw fileError(Self.queueName, code: EINVAL) }
         for name in names {
             // Rotation can retire a generation just used by a build. Start its retention period here.
             if retiring {
                 do {
-                    guard let generation = try builtin.open(name) else { continue }
+                    guard let generation = try cas.open(name) else { continue }
                     if futimens(generation.fd, nil) != 0 { throw fileError(name) }
                 } catch {
                     failures.append(error.localizedDescription)
                     continue
                 }
             }
-            if renameatx_np(builtin.fd, name, queue.fd, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 { staged += 1 }
+            if renameatx_np(cas.fd, name, queue.fd, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 { staged += 1 }
             else if errno != ENOENT { failures.append(fileError(name).localizedDescription) }
         }
     }
@@ -348,47 +357,39 @@ package struct CompilationCacheMaintenance: Sendable {
         // Do not discard a cache between two steps of a job. Existing generations
         // may have been written more recently than the namespace was created.
         let cutoff = now.addingTimeInterval(-CacheVolume.minimumIdleTime)
-        func lastUse(_ location: Directory, _ builtin: Directory) throws -> Date? {
-            for name in ["v1.validation", "lock"] {
-                var info = stat()
-                if fstatat(builtin.fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-                    if errno == ENOENT { return nil }
-                    throw fileError(name)
-                }
-                guard info.st_mode & S_IFMT == S_IFREG else { return nil }
-            }
-            let generations = try builtin.directories().filter(Self.isGeneration)
+        func lastUse(_ location: Directory, _ cas: Directory) throws -> Date? {
+            let generations = try cas.directories().filter(Self.isGeneration)
             guard !generations.isEmpty else { return nil }
             var latest = try location.modified()
             for name in generations {
-                if let generation = try builtin.open(name) {
+                if let generation = try cas.open(name) {
                     latest = max(latest, try generation.modified())
                 }
             }
             return latest
         }
-        var candidates: [(name: String, last: Date)] = []
+        var candidates: [(name: String, store: Store, last: Date)] = []
         for name in namespaces {
-            do {
-                guard let location = try root.open(name), let builtin = try location.open("builtin"),
-                      let last = try lastUse(location, builtin), last <= cutoff else { continue }
-                candidates.append((name, last))
-            } catch { report("Could not inspect compiler cache \(name): \(error.localizedDescription)") }
+            for store in Store.allCases {
+                do {
+                    guard let location = try root.open(name), let cas = try location.reclaimableStore(store),
+                          let last = try lastUse(location, cas), last <= cutoff else { continue }
+                    candidates.append((name, store, last))
+                } catch { report("Could not inspect compiler cache \(name)/\(store.rawValue): \(error.localizedDescription)") }
+            }
         }
-        for (name, _) in candidates.sorted(by: { $0.last < $1.last }) {
+        for (name, store, _) in candidates.sorted(by: { $0.last < $1.last }) {
             guard try volume(resolvedDirectory).aboveTarget else { break }
             do {
-                guard let location = try root.open(name), let builtin = try location.open("builtin") else { continue }
+                guard let location = try root.open(name), let cas = try location.reclaimableStore(store) else { continue }
                 try location.withDirectoryLock(LOCK_EX | LOCK_NB) {
-                    try builtin.withLock("v1.validation", O_EXLOCK) {
-                        try builtin.withLock("lock", O_EXLOCK) {
-                            guard let last = try lastUse(location, builtin), last <= cutoff else { return }
-                            var failures: [String] = []
-                            var staged = 0
-                            try stage(builtin.directories().filter(Self.isGeneration), in: location,
-                                      builtin: builtin, staged: &staged, failures: &failures)
-                            if !failures.isEmpty { report("Could not stage \(failures.count) generations in \(name): \(failures.joined(separator: ", "))") }
-                        }
+                    try cas.withStoreLock(store, O_EXLOCK) {
+                        guard let last = try lastUse(location, cas), last <= cutoff else { return }
+                        var failures: [String] = []
+                        var staged = 0
+                        try stage(cas.directories().filter(Self.isGeneration), in: location,
+                                  from: cas, staged: &staged, failures: &failures)
+                        if !failures.isEmpty { report("Could not stage \(failures.count) generations in \(name): \(failures.joined(separator: ", "))") }
                     }
                 }
                 if let queue = try location.open(Self.queueName, allowNonDirectory: false) {
@@ -396,7 +397,7 @@ package struct CompilationCacheMaintenance: Sendable {
                 }
             } catch LockBusy.busy {
                 continue
-            } catch { report("Could not reclaim compiler cache \(name): \(error.localizedDescription)") }
+            } catch { report("Could not reclaim compiler cache \(name)/\(store.rawValue): \(error.localizedDescription)") }
         }
     }
 
@@ -615,6 +616,58 @@ package struct CompilationCacheMaintenance: Sendable {
             }
             defer { flock(fd, LOCK_UN) }
             return try body()
+        }
+
+        // The namespace mtime records the last build. Only restore it while
+        // holding the exclusive lease so we never undo a concurrent recordUse().
+        func createQueue(leasedExclusively: Bool) throws {
+            func create(preserveAge: Bool) throws {
+                let original = preserveAge ? try Self.info(fd) : nil
+                guard mkdirat(fd, CompilationCacheMaintenance.queueName, 0o700) == 0 else {
+                    if errno == EEXIST { return }
+                    throw fileError(CompilationCacheMaintenance.queueName)
+                }
+                if let original, futimens(fd, [original.st_atimespec, original.st_mtimespec]) != 0 {
+                    throw fileError(CompilationCacheMaintenance.queueName)
+                }
+            }
+            if leasedExclusively { return try create(preserveAge: true) }
+            do {
+                try withDirectoryLock(LOCK_EX | LOCK_NB) { try create(preserveAge: true) }
+            } catch LockBusy.busy {
+                try withDirectoryLock(LOCK_SH | LOCK_NB) { try create(preserveAge: false) }
+            }
+        }
+
+        func reclaimableStore(_ store: Store) throws -> Directory? {
+            guard let cas = try open(store.rawValue), try cas.hasMarker("lock") else { return nil }
+            if store == .builtin, try !cas.hasMarker("v1.validation") { return nil }
+            return cas
+        }
+
+        private func hasMarker(_ name: String) throws -> Bool {
+            var info = stat()
+            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return false }
+                throw fileError(name)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { throw fileError(name, code: EINVAL) }
+            return true
+        }
+
+        // LLVM recovery takes validation before the CAS lock. A remote plugin store
+        // can have only the CAS lock. Do not create a validation marker there.
+        func withStoreLock(_ store: Store, _ kind: Int32, _ body: () throws -> Void) throws {
+            if store == .plugin {
+                guard try hasMarker("lock") else { return }
+                if try !hasMarker("v1.validation") {
+                    try withLock("lock", kind, body)
+                    return
+                }
+            }
+            try withLock("v1.validation", kind) {
+                try withLock("lock", kind, body)
+            }
         }
 
         func withLock<Result>(_ name: String, _ kind: Int32, _ body: () throws -> Result) throws -> Result {

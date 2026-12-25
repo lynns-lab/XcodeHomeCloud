@@ -42,7 +42,9 @@ import XcodeRunnerHostProtocol
                         }
                     }
                     try await listener.pauseWhileWaiting()
-                    try await control.send(VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes))
+                    var report = VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes)
+                    report.supportsSwiftBuild = listener.supportsSwiftBuild
+                    try await control.send(report)
                     while control.isWaiting {
                         guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                         try await Task.sleep(for: .milliseconds(250))
@@ -56,12 +58,16 @@ import XcodeRunnerHostProtocol
                     switch task {
                     case .sealCache:
                         throw HostSettingsError("Cache authoring is unavailable in a worker.")
-                    case .networkJob(let jit, _, _, let cache, let batches), .run(let jit, let cache, let batches):
-                        if case .networkJob(_, let repository, let policy, _, _) = task {
+                    case .networkJob(let jit, _, _, let cache, let batches, let service), .run(let jit, let cache, let batches, let service):
+                        guard service == nil || listener.supportsSwiftBuild else {
+                            throw HostSettingsError("Update the public VM template to receive Swift Build.")
+                        }
+                        if case .networkJob(_, let repository, let policy, _, _, _) = task {
                             try await listener.configure(repository: repository, policy: policy)
                         }
                         relay = cache == true ? cacheWire : nil
-                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches))
+                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches, swiftBuild: service),
+                                            limit: VMWire.jobLimit)
                         awaitingGuestReport = true
                         // The control stream expects one response per request. Wait for
                         // the receipt before writing a potentially immediate exit report.
