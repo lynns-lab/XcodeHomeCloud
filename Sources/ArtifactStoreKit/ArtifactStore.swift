@@ -13,7 +13,7 @@ package struct ArtifactStore: Sendable {
         directory.appending(path: id.uuidString + ".zip")
     }
 
-    package func removeArchive(for id: UUID) throws {
+    @concurrent package func removeArchive(for id: UUID) async throws {
         do { try FileManager.default.removeItem(at: archive(for: id)) }
         catch CocoaError.fileNoSuchFile {}
     }

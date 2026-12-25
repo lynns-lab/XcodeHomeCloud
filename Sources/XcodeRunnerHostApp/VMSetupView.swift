@@ -182,7 +182,7 @@ private struct VMSetupSheet: View {
                     if folder && !existing { panel.prompt = "Choose Parent Folder" }
                     panel.begin { response in
                         guard response == .OK, let url = panel.url else { return }
-                        path.wrappedValue = folder && !existing ? url.appending(path: "PublicVM").path : url.path
+                        path.wrappedValue = folder && !existing ? url.appending(path: "PublicVM.noindex").path : url.path
                     }
                 }
             }

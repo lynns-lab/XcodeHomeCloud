@@ -1103,6 +1103,37 @@ struct DistributionTests {
         #expect(saved.runs.filter(\.canUpload).map(\.id) == [recent.id])
     }
 
+    @Test func archiveExpiryRetriesWhenJobStorageReturns() async throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let storage = try installation.initializeStorage(at: root.appending(path: "Jobs"))
+        let ledger = installation.hostRoot.appending(path: "Distribution")
+        let manager = DistributionManager(root: ledger, service: Service(), archiveStorage: { storage })
+        var expired = run()
+        expired.created = Date.distantPast
+        try await manager.execute(expired) { _ in }
+        let zip = storage.directory.appending(path: "Archives.noindex").appending(path: expired.id.uuidString + ".zip")
+        #expect(try Data(contentsOf: zip) == Data(expired.plan.commit.utf8))
+        let offline = root.appending(path: "Offline")
+        try files.moveItem(at: storage.directory, to: offline)
+        await manager.maintain()
+        #expect(manager.ledger.runs.first?.removed == false)
+        #expect(manager.ledger.runs.first?.cleanupWarning != nil)
+        #expect(!files.fileExists(atPath: storage.directory.path))
+        // The empty mount point can outlive the disk.
+        try files.createDirectory(at: storage.directory, withIntermediateDirectories: false)
+        await manager.maintain()
+        #expect(manager.ledger.runs.first?.removed == false)
+        #expect(!files.fileExists(atPath: zip.deletingLastPathComponent().path))
+        try files.removeItem(at: storage.directory)
+        try files.moveItem(at: offline, to: storage.directory)
+        await manager.maintain()
+        #expect(manager.ledger.runs.first?.removed == true)
+        #expect(!files.fileExists(atPath: zip.path))
+    }
+
     @Test func integerBuildNumbersAdvancePastDottedBuilds() throws {
         let latest = try AppStoreConnect.buildNumberFloor("42.3.1")
         var env = environment()

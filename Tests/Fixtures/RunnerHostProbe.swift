@@ -42,7 +42,7 @@ private actor Actions {
             response = ["url": "https://fixture.invalid/" + id, "token": "admin"]
         } else {
             guard parts.count >= 3, let id = Int(parts[1]) else { throw URLError(.badURL) }
-            let roots = home.appending(path: "Library/XcodeRunnerKit/runners")
+            let roots = home.appending(path: "Library/XcodeRunnerKit.noindex/runners")
             let folder = try FileManager.default.contentsOfDirectory(at: roots, includingPropertiesForKeys: nil).first { folder in
                 guard let data = try? Data(contentsOf: folder.appending(path: ".runner")),
                       let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }

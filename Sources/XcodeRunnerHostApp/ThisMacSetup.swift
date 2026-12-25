@@ -205,7 +205,7 @@ final class ThisMacSetup {
 struct RunnerDisk: Hashable, Sendable {
     let mount: URL
     let uuid: String
-    var directory: URL { mount.appending(component: "XcodeRunnerKit", directoryHint: .isDirectory) }
+    var directory: URL { mount.appending(component: "XcodeRunnerKit.noindex", directoryHint: .isDirectory) }
 
     static func mounted(at mount: URL) throws -> Self {
         let url = URL(filePath: mount.path, directoryHint: .isDirectory)
@@ -258,7 +258,7 @@ struct RunnerDisk: Hashable, Sendable {
                     "test \"$(check VolumeUUID)\" = " & identity & "; test \"$(check MountPoint)\" = \"$PWD\"; " & ¬
                     "if [ \"$(check GlobalPermissionsEnabled)\" = false ]; then /usr/sbin/diskutil enableOwnership \"$PWD\"; fi; " & ¬
                     "mode=$(/usr/bin/stat -f %Lp .); if [ $((0$mode & 022)) -gt 0 ] && [ $((0$mode & 01000)) -eq 0 ]; then /bin/chmod +t .; fi; " & ¬
-                    "if [ ! -e XcodeRunnerKit ]; then /bin/mkdir -m 700 XcodeRunnerKit; /usr/sbin/chown -h " & owner & " XcodeRunnerKit; fi"
+                    "if [ ! -e XcodeRunnerKit.noindex ]; then /bin/mkdir -m 700 XcodeRunnerKit.noindex; /usr/sbin/chown -h " & owner & " XcodeRunnerKit.noindex; fi"
                 do shell script cmd with administrator privileges with prompt "Prepare the selected volume for XcodeHomeRunner."
             end run
             """#

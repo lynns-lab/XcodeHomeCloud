@@ -8,7 +8,7 @@ struct XcodeComponentTool: Sendable {
     var environment: [String: String] = [:]
     var maskedValues: [String] = []
     var lockURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appending(path: "XcodeRunnerKit/ComponentDownloads.lock")
+        .appending(path: "XcodeRunnerKit.noindex/ComponentDownloads.lock")
 
     func download(arguments: [String], onOutput: (@Sendable (Data) throws -> Void)? = nil) async throws {
         try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)

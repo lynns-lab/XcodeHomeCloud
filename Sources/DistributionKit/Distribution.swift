@@ -4,6 +4,7 @@ import Foundation
 import SecretsManagerKit
 import Observation
 import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
 
 /// Shared metadata only. Key material is kept separately on the coordinator.
 package struct SigningEnvironment: Codable, Equatable, Sendable, Identifiable {
@@ -248,7 +249,13 @@ package struct DistributionLedger: Codable {
 @MainActor @Observable
 package final class DistributionManager {
     private let root: URL
-    private let artifacts: ArtifactStore
+    private let archiveStorage: (@MainActor () throws -> HostInstallation.Storage)?
+
+    private func artifacts() async throws -> ArtifactStore {
+        guard let storage = try archiveStorage?() else { return ArtifactStore(directory: root) }
+        return ArtifactStore(directory: try await storage.archiveDirectory())
+    }
+
     private var file: URL { root.appending(path: "Distribution.json") }
     package private(set) var ledger = DistributionLedger()
     private(set) var readFailure: String?
@@ -290,12 +297,13 @@ package final class DistributionManager {
     }
 
     package init(root: URL, service: any DistributionService, keys: ReleaseKeychain? = nil,
+                 archiveStorage: (@MainActor () throws -> HostInstallation.Storage)? = nil,
                  legacyStore: ((Int) -> any SecretStore)? = nil, audit: @escaping @MainActor (DistributionEvent) -> Void = { _ in }) {
         self.keys = keys
         self.legacyStore = legacyStore ?? { StoreCredentials.store(for: $0, root: root.deletingLastPathComponent()) }
         self.audit = audit
         self.root = root
-        self.artifacts = ArtifactStore(directory: root)
+        self.archiveStorage = archiveStorage
         self.service = service
         do {
             var state = try JSONDecoder().decode(DistributionLedger.self, from: Data(contentsOf: file))
@@ -674,13 +682,13 @@ package final class DistributionManager {
 
     func execute(_ initial: DistributionRun, authorize: (SigningEnvironment) async throws -> Void) async throws {
         var run = initial
-        let path = artifacts.archive(for: run.id)
         let env = run.plan.environment
         if run.stage == .building {
             do {
                 try Task.checkCancellation()
                 try await authorize(env)
                 try Task.checkCancellation()
+                let path = try await artifacts().archive(for: run.id)
                 let digest = try await service.build(run.plan, to: path) { progress in
                     try Task.checkCancellation()
                     switch progress {
@@ -710,7 +718,7 @@ package final class DistributionManager {
                     run.message = error.localizedDescription
                     run.output = (error as? ArchiveFailure)?.output
                 }
-                do { try artifacts.removeArchive(for: run.id) }
+                do { try await artifacts().removeArchive(for: run.id) }
                 catch { run.cleanupWarning = [run.cleanupWarning, error.localizedDescription].compactMap { $0 }.joined(separator: " ") }
                 try store(run)
                 return
@@ -724,6 +732,7 @@ package final class DistributionManager {
         do {
             try Task.checkCancellation()
             try await authorize(env)
+            let path = try await artifacts().archive(for: run.id)
             guard let digest = run.digest, try await ArtifactStore.digest(path) == digest else {
                 throw HostSettingsError("The archived file changed. Create a new archive.")
             }
@@ -844,14 +853,17 @@ package final class DistributionManager {
             }
         }
         for run in ledger.runs where !Task.isCancelled {
-            guard run.expires <= Date(), !run.removed, active == nil, !checking.contains(run.id),
-                  var item = ledger.runs.first(where: { $0.id == run.id }) else { continue }
-            item.output = nil
+            guard run.expires <= Date(), !run.removed, active == nil, checking.insert(run.id).inserted else { continue }
+            defer { checking.remove(run.id) }
+            let failure: String?
             do {
-                try artifacts.removeArchive(for: item.id)
-                item.removed = true
-                item.cleanupWarning = nil
-            } catch { item.cleanupWarning = error.localizedDescription }
+                try await artifacts().removeArchive(for: run.id)
+                failure = nil
+            } catch { failure = error.localizedDescription }
+            guard var item = ledger.runs.first(where: { $0.id == run.id }) else { continue }
+            item.output = nil
+            item.removed = failure == nil
+            item.cleanupWarning = failure
             do { try store(item) } catch { warning = error.localizedDescription }
         }
     }

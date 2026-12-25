@@ -71,6 +71,8 @@ extension HostPairingTests {
             let storage = try host.initializeStorage(at: destination)
             let expected = (destination ?? host.defaultStorageDirectory).resolvingSymlinksInPath()
             let image = try VMStorage.createImageDirectory(at: nil, storage: storage.directory)
+            #expect(expected.pathComponents.contains { $0.hasSuffix(".noindex") })
+            #expect(image.pathExtension == "noindex")
             #expect(image.deletingLastPathComponent().path == expected.path)
             #expect(storage.compilationCacheDirectory.deletingLastPathComponent().resolvingSymlinksInPath().path == expected.path)
         }

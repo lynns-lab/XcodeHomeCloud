@@ -160,6 +160,7 @@ struct XcodeJobImage: Sendable {
         do {
             try files.createDirectory(at: source.appending(path: "Jobs"), withIntermediateDirectories: true,
                                       attributes: [.posixPermissions: 0o700])
+            try Data().write(to: source.appending(path: ".metadata_never_index"))
             try await diskutil(["image", "create", "from", "--volumeName", "XcodeHomeRunner", "--format", "ASIF", source.path, staged.path])
             try await diskutil(["image", "resize", "--size", String(capacity), staged.path])
             guard setxattr(staged.path, HostInstallation.Storage.jobImageAttribute, nil, 0, 0, XATTR_NOFOLLOW) == 0 else {

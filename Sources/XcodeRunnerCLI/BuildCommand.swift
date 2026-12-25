@@ -376,9 +376,8 @@ struct BuildOptions: ParsableArguments {
             operationLease = nil
         }
         defer { withExtendedLifetime(operationLease) {} }
-        if let host, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
+        if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
-            runner.packageWorkspacesMoveWithStorage = host.storage.directory != host.cacheStorage.directory
         }
         if let host {
             let roots = host.cacheStorage.directory == host.storage.directory ? [host.storage] : [host.storage, host.cacheStorage]

@@ -6,6 +6,10 @@ test "$(id -u)" = 0
 test "$(sysctl -n kern.hv_vmm_present)" = 1
 test -d /Volumes/XHRTrustedTools/Xcode.app
 test ! -e /Applications/Xcode.app
+# This runs inside the dedicated builder VM before installing Xcode and the runtimes.
+if ! /usr/bin/mdutil -d /System/Volumes/Data; then
+    echo "Could not disable Spotlight on the guest data volume." >&2
+fi
 ditto /Volumes/XHRTrustedTools/Xcode.app /Applications/Xcode.app
 codesign --verify --strict /Applications/Xcode.app
 xcode-select --switch /Applications/Xcode.app/Contents/Developer

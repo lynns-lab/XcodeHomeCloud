@@ -605,6 +605,10 @@ final class HostSettingsModel {
     @ObservationIgnored let keyJobs = KeyJobs()
     @ObservationIgnored lazy var distribution = DistributionManager(
         root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self), keys: releaseKeys,
+        archiveStorage: { [weak self] in
+            guard let storage = self?.operations.storage else { throw HostSettingsError("Storage unavailable.") }
+            return storage
+        },
         audit: { [weak self] event in self?.recordDistribution(event) }
     )
 

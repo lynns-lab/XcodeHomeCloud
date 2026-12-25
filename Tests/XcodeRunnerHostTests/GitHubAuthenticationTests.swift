@@ -260,6 +260,8 @@ struct GitHubAuthenticationTests {
         defer { try? session.remove(); try? other.remove() }
         try session.write(Data("session".utf8))
         #expect(try session.read() == Data("session".utf8))
+        let unindexed = KeychainSecretStore.githubCredentials(hostRoot: root.appendingPathExtension("noindex"))
+        #expect(try unindexed.read() == Data("session".utf8))
         #expect(try other.read() == nil)
         try session.write(Data("rotated".utf8))
         #expect(try session.read() == Data("rotated".utf8))

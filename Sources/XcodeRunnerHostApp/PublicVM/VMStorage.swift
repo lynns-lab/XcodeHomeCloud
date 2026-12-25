@@ -86,7 +86,7 @@ final class VMStorage {
     static func createImageDirectory(at path: String?, storage: URL?) throws -> URL {
         if let path { return try createImageDirectory(URL(filePath: path, directoryHint: .isDirectory)) }
         guard let storage else { throw HostSettingsError("Wait for runner storage or choose an image folder.") }
-        return try createImageDirectory(storage.appending(path: "PublicVM-\(UUID())"))
+        return try createImageDirectory(storage.appending(path: "PublicVM-\(UUID()).noindex"))
     }
 
     @discardableResult

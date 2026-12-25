@@ -294,7 +294,7 @@ struct RunnerProvisionerTests {
     @Test func malformedUnselectedRegistrationIsReportedWithoutBlockingSelectedRepositories() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        let directory = root.appending(path: "Library/XcodeRunnerKit/runners/unselected-malformed")
+        let directory = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/unselected-malformed")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let metadata = directory.appending(path: ".runner")
         let malformed = Data(#"{"agentId":"#.utf8)
@@ -315,7 +315,7 @@ struct RunnerProvisionerTests {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let name = RunnerProvisioner.runnerName(hostName: "CI Mac", repository: firstRepository, slot: 1)
-        let directory = root.appending(path: "Library/XcodeRunnerKit/runners/\(name)")
+        let directory = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/\(name)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try String(firstRepository.id).write(
             to: directory.appending(path: ".xcode-runner-installation"), atomically: true, encoding: .utf8
@@ -408,7 +408,7 @@ struct RunnerProvisionerTests {
         #expect(await client.installations.isEmpty)
         #expect(await client.archiveRequests == 0)
         for name in ["busy", "idle"] {
-            #expect(FileManager.default.fileExists(atPath: root.appending(path: "Library/XcodeRunnerKit/runners/\(name)/.runner").path(percentEncoded: false)))
+            #expect(FileManager.default.fileExists(atPath: root.appending(path: "Library/XcodeRunnerKit.noindex/runners/\(name)/.runner").path(percentEncoded: false)))
         }
     }
 
@@ -796,7 +796,7 @@ struct RunnerProvisionerTests {
         let cleanup = try await provisioner.reconcile(repositories: [], unlinked: [published], retained: [published.id], capacity: 0, token: "access-token")
         #expect(cleanup.first?.errorMessage?.contains("individual service") == true)
         #expect(cleanup.first?.errorMessage?.contains("have not opted in") == true)
-        let invalid = root.appending(path: "Library/XcodeRunnerKit/runners/manual/.xcode-runner-installation")
+        let invalid = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/manual/.xcode-runner-installation")
         try Data([0xFF]).write(to: invalid)
         try await client.addRunner(repository: firstRepository, identifier: 2, name: "managed")
         let partial = try await provisioner.reconcile(repositories: [], unlinked: [published], retained: [published.id], capacity: 0, token: "access-token")
@@ -805,7 +805,7 @@ struct RunnerProvisionerTests {
         try FileManager.default.removeItem(at: invalid)
         let deselected = try await provisioner.reconcile(repositories: [], unlinked: [published], capacity: 0, token: "access-token")
         #expect(deselected.first?.hasFinishedRemoval == true)
-        #expect(FileManager.default.fileExists(atPath: root.appending(path: "Library/XcodeRunnerKit/runners/individual/.service").path(percentEncoded: false)))
+        #expect(FileManager.default.fileExists(atPath: root.appending(path: "Library/XcodeRunnerKit.noindex/runners/individual/.service").path(percentEncoded: false)))
     }
 
     @Test func repositoryFailureDoesNotPreventOtherRepositoriesFromBeingConfigured() async throws {
@@ -917,7 +917,7 @@ struct RunnerProvisionerTests {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let name = RunnerProvisioner.runnerName(hostName: "CI Mac", repository: firstRepository, slot: 1)
-        let directory = root.appending(path: "Library/XcodeRunnerKit/runners/\(name)")
+        let directory = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/\(name)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try String(firstRepository.id).write(
             to: directory.appending(path: ".xcode-runner-installation"), atomically: true, encoding: .utf8
@@ -935,7 +935,7 @@ struct RunnerProvisionerTests {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let name = RunnerProvisioner.runnerName(hostName: "CI Mac", repository: firstRepository, slot: 1)
-        let directory = root.appending(path: "Library/XcodeRunnerKit/runners/\(name)")
+        let directory = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/\(name)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let payload = directory.appending(path: "user-data")
         try Data("keep existing files".utf8).write(to: payload)
@@ -956,7 +956,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(
             repository: firstRepository, identifier: 1, name: name, hosted: false, localIdentifier: 2
         )
-        let directory = root.appending(path: "Library/XcodeRunnerKit/runners/\(name)")
+        let directory = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/\(name)")
         try String(firstRepository.id).write(
             to: directory.appending(path: ".xcode-runner-installation"), atomically: true, encoding: .utf8
         )
@@ -1028,7 +1028,7 @@ struct RunnerProvisionerTests {
         import fcntl, json, os, signal, time
         from pathlib import Path
         root = Path.home()
-        descriptor = os.open(root / 'Library/Application Support/XcodeRunnerKit/storage.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        descriptor = os.open(root / 'Library/Application Support/XcodeRunnerKit.noindex/storage.lock', os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         os.set_inheritable(descriptor, True)
         child = os.fork()
@@ -1091,7 +1091,7 @@ struct RunnerProvisionerTests {
         // The name an existing installation saved for CI Mac, example/First, slot 1. A different
         // generated name would leave this installation behind and register another runner.
         let savedName = "xcrk-ci-mac-first-f05d62d6cc3f-1"
-        let directory = root.appending(path: "Library/XcodeRunnerKit/runners/\(savedName)")
+        let directory = root.appending(path: "Library/XcodeRunnerKit.noindex/runners/\(savedName)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try String(firstRepository.id).write(
             to: directory.appending(path: ".xcode-runner-installation"), atomically: true, encoding: .utf8

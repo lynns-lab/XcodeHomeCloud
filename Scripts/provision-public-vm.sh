@@ -82,7 +82,7 @@ matches_release() {
 if [[ $runner == --download-runner ]]; then
     archive=actions-runner-osx-arm64-2.339.0.tar.gz
     runner="$temporary/$archive"
-    cached="$HOME/Library/Application Support/XcodeRunnerKit/Downloads/$archive"
+    cached="$HOME/Library/Application Support/XcodeRunnerKit.noindex/Downloads/$archive"
     if [[ ! -f "$cached" ]] || ! cp "$cached" "$runner" || ! matches_release "$runner"; then
         curl -q --connect-timeout 30 --max-time 900 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --output "$runner" "https://github.com/actions/runner/releases/download/v2.339.0/$archive"

@@ -25,7 +25,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
     workflow = (checkout / file).resolve()
     if not workflow.is_relative_to(checkout) or not workflow.is_file():
         raise ValueError('Workflow file must exist inside the transferred checkout.')
-    job = Path(output) / str(uuid.uuid4()).upper()
+    job = Path(output) / (str(uuid.uuid4()).upper() + ".noindex")
     job.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix='workflow-', dir=checkout.parent) as temporary, (job / 'workflow.log').open('w') as log:
         scratch = Path(temporary)

@@ -845,7 +845,7 @@ extension HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         // A freely chosen storage path can end with the same components as a mounted job disk.
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit/JobVolume/Jobs"))
+        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit.noindex/JobVolume/Jobs"))
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         let build = storage.buildDirectory.appending(path: "Remote")
         let files = FileManager.default

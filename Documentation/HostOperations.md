@@ -2,12 +2,16 @@
 
 ## Update and verify a rollout
 
+**Upgrading to the `.noindex` layout requires a coordinated stop.** After draining jobs, stop the host service, clients and component downloads, including tools linked to XcodeRunnerKit. Update the tools together so they share the Simulator registry and the download lock.
+
+Before installing, rename the `XcodeRunnerKit` folders under `~/Library/Application Support`, `~/Library` and `~/Library/Caches` to `XcodeRunnerKit.noindex`. Update saved absolute paths in storage selections, runner registrations and hooks. As the runner account, create `Archives.noindex` on the job disk with mode `0700` and move retained ZIPs there from `Distribution`. Keep `Distribution.json` in place. The installer starts with an empty configuration if the new root is missing. Keychain accounts stay the same.
+
 1. Turn off **Take new jobs** and wait for running jobs and cleanup to finish.
 2. On runners that execute submitted workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [service installation](NativeHost.md#install) with an app signed by the same team. Update the coordinator first, then its runners and clients. The installer keeps `XcodeHomeRunner.previous.app`. On a paired Mac, replace the app in Applications.
 3. Compare the paired Mac CLI’s `--version` with `.buildProvenance` in `host status` and `host status --mac NAME`. A null value means the build is unknown. A dirty build includes uncommitted changes beyond its reported commit.
 4. Turn **Take new jobs** back on for each Mac you drained.
 
-If the XcodeHomeRunner service fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Service logs are under `~/Library/Application Support/XcodeRunnerKit/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
+If the XcodeHomeRunner service fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Service logs are under `~/Library/Application Support/XcodeRunnerKit.noindex/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
 
 ## Service status JSON
 
@@ -38,6 +42,10 @@ xcode-runner host resume --mac "Runner" --scope public
 
 On Macs with an attached VM image, use `--native-storage` for native jobs and `--vm-storage` for the VM template. Request each move separately. See [VM setup and migration](NativeHost.md#accept-public-jobs).
 
+Choose a dedicated APFS volume for large job data. On shared volumes, use a folder ending in `.noindex` to keep the job data out of Spotlight. Setup uses `XcodeRunnerKit.noindex` when you select an external disk. It leaves the volume’s indexing settings unchanged.
+
+The service keeps its settings and distribution history in Application Support. The coordinator stores retained archive ZIPs in `Archives.noindex` on the job disk. When changing disks, move this directory with the service stopped to keep pending uploads and expiry working.
+
 In the runner’s **Storage** settings, choose an existing folder outside `Work`, `CompilationCache` and `Build`, including any linked runner work folders. Leave those three names free in the destination. If the move changes where runners are installed, the new runner folder must be free of registrations from earlier storage.
 
 XcodeHomeRunner checks the destination when you save and again at startup. If the check fails when you save, the app keeps your previous selection. Save the current storage path to cancel a pending move.
@@ -52,11 +60,11 @@ Drain jobs and stop other tools using the files, then choose **Restart to Apply�
 | `RemotePackages` | Swift package seeds and writable working copies |
 | `Runners` | GitHub runner installations and credentials |
 
-When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `~/Library/XcodeRunnerKit/JobVolume` and passes its `Jobs` folder to macOS jobs and submitted workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
+When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `~/Library/XcodeRunnerKit.noindex/JobVolume` and passes its `Jobs` folder to macOS jobs and submitted workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
 
 The runner reuses the image on subsequent launches, even if Xcode later gains access to the disk. When you move storage to a larger disk, the runner increases the image’s capacity at the next mount. The runner ejects the image at shutdown. If another process keeps it open, the runner can reuse it at startup. Close tools using the image before moving storage.
 
-When the storage path contains whitespace, installations use `~/Library/XcodeRunnerKit/runners`. Read `runnersRoot` from local `host storage status --json` before working on a runner installation.
+When the storage path contains whitespace, installations use `~/Library/XcodeRunnerKit.noindex/runners`. Read `runnersRoot` from local `host storage status --json` before working on a runner installation.
 
 The service stages obsolete compiler cache generations under `.obsolete-generations` for background deletion. For cleanup failures, check the `Compilation cache` category of the `lynnpd.xcodehomerunner` subsystem in Console.
 
@@ -66,7 +74,7 @@ Check the job’s `runs-on` labels against the runner’s current environment an
 
 If the macOS limit is above zero and Xcode can’t read job storage, the Mac’s status shows the volume name and `host status` reports it in `xcodeStorageAccessDeniedOnVolume`. The runner retries automatically. While it cannot prepare a readable job folder, it skips macOS jobs from GitHub and direct macOS tests but still accepts direct builds. Check that the disk is connected and has free space.
 
-Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
+Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit.noindex`. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
 
 ### Public VM jobs
 
@@ -93,13 +101,13 @@ Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to fol
 `host settings get` lists each setting, available choices and when changes apply. `host settings update` changes the supplied fields in one scope on this Mac. To set the Simulator limit on this Mac to two, run
 
 ```sh
-"$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host settings update '{"scope":"pool","maximumConcurrentJobs":2}'
+"$HOME/Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner" host settings update '{"scope":"pool","maximumConcurrentJobs":2}'
 ```
 
 If the result is `savedWithErrors`, inspect `errors` before retrying. The running app is required for `githubRepositories`, `runnerLabels` and `paused`. The stdio MCP server exposes `get_settings` and `update_settings`. To connect over SSH, configure the client to launch the bundled server.
 
 ```sh
-ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" mcp'
+ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner" mcp'
 ```
 
 ## Register a runner manually

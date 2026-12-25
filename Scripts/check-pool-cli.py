@@ -220,7 +220,7 @@ exec "$(xcrun --find clang)" "$@"
         assert "not configured" in command("pool", "status", env=host_environment).stdout
         configured = command("pool", "configure", "--maximum-concurrent-jobs", "4", "--json", env=host_environment)
         assert json.loads(configured.stdout) == expected_status(4, 0)
-        host_pool = host_home / "Library/Application Support/XcodeRunnerKit/Pool"
+        host_pool = host_home / "Library/Application Support/XcodeRunnerKit.noindex/Pool"
         assert json.loads((host_pool / "configuration.json").read_text()) == expected_status(4, 0)["configuration"]
         assert json.loads(command("pool", "status", "--json", env=host_environment).stdout) == expected_status(4, 0)
         retained = command("pool", "configure", "--simulator-retention", "forever", "--json", env=host_environment)

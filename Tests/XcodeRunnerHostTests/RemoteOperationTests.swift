@@ -435,7 +435,7 @@ extension HostPairingTests {
 
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
-        let stopped = root.appending(path: "Home/Library/Application Support/XcodeRunnerKit/stopped")
+        let stopped = root.appending(path: "Home/Library/Application Support/XcodeRunnerKit.noindex/stopped")
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
         try await waitUntil { activities.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)

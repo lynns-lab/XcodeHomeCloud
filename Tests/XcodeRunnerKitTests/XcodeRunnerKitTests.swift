@@ -79,10 +79,9 @@ struct XcodeRunnerKitTests {
             while [ ! -e "$HOLD/release" ]; do sleep 0.02; done
         fi
         """#, at: root)
-        var configured = XcodeRunner(executableURL: executable)
-        configured.packageWorkspacesDirectory = root.appending(path: "Packages")
-        let runner = configured
-        func build(_ revision: String, hold: Bool = false) async throws -> String {
+        func build(_ revision: String, hold: Bool = false, workspaces: String = "Packages") async throws -> String {
+            var runner = XcodeRunner(executableURL: executable)
+            runner.packageWorkspacesDirectory = root.appending(path: workspaces)
             var request = XcodeBuildRequest(source: .package(root), scheme: "App", outputDirectory: root)
             request.environment = ["REVISION": revision, "HOLD": hold ? root.path : ""]
             let result = try await runner.run(.build, request: request)
@@ -101,6 +100,9 @@ struct XcodeRunnerKitTests {
         #expect(try await build("next change") == "first change")
         try Data(#"{"pins":[],"version":3,"originHash":"new"}"#.utf8).write(to: root.appending(path: "Package.resolved"))
         #expect(try await build("changed pins").isEmpty)
+        try await waitForReleasedLocks(in: root.appending(path: "Packages"))
+        try FileManager.default.moveItem(at: root.appending(path: "Packages"), to: root.appending(path: "Moved"))
+        #expect(try await build("moved", workspaces: "Moved").isEmpty)
         try FileManager.default.removeItem(at: root.appending(path: "Package.resolved"))
         #expect(try await build("unpinned") == "unpinned\n")
     }
@@ -163,6 +165,7 @@ struct XcodeRunnerKitTests {
         #expect(result.succeeded)
         #expect(log.contains("Scheme with spaces\n"))
         #expect(log.contains(root.path(percentEncoded: false)))
+        #expect(result.logURL.deletingLastPathComponent().pathExtension == "noindex")
         #expect(log.contains("stderr marker"))
         #expect(log.contains("environment value"))
         #expect(log.split(separator: "\n").filter { $0.hasPrefix("SWIFT_ENABLE_PREFIX_MAPPING=") }

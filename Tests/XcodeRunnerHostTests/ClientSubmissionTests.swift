@@ -498,7 +498,7 @@ extension HostPairingTests {
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try await git("init", "--quiet", in: root)
-        let nested = root.appending(path: "App/XcodeRunnerOutput/" + UUID().uuidString)
+        let nested = root.appending(path: "App/XcodeRunnerOutput/" + UUID().uuidString + ".noindex")
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         try Data().write(to: nested.appending(path: "xcodebuild.log"))
         let manifest = nested.appending(path: "Package.swift")
