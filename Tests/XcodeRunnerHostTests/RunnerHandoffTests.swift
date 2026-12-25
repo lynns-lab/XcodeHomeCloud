@@ -1,0 +1,953 @@
+@testable import CompilerCacheKit
+import ComputeKit
+import DistributionKit
+import Foundation
+import RunnerBuildKit
+import Synchronization
+import Testing
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
+import XcodeRunnerVM
+@testable import XcodeRunnerHostApp
+
+extension HostPairingTests {
+    #if arch(arm64)
+    @available(macOS 27, *)
+    @Test func publicVMOnCoordinatorWithdrawsOnPauseAndReceivesLocalJob() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 1
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let dispatch = host.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
+        dispatch.open(intake)
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 1)
+        controls.update(dispatch.plan([.init(id: 1, fullName: "owner/Project1", isPrivate: false, visibility: "public")],
+                                      for: host.management.hostID))
+        let slot = PublicVMSlot(1, controls: controls)
+        let location = GitHubJobDispatch.Slot(mac: host.management.hostID, number: 1)
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { for fd in sockets { close(fd) } }
+        let wire = try VMWire(sockets[0])
+        let idle = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+        defer { idle.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+        #expect(try await idle.value == nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
+        let pressured = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+        defer { pressured.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        controls.update(dispatch.plan(controls.repositories, for: host.management.hostID))
+        controls.memoryPressure = 2
+        #expect(slot.isReady(for: 1))
+        controls.memoryPressure = 4
+        #expect(try await pressured.value == nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
+        controls.memoryPressure = 2
+        try await slot.runIfAvailable {
+            let waiting = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+            defer { waiting.cancel() }
+            try await waitUntil { dispatch.capacity(for: 1) == 1 }
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+            let job = try #require(try await waiting.value)
+            #expect(job.jit == "one-job" && job.runnerID == 9)
+            #expect(slot.report?.repository == "owner/Project1")
+            try slot.consume(1)
+            slot.release()
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+            try await dispatch.finish(location, id: job.id, error: nil)
+        }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+    }
+
+    func nativeFolder(at root: URL, repository: Int, kind: RunnerWorkload = .simulator) throws -> NativeRunnerFolder {
+        let directory = RunnerDirectory(url: root.appending(path: "\(repository)-\(kind.rawValue)", directoryHint: .isDirectory))
+        try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+        try Data().write(to: directory.url.appending(path: ".xcode-runner-host"))
+        try JSONEncoder().encode(["workFolder": "Work"]).write(to: directory.registrationFile)
+        let registration = try directory.configureJobRunner(repositoryID: repository, labels: [kind.rawValue])
+        return try NativeRunnerFolder(directory, registration: registration, xcode: nil)
+    }
+
+    @Test func nativePoolOffersExcludeDirectRunsAndWaiters() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let pool = host.pool
+        let a = try nativeFolder(at: root, repository: 1)
+        let b = try nativeFolder(at: root, repository: 2)
+        let mac = try nativeFolder(at: root, repository: 1, kind: .macOS)
+        let limits = try await pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 0))
+        #expect(NativeRunnerFolder.enabled(a.registration, limits: limits, access: host.xcodeStorageAccess))
+        #expect(!NativeRunnerFolder.enabled(mac.registration, limits: limits, access: host.xcodeStorageAccess))
+        func choices() async throws -> [[Int: NativeRunnerFolder]] {
+            NativeRunnerSlot.choices([a, b], status: try await pool.status(), failures: [:])
+        }
+        #expect(try await choices() == [[1: a, 2: b]])
+        let direct = try #require(try await pool.reserveAvailableSlot())
+        #expect(try await choices().isEmpty)
+        let waiter = try await pool.enqueue(requestedAt: .now)
+        try await direct.withDescriptor { _ in }
+        #expect(try await choices().isEmpty)
+        let next = try #require(try await pool.reserve(waiter))
+        try await next.withDescriptor { _ in }
+        #expect(try await choices().count == 1)
+    }
+
+    @Test func macOSJobsUseTheVerifiedDiskImageAcrossRestarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let host = managedMac(at: root)
+        let storage = try host.installation.initializeStorage()
+        let image = XcodeJobImage(storage: storage, installation: host.installation)
+        defer {
+            do {
+                try await host.audit.close()
+                try await image.eject()
+                try FileManager.default.removeItem(at: root)
+            } catch { Issue.record(error) }
+        }
+        host.storageDidBecomeAvailable(storage)
+        let mac = try nativeFolder(at: root, repository: 1, kind: .macOS)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let original = storage.buildDirectory.appending(path: "previous")
+        try Data("original".utf8).write(to: original)
+        func check() async {
+            await host.refreshXcodeStorageAccess(in: storage, run: { tool, file, disclaim in
+                if file.deletingLastPathComponent().path == storage.buildDirectory.path {
+                    return .exited(disclaim ? 1 : 0)
+                }
+                return try await XcodeStorageAccess.runLipo(tool, file: file, disclaim: disclaim)
+            }, isExternal: { _ in true })
+        }
+        try Data("unrelated".utf8).write(to: storage.macOSJobImage)
+        await check()
+        #expect(host.macOSStorage == nil)
+        #expect(HostPairingReport(host.management).xcodeStoragePreparationError?.contains(storage.macOSJobImage.path) == true)
+        #expect(try Data(contentsOf: storage.macOSJobImage) == Data("unrelated".utf8))
+        try FileManager.default.removeItem(at: storage.macOSJobImage)
+        await check()
+        #expect(host.xcodeStoragePreparationError == nil)
+        let jobs = try #require(host.macOSStorage)
+        #expect(jobs.directory.path == image.jobs.path)
+        #expect(host.activeStorageDirectory == storage.directory)
+        #expect(host.xcodeStorageAccess.deniedVolume == nil)
+        let slot = NativeRunnerSlot(service: UUID(), workload: .macOS, number: 0, coordinator: nil, folders: [1: mac])
+        let target = try await slot.claim(1, on: host)
+        let selected = try #require(slot.jobStorage)
+        #expect(target.workFolder == jobs.workDirectory.appending(component: mac.directory.name).path)
+        slot.release(on: host)
+        let environment = host.installation.environment(for: selected, cacheStorage: storage)
+        let hosted = try #require(try HostInstallation.hostedConfiguration(environment: environment))
+        #expect(hosted.storage.buildDirectory.path == jobs.buildDirectory.path)
+        #expect(hosted.cacheStorage.directory.path == storage.directory.path)
+        let mixed = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator", "--", "-destination", "platform=macOS"])
+        #expect(try host.jobStorage(for: .simulator, command: .xcode(mixed))?.directory == jobs.directory)
+        let simulator = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator"])
+        #expect(try host.jobStorage(for: .simulator, command: .xcode(simulator))?.directory == storage.directory)
+        let previous = jobs.buildDirectory.appending(path: "retained")
+        try Data("retained".utf8).write(to: previous)
+        let again = try #require(try await image.prepare(createIfNeeded: false))
+        #expect(again.volumeUUID == jobs.volumeUUID)
+        let destination = root.appending(path: "Moved")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let conflict = jobs.directory.appending(path: "Nested")
+        try FileManager.default.createDirectory(at: conflict, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) { try await host.installation.requestStorageDirectory(conflict) }
+        try FileManager.default.removeItem(at: conflict)
+        _ = try await host.installation.requestStorageDirectory(destination)
+        await #expect(throws: (any Error).self) { try await host.installation.prepareStorageForLaunch() }
+        #expect(try host.installation.storage()?.directory == storage.directory)
+        // Leave the backing device attached, as can happen on an interrupted mount.
+        let unmount = try Process.run(URL(filePath: "/usr/sbin/diskutil"), arguments: ["unmount", host.installation.macOSJobMount.path])
+        unmount.waitUntilExit()
+        try #require(unmount.terminationStatus == 0)
+        await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
+        #expect(slot.selected == nil)
+        let installation = host.installation
+        await host.refreshXcodeStorageAccess(in: storage) { _, file, disclaim in
+            if disclaim, file.deletingLastPathComponent().path == jobs.buildDirectory.path, try installation.developerDirectory() == nil {
+                try installation.saveDeveloperDirectory(root)
+                await host.refreshPoolStatus()
+                return .exited(0)
+            }
+            return .exited(disclaim ? 1 : 0)
+        }
+        #expect(host.savedDeveloperDirectory != nil)
+        #expect(host.macOSStorage == nil)
+        #expect(throws: HostAvailability.self) { try host.jobStorage(for: .simulator, command: .xcode(mixed)) }
+        try installation.saveDeveloperDirectory(nil)
+        await host.refreshPoolStatus()
+        await check()
+        let remounted = try #require(host.macOSStorage)
+        #expect(remounted.volumeUUID == jobs.volumeUUID)
+        #expect(try Data(contentsOf: previous) == Data("retained".utf8))
+        #expect(try Data(contentsOf: original) == Data("original".utf8))
+        let wrongDisk = HostInstallation.Storage(directory: storage.directory, volumeUUID: UUID().uuidString)
+        await #expect(throws: HostInstallation.ConfigurationError.self) { try await XcodeJobImage(storage: wrongDisk, installation: host.installation).eject() }
+        try await RemoteOperations.requireStorage(jobs)
+        let moved = try await host.installation.waitForStorageForLaunch(beforeMigration: { active in
+            try await host.operations.prepareForMigration(active)
+        }, onUnavailable: { error in Issue.record(error) })
+        let copy = XcodeJobImage(storage: moved, installation: host.installation)
+        defer {
+            do { try await copy.eject() }
+            catch { Issue.record(error) }
+        }
+        let restarted = managedMac(at: root)
+        defer { await closeAuditLogs(restarted) }
+        restarted.storageDidBecomeAvailable(moved)
+        let readable = managedMac(at: root)
+        defer { await closeAuditLogs(readable) }
+        readable.storageDidBecomeAvailable(moved)
+        try Data().write(to: installation.macOSJobMount)
+        await readable.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
+        #expect(readable.xcodeStorageAccess.deniedVolume == nil)
+        #expect(HostSettingsReport(readable).xcodeStorageWarning?.contains(installation.macOSJobMount.path) == true)
+        try FileManager.default.removeItem(at: installation.macOSJobMount)
+        await restarted.refreshXcodeStorageAccess(in: moved) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        #expect(restarted.mountedJobStorage?.directory.path == copy.jobs.path)
+        #expect(restarted.macOSStorage == nil)
+        #expect(restarted.xcodeStorageAccess.deniedVolume != nil)
+        await restarted.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
+        let mounted = try #require(restarted.macOSStorage)
+        #expect(try Data(contentsOf: mounted.buildDirectory.appending(path: "retained")) == Data("retained".utf8))
+    }
+
+    @Test func aMoveCleansUpInterruptedOperationsInTheOriginalJobImage() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let image = XcodeJobImage(storage: storage, installation: host.installation)
+        let files = FileManager.default
+        defer {
+            await host.management.shutDown()
+            await closeAuditLogs(host)
+            do {
+                try await image.eject()
+                try files.removeItem(at: root)
+            } catch { Issue.record(error) }
+        }
+        await host.refreshXcodeStorageAccess(in: storage, run: { _, file, disclaim in
+            .exited(disclaim && file.deletingLastPathComponent().path == storage.buildDirectory.path ? 1 : 0)
+        }, isExternal: { _ in true })
+        let jobs = try #require(host.macOSStorage)
+        try Data().write(to: directory.appending(path: "block-cleanup"))
+        let status = try await RemoteOperationClient.run(
+            .xcode(.init(.build)), in: Checkout.containing(directory), on: shown, at: endpoint,
+            outputDirectory: root.appending(path: "Output"), warning: { _ in }
+        ) { _ in }
+        #expect(status == 3)
+        let build = jobs.buildDirectory.appending(path: "Remote")
+        let leftover = build.appending(path: try #require(files.contentsOfDirectory(atPath: build.path).first))
+        try #require(chflags(leftover.appending(path: "Job/CleanupBlocked").path, 0) == 0)
+        try await image.eject()
+        try await host.operations.prepareForMigration(storage)
+        let reopened = try #require(try await image.prepare(createIfNeeded: false))
+        #expect(reopened.directory == jobs.directory)
+        #expect(!files.fileExists(atPath: leftover.path))
+    }
+
+    @Test func xcodeStorageAccessWithdrawsAndRestoresOnlyMacOSOffers() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage()
+        let limits = try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let folders = try RunnerWorkload.allCases.map { try nativeFolder(at: root, repository: 1, kind: $0) }
+        let service = UUID()
+        func report(_ configuration: HostExecutionPool.Configuration) -> NativeReport {
+            NativeReport(service: service, folders: folders.filter {
+                NativeRunnerFolder.enabled($0.registration, limits: configuration, access: host.xcodeStorageAccess)
+            })
+        }
+        let id = host.management.hostID
+        let other = UUID()
+        let jobs = try #require(host.github.native[.macOS])
+        let initial = report(limits)
+        var disabled = limits
+        disabled.macOSJobs = 0
+        let withoutMacOS = report(disabled)
+        _ = try await host.github.nativePlan(initial, from: id)
+        try jobs.updateLabels([1: ["xcode-27"]], for: other)
+        #expect(jobs.commonLabels(for: 1, on: [id, other]) == [RunnerWorkload.macOS.rawValue])
+        let (intake, _) = try await publicIntake(1, at: root, runners: [])
+        jobs.open(intake)
+        let mac = try #require(folders.first { $0.workload == .macOS })
+        let slot = NativeRunnerSlot(service: service, workload: .macOS, number: 0, coordinator: nil, folders: [1: mac])
+        let waiting = Task { try await slot.receive(on: host) { _ in } }
+        defer { waiting.cancel() }
+        try await waitUntil { jobs.capacity(for: 1) == 1 }
+
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let denied = report(limits)
+        #expect(denied == withoutMacOS)
+        #expect(denied.labels[.macOS] == nil)
+        #expect(denied.labels[.simulator]?[1] == [RunnerWorkload.simulator.rawValue])
+        #expect(denied.labels[.checks]?[1] == [RunnerWorkload.checks.rawValue])
+        _ = try await host.github.nativePlan(denied, from: id)
+        #expect(jobs.commonLabels(for: 1, on: [id, other]) == ["xcode-27", RunnerWorkload.macOS.rawValue])
+        #expect(jobs.capacity(for: 1) == 0)
+        await #expect(throws: CancellationError.self) { _ = try await slot.claim(1, on: host) }
+
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
+        #expect(try host.pool.configuration() == limits)
+        #expect(report(limits) == initial)
+        _ = try await host.github.nativePlan(report(limits), from: id)
+        #expect(jobs.capacity(for: 1) == 1)
+    }
+
+    @Test func nativeRunnerFailureExcludesOnlyItsFolderForOneMinute() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let status = try await host.pool.status()
+        let a = try nativeFolder(at: root, repository: 1)
+        let b = try nativeFolder(at: root, repository: 2)
+        let start = ContinuousClock.now
+        let failures = [
+            a.directory.url: NativeRunnerFolder.Failure(message: "Runner failed", failedAt: start),
+            b.directory.url: NativeRunnerFolder.Failure(message: "Finish report failed", failedAt: nil)
+        ]
+        let before = start.advanced(by: .seconds(59))
+        #expect(NativeRunnerSlot.choices([a], status: status, failures: failures, now: before).isEmpty)
+        #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: before) == [[2: b]])
+        #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: start.advanced(by: .seconds(60))) == [[1: a, 2: b]])
+    }
+
+    @Test func nativeCoordinatorClaimsItsFolderAndStopsOnlyAnUnusedRunner() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1)
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: nil, folders: [1: folder])
+        let dispatch = try #require(host.github.native[.simulator])
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
+        dispatch.open(intake)
+        let job = try await slot.receive(on: host) { #expect($0 == folder) }
+        #expect(job.jit == "one-job" && job.runnerID == 9)
+        let body = try #require(await transport.requests.last?.httpBody)
+        let request = try JSONDecoder().decode([String: String].self, from: body)
+        #expect(request["name"] == folder.registration.name)
+        #expect(request["workFolder"] == folder.directory.url.appending(path: "Work").path)
+        #expect(try await host.pool.status()?.freeSlots == 0)
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let run = Task {
+            try await slot.run(withdrawn: { dispatch.plan([], for: host.management.hostID).withdrawn.contains(job.id) },
+                               worker: { false }, observed: { Issue.record("No worker has started") }) { _ in
+                signal.yield()
+                try await Task.sleep(for: .seconds(5))
+            }
+        }
+        defer { run.cancel() }
+        for await _ in started { break }
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        await #expect(throws: CancellationError.self) { try await run.value }
+        slot.release(on: host)
+        try await slot.finish(job, error: nil, on: host) { _ in throw HostLinkError.unexpectedReply }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        #expect(try await host.pool.status()?.freeSlots == 1)
+        #expect(!host.github.reservations.contains(folder.directory.url))
+    }
+
+    @Test(arguments: [false, true])
+    func nativeHandoffTimeoutReleasesTheClaim(waitingForCompletion: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = managedMac(at: root)
+        defer { await closeAuditLogs(runner) }
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1)
+        let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 7, count: 32))
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: coordinator, folders: [1: folder])
+        let key = try coordinator.coordinatorKey
+        let waiting = Mutex(false)
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            guard case .nativeReady = request else { throw HostLinkError.unexpectedReply }
+            try await reply(.prepareNative(1))
+            guard case .nativePrepared(let target) = try await next() else { throw HostLinkError.unexpectedReply }
+            #expect(target == folder.target)
+            if waitingForCompletion {
+                let job = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "owner/Project", runnerID: 9, jit: "one-job", policy: nil)
+                try await reply(.runnerJob(job))
+                guard case .runnerReceived(job.id) = try await next() else { throw HostLinkError.unexpectedReply }
+            }
+            waiting.withLock { $0 = true }
+            try await Task.sleep(for: .seconds(3))
+            waiting.withLock { $0 = false }
+            try await reply(.refused("The runner was still waiting"))
+        }
+        defer { server.cancel() }
+        var failures: [URL: NativeRunnerFolder.Failure] = [:]
+        do {
+            _ = try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+                try await slot.receive(over: link, timeout: .milliseconds(300)) { id in
+                    let target = try await slot.claim(id, on: runner)
+                    #expect(try await runner.pool.status()?.freeSlots == 0)
+                    #expect(runner.github.reservations.contains(folder.directory.url))
+                    return target
+                }
+            }
+            Issue.record("An incomplete handoff started a runner")
+        } catch {
+            #expect(error as? HostLinkError == .timedOut)
+            slot.release(on: runner, after: error, failures: &failures)
+        }
+        #expect(waiting.withLock { $0 })
+        #expect(!runner.github.reservations.contains(folder.directory.url))
+        let status = try await runner.pool.status()
+        #expect(status?.freeSlots == 1)
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures).isEmpty)
+        let direct = try #require(try await runner.pool.reserveAvailableSlot())
+        try await direct.withDescriptor { _ in }
+    }
+
+    enum NativeRunnerExit: CaseIterable { case unused, ranJob, withdrawn, cancelled }
+
+    @Test(arguments: NativeRunnerExit.allCases)
+    func nativeRunnerExitRequiresAnObservedWorker(_ exit: NativeRunnerExit) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1)
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: nil, folders: [1: folder])
+        let dispatch = try #require(host.github.native[.simulator])
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
+        dispatch.open(intake)
+        let job = try await slot.receive(on: host) { _ in }
+        let audit = RunnerAudit(job: job, slot: 0, workload: slot.offer.workload.rawValue, coordinator: nil,
+                                installation: host.installation, settings: host)
+        let (launched, start) = AsyncStream<Void>.makeStream()
+        let (running, done) = AsyncStream<Void>.makeStream()
+        var observed = false
+        let run = Task {
+            try await slot.run(audit: audit, withdrawn: { exit == .withdrawn }, worker: { exit == .ranJob }, observed: {
+                observed = true
+                done.finish()
+            }) { _ in
+                audit.launched()
+                start.finish()
+                if exit != .unused { for await _ in running {} }
+                audit.exitStatus = 0
+            }
+        }
+        defer { run.cancel() }
+        for await _ in launched {}
+        if exit == .cancelled { run.cancel() }
+        var failures: [URL: NativeRunnerFolder.Failure] = [:]
+        do { try await run.value }
+        catch {
+            #expect(exit == .unused || error is CancellationError && exit != .ranJob)
+            _ = slot.recordFailure(error, in: &failures)
+        }
+        #expect(observed == (exit == .ranJob))
+        slot.release(on: host)
+        audit.cleanedUp()
+        guard case .audit(let page) = await host.answerAudit(.list(.init(dispatchID: job.id.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let records = page.events.filter { $0.category == "runner" }
+        let listener = try #require(records.first { $0.event == "runner.listenerExit" })
+        #expect(records.first?.event == "runner.cleanup")
+        #expect(listener.mac == "coordinator" && listener.details["elapsedMS"] != nil)
+        #expect(records.contains { $0.event == "runner.workerObserved" } == observed)
+        switch exit {
+        case .unused: #expect(listener.reason == "startupFailed")
+        case .withdrawn: #expect(listener.reason == "withdrawn")
+        case .cancelled: #expect(listener.reason == "cancelled")
+        case .ranJob: #expect(listener.outcome == "finished" && listener.details["executionMS"] != nil)
+        }
+        let failure = failures[folder.directory.url]
+        if exit == .unused {
+            #expect(failure?.message == "The GitHub runner exited while a job was still awaiting pickup. See the runner log.")
+        } else {
+            #expect(failure == nil)
+        }
+        let status = try await host.pool.status()
+        let failedAt = failure?.failedAt ?? .now
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures, now: failedAt.advanced(by: .seconds(59))).isEmpty == (exit == .unused))
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures, now: failedAt.advanced(by: .seconds(60))) == [[1: folder]])
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try await slot.finish(job, error: failure?.message, on: host) { _ in throw HostLinkError.unexpectedReply }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        await intake.trace.timeline.flush()
+        let log = try String(contentsOf: root.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
+        let ended = try #require(log.split(separator: "\n").first { $0.contains(job.id.uuidString) && $0.contains("admissionEnded") })
+        #expect(ended.contains(exit == .unused ? #""outcome":"failed""# : #""outcome":"finished""#))
+    }
+
+    enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish }
+
+    @Test(arguments: FinishPairing.allCases)
+    func nativeReverseConnectionRetriesFinishAfterTheCoordinatorRestarts(_ pairing: FinishPairing) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(path: "runner"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+            await closeAuditLogs(host, runner)
+        }
+        let key = try mac.pairing.coordinatorKey
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let service = UUID()
+        let folder = try nativeFolder(at: root, repository: 1)
+        let coordinator = try #require(runner.management.coordinator)
+        let slot = NativeRunnerSlot(service: service, workload: .simulator, number: 0, coordinator: coordinator, folders: [1: folder])
+        let dispatch = try #require(host.github.native[.simulator])
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
+        try dispatch.restore(in: root)
+        try dispatch.updateLabels([1: folder.labels], for: mac.id)
+        dispatch.open(intake)
+        async let waiting = HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await slot.receive(over: link) { try await slot.claim($0, on: runner) }
+        }
+        try await waitForObservation { dispatch.capacity(for: 1) == 1 }
+        #expect(host.github.native[.macOS]?.capacity(for: 1) == 0)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        let job = try await waiting
+        #expect(job.repositoryID == 1 && job.runnerID == 9)
+        try dispatch.restore(in: root)
+        await dispatch.reconnect(mac.id, service: service)
+        #expect(dispatch.capacity(for: 1) == 1)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        slot.release(on: runner)
+        if pairing == .replacedBeforeFinish {
+            await runner.management.stopManagement()
+            let other = PairedMacs(store: MemorySecretStore(), name: "Other", role: .coordinator, browses: false)
+            defer { await other.shutDown() }
+            _ = try await pair(other, with: runner.management)
+        }
+        var attempts = 0
+        let usage = try #require(CompilationCacheUsage(hits: 0, cacheableTasks: 12))
+        let clock = ManualClock()
+        let interval = PairedMacs.settingsInterval
+        try await HostLink.$clock.withValue(clock) {
+            async let retry: Void = {
+                if pairing != .replacedBeforeFinish {
+                    try await clock.waitForTimer(after: interval)
+                    clock.advance(by: interval)
+                }
+            }()
+            try await slot.finish(job, error: nil, usage: usage, on: runner) { request in
+                attempts += 1
+                if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
+                if attempts == 1 { throw HostLinkError.timedOut }
+                return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+            }
+            try await retry
+        }
+        switch pairing {
+        case .unchanged:
+            #expect(attempts == 2)
+            let action = ActionJob(id: 37, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
+            #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[37] == usage)
+        case .removedDuringSend: #expect(attempts == 1)
+        case .replacedBeforeFinish: #expect(attempts == 0)
+        }
+        if pairing != .unchanged {
+            dispatch.unpair(mac.id)
+            try await waitForObservation { dispatch.capacity(for: 1) == 0 }
+        }
+        #expect(await transport.requests.last?.url?.path.hasSuffix("/agents/9") == true)
+        #expect(dispatch.capacity(for: 1) == 0)
+        let restarted = GitHubJobDispatch(workload: .simulator)
+        try restarted.restore(in: root)
+        #expect(restarted.capacity(for: 1) == 0)
+    }
+
+    enum NativeDemand: CaseIterable { case withdrawn, reassigned, started }
+
+    @Test(.timeLimit(.minutes(1)), arguments: NativeDemand.allCases)
+    func publicDispatchUsesCurrentNativeDemand(afterWithdrawal: NativeDemand) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let simulator = try #require(host.github.native[.simulator])
+        let (builds, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        simulator.open(builds)
+        let busy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        try simulator.updateLabels([1: []], for: busy.mac)
+        let native = NativeOffer(service: UUID(), workload: .simulator, number: 1, repositories: [1])
+        let job = try await simulator.offer(busy, pinned: nil, native: native, prepare: { _ in
+            RunnerTarget(name: "iOS", workFolder: "Work")
+        }) { _ in }
+        try simulator.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: builds)
+        try #require(simulator.plan([], for: busy.mac).withdrawn.contains(job.id))
+        let started = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8))
+        let assigned = afterWithdrawal == .reassigned ? 1 : 0
+        try simulator.receive(afterWithdrawal == .started ? events : [],
+                              statistics: .init(totalAssignedJobs: assigned, totalAvailableJobs: 0), pollID: UUID(), in: builds)
+
+        let vm = host.github.dispatch
+        let (checks, _) = try await publicIntake(2, at: root, runners: [10], setID: 2)
+        defer {
+            await builds.trace.timeline.flush()
+            await checks.trace.timeline.flush()
+        }
+        vm.open(checks)
+        let idle = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let (selected, choice) = AsyncStream<UUID>.makeStream()
+        let offers = [busy, idle].map { slot in
+            Task.immediate { try await vm.offer(slot, pinned: nil) { _ in choice.yield(slot.mac) } }
+        }
+        defer { for task in offers { task.cancel() } }
+        try #require(vm.capacity(for: 2) == 2)
+        try vm.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: checks)
+        var choices = selected.makeAsyncIterator()
+        #expect(await choices.next() == (afterWithdrawal == .withdrawn ? busy : idle).mac)
+    }
+
+    @Test func nativeRunnerRefusesAStolenSlotBeforeJITAndAnotherMacTakesTheJob() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1)
+        let first = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: nil, folders: [1: folder])
+        let jobs = try #require(host.github.native[.simulator])
+        let other = try #require(host.github.native[.macOS])
+        let macOnly = NativeOffer(service: UUID(), workload: .macOS, number: 0, repositories: [1])
+        let wrong = Task {
+            try await other.offer(.init(mac: UUID(), number: 0), pinned: nil, native: macOnly, prepare: { _ in
+                Issue.record("A macOS slot received a Simulator job")
+                throw HostLinkError.unexpectedReply
+            }) { _ in }
+        }
+        defer { wrong.cancel() }
+        try await waitUntil { other.capacity(for: 1) == 1 }
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
+        try jobs.updateLabels([1: folder.labels], for: host.management.hostID)
+        jobs.open(intake)
+        let waiting = Task { try await first.receive(on: host) { _ in } }
+        defer { waiting.cancel() }
+        try await waitUntil { jobs.capacity(for: 1) == 1 }
+        let direct = try #require(try await host.pool.reserveAvailableSlot())
+        try jobs.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        await #expect(throws: CancellationError.self) { _ = try await waiting.value }
+        #expect(try await host.pool.status()?.waitingJobCount == 0)
+        try #require(await transport.requests.count == 3)
+        let second = NativeOffer(service: UUID(), workload: .simulator, number: 0, repositories: [1])
+        let secondMac = UUID()
+        try jobs.updateLabels([1: folder.labels], for: secondMac)
+        let job = try await jobs.offer(.init(mac: secondMac, number: 0), pinned: nil, native: second, prepare: { _ in
+            RunnerTarget(name: "second", workFolder: "/work")
+        }) { _ in }
+        #expect(job.runnerID == 9 && other.capacity(for: 1) == 1)
+        #expect(await transport.requests.count == 4)
+        try await direct.withDescriptor { _ in }
+    }
+
+    @Test func publicVMCanReportCacheUsageBeforeTheCoordinatorResumesListening() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(component: "Runner"))
+        defer { await closeAuditLogs(host, runner) }
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let directory = host.installation.hostRoot
+        let previous = GitHubJobDispatch()
+        let (intake, _) = try await publicIntake(1, at: directory, runners: [9], assigned: 1, after: [
+            .init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)
+        ])
+        try previous.restore(in: directory)
+        previous.open(intake)
+        let job = try await previous.offer(.init(mac: mac.id, number: 1), pinned: nil) { _ in }
+        host.github.dispatch.open(intake)
+        let usage = try #require(CompilationCacheUsage(hits: 7, cacheableTasks: 8))
+        let message = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: nil, usage: usage)
+        try await host.managedMacs.answerPackageRequest(message, from: mac.pairing, reply: { reply in
+            guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+        }, next: { throw HostLinkError.unexpectedReply })
+        let action = ActionJob(id: 17, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
+        #expect(await ActionCacheHistory(root: directory).measurements(repository: 1, jobs: [action])[17] == usage)
+    }
+
+    @Test func publicVMReverseConnectionWithdrawsAndAcknowledgesDelivery() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(path: "Runner"))
+        defer { await closeAuditLogs(host, runner) }
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let key = try mac.pairing.coordinatorKey
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+        let dispatch = host.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9, 10])
+        try dispatch.restore(in: root)
+        dispatch.open(intake)
+        let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil, supportsSwiftBuild: true)
+        try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await link.send(request)
+            try await waitUntil { await dispatch.capacity(for: 1) == 1 }
+        }
+        try await waitUntil { dispatch.capacity(for: 1) == 0 }
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await link.send(request)
+            guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            #expect(job.runnerID == 9)
+        }
+        try await waitUntil { await transport.requests.last?.httpMethod == "DELETE" }
+        let job = try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await link.send(request)
+            guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            try await link.send(.runnerReceived(job.id))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            return job
+        }
+        #expect(job.runnerID == 10)
+        var untrusted = SigningFrame(challenge: "private-challenge", bytes: Data("product".utf8))
+        untrusted.token = "unverified-actor"
+        let denied = try await HostLink.send(.signingJob(repository: 1, runner: 10, publicVM: true, request: untrusted),
+                                             to: endpoint, key: key, identity: "listener")
+        guard case .signingFrame(let refusal) = denied else { throw HostLinkError.unexpectedReply }
+        #expect(refusal.error != nil)
+        guard case .audit(let audit) = await host.answerAudit(.list(.init(category: "signing"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let event = try #require(audit.events.first)
+        #expect(event.event == "signing.authorization" && event.outcome == "refused")
+        #expect(event.details["dispatchID"] == job.id.uuidString && event.actor == mac.id.uuidString)
+        #expect(event.source == "vm" && event.details["actorLogin"] == nil)
+        let serialized = String(decoding: try JSONEncoder().encode(audit), as: UTF8.self)
+        #expect(!serialized.contains("unverified-actor") && !serialized.contains("private-challenge"))
+        await host.audit.flush()
+        #expect(dispatch.capacity(for: 1) == 1)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        let error = "The guest Actions listener ended with status 4."
+        let usage = try #require(CompilationCacheUsage(hits: 5, cacheableTasks: 9))
+        let result = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: error, usage: usage)
+        guard case .completed = try await HostLink.send(result, to: endpoint, key: key, identity: "listener")
+        else { throw HostLinkError.unexpectedReply }
+        let action = ActionJob(id: 37, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 10)
+        #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[37] == usage)
+        #expect(dispatch.plan([], for: mac.id).errors[1] == error)
+        #expect(dispatch.plan([], for: UUID()).errors[1] == nil)
+        #expect(await transport.requests.last?.url?.path.hasSuffix("agents/10") == true)
+    }
+
+    @available(macOS 27, *)
+    @Test func disabledPublicVMSlotRetriesItsFinishAndFreesDemandForAnotherMac() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(path: "Runner"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+            await closeAuditLogs(host, runner)
+        }
+        let key = try mac.pairing.coordinatorKey
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+        let dispatch = host.github.dispatch
+        try dispatch.restore(in: root)
+        let set = "/_apis/runtime/runnerscalesets/1"
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1, after: [
+            .init(path: set, body: #"{"statistics":{"totalAssignedJobs":1}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"next","runner":{"id":10}}"#)
+        ])
+        dispatch.open(intake)
+        let controls = PublicRunnerControls(installation: runner.installation)
+        controls.hostedCount = 2
+        let slot = PublicVMSlot(2, controls: controls)
+        defer { await slot.stopFinishRetry() }
+        let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
+        let job = try await dispatch.offer(first, pinned: nil) { _ in }
+        let failure = "The guest Actions listener ended with status 4."
+        var attempts = 0
+        let usage = try #require(CompilationCacheUsage(hits: 1, cacheableTasks: 3))
+        let clock = ManualClock()
+        await HostLink.$clock.withValue(clock) {
+            await #expect(throws: HostLinkError.timedOut) {
+                try await slot.reportFinish(id: job.id, error: failure, usage: usage) { request in
+                    attempts += 1
+                    if attempts == 1 { throw HostLinkError.timedOut }
+                    return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+                }
+            }
+        }
+        async let reuse: Void = HostLink.$clock.withValue(clock) {
+            try await slot.runIfAvailable { Issue.record("A new VM would retire the outstanding cache report") }
+        }
+        // Both the retry and the attempt to reuse the slot wait for the same interval.
+        try await clock.waitForTimer(after: PairedMacs.settingsInterval, count: 2)
+        #expect(slot.state == .finishing)
+        controls.hostedCount = 1
+        #expect(slot.draining)
+        let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
+        try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        async let waiting = dispatch.offer(second, pinned: nil) { _ in }
+        try await waitForObservation { dispatch.capacity(for: 1) == 2 }
+        clock.advance(by: PairedMacs.settingsInterval)
+        let next = try await waiting
+        try await reuse
+        #expect(attempts == 2)
+        let action = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 9)
+        #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[1] == usage)
+        #expect(next.repositoryID == 1 && next.runnerID == 10)
+        #expect(dispatch.plan([], for: mac.id).errors[1] == failure)
+        #expect(dispatch.capacity(for: 1) == 1)
+        #expect(await transport.requests.contains { $0.httpMethod == "DELETE" && $0.url?.path.hasSuffix("agents/9") == true })
+    }
+
+    @available(macOS 27, *)
+    @Test func publicVMClaimsOnlySelectedRepositoriesAndDrainsWhenTheCoordinatorChanges() async throws {
+        let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
+        let controls = PublicRunnerControls(installation: installation)
+        let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
+        let second = GitHubRepository(id: 2, fullName: "owner/B", isPrivate: false, visibility: "public")
+        let activities = RunActivityCounter()
+        let slot = PublicVMSlot(1, controls: controls, beginActivity: activities.begin)
+        controls.updateRepositories([first, second, .init(id: 3, fullName: "o/Unknown"),
+                                     .init(id: 4, fullName: "o/Private", isPrivate: true, visibility: "private")])
+        #expect(controls.repositoryIDs == [1, 2])
+        try await slot.withFreshGuest {
+            try await slot.claim(first.id, name: first.fullName)
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await slot.claim(second.id, name: second.fullName) }
+            slot.release() // GitHub withdrew the first offer before dispatch.
+            try await slot.claim(second.id, name: second.fullName)
+            #expect(activities.started == 0)
+            try slot.consume(second.id)
+            controls.updateRepositories([first])
+            #expect(slot.report?.repository == second.fullName)
+            slot.release()
+            #expect(activities.active == 1)
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await slot.claim(first.id, name: first.fullName) }
+        }
+        #expect(activities.active == 0)
+        try await slot.withFreshGuest {
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await slot.claim(second.id, name: second.fullName) }
+            try await slot.claim(first.id, name: first.fullName)
+            try slot.consume(first.id)
+            #expect(slot.report?.repository == first.fullName)
+        }
+        #expect(activities.started == 2 && activities.active == 0)
+        let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
+        fixed.updateRepositories([first])
+        #expect(fixed.repositoryIDs.isEmpty)
+        fixed.updateRepositories([first, second])
+        #expect(fixed.repositories == [second])
+        fixed.coordinatorChanged = true
+        #expect(fixed.shouldDrain)
+        #expect(throws: PublicRunnerControls.Paused.self) { try fixed.checkAdmission() }
+        fixed.hostedCount = 1
+        fixed.updateRepositories([first])
+        #expect(fixed.repositoryIDs.isEmpty)
+        fixed.updateRepositories([first, second])
+        #expect(fixed.repositoryIDs == [second.id])
+
+        let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
+        let pairing = UUID()
+        let previous = VMDeployment(initial: original, repositoryID: nil, coordinator: nil, pairing: UUID())
+        #expect(VMDeployment.identity(for: nil, localID: nil, previous: previous) == previous.pairing)
+        #expect(VMDeployment.identity(for: pairing, localID: nil, previous: previous) == pairing)
+    }
+
+    @available(macOS 27, *)
+    @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let file = installation.hostRoot.appending(path: "settings.json")
+        #expect(throws: CocoaError.self) { try VMStorage(record: file) }
+        let settings = try VMStorage(initial: root, record: file)
+        try settings.pin()
+        #expect(try VMStorage(record: file).directory == settings.directory)
+        let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: nil)
+        await #expect(throws: HostLinkError.rejected) {
+            try await VMImage.serve(storage: settings, repositoryID: nil, coordinator: coordinator, pairing: coordinator.id, settings: nil)
+        }
+        let controls = PublicRunnerControls(installation: installation, storage: settings, pinnedRepositoryID: 7)
+        let first = PublicVMSlot(1, controls: controls)
+        let activities = RunActivityCounter()
+        let second = PublicVMSlot(2, controls: controls, beginActivity: activities.begin)
+        #expect(controls.vmCount == 1)
+        #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
+        #expect(second.report == nil)
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        let repository = GitHubRepository(id: 7, fullName: "owner/Project", isPrivate: false, visibility: "public")
+        controls.update(.init(repositories: [repository], listening: [7], readySlots: [2], errors: [:], completed: [], withdrawn: []))
+        second.state = .waitingForJob
+        #expect([first, second].filter { $0.isReady(for: 7) }.map(\.number) == [2])
+        #expect(try VMStorage(initial: root, record: file).vmCount == 2)
+        try controls.checkAdmission(slot: 1)
+        try controls.checkAdmission(slot: 2)
+        first.state = .running
+        await #expect(throws: CancellationError.self) {
+            try await second.withFreshGuest {
+                try await second.claim(7, name: "owner/Project")
+                await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
+                #expect(first.report?.state == .running)
+                #expect(second.report?.state == .finishing)
+                try second.consume(7)
+                second.release()
+                #expect(activities.active == 1)
+                throw CancellationError()
+            }
+        }
+        #expect(activities.active == 0)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        try controls.checkAdmission(slot: 1)
+        second.state = .preparingVM
+        #expect(second.report == nil)
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(3)))
+        #expect(controls.receipt?.error != nil && controls.vmCount == 1)
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+        #expect(first.report?.state == .finishing && second.report?.state == .paused)
+        await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
+        #expect(!first.draining && !second.draining)
+        try settings.request(root.deletingLastPathComponent().appending(path: UUID().uuidString).path)
+        #expect(first.draining && second.draining)
+        await settings.moveIfNeeded(prepare: { throw HostSettingsError("Guest cleanup failed.") }) { _, _ in
+            Issue.record("A failed cleanup must not move VM storage.")
+        }
+        #expect(settings.status(volumes: nil).error?.contains("Guest cleanup failed.") == true)
+        #expect(!first.draining && !second.draining)
+    }
+    #endif
+}
