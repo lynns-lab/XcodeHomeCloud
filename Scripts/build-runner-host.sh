@@ -45,7 +45,7 @@ if [[ "$team" == "-" ]]; then
     # Disposable CI guests have no interactive macro approvals. Use the reviewed package revisions.
     build_options=(-quiet)
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-        build_options=(-onlyUsePackageVersionsFromResolvedFile -skipMacroValidation -showBuildTimingSummary)
+        build_options=(-onlyUsePackageVersionsFromResolvedFile -skipMacroValidation -showBuildTimingSummary DEBUG_INFORMATION_FORMAT=dwarf)
     fi
     # Only the provisioned app can use the data protection keychain.
     plutil -remove keychain-access-groups -o "$metadata_directory/adhoc.entitlements" \
