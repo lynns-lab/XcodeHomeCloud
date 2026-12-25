@@ -1468,7 +1468,11 @@ final class PairedMacs: MacList {
                     if !requiresSwiftBuild { desired.swiftBuild = current.jobOptions?.swiftBuild }
                     let sendPackage = requiresSwiftBuild && desired.swiftBuild != nil &&
                         (current.jobOptions?.swiftBuild != desired.swiftBuild || current.swiftBuildInstalled != true)
-                    if current.jobOptions == desired && !sendPackage { return (current, nil, attempted) }
+                    // The previous connection may still be unpacking a superseded release.
+                    // Confirm matching settings once to invalidate that pending write.
+                    if current.jobOptions == desired && !sendPackage && !current.isInstallingSwiftBuild {
+                        return (current, nil, attempted)
+                    }
                     guard current.jobOptions != nil else {
                         throw HostSettingsError("Could not read job defaults on \(mac.name).")
                     }

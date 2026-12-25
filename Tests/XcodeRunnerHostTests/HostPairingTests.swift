@@ -2525,6 +2525,28 @@ struct HostPairingTests {
         let cleared = try await macs.synchronizedSettings(of: mac, at: endpoint)
         #expect(cleared.jobOptions?.swiftBuild == nil)
         #expect(cleared.jobOptions?.swiftBatchCount == 7)
+
+        // The installer outlives its connection. A new connection sees the previous
+        // settings again after the coordinator switches back to the runner default.
+        let installing = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        defer { finish.continuation.finish() }
+        var superseded = try #require(cleared.jobOptions)
+        superseded.swiftBuild = selected
+        let pending = Task {
+            defer { installing.continuation.finish() }
+            try await runner.applyJobOptions(superseded, from: mac.id, archive: archive) { release, bytes, root in
+                installing.continuation.finish()
+                for await _ in finish.stream {}
+                try await release.install(bytes, in: root)
+            }
+        }
+        for await _ in installing.stream {}
+        let confirmed = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(confirmed.jobOptions == cleared.jobOptions)
+        finish.continuation.finish()
+        await #expect(throws: HostSettingsError.self) { try await pending.value }
+        #expect(try runner.optionsForJobs() == cleared.jobOptions)
         environment["XCODE_RUNNER_SWIFT_BUILD"] = nil
         #expect(try HostInstallation.hostedConfiguration(environment: environment, overridesBuildService: true)?.buildServiceExecutableURL == nil)
         #expect(try HostInstallation.hostedConfiguration(environment: environment)?.buildServiceExecutableURL?.path == localService.path)

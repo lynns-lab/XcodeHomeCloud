@@ -323,6 +323,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let jobOptions: HostJobOptions?
     let jobOptionsReadError: String?
     let swiftBuildInstalled: Bool?
+    let isInstallingSwiftBuild: Bool
     let canApplyPoolConfiguration: Bool
     let canEditStorage: Bool
     let canRestart: Bool
@@ -374,6 +375,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         buildServiceError = settings.buildServiceError
         jobOptions = settings.jobOptions
         swiftBuildInstalled = settings.jobOptions?.swiftBuild?.isInstalled(in: settings.installation.hostRoot)
+        isInstallingSwiftBuild = settings.pendingSwiftBuild != nil
         jobOptionsReadError = settings.jobOptionsReadError
         canApplyPoolConfiguration = settings.canApplyPoolConfiguration
         canEditStorage = settings.canEditStorage
@@ -758,7 +760,7 @@ final class HostSettingsModel {
     private(set) var buildServiceError: String?
     private(set) var jobOptions: HostJobOptions?
     private(set) var jobOptionsReadError: String?
-    @ObservationIgnored private var pendingSwiftBuild: UUID?
+    @ObservationIgnored fileprivate private(set) var pendingSwiftBuild: UUID?
 
     /// A pairing change immediately selects the new owner's defaults, even on read-only storage.
     func refreshJobOptions(managementChanged: Bool = false) {
@@ -814,7 +816,10 @@ final class HostSettingsModel {
         return previous
     }
 
-    func applyJobOptions(_ options: HostJobOptions, from coordinator: UUID, archive: Data? = nil) async throws {
+    func applyJobOptions(
+        _ options: HostJobOptions, from coordinator: UUID, archive: Data? = nil,
+        install: (SwiftBuildRelease, Data, URL) async throws -> Void = { try await $0.install($1, in: $2) }
+    ) async throws {
         guard management.coordinator?.id == coordinator else { throw HostSettingsError("Only the coordinator can supply job defaults.") }
         // A reconnect may deliver a newer snapshot while the previous package is unpacking.
         pendingSwiftBuild = nil
@@ -823,7 +828,7 @@ final class HostSettingsModel {
                 let id = UUID()
                 pendingSwiftBuild = id
                 defer { if pendingSwiftBuild == id { pendingSwiftBuild = nil } }
-                try await release.install(archive, in: installation.hostRoot)
+                try await install(release, archive, installation.hostRoot)
                 try Task.checkCancellation()
                 guard management.coordinator?.id == coordinator, pendingSwiftBuild == id else {
                     throw HostSettingsError("Job defaults changed during installation. The previous settings were not applied.")
