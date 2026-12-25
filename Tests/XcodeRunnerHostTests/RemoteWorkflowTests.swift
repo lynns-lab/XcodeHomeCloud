@@ -163,8 +163,8 @@ extension HostPairingTests {
             var keys = sent.stream.makeAsyncIterator()
             let reader = CompilerReader(coordinator: pairing, at: server.endpoint, scope: scope)
             let submitted = Mutex<[CacheKey: Data]>([:])
-            let job = CompilerSession(read: { try await reader.read($0) }) { entries in
-                submitted.withLock { $0 = entries.mapValues(\.data) }
+            let job = CompilerSession(read: { try await reader.read($0) }) { offer in
+                submitted.withLock { $0 = offer.entries.mapValues(\.data) }
             }
             #expect(await job.handle(.read(hit)) == hit.digest)
             var result = CompilerActionResult()

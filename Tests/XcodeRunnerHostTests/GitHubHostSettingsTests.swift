@@ -268,11 +268,14 @@ struct GitHubHostSettingsTests {
         let open = #"{\#(refs),"state":"open","merged_at":null}"#
         let merged = #"{\#(refs),"state":"closed","merged_at":"2026-01-01T01:00:00Z"}"#
         let pull = path + "/pulls/5"
-        var replies = grant() + grant()
-        replies.append(.init(path: path + "/actions/runs/8/jobs", body: #"""
-            {"jobs":[{"runner_id":11,"run_attempt":1,"runner_name":"runner","status":"completed","conclusion":"success"}]}
-            """#))
-        if !isPrivate { replies.append(try #require(grant(1).first)) }
+        var replies: [GitHubTestTransport.Reply] = []
+        for runner in [11, 12] {
+            replies += grant() + grant()
+            replies.append(.init(path: path + "/actions/runs/8/jobs", body: #"""
+                {"jobs":[{"runner_id":\#(runner),"run_attempt":1,"runner_name":"runner","status":"completed","conclusion":"success"}]}
+                """#))
+            if !isPrivate { replies.append(try #require(grant(1).first)) }
+        }
         replies += [
             .init(path: pull, body: "{}", status: 503),
             .init(path: pull, body: open, headers: ["ETag": "open"]),
@@ -329,6 +332,20 @@ struct GitHubHostSettingsTests {
         await session.finish()
         await cache.upload?.value
 
+        let second = try #require(await cache.open(repository: 1, isPublic: !isPrivate,
+                                                    job: CompilerJobID(run: 8, runner: 12, name: "runner")))
+        var object = CompilerObject()
+        object.blob.data = Data("unused output".utf8)
+        let bytes = try object.serializedData()
+        let unused = CacheKey(.object, hashing: bytes)
+        action.entries = ["value": unused.digest]
+        _ = await second.handle(.stage(unused, bytes))
+        _ = await second.handle(.stage(key, try action.serializedData()))
+        let fresh = CacheKey(.action, hashing: Data("fresh".utf8))
+        _ = await second.handle(.stage(fresh, value))
+        await second.finish()
+        await cache.upload?.value
+
         cache.attach(storage) { _ in CacheVolume(available: 40_000_000_000, total: 100_000_000_000) }
         let reader = try #require(await cache.open(repository: 1, isPublic: !isPrivate, job: nil))
         await cache.publishMergedReviews()
@@ -351,6 +368,8 @@ struct GitHubHostSettingsTests {
             await cache.publishMergedReviews()
         }
         #expect(await reader.handle(.read(key)) == value)
+        #expect(await reader.handle(.read(fresh)) == value)
+        #expect(await reader.handle(.read(unused)) == nil)
         let scope = CompilerScope(repository: 1, owner: 42, isPublic: !isPrivate)
         let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 40_000_000_000, total: 100_000_000_000) }
         #expect(try await store.reviews(in: scope).isEmpty)

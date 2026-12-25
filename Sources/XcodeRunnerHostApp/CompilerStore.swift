@@ -448,18 +448,19 @@ actor CompilerStore {
         }
     }
 
-    func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) async throws -> Set<CacheKey> {
+    func missing(_ keys: Set<CacheKey>, in scope: CompilerScope, review: CompilerReview? = nil) async throws -> Set<CacheKey> {
         try await waitForPublication(in: scope)
-        return try missingKeys(keys, in: scope)
+        return try missingKeys(keys, in: scope, review: review)
     }
 
-    private func missingKeys(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
+    private func missingKeys(_ keys: Set<CacheKey>, in scope: CompilerScope, review: CompilerReview?) throws -> Set<CacheKey> {
         guard !keys.isEmpty else { return [] }
         // Check before requesting any bytes from the runner. Commit checks again after the transfer.
         guard let directory = try folder(scope.folder, write: true)?.url,
               try volume(directory).available >= RunnerStorageSample.lowSpaceBytes else { throw POSIXError(.ENOSPC) }
         return try database(scope, access: .read) { db in
-            try lookup(db) { query in
+            let pending = try review.flatMap { try pendingID(for: $0.key(), in: scope, db: db) }
+            return try lookup(db, pending: pending) { query in
                 try keys.filter { key in
                     try bind(query, scope: scope, key: key)
                     let step = sqlite3_step(query)
@@ -528,9 +529,17 @@ actor CompilerStore {
             try bind(identity, in: scope, to: query)
             guard sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
         }
+        guard let id = try pendingID(for: identity, in: scope, db: db) else { throw failure(db) }
+        return id
+    }
+
+    private func pendingID(for identity: Data, in scope: CompilerScope, db: OpaquePointer) throws -> Int64? {
+        guard try hasReviews(db) else { return nil }
         return try statement(db, "SELECT id FROM reviews WHERE owner=? AND repository=? AND identity=? AND published=0") { query in
             try bind(identity, in: scope, to: query)
-            guard sqlite3_step(query) == SQLITE_ROW else { throw failure(db) }
+            let step = sqlite3_step(query)
+            if step == SQLITE_DONE { return nil }
+            guard step == SQLITE_ROW else { throw failure(db) }
             return sqlite3_column_int64(query, 0)
         }
     }
@@ -637,7 +646,7 @@ actor CompilerStore {
 
     func commit(_ entries: [CacheKey: Data], expecting manifest: Set<CacheKey>, in scope: CompilerScope, review: CompilerReview? = nil) throws {
         if entries.isEmpty {
-            guard try missingKeys(manifest, in: scope).isEmpty else { throw Incomplete() }
+            guard try missingKeys(manifest, in: scope, review: review).isEmpty else { throw Incomplete() }
             return
         }
         guard entries.allSatisfy({ manifest.contains($0.key) && $0.key.accepts($0.value) }) else {
