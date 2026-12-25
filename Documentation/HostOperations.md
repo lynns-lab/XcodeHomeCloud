@@ -112,10 +112,15 @@ ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit.noindex/b
 
 ## Register a runner manually
 
-Select the repository on the coordinator to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
+Select the repository on the coordinator before using either registration method. The coordinator configures job delivery for selected repositories and normally registers runners through the GitHub App. The runner needs no GitHub CLI login.
+
+For manual registration, install the same version of XcodeHomeRunner on both Macs. Download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) on the runner. Run the following on the operator's Mac with an authenticated `gh` session. Replace `ci-host`, `OWNER/REPO`, the runner name and the archive path. Adjust each app path for its Mac.
 
 ```sh
-setup="$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup"
-gh api --hostname github.com -X POST repos/OWNER/REPO/actions/runners/registration-token --jq .token |
-  bash "$setup/install-github-runner.sh" OWNER/REPO runner-name /path/to/runner.tar.gz
+set -o pipefail
+setup="/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup"
+bash "$setup/install-github-runner.sh" --prepare OWNER/REPO |
+  ssh -T ci-host 'bash "$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh" OWNER/REPO runner-name /path/to/runner.tar.gz'
 ```
+
+The operator's Mac verifies the private repository and its fork workflow permissions before requesting a registration token. Pipe the output directly to the installer over SSH. It contains the repository name and a [short-lived registration token](https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository). Keep it out of files and logs.
