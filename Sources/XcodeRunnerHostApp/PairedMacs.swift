@@ -905,10 +905,10 @@ final class PairedMacs: MacList {
             return try await reply(.completed)
         case .publicRepositories:
             return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: nil))
-        case .publicVMReady(let number, let pinned):
+        case .publicVMReady(let number, let pinned, let supportsSwiftBuild):
             guard PublicRunnerStatus.supportedVMCounts.contains(number) else { throw HostLinkError.rejected }
             let slot = GitHubJobDispatch.Slot(mac: pairing.id, number: number)
-            try await owner.github.dispatch.transfer(slot, pinned: pinned, reply: reply, next: next) {
+            try await owner.github.dispatch.transfer(slot, pinned: pinned, supportsSwiftBuild: supportsSwiftBuild, reply: reply, next: next) {
                 self.mac(pairing.id)?.pairing == pairing && owner.management.coordinator == nil
             }
             return
@@ -1480,7 +1480,7 @@ final class PairedMacs: MacList {
                         (current.jobOptions?.swiftBuild != desired.swiftBuild || current.swiftBuildInstalled != true)
                     // The previous connection may still be unpacking a superseded release.
                     // Confirm matching settings once to invalidate that pending write.
-                    if current.jobOptions == desired && !sendPackage && !current.isInstallingSwiftBuild {
+                    if current.jobOptions == desired && !sendPackage && current.isInstallingSwiftBuild != true {
                         return (current, nil, attempted)
                     }
                     guard current.jobOptions != nil else {
@@ -1579,9 +1579,13 @@ final class PairedMacs: MacList {
     /// Reads the settings of the Mac at `endpoint`, which also shows whether it accepts this Mac. Browsing calls this
     /// when a paired Mac is found.
     func checkStatus(of id: HostPairing.ID, at endpoint: NWEndpoint) async {
-        guard !isShuttingDown, !Task.isCancelled, let mac = mac(id) else { return }
+        await startStatusCheck(of: id, at: endpoint)?.value
+    }
+
+    private func startStatusCheck(of id: HostPairing.ID, at endpoint: NWEndpoint) -> Task<Void, Never>? {
+        guard !isShuttingDown, !Task.isCancelled, let mac = mac(id) else { return nil }
         setEndpoint(endpoint, for: id)
-        if let check = statusChecks[id] { return await check.value }
+        if let check = statusChecks[id] { return check }
         if statuses[id] == nil || statuses[id] == .notFound { statuses[id] = .checking }
         // The shared read outlives individual callers.
         let task = Task {
@@ -1589,7 +1593,7 @@ final class PairedMacs: MacList {
             if !Task.isCancelled { statusChecks[id] = nil }
         }
         statusChecks[id] = task
-        await task.value
+        return task
     }
 
     // A client reading the pane has a settings deadline. Discovery and dispatch own
@@ -2070,7 +2074,7 @@ final class PairedMacs: MacList {
         for (id, endpoint) in current where previous[id] != endpoint {
             setEndpoint(endpoint, for: id)
             statuses[id] = .checking
-            Task { await refresh(id) }
+            _ = startStatusCheck(of: id, at: endpoint)
         }
     }
 
@@ -2102,13 +2106,10 @@ final class PairedMacs: MacList {
         return samples
     }
 
-    private func checkFoundMacs() async {
+    private func checkFoundMacs() {
         guard clientUpdates == nil else { return }
-        await withTaskGroup { group in
-            for id in endpoints.keys {
-                group.addTask { await self.refresh(id) }
-            }
-        }
+        // A Mac installing Swift Build must not set the refresh rate of the other Macs.
+        for (id, endpoint) in endpoints { _ = startStatusCheck(of: id, at: endpoint) }
     }
 
     /// Lists the Macs found waiting to pair. Browsing calls this, and tests call it in place of Bonjour.

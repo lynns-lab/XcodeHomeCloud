@@ -118,7 +118,7 @@ enum HostLinkRequest: Codable, Sendable {
     case nativeReady(NativeOffer)
     case nativePrepared(RunnerTarget)
     case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
-    case publicVMReady(slot: Int, repositoryID: Int?)
+    case publicVMReady(slot: Int, repositoryID: Int?, supportsSwiftBuild: Bool)
     case requestSwiftBuild(UUID)
     case runnerReceived(UUID)
     case publicVMFinished(slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
@@ -428,6 +428,7 @@ enum HostLinkReply: Codable, Sendable {
     case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
     case publicRunnerPlan(PublicRunnerPlan, change: PublicRunnerChange?)
     case runnerJob(GitHubRunnerJob)
+    case runnerWithdrawn
     case swiftBuild(Data)
     case canRemoveRunner(Bool)
     case activity([RunnerMetricSample])

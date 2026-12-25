@@ -217,14 +217,15 @@ final class PublicRunnerControls {
 
     private func requestJob(at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob {
         let pinned = controls.pinnedRepositoryID
+        let supportsSwiftBuild = worker?.supportsSwiftBuild == true
         while true {
             try controls.checkAdmission(slot: number)
             state = .waitingForJob
             do {
                 if let coordinator {
                     return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
-                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned))
-                        guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned, supportsSwiftBuild: supportsSwiftBuild))
+                        guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
                         try await self.claim(job.repositoryID, name: job.repository)
                         try await HostLink.within(PairedMacs.changeTimeout) {
                             try await job.acknowledge(over: link, root: self.controls.installation.hostRoot)
@@ -233,7 +234,7 @@ final class PublicRunnerControls {
                     }
                 }
                 guard let host = controls.host else { throw HostLinkError.unexpectedReply }
-                return try await host.github.dispatch.offer(location, pinned: pinned) { job in
+                return try await host.github.dispatch.offer(location, pinned: pinned, supportsSwiftBuild: supportsSwiftBuild) { job in
                     try await self.claim(job.repositoryID, name: job.repository)
                 }
             } catch let pause as PublicRunnerControls.Paused {

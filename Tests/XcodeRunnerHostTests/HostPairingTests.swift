@@ -2558,40 +2558,86 @@ struct HostPairingTests {
 
     private func checkStalledPackageDelivery(_ coordinator: HostSettingsModel, in root: URL) async throws {
         let dispatch = coordinator.github.dispatch
-        let (intake, transport) = try await publicIntake(1, at: root, runners: [23])
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [22, 23, 24])
         try dispatch.restore(in: root)
         dispatch.open(intake)
         defer { dispatch.close(intake) }
+
+        let selected = try #require(coordinator.jobOptions?.swiftBuild)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
-        let clock = ManualClock()
-        let sending = AsyncStream<Void>.makeStream()
-        let requests = AsyncStream<HostLinkRequest>.makeStream()
-        let stalled = AsyncStream<Void>.makeStream()
-        let pickup = Task {
-            defer { sending.continuation.finish() }
-            try await HostLink.$clock.withValue(clock) {
-                try await dispatch.transfer(.init(mac: UUID(), number: 1), pinned: nil, reply: { message in
-                    switch message {
-                    case .runnerJob(let job): requests.continuation.yield(.requestSwiftBuild(job.id))
-                    case .swiftBuild:
-                        sending.continuation.finish()
-                        for await _ in stalled.stream {}
-                        try Task.checkCancellation()
-                    default: throw HostLinkError.unexpectedReply
-                    }
-                }, next: {
-                    var iterator = requests.stream.makeAsyncIterator()
-                    guard let request = await iterator.next() else { throw CancellationError() }
-                    return request
-                }, paired: { true })
+        let legacy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let unsupported = Task.immediate {
+            try await dispatch.offer(legacy, pinned: nil, supportsSwiftBuild: false) { job in
+                #expect(job.swiftBuild == nil)
             }
         }
-        defer { pickup.cancel() }
-        for await _ in sending.stream {}
-        try await clock.waitForTimer(after: PairedMacs.changeTimeout)
-        clock.advance(by: PairedMacs.changeTimeout)
-        await #expect(throws: HostLinkError.timedOut) { try await pickup.value }
-        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        let plan = dispatch.plan([.init(id: 1, fullName: "owner/Project1", isPrivate: false, visibility: "public")], for: legacy.mac)
+        #expect(plan.readySlots.isEmpty && plan.errors[1] != nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        let defaults = coordinator.installation.hostRoot.appending(path: "JobDefaults/options.json")
+        let contents = try Data(contentsOf: defaults)
+        try Data("invalid".utf8).write(to: defaults)
+        coordinator.refreshJobOptions()
+        #expect(coordinator.jobOptionsReadError != nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        try contents.write(to: defaults)
+        try await coordinator.saveJobOptions(.init(swiftBuild: .runnerDefault))
+        let resumed = try await unsupported.value
+        #expect(resumed.runnerID == 22)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try await dispatch.finish(legacy, id: resumed.id, error: nil)
+        _ = try coordinator.installation.parameters.update(.init(swiftBuild: .release(selected.version)), release: selected)
+        coordinator.refreshJobOptions()
+
+        for withdrawn in [true, false] {
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+            let clock = ManualClock()
+            let sending = AsyncStream<Void>.makeStream()
+            let offered = AsyncStream<UUID>.makeStream()
+            let notified = Mutex(false)
+            let requests = AsyncStream<HostLinkRequest>.makeStream()
+            let stalled = AsyncStream<Void>.makeStream()
+            let pickup = Task {
+                defer { sending.continuation.finish(); offered.continuation.finish() }
+                try await HostLink.$clock.withValue(clock) {
+                    try await dispatch.transfer(.init(mac: UUID(), number: 1), pinned: nil, reply: { message in
+                        switch message {
+                        case .runnerJob(let job):
+                            offered.continuation.yield(job.id)
+                            requests.continuation.yield(.requestSwiftBuild(job.id))
+                        case .runnerWithdrawn:
+                            #expect(await transport.requests.last?.httpMethod == "POST")
+                            notified.withLock { $0 = true }
+                        case .swiftBuild:
+                            sending.continuation.finish()
+                            for await _ in stalled.stream {}
+                            try Task.checkCancellation()
+                        default: throw HostLinkError.unexpectedReply
+                        }
+                    }, next: {
+                        var iterator = requests.stream.makeAsyncIterator()
+                        guard let request = await iterator.next() else { throw CancellationError() }
+                        return request
+                    }, paired: { true })
+                }
+            }
+            defer { pickup.cancel() }
+            for await _ in sending.stream {}
+            if withdrawn {
+                var iterator = offered.stream.makeAsyncIterator()
+                let id = try #require(await iterator.next())
+                try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+                stalled.continuation.finish()
+                requests.continuation.yield(.runnerReceived(id))
+                await #expect(throws: CancellationError.self) { try await pickup.value }
+            } else {
+                try await clock.waitForTimer(after: PairedMacs.changeTimeout)
+                clock.advance(by: PairedMacs.changeTimeout)
+                await #expect(throws: HostLinkError.timedOut) { try await pickup.value }
+            }
+            #expect(notified.withLock { $0 } == withdrawn)
+            #expect(await transport.requests.last?.httpMethod == "DELETE")
+        }
     }
 
     @Test func aMacChangesEndpointsWhileReceivingJobDefaults() async throws {
@@ -6145,7 +6191,7 @@ struct HostPairingTests {
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9, 10])
         try dispatch.restore(in: root)
         dispatch.open(intake)
-        let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil)
+        let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil, supportsSwiftBuild: true)
         try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
             try await link.send(request)
             try await waitUntil { await dispatch.capacity(for: 1) == 1 }

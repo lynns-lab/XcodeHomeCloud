@@ -16,6 +16,7 @@ import XcodeRunnerVM
     package let cacheWire: VMWire?
     private let wire: VMWire
     package private(set) var guest: VMGuestInfo?
+    package private(set) var supportsSwiftBuild = false
     private var waiting = false
 
     package var workerStarted: Bool {
@@ -98,6 +99,7 @@ import XcodeRunnerVM
         guard let usage = report.usage, usage.cacheableTasks > 0, (0...usage.cacheableTasks).contains(usage.hits) else {
             throw HostSettingsError("Missing VM cache diagnostics.")
         }
+        supportsSwiftBuild = report.supportsSwiftBuild == true
         guest = VMGuestInfo(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
         waiting = true
     }

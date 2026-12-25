@@ -42,7 +42,9 @@ import XcodeRunnerHostProtocol
                         }
                     }
                     try await listener.pauseWhileWaiting()
-                    try await control.send(VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes))
+                    var report = VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes)
+                    report.supportsSwiftBuild = listener.supportsSwiftBuild
+                    try await control.send(report)
                     while control.isWaiting {
                         guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                         try await Task.sleep(for: .milliseconds(250))

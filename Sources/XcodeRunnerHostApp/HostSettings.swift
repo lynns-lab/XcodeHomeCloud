@@ -323,7 +323,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let jobOptions: HostJobOptions?
     let jobOptionsReadError: String?
     let swiftBuildInstalled: Bool?
-    let isInstallingSwiftBuild: Bool
+    let isInstallingSwiftBuild: Bool?
     let canApplyPoolConfiguration: Bool
     let canEditStorage: Bool
     let canRestart: Bool
@@ -759,7 +759,12 @@ final class HostSettingsModel {
     private(set) var savedBuildServiceIsMissing = false
     private(set) var buildServiceError: String?
     private(set) var jobOptions: HostJobOptions? {
-        didSet { refreshSwiftBuildStatus() }
+        didSet {
+            refreshSwiftBuildStatus()
+            if let jobOptions, jobOptions.swiftBuild == nil, oldValue == nil || oldValue?.swiftBuild != nil {
+                github.dispatch.schedule()
+            }
+        }
     }
     private(set) var jobOptionsReadError: String?
     private(set) var swiftBuildInstalled: Bool?
