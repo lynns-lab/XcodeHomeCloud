@@ -525,6 +525,35 @@ struct GitHubClientTests {
         #expect(updated.first?.steps?.first?.startedAt == step.startedAt && updated.first?.steps?.first?.completedAt == step.completedAt)
     }
 
+    @Test func initialCompilerChecksRunAheadOfQueuedStatusReads() async throws {
+        let transport = GitHubTestTransport(["current", "run", "repository", "jobs", "logs"].map {
+            .init(path: "/" + $0, body: "")
+        })
+        let client = await transport.client
+        let base = try #require(URL(string: "https://api.github.com"))
+        // Submit the entire burst on the quota actor before the first response can release it.
+        func enqueue(on quota: isolated GitHubClient.QueueQuota) -> [Task<Void, Error>] {
+            ["current", "jobs", "cancelled", "run", "logs", "repository"].map { page in
+                let request = URLRequest(url: base.appending(path: page))
+                let admission = ["run", "repository", "cancelled"].contains(page)
+                let task = Task.immediate {
+                    _ = try await quota.read(request, repository: 7, compilerAdmission: admission, transport: client.transport)
+                }
+                if page == "cancelled" { task.cancel() }
+                return task
+            }
+        }
+        let reads = await enqueue(on: .init())
+        for read in reads {
+            if read.isCancelled {
+                await #expect(throws: CancellationError.self) { try await read.value }
+            } else {
+                try await read.value
+            }
+        }
+        #expect(await transport.requests.count == 5)
+    }
+
     @Test func secondaryLimitPausesOtherRepositoriesWhilePermissionDenialDoesNot() async throws {
         let transport = GitHubTestTransport([
             .init(path: "/repositories/1/actions/runs", body: #"{"message":"Resource not accessible by integration"}"#, status: 403),
