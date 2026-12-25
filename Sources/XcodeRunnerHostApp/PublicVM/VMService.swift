@@ -226,7 +226,9 @@ final class PublicRunnerControls {
                         try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned))
                         guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
                         try await self.claim(job.repositoryID, name: job.repository)
-                        try await job.acknowledge(over: link, root: self.controls.installation.hostRoot)
+                        try await HostLink.within(PairedMacs.changeTimeout) {
+                            try await job.acknowledge(over: link, root: self.controls.installation.hostRoot)
+                        }
                         return job
                     }
                 }

@@ -847,29 +847,30 @@ extension GitHubJobDispatch {
                     }
                 }
                 _ = try await self.offer(slot, pinned: pinned, native: native, prepare: native == nil ? nil : prepare) { job in
-                    guard paired() else { throw HostLinkError.rejected }
-                    try await reply(.runnerJob(job))
-                    @Sendable func receipt(within timeout: Duration) async throws -> HostLinkRequest? {
-                        try await HostLink.within(timeout) {
+                    // A stalled send must release the registration just like a missing receipt.
+                    try await HostLink.within(PairedMacs.changeTimeout) { @MainActor in
+                        guard paired() else { throw HostLinkError.rejected }
+                        var response = try await HostLink.within(HostLink.requestTimeout) {
+                            try await reply(.runnerJob(job))
                             var iterator = receipts.makeAsyncIterator()
                             return await iterator.next()
                         }
-                    }
-                    var response = try await receipt(within: HostLink.requestTimeout)
-                    if case .requestSwiftBuild(job.id) = response {
-                        guard paired(), let release = job.swiftBuild, let host = self.host else { throw HostLinkError.rejected }
-                        let archive: Data
-                        do { archive = try release.archive(in: host.installation.hostRoot) }
-                        catch {
-                            try await reply(.refused("Could not read Swift Build \(release.version) on the coordinator: \(error.localizedDescription)"))
-                            throw error
+                        if case .requestSwiftBuild(job.id) = response {
+                            guard paired(), let release = job.swiftBuild, let host = self.host else { throw HostLinkError.rejected }
+                            let archive: Data
+                            do { archive = try release.archive(in: host.installation.hostRoot) }
+                            catch {
+                                try await reply(.refused("Could not read Swift Build \(release.version) on the coordinator: \(error.localizedDescription)"))
+                                throw error
+                            }
+                            try await reply(.swiftBuild(archive))
+                            var iterator = receipts.makeAsyncIterator()
+                            response = await iterator.next()
                         }
-                        try await reply(.swiftBuild(archive))
-                        response = try await receipt(within: PairedMacs.changeTimeout)
+                        guard case .runnerReceived(job.id) = response else { throw HostLinkError.unexpectedReply }
+                        guard paired() else { throw HostLinkError.rejected }
+                        try await reply(.completed)
                     }
-                    guard case .runnerReceived(job.id) = response else { throw HostLinkError.unexpectedReply }
-                    guard paired() else { throw HostLinkError.rejected }
-                    try await reply(.completed)
                 }
             }
             while let _ = try await group.next() {}

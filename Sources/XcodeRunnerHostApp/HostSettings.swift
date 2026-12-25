@@ -374,7 +374,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         savedBuildServiceIsMissing = settings.savedBuildServiceIsMissing
         buildServiceError = settings.buildServiceError
         jobOptions = settings.jobOptions
-        swiftBuildInstalled = settings.jobOptions?.swiftBuild?.isInstalled(in: settings.installation.hostRoot)
+        swiftBuildInstalled = settings.swiftBuildInstalled
         isInstallingSwiftBuild = settings.pendingSwiftBuild != nil
         jobOptionsReadError = settings.jobOptionsReadError
         canApplyPoolConfiguration = settings.canApplyPoolConfiguration
@@ -758,9 +758,17 @@ final class HostSettingsModel {
     }
     private(set) var savedBuildServiceIsMissing = false
     private(set) var buildServiceError: String?
-    private(set) var jobOptions: HostJobOptions?
+    private(set) var jobOptions: HostJobOptions? {
+        didSet { refreshSwiftBuildStatus() }
+    }
     private(set) var jobOptionsReadError: String?
+    private(set) var swiftBuildInstalled: Bool?
     @ObservationIgnored fileprivate private(set) var pendingSwiftBuild: UUID?
+
+    // Local views reuse this sample. Synchronization checks the receipt on every read.
+    private func refreshSwiftBuildStatus() {
+        swiftBuildInstalled = jobOptions?.swiftBuild?.isInstalled(in: installation.hostRoot)
+    }
 
     /// A pairing change immediately selects the new owner's defaults, even on read-only storage.
     func refreshJobOptions(managementChanged: Bool = false) {
@@ -1216,6 +1224,7 @@ final class HostSettingsModel {
 
     /// Reads the saved build service, which the CLI and MCP can change.
     private func refreshBuildService() {
+        refreshSwiftBuildStatus()
         do {
             savedBuildService = try installation.buildServiceExecutableURL()
             buildServiceError = nil
@@ -1395,7 +1404,7 @@ final class HostSettingsModel {
         var previous = field == "jobDefaults" ? nil : field.map { HostSettingsReport(self).auditValues($0) }
         do {
             switch request {
-            case .read: break
+            case .read: refreshSwiftBuildStatus()
             case .prepareVM(let setup): try prepareVM(setup)
             case .changeVM(let operation, let target): try await changeVM(operation, target: target, requester: requester, source: "service")
             case .configureRunner(let changes), .configureSharedRunner(let changes): try await applyPairedMacChanges(changes)

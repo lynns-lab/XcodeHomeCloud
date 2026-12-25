@@ -1448,6 +1448,16 @@ final class PairedMacs: MacList {
                update.requiresSwiftBuild == requiresSwiftBuild {
                 return try await update.task.value
             }
+            if !requiresSwiftBuild, update.requiresSwiftBuild, update.endpoint == endpoint {
+                // A command with its own service can start while the default package
+                // is downloading, provided the other defaults are already current.
+                let report = try await readNativeSettings(of: mac, at: endpoint, owner: owner)
+                guard !Task.isCancelled, !isShuttingDown, endpoints[mac.id] == endpoint else { throw CancellationError() }
+                if var desired = owner.jobOptions?.enabledEntries, let applied = report.jobOptions, report.jobOptionsReadError == nil {
+                    desired.swiftBuild = applied.swiftBuild
+                    if desired == applied { return (report, nil, nil) }
+                }
+            }
             _ = await update.task.result
             guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
         }

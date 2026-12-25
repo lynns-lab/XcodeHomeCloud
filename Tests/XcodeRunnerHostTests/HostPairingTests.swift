@@ -2377,6 +2377,7 @@ struct HostPairingTests {
         let report = try await macs.synchronizedSettings(of: mac, at: endpoint)
         #expect(report.swiftBuildInstalled == true)
         #expect(report.jobOptions?.swiftBuild == selected)
+        try await checkStalledPackageDelivery(coordinator, in: root)
         let mislabeled = try SwiftBuildRelease(version: "v1.2.4", archive: archive, expectedDigest: "sha256:" + checksum)
         await #expect(throws: HostSettingsError.self) {
             try await mislabeled.install(archive, in: coordinator.installation.hostRoot)
@@ -2555,6 +2556,44 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    private func checkStalledPackageDelivery(_ coordinator: HostSettingsModel, in root: URL) async throws {
+        let dispatch = coordinator.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [23])
+        try dispatch.restore(in: root)
+        dispatch.open(intake)
+        defer { dispatch.close(intake) }
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        let clock = ManualClock()
+        let sending = AsyncStream<Void>.makeStream()
+        let requests = AsyncStream<HostLinkRequest>.makeStream()
+        let stalled = AsyncStream<Void>.makeStream()
+        let pickup = Task {
+            defer { sending.continuation.finish() }
+            try await HostLink.$clock.withValue(clock) {
+                try await dispatch.transfer(.init(mac: UUID(), number: 1), pinned: nil, reply: { message in
+                    switch message {
+                    case .runnerJob(let job): requests.continuation.yield(.requestSwiftBuild(job.id))
+                    case .swiftBuild:
+                        sending.continuation.finish()
+                        for await _ in stalled.stream {}
+                        try Task.checkCancellation()
+                    default: throw HostLinkError.unexpectedReply
+                    }
+                }, next: {
+                    var iterator = requests.stream.makeAsyncIterator()
+                    guard let request = await iterator.next() else { throw CancellationError() }
+                    return request
+                }, paired: { true })
+            }
+        }
+        defer { pickup.cancel() }
+        for await _ in sending.stream {}
+        try await clock.waitForTimer(after: PairedMacs.changeTimeout)
+        clock.advance(by: PairedMacs.changeTimeout)
+        await #expect(throws: HostLinkError.timedOut) { try await pickup.value }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+    }
+
     @Test func aMacChangesEndpointsWhileReceivingJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2645,11 +2684,15 @@ struct HostPairingTests {
         }
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
+        defer { resumeRead.continuation.finish() }
+        let explicit = RemoteOperation.Command.xcode(.init(.build, arguments: ["--environment=SWBBUILDSERVICE_PATH=/custom"]))
+        let independent = try await macs.synchronizedSettings(of: mac, at: runner.endpoint, for: explicit)
+        #expect(independent.jobOptions == worker.jobOptions)
         let options = [HostJobOptions.Entry(name: "DEVELOPER_DIR", value: "")]
         try await coordinator.saveJobOptions(.init([.environment: options]))
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
-        #expect(concurrentReads.withLock { $0 } == 1)
+        #expect(concurrentReads.withLock { $0 } == 2)
         #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
         #expect(try coordinator.distributionDeveloperDirectory() == "")
         #expect(try worker.distributionDeveloperDirectory() == "")
