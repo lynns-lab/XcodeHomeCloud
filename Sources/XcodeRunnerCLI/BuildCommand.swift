@@ -31,7 +31,7 @@ struct Build: BuildActionCommand {
 struct BuildForTesting: BuildActionCommand {
     static let configuration = CommandConfiguration(commandName: "build-for-testing", abstract: "Build test products for later execution.", discussion: BuildOptions.usage)
     static let action = XcodeBuildAction.buildForTesting
-    @Flag(help: "Prime the compilation cache in fresh DerivedData, then remove the test products and keep the log and result bundle.")
+    @Flag(help: "Prime the compilation cache in fresh DerivedData. Discard the test products and keep the log and result bundle. Managed pull request builds share eligible results automatically after merge.")
     var warmCache = false
     @OptionGroup var options: BuildOptions
 

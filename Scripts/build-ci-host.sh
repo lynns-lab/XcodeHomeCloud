@@ -1,7 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 
-# Keep the same DerivedData and package checkout paths in warm builds and pull requests.
 if [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
   config=$XCODE_RUNNER_CACHE_CONFIG
 else

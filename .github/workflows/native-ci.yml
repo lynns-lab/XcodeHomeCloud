@@ -1,11 +1,6 @@
 name: Xcode CI
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - Package.resolved
-      - .github/workflows/native-ci.yml
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, closed]
@@ -15,9 +10,8 @@ permissions:
   contents: read
 
 # A closed PR uses the same group but skips the VM. Its ref may already be main.
-# Let a cache writer finish while newer pushes replace the pending run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -32,7 +26,7 @@ jobs:
     runs-on: xcode-runnerkit-public
     # The M2 Air took 17m15s for a cold build. At that pace the M1 Pro's
     # 12m34s of checks after a 9m07s build would take ~24m. Allow for
-    # slow cache transfers (up to 9m24s observed) and host contention.
+    # host contention when several guests build at once.
     timeout-minutes: 60
     steps:
       - name: Verify Xcode 27.3 in the public VM
@@ -40,37 +34,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Identify the compiler cache
-        id: compiler
-        run: |
-          if [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
-            echo "managed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          version=$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      # Only the compiler store from public sources crosses guest boundaries.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: cache
-        if: steps.compiler.outputs.managed != 'true'
-        with:
-          path: ${{ runner.temp }}/PackageCAS
-          # Start each new main cache from the VM seed so PRs don't download
-          # compiler outputs accumulated across previous revisions.
-          lookup-only: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          key: package-cas-v2-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
-          restore-keys: |
-            package-cas-v2-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
       - name: Build XcodeHomeRunner and the standalone CLI from this checkout
-        id: build
-        if: github.event_name != 'push' || steps.cache.outputs.cache-matched-key == ''
         run: |
           bash Scripts/build-ci-host.sh
           mkdir -p "$RUNNER_TEMP/bin"
           cp "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$RUNNER_TEMP/bin/xcode-runner"
       - name: Run macOS tests alongside CLI and XcodeHomeRunner checks
         id: checks
-        if: steps.build.outcome == 'success'
         run: exec bash Scripts/check-native-ci.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() && steps.checks.outputs.tests_failed == 'true'
@@ -81,11 +51,3 @@ jobs:
             ${{ runner.temp }}/XcodeRunnerKit-macos/*/Results.xcresult
           retention-days: 7
           if-no-files-found: ignore
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: >-
-          steps.checks.outcome == 'success' && github.ref == 'refs/heads/main' &&
-          github.event_name == 'push' &&
-          steps.compiler.outputs.managed != 'true' && steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: ${{ runner.temp }}/PackageCAS
-          key: ${{ steps.cache.outputs.cache-primary-key }}
