@@ -817,8 +817,13 @@ with tempfile.TemporaryDirectory(prefix="XcodeRunnerKit-runner-") as temporary:
     gh.write_text("""#!/bin/sh
 [ "$3" = --hostname ] && [ "$4" = github.com ] || exit 1
 case "$2" in
-    repos/OWNER/REPO) printf '{"private":true,"visibility":"%s"}\\n' "${XRK_FIXTURE_VISIBILITY:-private}" ;;
-    repos/OWNER/REPO/actions/permissions/fork-pr-workflows-private-repos) echo '{"run_workflows_from_fork_pull_requests":false}' ;;
+    repos/OWNER_TEAM/REPO) printf '{"id":42,"full_name":"OWNER_TEAM/REPO","private":true,"visibility":"%s"}\\n' "${XRK_FIXTURE_VISIBILITY:-private}" ;;
+    repositories/42/actions/permissions/fork-pr-workflows-private-repos)
+        printf '{"run_workflows_from_fork_pull_requests":%s}\\n' "${XRK_FIXTURE_FORKS:-false}" ;;
+    repositories/42/actions/runners/registration-token)
+        [ "$5" = -X ] && [ "$6" = POST ] || exit 1
+        touch "$HOME/requested"
+        echo '{"token":"fixture-token"}' ;;
     *) exit 1 ;;
 esac
 """)
@@ -834,6 +839,7 @@ esac
 import json, os, sys, time
 from pathlib import Path
 a=sys.argv
+assert a[a.index('--token')+1] == "fixture-token"
 if counter := os.environ.get('XRK_FIXTURE_CONFIG_COUNTER'):
     with Path(counter).open('a') as output: output.write('configured\\n')
 if arguments := os.environ.get('XRK_FIXTURE_CONFIG_ARGUMENTS'):
@@ -872,11 +878,21 @@ Path('.credentials').write_text('registered credentials')
     configure(root, work_alias)
     install_cli(root)
     work = physical_work / "Work" / "fixture"
-    installer = ["bash", str(scripts / "install-github-runner.sh"), "OWNER/REPO", "fixture", str(archive), "xcode-runnerkit,custom-host"]
-    denied = subprocess.run(installer, input="fixture-token\n", text=True, capture_output=True,
-                            env={**environment, "XRK_FIXTURE_VISIBILITY": "internal"})
-    assert denied.returncode != 0 and "private repository" in denied.stderr
-    subprocess.run(installer, input="fixture-token\n", text=True, env=environment, check=True, capture_output=True)
+    installer = ["bash", str(scripts / "install-github-runner.sh"), "OWNER_TEAM/REPO", "fixture", str(archive), "xcode-runnerkit,custom-host"]
+    prepare = installer[:2] + ["--prepare", "OWNER_TEAM/REPO"]
+    for override, reason in [({"XRK_FIXTURE_VISIBILITY": "internal"}, "private repository"),
+                             ({"XRK_FIXTURE_FORKS": "true"}, "require approval")]:
+        denied = subprocess.run(prepare, text=True, capture_output=True, env={**environment, **override})
+        assert denied.returncode != 0 and reason in denied.stderr
+        assert not denied.stdout and not (root / "requested").exists()
+    prepared = subprocess.run(prepare, text=True, env=environment, check=True, capture_output=True).stdout
+    assert (root / "requested").exists()
+    gh.write_text("#!/bin/sh\ntouch \"$HOME/invoked-gh\"\nexit 1\n")
+    for invalid in [prepared.replace("OWNER_TEAM/REPO", "OTHER/REPO"), "OWNER_TEAM/REPO\n"]:
+        denied = subprocess.run(installer, input=invalid, text=True, env=environment, capture_output=True)
+        assert denied.returncode != 0 and not (installation_root / "fixture").exists()
+    subprocess.run(installer, input=prepared, text=True, env=environment, check=True, capture_output=True)
+    assert not (root / "invoked-gh").exists()
     installation = installation_root / "fixture"
     received = json.loads((installation / ".runner").read_text(encoding="utf-8-sig"))
     assert received == {"workFolder": str(work.resolve()), "labels": "xcode-runnerkit,custom-host"}
@@ -895,10 +911,10 @@ Path('.credentials').write_text('registered credentials')
     release_digest = "a" * 64
     release_environment = {**environment, "XRK_FIXTURE_ARCHIVE_SHA256": release_digest}
     released = installer[:3] + ["release-digest", str(archive), "xcode-runnerkit", release_digest]
-    subprocess.run(released, input="fixture-token\n", text=True, env=release_environment, check=True, capture_output=True)
+    subprocess.run(released, input=prepared, text=True, env=release_environment, check=True, capture_output=True)
     assert (installation_root / "release-digest" / ".xcode-runner-host").exists()
     rejected = installer[:3] + ["wrong-digest", str(archive), "xcode-runnerkit", "b" * 64]
-    failure = subprocess.run(rejected, input="fixture-token\n", text=True, env=release_environment, capture_output=True)
+    failure = subprocess.run(rejected, input=prepared, text=True, env=release_environment, capture_output=True)
     assert failure.returncode != 0 and "does not match the expected release digest" in failure.stderr
     assert not (installation_root / "wrong-digest").exists()
     assert not (physical_work / "Work" / "wrong-digest").exists()
@@ -1041,7 +1057,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
                                     text=True, env=first_environment, start_new_session=True)
     migration = None
     try:
-        registration.stdin.write("fixture-token\n")
+        registration.stdin.write(prepared)
         registration.stdin.flush()
         wait_for(lambda: (gate / "entered").exists(), "Runner configuration did not reach its gate")
         retained = source / "Work" / runner_name / "retained"
@@ -1106,7 +1122,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, env=second_environment, start_new_session=True)
         try:
-            registration.stdin.write("fixture-token\n")
+            registration.stdin.write(prepared)
             registration.stdin.flush()
             activation = subprocess.Popen(["bash", str(scripts / "enable-hosted-runner.sh"), str(unhosted)],
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1155,14 +1171,14 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
     broken = root / "unavailable"
     broken.symlink_to(root / "missing-volume", target_is_directory=True)
     (physical_work / "Work" / "unavailable").symlink_to(broken, target_is_directory=True)
-    failure = subprocess.run(installer[:3] + ["unavailable", str(archive)], input="fixture-token\n", text=True, env=environment, capture_output=True)
+    failure = subprocess.run(installer[:3] + ["unavailable", str(archive)], input=prepared, text=True, env=environment, capture_output=True)
     assert failure.returncode != 0 and "mkdir" in failure.stderr
     assert not (installation_root / "unavailable").exists()
     readonly = physical_work / "Work" / "readonly"
     readonly.mkdir()
     readonly.chmod(0o555)
     try:
-        failure = subprocess.run(installer[:3] + ["readonly", str(archive)], input="fixture-token\n", text=True, env=environment, capture_output=True)
+        failure = subprocess.run(installer[:3] + ["readonly", str(archive)], input=prepared, text=True, env=environment, capture_output=True)
         assert failure.returncode != 0 and "mktemp" in failure.stderr
         assert not (installation_root / "readonly").exists()
     finally:
