@@ -41,6 +41,7 @@ enum CompilerRequest: Codable, Sendable {
 
 enum CompilerReply: Codable, Sendable {
     case available(CompilerScope, writable: Bool)
+    case review(CompilerScope)
     case data(Data?)
     case objectPresent
     case missing(Set<CacheKey>)
@@ -355,6 +356,7 @@ final class CompilerBuffer: Sendable {
 
 /// A session belongs to one listener job. Guest messages have no authority to select a scope or grant write access.
 actor CompilerSession {
+    private let usesReplica: Bool
     private let read: @Sendable (CacheKey) async throws -> Data?
     private let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
     private var pending: Set<CacheKey> = []
@@ -369,10 +371,11 @@ actor CompilerSession {
     private var underPressure = false
     private var ended = false
 
-    init(buffer: CompilerBuffer = CompilerBuffer(),
+    init(buffer: CompilerBuffer = CompilerBuffer(), usesReplica: Bool = false,
          read: @escaping @Sendable (CacheKey) async throws -> Data?,
          submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?) {
         self.buffer = buffer
+        self.usesReplica = usesReplica
         self.read = read
         self.submit = submit
     }
@@ -438,14 +441,25 @@ actor CompilerSession {
                 guard bytes <= buffer.batchLimit else { return nil }
                 var needed = references
                 while let object = needed.popLast() {
-                    guard group[object] == nil, let output = unreferenced[object] else { continue }
-                    bytes += output.entry.size
-                    guard bytes <= buffer.batchLimit else { return nil }
-                    group[object] = output.entry
-                    if output.hasReferences {
-                        guard let children = try? object.references(in: output.entry.data) else { return nil }
+                    if group[object] != nil || pending.contains(object) { continue }
+                    if let output = unreferenced[object] {
+                        group[object] = output.entry
+                        bytes += output.entry.size
+                        if output.hasReferences {
+                            guard let children = try? object.references(in: output.entry.data) else { return nil }
+                            needed.append(contentsOf: children)
+                        }
+                    } else if usesReplica {
+                        // A public Mac can retain an object after the coordinator evicts it.
+                        // Offer only dependencies of new actions. The coordinator asks for missing bytes.
+                        guard let data = try? await read(object), acceptsWrites, !pending.contains(key),
+                              object.accepts(data), let children = try? object.references(in: data),
+                              let cached = buffer.reserve(object, data) else { return nil }
+                        group[object] = cached
+                        bytes += cached.size
                         needed.append(contentsOf: children)
-                    }
+                    } else if !resolvedObjects.contains(object) { return nil }
+                    guard bytes <= buffer.batchLimit, pending.count + group.count <= CacheKey.maxEntries else { return nil }
                 }
                 // Commit an action's outputs in this or an earlier offer.
                 if batches.isEmpty || batchBytes + bytes > buffer.batchLimit {
@@ -652,6 +666,47 @@ final class SharedCompilerCache {
         catch { Self.log.notice("Could not check free space for the shared compiler cache.") }
     }
 
+    // The coordinator resumes these checks after a restart. No listener waits
+    // for the pull request to close.
+    func publishMergedReviews() async {
+        guard let settings, let store, currentCoordinator == nil else { return }
+        for repository in settings.github.savedRepositoryIDs.sorted() {
+            if Task.isCancelled { return }
+            guard let scope = settings.github.compilerScope(repository: repository, isPublic: nil) else { continue }
+            do {
+                let reviews = try await store.onDisk { try await $0.reviews(in: scope) }
+                settings.github.retainCompilerChecks(for: reviews, in: repository)
+                for review in reviews {
+                    if Task.isCancelled || self.store !== store { return }
+                    do {
+                        let access = try await settings.github.compilerAccess(for: review, in: scope)
+                        guard accepts(scope), self.store === store else { break }
+                        switch access {
+                        case .read, .contribute:
+                            let authorized = settings.github.compilerAuthorization(for: repository)
+                            try await store.onDisk {
+                                try await $0.finish(review, in: scope, publish: access == .contribute, authorized: authorized)
+                            }
+                            if access == .contribute {
+                                Self.log.info("Published compiler results for merged pull request \(review.number), run \(review.run).")
+                            }
+                        case .denied, .pending, .review, .stage: break
+                        }
+                    } catch is CancellationError { return }
+                    catch is GitHubClient.QueueQuota.Pause { return }
+                    catch let error as POSIXError where error.code == .ENOSPC {
+                        settings.github.deferCompilerCheck(for: review, in: repository)
+                        Self.log.notice("Deferred publishing compiler results until cache space is available.")
+                    } catch {
+                        Self.log.notice("Could not verify staged compiler results for run \(review.run).")
+                    }
+                }
+            } catch {
+                Self.log.notice("Could not read staged compiler results for repository \(repository).")
+            }
+        }
+    }
+
     private func accepts(_ scope: CompilerScope) -> Bool {
         guard let settings, settings.management.coordinator == nil else { return false }
         return settings.github.compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope
@@ -669,8 +724,17 @@ final class SharedCompilerCache {
         guard coordinator != nil || store != nil else { return nil }
         do {
             let grant = try await request(.open(repository: repository, isPublic: isPublic, job: job), coordinator: coordinator)
-            guard case .available(let scope, let writable) = grant,
-                  scope.repository == repository, isPublic == nil || scope.isPublic == isPublic else { return nil }
+            let scope: CompilerScope
+            let writable: Bool
+            let refresh: Bool
+            switch grant {
+            case .available(let granted, let contributes):
+                (scope, writable, refresh) = (granted, contributes, contributes)
+            case .review(let granted):
+                (scope, writable, refresh) = (granted, true, false)
+            default: return nil
+            }
+            guard scope.repository == repository, isPublic == nil || scope.isPublic == isPublic else { return nil }
             let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
             if writable, let job {
                 submit = { [weak self] values in await self?.enqueue(scope, coordinator: coordinator, job: job, values: values) }
@@ -678,13 +742,14 @@ final class SharedCompilerCache {
             let remoteRead = coordinator.map { pairing -> @Sendable (CacheKey) async throws -> Data? in
                 let reader = CompilerReader(coordinator: pairing, at: pairing.coordinatorEndpoint, scope: scope)
                 if job != nil, scope.isPublic, let store {
-                    return store.publicReader(in: scope, from: pairing.id, canContribute: writable) { key, copy in
+                    return store.publicReader(in: scope, from: pairing.id, canContribute: refresh) { key, copy in
                         try await reader.read(key, localObject: copy)
                     }
                 }
                 return { try await reader.read($0) }
             }
-            return CompilerSession(buffer: buffer, read: { [weak self] key in
+            let usesReplica = coordinator != nil && scope.isPublic && store != nil && !refresh
+            return CompilerSession(buffer: buffer, usesReplica: usesReplica, read: { [weak self] key in
                 if let remoteRead {
                     guard await self?.currentCoordinator == coordinator else { throw HostLinkError.rejected }
                     return try await remoteRead(key)
@@ -720,6 +785,7 @@ final class SharedCompilerCache {
             if let job {
                 let access = try await settings.github.compilerAccess(job, in: scope, completed: false)
                 guard access != .denied else { throw HostLinkError.rejected }
+                if access == .stage { return .review(scope) }
                 writable = access == .contribute
             }
             return .available(scope, writable: writable)
@@ -762,15 +828,20 @@ final class SharedCompilerCache {
                          ownsRunner: (CompilerJobID) -> Bool = { _ in true },
                          collect: (Set<CacheKey>) async throws -> [CacheKey: Data]) async throws {
         guard let settings, let store, accepts(scope), CompilerManifest.fits(manifests), paired() else { throw HostLinkError.rejected }
-        var verified: [CompilerManifest] = []
+        let branch = settings.github.cacheBranch(for: scope.repository)
+        @MainActor func authorized() -> Bool {
+            paired() && self.store === store && accepts(scope) && settings.github.matchesCacheBranch(branch, for: scope.repository)
+        }
+        var verified: [CompilerReview?: [CompilerManifest]] = [:]
         func verify(_ offers: [CompilerManifest]) async throws -> [CompilerManifest] {
             var waiting: [CompilerManifest] = []
             for manifest in offers where ownsRunner(manifest.job) {
                 do {
                     switch try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) {
-                    case .contribute: verified.append(manifest)
+                    case .contribute: verified[nil, default: []].append(manifest)
+                    case .review(let review): verified[review, default: []].append(manifest)
                     case .pending: waiting.append(manifest)
-                    case .read, .denied: break
+                    case .read, .denied, .stage: break
                     }
                 } catch {
                     try Task.checkCancellation()
@@ -785,25 +856,30 @@ final class SharedCompilerCache {
         let pending = try await verify(manifests)
         if !pending.isEmpty {
             try await HostLink.clock.sleep(for: .seconds(GitHubHostSettings.runningJobRefreshSeconds))
-            guard paired(), accepts(scope) else { throw HostLinkError.rejected }
+            guard authorized() else { throw HostLinkError.rejected }
             let remaining = try await verify(pending)
             if !remaining.isEmpty {
                 Self.log.notice("Skipped compiler results for \(remaining.count) jobs still running on GitHub.")
             }
         }
         func eligible() -> Set<CacheKey> {
-            verified.reduce(into: Set<CacheKey>()) { keys, manifest in
+            verified.values.joined().reduce(into: Set<CacheKey>()) { keys, manifest in
                 if ownsRunner(manifest.job) { keys.formUnion(manifest.keys) }
             }
         }
-        guard paired(), accepts(scope) else { throw HostLinkError.rejected }
+        guard authorized() else { throw HostLinkError.rejected }
         let missing = try await store.missing(eligible(), in: scope)
         let entries = try await collect(missing)
-        guard paired(), accepts(scope), missing == Set(entries.keys) else { throw HostLinkError.rejected }
-        let jobs = verified.filter { ownsRunner($0.job) }
-        let rejected = try await store.commit(entries, jobs: jobs.map(\.keys), in: scope)
-        if rejected > 0 {
-            Self.log.notice("Skipped \(rejected) incomplete compiler cache contributions.")
+        guard authorized(), missing == Set(entries.keys) else { throw HostLinkError.rejected }
+        for (review, manifests) in verified {
+            guard authorized() else { throw HostLinkError.rejected }
+            let jobs = manifests.filter { ownsRunner($0.job) }
+            let rejected = try await store.commit(entries, jobs: jobs.map(\.keys), in: scope, review: review) {
+                authorized() && jobs.allSatisfy { ownsRunner($0.job) }
+            }
+            if rejected > 0 {
+                Self.log.notice("Skipped \(rejected) incomplete compiler cache contributions.")
+            }
         }
     }
 

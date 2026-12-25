@@ -197,8 +197,10 @@ struct GitHubHostSettingsTests {
             replies.append(.init(path: jobs, body: #"{"jobs":[{"runner_id":11,"runner_name":"vm","status":"in_progress"}]}"#))
             replies += grant
         }
-        replies.append(.init(path: jobs,
-                             body: #"{"jobs":[{"runner_id":11,"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#))
+        let completed = GitHubTestTransport.Reply(path: jobs,
+            body: #"{"jobs":[{"runner_id":11,"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
+        replies.append(completed)
+        if !pending { replies += grant + [completed] }
         let (github, _) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: replies)
         let host = try coordinator(at: root, github: github)
         defer { await closeAuditLogs(host) }
@@ -229,6 +231,142 @@ struct GitHubHostSettingsTests {
         }
         let reader = try #require(await cache.open(repository: 1, isPublic: true, job: nil))
         #expect(await reader.handle(.read(key)) == (conclusion == "success" ? value : nil))
+        if !pending {
+            let other = CacheKey(.action, hashing: Data("other".utf8))
+            let scope = CompilerScope(repository: 1, owner: 42, isPublic: true)
+            await #expect(throws: HostLinkError.rejected) {
+                try await cache.respond(to: .offer(scope, [.init(job: job, keys: [other])]),
+                                        paired: { true }, ownsRunner: { _, _ in true }, reply: { _ in }) {
+                    try await github.setCacheBranch("release", repository: 1, login: "owner")
+                    return .compilerCache(.upload(other, value))
+                }
+            }
+            #expect(await reader.handle(.read(other)) == nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func compilerOutputsWaitForTheExactPullRequestHeadToMerge(isPrivate: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let visibility = isPrivate ? "private" : "public"
+        let target = isPrivate ? "dév" : "trunk"
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":\#(isPrivate),"visibility":"\#(visibility)","owner":{"id":42}}]}"#
+        let path = "/repositories/1"
+        let refs = #"""
+            "number":5,"base":{"repo":{"id":1,"default_branch":"trunk"},"sha":"initial","ref":"\#(target)"},
+            "head":{"repo":{"id":9},"sha":"current","ref":"work"}
+            """#
+        func grant(_ attempt: Int? = nil, merged: Bool = false) -> [GitHubTestTransport.Reply] {
+            let linked = merged || (!isPrivate && attempt == nil) ? "[]" : "[{\(refs)}]"
+            return [.init(path: path + "/actions/runs/8" + (attempt.map { "/attempts/\($0)" } ?? ""), body: #"""
+                {"id":8,"run_attempt":\#(attempt ?? (isPrivate ? 1 : 2)),"event":"pull_request","head_repository":{"id":9},
+                 "head_branch":"work","head_sha":"current","pull_requests":\#(linked),"status":"completed","conclusion":"success"}
+                """#),
+             .init(path: path, body: #"{"id":1,"visibility":"\#(visibility)","owner":{"id":42},"default_branch":"trunk"}"#)]
+        }
+        let open = #"{\#(refs),"state":"open","merged_at":null,"merge_commit_sha":null}"#
+        let merged = #"{\#(refs),"state":"closed","merged_at":"2026-01-01T01:00:00Z","merge_commit_sha":"accepted"}"#
+        let pull = path + "/pulls/5"
+        var replies = grant() + grant()
+        replies.append(.init(path: path + "/actions/runs/8/jobs", body: #"""
+            {"jobs":[{"runner_id":11,"run_attempt":1,"runner_name":"runner","status":"completed","conclusion":"success"}]}
+            """#))
+        if !isPrivate { replies.append(try #require(grant(1).first)) }
+        replies += [
+            .init(path: pull, body: "{}", status: 503),
+            .init(path: pull, body: open, headers: ["ETag": "open"]),
+            try #require(grant(1).first),
+            .init(path: pull, body: "", status: 304),
+            .init(path: pull, body: merged)
+        ]
+        replies += grant(1, merged: true) + [
+            .init(path: path + "/branches/" + target, body: #"{"name":"\#(target)","protected":true,"commit":{"sha":"later"}}"#),
+            .init(path: path + "/compare/accepted...later", body: #"{"status":"ahead"}"#),
+            .init(path: pull, body: "{}", status: isPrivate ? 403 : 404),
+            .init(path: pull, body: open, headers: ["ETag": "still-open"]),
+            .init(path: path + "/actions/runs/9/attempts/1", body: #"""
+                {"id":9,"event":"pull_request","head_sha":"current","run_attempt":1,"status":"in_progress"}
+                """#, headers: ["ETag": "active"]),
+            .init(path: pull, body: "", status: 304),
+            .init(path: path + "/actions/runs/9/attempts/1", body: #"""
+                {"id":9,"event":"pull_request","head_sha":"current","run_attempt":1,"status":"completed","conclusion":"failure"}
+                """#)
+        ]
+        if isPrivate { replies.append(.init(path: pull, body: open)) }
+        let clock = ManualClock()
+        let (github, transport) = try await actionsHost(at: root, isPrivate: isPrivate, listing: listing, replies: replies, now: { clock.now })
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        if isPrivate {
+            guard case .github(let report) = await github.answer(.setCacheBranch(repository: 1, login: "owner", branch: target)) else {
+                Issue.record("The selected repository did not accept the override.")
+                return
+            }
+            #expect(report.cacheBranches?[1] == target)
+        }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Storage"))
+        let cache = host.sharedCompilerCache
+        cache.attach(storage) { _ in CacheVolume(available: 40_000_000_000, total: 100_000_000_000) }
+        let job = CompilerJobID(run: 8, runner: 11, name: "runner")
+        let session = try #require(await cache.open(repository: 1, isPublic: !isPrivate, job: job))
+        try #require(await session.acceptsWrites)
+        let key = CacheKey(.action, hashing: Data("inputs".utf8))
+        var output = CompilerActionResult()
+        output.primary.embedded = Data("result".utf8)
+        var action = CompilerActionValue()
+        action.entries = ["value": try output.serializedData()]
+        let value = try action.serializedData()
+        _ = await session.handle(.stage(key, value))
+        await session.finish()
+        await cache.upload?.value
+
+        cache.attach(storage) { _ in CacheVolume(available: 40_000_000_000, total: 100_000_000_000) }
+        let reader = try #require(await cache.open(repository: 1, isPublic: !isPrivate, job: nil))
+        await cache.publishMergedReviews()
+        let requests = await transport.requests.count
+        await cache.publishMergedReviews()
+        #expect(await transport.requests.count == requests)
+        clock.advance(by: .seconds(60))
+        await cache.publishMergedReviews()
+        #expect(await reader.handle(.read(key)) == nil)
+        await cache.publishMergedReviews()
+        #expect(await reader.handle(.read(key)) == nil)
+        #expect(await transport.requests.last?.value(forHTTPHeaderField: "If-None-Match") == "open")
+        await cache.publishMergedReviews()
+        #expect(await reader.handle(.read(key)) == value)
+        let scope = CompilerScope(repository: 1, owner: 42, isPublic: !isPrivate)
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 40_000_000_000, total: 100_000_000_000) }
+        #expect(try await store.reviews(in: scope).isEmpty)
+        let candidate = CompilerReview(run: 9, attempt: 1, number: 5, head: "current", branch: target)
+        let other = CacheKey(.action, hashing: Data("other".utf8))
+        try await store.commit([other: value], expecting: [other], in: scope, review: candidate)
+        await cache.publishMergedReviews()
+        #expect(try await store.reviews(in: scope).isEmpty)
+        #expect(await reader.handle(.read(other)) == nil)
+        try await store.commit([other: value], expecting: [other], in: scope, review: candidate)
+        await cache.publishMergedReviews()
+        #expect(try await store.reviews(in: scope) == [candidate])
+        let waiting = await transport.requests.count
+        await cache.publishMergedReviews()
+        #expect(await transport.requests.count == waiting)
+        clock.advance(by: .seconds(30))
+        await cache.publishMergedReviews()
+        #expect(await transport.requests.suffix(2).map { $0.value(forHTTPHeaderField: "If-None-Match") } == ["still-open", "active"])
+        #expect(try await store.reviews(in: scope).isEmpty)
+        #expect(await reader.handle(.read(other)) == nil)
+        if isPrivate {
+            await #expect(throws: HostSettingsError.self) {
+                try await github.setCacheBranch("release//candidate", repository: 1, login: "owner")
+            }
+            #expect(github.report.cacheBranches?[1] == target)
+            let authorized = github.compilerAuthorization(for: 1)
+            #expect(authorized())
+            try await github.setCacheBranch(nil, repository: 1, login: "owner")
+            #expect(!authorized())
+            #expect(github.report.cacheBranches?[1] == nil)
+            #expect(try await github.compilerAccess(for: candidate, in: scope) == .read)
+        }
     }
 
     @Test func actionsRecordSuccessfulJobsOncePerMac() async throws {

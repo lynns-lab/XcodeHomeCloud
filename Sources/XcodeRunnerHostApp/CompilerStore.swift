@@ -17,6 +17,21 @@ struct CompilerScope: Codable, Hashable, Sendable {
     var filename: String { "\(owner)-\(repository).sqlite" }
 }
 
+/// GitHub identifies the exact revision and target branch, never the build process.
+struct CompilerReview: Codable, Equatable, Hashable, Sendable {
+    let run: Int64
+    let attempt: Int
+    let number: Int
+    let head: String
+    let branch: String
+
+    func key() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(self)
+    }
+}
+
 /// One database per repository lets cleanup release space without rewriting live compiler objects
 /// or creating a large rollback journal on a nearly full disk.
 actor CompilerStore {
@@ -28,6 +43,7 @@ actor CompilerStore {
     private let storage: HostInstallation.Storage
     private let volume: @Sendable (URL) throws -> CacheVolume
     private var lastUse: [String: Date] = [:]
+    private var publications: [CompilerScope: [CheckedContinuation<Void, Never>]] = [:]
     private static let applicationID: Int32 = 0x58484343 // XHCC
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -71,22 +87,26 @@ actor CompilerStore {
         return directory?.appending(component: prefix + scope.filename)
     }
 
-    private func database<T>(_ scope: CompilerScope, from pairing: UUID? = nil, write: Bool,
+    private enum Access { case read, store, maintenance, publish }
+
+    private func database<T>(_ scope: CompilerScope, from pairing: UUID? = nil, access: Access,
                              _ body: (OpaquePointer) throws -> T) throws -> T? {
-        guard let file = try file(for: scope, from: pairing, write: write) else { return nil }
+        guard let file = try file(for: scope, from: pairing, write: access == .store) else { return nil }
         let directory = file.deletingLastPathComponent()
         var info = stat()
         let exists = lstat(file.path, &info) == 0
         if !exists {
             guard errno == ENOENT else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-            if !write { return nil }
+            if access != .store { return nil }
         }
         if exists {
             guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else {
                 throw HostSettingsError("Unexpected shared cache file.")
             }
         }
-        if write, try volume(directory).available < RunnerStorageSample.lowSpaceBytes { throw POSIXError(.ENOSPC) }
+        if access == .store || access == .publish, try volume(directory).available < RunnerStorageSample.lowSpaceBytes {
+            throw POSIXError(.ENOSPC)
+        }
         if !exists { try createDatabase(at: file) }
         do {
             let result = try connected(to: file, create: false) { db in
@@ -94,7 +114,7 @@ actor CompilerStore {
                 return try body(db)
             }
             // A read-only hit must also survive a restart in the eviction order.
-            if utimensat(AT_FDCWD, file.path, nil, AT_SYMLINK_NOFOLLOW) != 0 {
+            if access != .maintenance, utimensat(AT_FDCWD, file.path, nil, AT_SYMLINK_NOFOLLOW) != 0 {
                 lastUse[file.path] = Date()
                 Self.log.notice("Could not persist the last use of a shared compiler cache.")
             }
@@ -103,7 +123,7 @@ actor CompilerStore {
             // Only SQLite's explicit corruption result warrants retiring a marked cache.
             try discard(file)
             Self.log.notice("Retired a damaged shared compiler database.")
-            if write { throw Incomplete() }
+            if access == .store { throw Incomplete() }
             return nil
         }
     }
@@ -120,13 +140,17 @@ actor CompilerStore {
         guard let physical = realpath(temporary.path, nil) else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { free(physical) }
         let staged = URL(filePath: String(cString: physical), directoryHint: .isDirectory).appending(component: file.lastPathComponent)
+        // Keep large payloads in rowid tables. A separate key index can find a
+        // digest without reading the overflow pages of neighbouring objects.
         try connected(to: staged, create: true) { db in
             try execute(db, """
+                PRAGMA auto_vacuum=FULL;
                 PRAGMA application_id=\(Self.applicationID);
                 CREATE TABLE entries (
-                    owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
+                    owner INTEGER NOT NULL, repository INTEGER NOT NULL, kind INTEGER NOT NULL,
+                    digest BLOB NOT NULL, payload BLOB, inserted INTEGER,
                     PRIMARY KEY(owner,repository,kind,digest)
-                ) WITHOUT ROWID;
+                );
                 """)
         }
         guard renamex_np(staged.path, file.path, UInt32(RENAME_EXCL)) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -195,6 +219,7 @@ actor CompilerStore {
                     let parts = file.lastPathComponent.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
                     let copy = visibility == "Public" && parts.count == 2 && UUID(uuidString: String(parts[0])) != nil
                     let name = copy ? String(parts[1]) : file.lastPathComponent
+                    if !copy, publications.keys.contains(where: { $0.filename == name && $0.folder == visibility }) { continue }
                     guard (!copiesOnly || copy), name.wholeMatch(of: /[0-9]+-[0-9]+\.sqlite/) != nil else { continue }
                     var info = stat()
                     guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else { continue }
@@ -242,6 +267,7 @@ actor CompilerStore {
 
     private func failure(_ db: OpaquePointer) -> any Error {
         if sqlite3_errcode(db) == SQLITE_CORRUPT { return CorruptDatabase() }
+        if sqlite3_errcode(db) == SQLITE_FULL { return POSIXError(.ENOSPC) }
         return HostSettingsError("Shared compiler cache I/O failed (\(sqlite3_errcode(db))).")
     }
 
@@ -264,8 +290,8 @@ actor CompilerStore {
 
     func read(_ key: CacheKey, in scope: CompilerScope, from pairing: UUID? = nil) throws -> Data? {
         try Task.checkCancellation()
-        let value = try database(scope, from: pairing, write: false) { db -> Data? in
-            try statement(db, "SELECT payload FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query -> Data? in
+        let value = try database(scope, from: pairing, access: .read) { db -> Data? in
+            try lookup(db, payload: true, replica: pairing != nil) { query -> Data? in
                 func payload(_ key: CacheKey) throws -> Data? {
                     try bind(query, scope: scope, key: key)
                     let step = sqlite3_step(query)
@@ -314,7 +340,8 @@ actor CompilerStore {
         return nil
     }
 
-    func readForRunner(_ key: CacheKey, in scope: CompilerScope, hasObject: Bool?) throws -> CompilerReply {
+    func readForRunner(_ key: CacheKey, in scope: CompilerScope, hasObject: Bool?) async throws -> CompilerReply {
+        try await waitForPublication(in: scope)
         let data = try read(key, in: scope)
         // Only a verified object is identified by its bytes. Action keys
         // identify inputs, so they always need the coordinator's result.
@@ -391,7 +418,7 @@ actor CompilerStore {
     // Synchronous disk I/O can hold the store actor even after cancellation. A task
     // group would delay both coordinator lookups and shutdown during cleanup.
     nonisolated func onDisk<Value: Sendable>(
-        until deadline: ContinuousClock.Instant? = nil, _ operation: @escaping @Sendable (isolated CompilerStore) throws -> Value
+        until deadline: ContinuousClock.Instant? = nil, _ operation: @escaping @Sendable (isolated CompilerStore) async throws -> Value
     ) async throws -> Value {
         let (result, reply) = AsyncThrowingStream<Value, any Error>.makeStream()
         let work = Task {
@@ -416,18 +443,23 @@ actor CompilerStore {
 
     private func saveCopy(_ value: Data, for key: CacheKey, in scope: CompilerScope, from pairing: UUID) throws {
         try Task.checkCancellation()
-        try database(scope, from: pairing, write: true) { db in
+        try database(scope, from: pairing, access: .store) { db in
             try insert([key: value], into: db, in: scope, replacing: true)
         }
     }
 
-    func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
+    func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) async throws -> Set<CacheKey> {
+        try await waitForPublication(in: scope)
+        return try missingKeys(keys, in: scope)
+    }
+
+    private func missingKeys(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
         guard !keys.isEmpty else { return [] }
         // Check before requesting any bytes from the runner. Commit checks again after the transfer.
         guard let directory = try folder(scope.folder, write: true)?.url,
               try volume(directory).available >= RunnerStorageSample.lowSpaceBytes else { throw POSIXError(.ENOSPC) }
-        return try database(scope, write: false) { db in
-            try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
+        return try database(scope, access: .read) { db in
+            try lookup(db) { query in
                 try keys.filter { key in
                     try bind(query, scope: scope, key: key)
                     let step = sqlite3_step(query)
@@ -438,13 +470,156 @@ actor CompilerStore {
         } ?? keys
     }
 
+    private func hasReviews(_ db: OpaquePointer) throws -> Bool {
+        try statement(db, "SELECT 1 FROM sqlite_schema WHERE name='reviews' AND type='table'") { query in
+            let step = sqlite3_step(query)
+            guard step == SQLITE_ROW || step == SQLITE_DONE else { throw failure(db) }
+            return step == SQLITE_ROW
+        }
+    }
+
+    private static let published = """
+        SELECT contributions.rowid FROM contributions JOIN reviews ON reviews.id=contributions.review
+        WHERE owner=?1 AND repository=?2 AND kind=?3 AND digest=?4 AND published=1
+        """
+
+    // Only the upload validator can see the other batches of the same attempt.
+    // Runtime reads, including those that populate a VM replica, never bind ?5.
+    private func lookup<T>(_ db: OpaquePointer, payload: Bool = false, replica: Bool = false, pending: Int64? = nil,
+                           _ body: (OpaquePointer) throws -> T) throws -> T {
+        let column = payload ? "payload" : "1"
+        var sql = "SELECT \(column) FROM entries WHERE owner=?1 AND repository=?2 AND kind=?3 AND digest=?4"
+        if !replica, try hasReviews(db) {
+            sql += " UNION ALL SELECT \(column) FROM contributions WHERE rowid=(\(Self.published))"
+            if pending != nil { sql += " UNION ALL SELECT 1 FROM contributions WHERE kind=?3 AND digest=?4 AND review=?5" }
+            sql += " LIMIT 1"
+        }
+        return try statement(db, sql) { query in
+            if let pending { sqlite3_bind_int64(query, 5, pending) }
+            return try body(query)
+        }
+    }
+
+    private func bind(_ review: Data, in scope: CompilerScope, to query: OpaquePointer) throws {
+        sqlite3_bind_int64(query, 1, Int64(scope.owner))
+        sqlite3_bind_int64(query, 2, Int64(scope.repository))
+        guard review.withUnsafeBytes({ sqlite3_bind_blob(query, 3, $0.baseAddress, Int32($0.count), transient) }) == SQLITE_OK else {
+            throw POSIXError(.ENOMEM)
+        }
+    }
+
+    // The review row owns visibility for all of a workflow attempt's objects.
+    // A late upload after publication must get a new, unverified row.
+    private func prepare(_ review: CompilerReview, in scope: CompilerScope, db: OpaquePointer) throws -> Int64 {
+        try execute(db, """
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY, owner INTEGER, repository INTEGER, identity BLOB NOT NULL,
+                published INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS pending ON reviews(owner,repository,identity) WHERE published=0;
+            CREATE TABLE IF NOT EXISTS contributions (
+                kind INTEGER NOT NULL, digest BLOB NOT NULL, payload BLOB, review INTEGER NOT NULL,
+                PRIMARY KEY(kind,digest,review)
+            );
+            CREATE INDEX IF NOT EXISTS byReview ON contributions(review,kind,digest);
+            """)
+        let identity = try review.key()
+        try statement(db, "INSERT OR IGNORE INTO reviews(owner,repository,identity) VALUES(?,?,?)") { query in
+            try bind(identity, in: scope, to: query)
+            guard sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
+        }
+        return try statement(db, "SELECT id FROM reviews WHERE owner=? AND repository=? AND identity=? AND published=0") { query in
+            try bind(identity, in: scope, to: query)
+            guard sqlite3_step(query) == SQLITE_ROW else { throw failure(db) }
+            return sqlite3_column_int64(query, 0)
+        }
+    }
+
+    func reviews(in scope: CompilerScope) async throws -> [CompilerReview] {
+        try await waitForPublication(in: scope)
+        return try database(scope, access: .maintenance) { db -> [CompilerReview] in
+            guard try hasReviews(db) else { return [] }
+            return try statement(db, "SELECT identity FROM reviews WHERE owner=? AND repository=? AND published=0") { query in
+                sqlite3_bind_int64(query, 1, Int64(scope.owner))
+                sqlite3_bind_int64(query, 2, Int64(scope.repository))
+                var items: [CompilerReview] = []
+                while true {
+                    try Task.checkCancellation()
+                    let step = sqlite3_step(query)
+                    if step == SQLITE_DONE { return items }
+                    guard step == SQLITE_ROW, let bytes = sqlite3_column_blob(query, 0) else { throw failure(db) }
+                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(query, 0)))
+                    items.append(try JSONDecoder().decode(CompilerReview.self, from: data))
+                }
+            }
+        } ?? []
+    }
+
+    private func waitForPublication(in scope: CompilerScope) async throws {
+        while publications[scope] != nil {
+            await withCheckedContinuation { publications[scope, default: []].append($0) }
+        }
+        try Task.checkCancellation()
+    }
+
+    func finish(_ review: CompilerReview, in scope: CompilerScope, publish: Bool,
+                authorized: @Sendable () -> Bool = { true }) async throws {
+        try await waitForPublication(in: scope)
+        guard authorized() else { throw HostLinkError.rejected }
+        publications[scope] = []
+        defer { publications.removeValue(forKey: scope)?.forEach { $0.resume() } }
+        // Keep the entire transaction on a separate actor. Only requests for
+        // this repository need to wait for its SQLite write lock.
+        let writer = CompilerStore(storage: storage, volume: volume)
+        try await writer.apply(review, in: scope, publish: publish, authorized: authorized)
+    }
+
+    private func apply(_ review: CompilerReview, in scope: CompilerScope, publish: Bool, authorized: @Sendable () -> Bool) throws {
+        let key = try review.key()
+        try database(scope, access: publish ? .publish : .maintenance) { db in
+            try execute(db, "BEGIN IMMEDIATE")
+            guard try hasReviews(db) else { return }
+            let pending = "WHERE owner=?1 AND repository=?2 AND identity=?3 AND published=0"
+            // Two PRs can compile the same input before either merges. Leave the first
+            // published result in place, including copies already held by public runners.
+            var remove = "DELETE FROM contributions AS candidate WHERE review IN (SELECT id FROM reviews \(pending))"
+            if publish {
+                remove += """
+                     AND (EXISTS (SELECT 1 FROM entries WHERE owner=?1 AND repository=?2
+                                  AND kind=candidate.kind AND digest=candidate.digest)
+                          OR EXISTS (SELECT 1 FROM contributions AS prior JOIN reviews ON reviews.id=prior.review
+                                     WHERE owner=?1 AND repository=?2 AND published=1
+                                     AND prior.kind=candidate.kind AND prior.digest=candidate.digest))
+                    """
+            }
+            var changes = [remove, "DELETE FROM reviews \(pending) AND NOT EXISTS (SELECT 1 FROM contributions WHERE review=reviews.id)"]
+            if publish { changes.append("UPDATE reviews SET published=1 \(pending)") }
+            for sql in changes {
+                try statement(db, sql) { query in
+                    try bind(key, in: scope, to: query)
+                    guard sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
+                }
+            }
+            try Task.checkCancellation()
+            guard authorized() else { throw HostLinkError.rejected }
+            try execute(db, "COMMIT")
+        }
+    }
+
     private struct Incomplete: Error {}
 
     /// Normally the batch costs one transaction. Split it only if a contribution cannot be materialized.
-    func commit(_ entries: [CacheKey: Data], jobs: [Set<CacheKey>], in scope: CompilerScope) throws -> Int {
+    func commit(_ entries: [CacheKey: Data], jobs: [Set<CacheKey>], in scope: CompilerScope,
+                review: CompilerReview? = nil, authorized: @MainActor @Sendable () -> Bool = { true }) async throws -> Int {
+        // Waiting for another workflow's transaction can outlive a branch or pairing change.
+        repeat {
+            try await waitForPublication(in: scope)
+            guard await authorized() else { throw HostLinkError.rejected }
+            try Task.checkCancellation()
+        } while publications[scope] != nil
         let keys = jobs.reduce(into: Set<CacheKey>()) { $0.formUnion($1) }
         do {
-            try commit(entries.filter { keys.contains($0.key) }, expecting: keys, in: scope)
+            try commit(entries.filter { keys.contains($0.key) }, expecting: keys, in: scope, review: review)
             return 0
         } catch is Incomplete {
             if jobs.count == 1 { return 1 }
@@ -453,16 +628,16 @@ actor CompilerStore {
                 try Task.checkCancellation()
                 var values: [CacheKey: Data] = [:]
                 for key in job { values[key] = entries[key] }
-                do { try commit(values, expecting: job, in: scope) }
+                do { try commit(values, expecting: job, in: scope, review: review) }
                 catch is Incomplete { rejected += 1 }
             }
             return rejected
         }
     }
 
-    func commit(_ entries: [CacheKey: Data], expecting manifest: Set<CacheKey>, in scope: CompilerScope) throws {
+    func commit(_ entries: [CacheKey: Data], expecting manifest: Set<CacheKey>, in scope: CompilerScope, review: CompilerReview? = nil) throws {
         if entries.isEmpty {
-            guard try missing(manifest, in: scope).isEmpty else { throw Incomplete() }
+            guard try missingKeys(manifest, in: scope).isEmpty else { throw Incomplete() }
             return
         }
         guard entries.allSatisfy({ manifest.contains($0.key) && $0.key.accepts($0.value) }) else {
@@ -474,12 +649,13 @@ actor CompilerStore {
         } catch {
             throw Incomplete()
         }
-        try database(scope, write: true) { db in
+        try database(scope, access: .store) { db in
             try execute(db, "BEGIN IMMEDIATE")
             // SQLite rolls back an unfinished transaction when the connection closes.
-            try insert(entries, into: db, in: scope)
+            let pending = try review.map { try prepare($0, in: scope, db: db) }
+            try insert(entries, into: db, in: scope, pending: pending)
             // A concurrent eviction during upload must not leave lookup keys pointing at missing objects.
-            try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
+            try lookup(db, pending: pending) { query in
                 for key in required where entries[key] == nil {
                     try bind(query, scope: scope, key: key)
                     let result = sqlite3_step(query)
@@ -491,13 +667,22 @@ actor CompilerStore {
         }
     }
 
-    private func insert(_ entries: [CacheKey: Data], into db: OpaquePointer, in scope: CompilerScope, replacing: Bool = false) throws {
+    private func insert(_ entries: [CacheKey: Data], into db: OpaquePointer, in scope: CompilerScope, replacing: Bool = false, pending: Int64? = nil) throws {
         let conflict = replacing ? """
             DO UPDATE SET payload=excluded.payload, inserted=excluded.inserted
             WHERE entries.payload IS NOT excluded.payload
             """ : "DO NOTHING"
-        let sql = "INSERT INTO entries VALUES (?,?,?,?,?,unixepoch()) ON CONFLICT(owner,repository,kind,digest) \(conflict)"
+        let sql: String
+        if pending != nil {
+            sql = "INSERT OR IGNORE INTO contributions(kind,digest,payload,review) VALUES (?3,?4,?5,?6)"
+        } else if !replacing, try hasReviews(db) {
+            // A PR can publish while a push is transferring its missing keys.
+            sql = "INSERT OR IGNORE INTO entries SELECT ?1,?2,?3,?4,?5,unixepoch() WHERE NOT EXISTS (\(Self.published))"
+        } else {
+            sql = "INSERT INTO entries VALUES (?,?,?,?,?,unixepoch()) ON CONFLICT(owner,repository,kind,digest) \(conflict)"
+        }
         try statement(db, sql) { query in
+            if let pending { sqlite3_bind_int64(query, 6, pending) }
             for (key, payload) in entries {
                 try Task.checkCancellation()
                 let data = key.kind == .action ? Data(SHA256.hash(data: payload)) + payload : payload

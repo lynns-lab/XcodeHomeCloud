@@ -1920,6 +1920,12 @@ final class PairedMacs: MacList {
         await changeGitHub(selection.map(GitHubRequest.editRepositories) ?? .retryPrivateRunnerRegistration, of: id)
     }
 
+    func setCacheBranch(_ branch: String?, repository: Int, login: String, of id: HostPairing.ID) async throws {
+        guard await changeGitHub(.setCacheBranch(repository: repository, login: login, branch: branch), of: id) != nil else {
+            throw HostSettingsError(settings[id]?.githubError ?? "The coordinator is not ready to update GitHub settings.")
+        }
+    }
+
     /// Opens the page that chooses the repositories of the coordinator's GitHub App, in this Mac's browser.
     func addRepositories(to id: HostPairing.ID, organization: Bool = false) {
         guard let settings = settings[id], let github = settings.github else { return }

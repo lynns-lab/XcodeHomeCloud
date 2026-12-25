@@ -476,29 +476,37 @@ struct HostControl: AsyncParsableCommand {
     /// The GitHub pane's controls. The repository selection is a setting of `xcode-runner host settings`.
     struct Repositories: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "List or update one repository group on the coordinator.")
-        enum Action: String, ExpressibleByArgument { case list, add, remove }
+        enum Action: String, ExpressibleByArgument { case list, add, remove, cacheBranch = "cache-branch" }
         enum Visibility: String, ExpressibleByArgument { case `private`, `public` }
         @Argument var action: Action
         @Argument(help: "Repository name in owner/name form.") var repository: String?
         @Option(help: "Repository visibility: private or public.") var visibility: Visibility
+
+        @Option(help: "For cache-branch, the destination branch for merged contributions. Pass an empty string to follow the repository default.")
+        var branch: String?
 
         private struct Entry: Encodable {
             let id: Int
             let fullName: String
             let selected: Bool
             let requiresReauthorization: Bool
+            let cacheBranch: String?
 
             init(_ repository: GitHubRepository, in report: GitHubReport) {
                 id = repository.id
                 fullName = repository.fullName
                 selected = report.savedRepositoryIDs.contains(id)
                 requiresReauthorization = report.changedVisibility.contains(id)
+                cacheBranch = report.cacheBranches?[id]
             }
         }
 
         func validate() throws {
             guard (action == .list) == (repository == nil) else {
-                throw ValidationError("Specify owner/name for add or remove only.")
+                throw ValidationError("Specify owner/name for add, remove or cache-branch.")
+            }
+            guard (action == .cacheBranch) == (branch != nil) else {
+                throw ValidationError("Specify --branch only with cache-branch.")
             }
         }
 
@@ -517,6 +525,11 @@ struct HostControl: AsyncParsableCommand {
             let matches = choices.filter { $0.fullName.caseInsensitiveCompare(repository) == .orderedSame }
             guard matches.count == 1, let choice = matches.first else {
                 throw HostSettingsError("Run `xcode-runner host github reload` and check the name and visibility of \(repository).")
+            }
+            if action == .cacheBranch {
+                let updated = try await HostControl.github(.setCacheBranch(repository: choice.id, login: login, branch: branch),
+                                                           on: host, over: bridge)
+                return Entry(choice, in: updated)
             }
             if action == .add, report.changedVisibility.contains(choice.id) {
                 throw HostSettingsError("Repository visibility changed. Remove \(choice.fullName) and add it again with --visibility \(visibility.rawValue) to authorize jobs.")

@@ -725,24 +725,111 @@ struct GitHubClient: Sendable {
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
     }
 
-    enum CompilerAccess { case denied, read, pending, contribute }
+    enum CompilerAccess: Equatable {
+        case denied, read, pending, contribute, stage
+        case review(CompilerReview)
+    }
+
+    struct CompilerPull: Decodable, Sendable {
+        struct Ref: Decodable {
+            struct Repository: Decodable {
+                let id: Int
+                let default_branch: String?
+            }
+            let repo: Repository?
+            let ref: String
+            let sha: String
+        }
+        let number: Int
+        let base: Ref
+        let head: Ref
+        // References embedded in an Actions run omit these fields.
+        let state: String?
+        let merged_at: String?
+        let merge_commit_sha: String?
+    }
+
+    struct CompilerRun: Decodable, Sendable {
+        struct Source: Decodable { let id: Int }
+        let id: Int64
+        let run_attempt: Int?
+        let head_branch: String?
+        let head_sha: String
+        let head_repository: Source?
+        let event: String
+        let status: String?
+        let conclusion: String?
+        let pull_requests: [CompilerPull]?
+
+        func pullRequest(in repository: Int, targeting branch: String) -> Int? {
+            guard let linked = pull_requests, linked.count == 1, let pull = linked.first,
+                  let source = head_repository?.id, pull.head.repo?.id == source,
+                  head_branch?.utf8.elementsEqual(pull.head.ref.utf8) == true, pull.head.sha == head_sha,
+                  pull.base.repo?.id == repository, pull.base.ref.utf8.elementsEqual(branch.utf8) else { return nil }
+            return pull.number
+        }
+    }
+
+    struct CompilerPoll: Sendable {
+        let pull: Page<CompilerPull>
+        let attempt: Page<CompilerRun>
+    }
 
     /// Never infer write access from a workflow's environment or a scale set's predicted workload.
-    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, quota: QueueQuota, completed: Bool) async throws -> CompilerAccess {
+    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, quota: QueueQuota,
+                        completed: Bool, branch: String? = nil) async throws -> CompilerAccess {
+        try await checkCompilerRun(job.run, job: job, completed: completed, merged: nil,
+                                   in: scope, token: token, quota: quota, branch: branch)
+    }
+
+    func compilerAccess(for review: CompilerReview, in scope: CompilerScope, token: String, quota: QueueQuota,
+                        branch: String?, previous: CompilerPoll? = nil) async throws -> (CompilerAccess, CompilerPoll?) {
+        guard branch?.utf8.elementsEqual(review.branch.utf8) != false else { return (.read, nil) }
+        let base = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(scope.repository)")
+        let source = ReadSource(quota: quota, repository: scope.repository)
+        func refresh<T: Decodable & Sendable>(_ path: String, previous: Page<T>?) async throws -> Page<T> {
+            try await self.page(base.appending(path: path), accessToken: token, source: source,
+                           cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, previous: previous) {
+                try JSONDecoder().decode(T.self, from: $0)
+            }
+        }
+        let page = try await refresh("pulls/\(review.number)", previous: previous?.pull)
+        let pull = page.contents
+        guard pull.number == review.number, pull.head.sha == review.head, pull.base.repo?.id == scope.repository,
+              pull.base.ref.utf8.elementsEqual(review.branch.utf8) else { return (.read, nil) }
+        if pull.state == "open" {
+            guard (branch ?? pull.base.repo?.default_branch)?.utf8.elementsEqual(review.branch.utf8) == true else { return (.read, nil) }
+        } else {
+            guard pull.state == "closed", pull.merged_at != nil, pull.merge_commit_sha != nil else { return (.read, nil) }
+        }
+
+        // Retain both validators until this attempt finishes. A later successful
+        // rerun cannot authorize the results of an earlier failed attempt.
+        let attempt: Page<CompilerRun>
+        if pull.state == "open", let cached = previous?.attempt, cached.contents.status == "completed" {
+            attempt = cached
+        } else {
+            attempt = try await refresh("actions/runs/\(review.run)/attempts/\(review.attempt)", previous: previous?.attempt)
+        }
+        let run = attempt.contents
+        guard run.id == review.run, run.run_attempt == review.attempt else { return (.read, nil) }
+        if run.status == "completed", run.conclusion != "success" { return (.read, nil) }
+        guard pull.state == "closed", run.status == "completed" else {
+            return (.pending, CompilerPoll(pull: page, attempt: attempt))
+        }
+        let access = try await checkCompilerRun(review.run, job: nil, completed: true, merged: (pull, run),
+                                               in: scope, token: token, quota: quota, branch: branch)
+        return (access, nil)
+    }
+
+    private func checkCompilerRun(_ runID: Int64, job: CompilerJobID?, completed: Bool, merged: (pull: CompilerPull, run: CompilerRun)?,
+                                  in scope: CompilerScope, token: String, quota: QueueQuota, branch: String?) async throws -> CompilerAccess {
         struct Repository: Decodable {
             struct Owner: Decodable { let id: Int }
             let id: Int
             let visibility: String
             let owner: Owner
             let default_branch: String
-        }
-        struct Run: Decodable {
-            struct Source: Decodable { let id: Int }
-            let id: Int64
-            let head_branch: String?
-            let head_sha: String
-            let head_repository: Source?
-            let event: String
         }
         struct Branch: Decodable {
             struct Commit: Decodable { let sha: String }
@@ -751,8 +838,10 @@ struct GitHubClient: Sendable {
             let commit: Commit
         }
         struct Comparison: Decodable { let status: String }
+
         struct Reference: Decodable { let ref: String }
         struct Job: Decodable {
+            let run_attempt: Int?
             let runner_id: Int?
             let runner_name: String?
             let conclusion: String?
@@ -760,7 +849,7 @@ struct GitHubClient: Sendable {
         }
         struct Jobs: Decodable { let jobs: [Job] }
         let base = "repositories/\(scope.repository)"
-        let runPath = "\(base)/actions/runs/\(job.run)"
+        let runPath = "\(base)/actions/runs/\(runID)"
         let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
         // An idle connection from an earlier job can spend the entire compiler
         // lookup budget waiting for a retry. Reuse connections within this check.
@@ -775,31 +864,59 @@ struct GitHubClient: Sendable {
             }
             return page.contents
         }
-        let run: Run = try await load(runPath)
-        guard run.id == job.run, ["push", "pull_request", "workflow_dispatch"].contains(run.event) else { return .denied }
+        let run: CompilerRun
+        if let merged { run = merged.run }
+        else { run = try await load(runPath) }
+        guard run.id == runID, ["push", "pull_request", "workflow_dispatch"].contains(run.event) else { return .denied }
         let repo: Repository = try await load(base)
         guard repo.id == scope.repository, repo.owner.id == scope.owner,
               repo.visibility == (scope.isPublic ? "public" : "private") else { return .denied }
-        guard run.event == "push", run.head_repository?.id == scope.repository,
-              run.head_branch == repo.default_branch else { return .read }
-        do {
-            let branch: Branch = try await load("\(base)/branches/\(repo.default_branch)")
-            guard branch.name == repo.default_branch, !scope.isPublic || branch.protected else { return .read }
-            // GitHub reports only a short name for a push. If a tag has the same name as
-            // the branch, the coordinator cannot independently disambiguate the run.
-            let tags: [Reference] = try await load("\(base)/git/matching-refs/tags/\(repo.default_branch)")
-            guard !tags.contains(where: { $0.ref == "refs/tags/\(repo.default_branch)" }) else { return .read }
-            if run.head_sha != branch.commit.sha {
-                let comparison: Comparison = try await load("\(base)/compare/\(run.head_sha)...\(branch.commit.sha)")
+        let target = branch ?? repo.default_branch
+        if let pull = merged?.pull {
+            guard run.event == "pull_request", run.head_sha == pull.head.sha, target.utf8.elementsEqual(pull.base.ref.utf8),
+                  let sourceID = run.head_repository?.id, sourceID == pull.head.repo?.id, run.head_branch?.utf8.elementsEqual(pull.head.ref.utf8) == true,
+                  let sha = pull.merge_commit_sha else { return .read }
+            if run.pull_requests?.isEmpty == false, run.pullRequest(in: scope.repository, targeting: target) != pull.number {
+                return .read
+            }
+            let current: Branch = try await load("\(base)/branches/\(target)")
+            guard current.name.utf8.elementsEqual(target.utf8), !scope.isPublic || current.protected else { return .read }
+            if sha != current.commit.sha {
+                let comparison: Comparison = try await load("\(base)/compare/\(sha)...\(current.commit.sha)")
                 guard comparison.status == "ahead" else { return .read }
             }
-        } catch {
-            // Only writes depend on the branch endpoint. The repository was verified above.
-            if case GitHubError.response(401, _) = error { throw error }
-            guard !completed, !Task.isCancelled else { throw error }
-            return .read
+            return .contribute
+        } else if run.event == "pull_request" {
+            guard run.head_repository != nil, run.head_branch != nil else { return .read }
+            if !completed {
+                if run.pull_requests?.isEmpty == false, run.pullRequest(in: scope.repository, targeting: target) == nil {
+                    return .read
+                }
+                return .stage
+            }
+        } else {
+            guard run.event == "push", run.head_repository?.id == scope.repository,
+                  run.head_branch?.utf8.elementsEqual(target.utf8) == true else { return .read }
+            do {
+                let branch: Branch = try await load("\(base)/branches/\(target)")
+                guard branch.name.utf8.elementsEqual(target.utf8), !scope.isPublic || branch.protected else { return .read }
+                // GitHub reports only a short name for a push. If a tag has the same name as
+                // the branch, the coordinator cannot independently disambiguate the run.
+                let tags: [Reference] = try await load("\(base)/git/matching-refs/tags/\(target)")
+                guard !tags.contains(where: { $0.ref.utf8.elementsEqual("refs/tags/\(target)".utf8) }) else { return .read }
+                if run.head_sha != branch.commit.sha {
+                    let comparison: Comparison = try await load("\(base)/compare/\(run.head_sha)...\(branch.commit.sha)")
+                    guard comparison.status == "ahead" else { return .read }
+                }
+            } catch {
+                // Only writes depend on the branch endpoint. The repository was verified above.
+                if case GitHubError.response(401, _) = error { throw error }
+                guard job != nil, !completed, !Task.isCancelled else { throw error }
+                return .read
+            }
         }
-        if !completed { return .contribute }
+
+        guard completed, let job else { return .contribute }
         // A rerun may have started since this one-job listener exited. Its runner ID is unique across attempts.
         var unused: [URL: Page<[Job]>] = [:]
         let jobs: [Job] = try await client.pages(
@@ -811,7 +928,22 @@ struct GitHubClient: Sendable {
         }
         guard let match = jobs.first(where: { $0.runner_id == job.runner && $0.runner_name == job.name }) else { return .read }
         if match.status == "in_progress" { return .pending }
-        return match.status == "completed" && match.conclusion == "success" ? .contribute : .read
+        guard match.status == "completed", match.conclusion == "success" else { return .read }
+        guard run.event == "pull_request" else { return .contribute }
+        guard let attempt = match.run_attempt else { return .read }
+        // Capture GitHub's association while the PR is open. The API can clear it
+        // after a merge. A commit alone does not identify a PR or its destination.
+        let original: CompilerRun
+        if run.run_attempt == attempt, run.pull_requests?.isEmpty == false {
+            original = run
+        } else {
+            original = try await load("\(runPath)/attempts/\(attempt)")
+        }
+        guard original.status != "completed" || original.conclusion == "success",
+              original.id == runID, original.run_attempt == attempt, original.event == run.event,
+              original.head_sha == run.head_sha,
+              let number = original.pullRequest(in: scope.repository, targeting: target) else { return .read }
+        return .review(CompilerReview(run: runID, attempt: attempt, number: number, head: original.head_sha, branch: target))
     }
 
     func verifyPrivateRepository(id: Int, name: String, accessToken: String) async throws {

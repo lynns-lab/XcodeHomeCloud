@@ -84,11 +84,11 @@ package typealias CacheExchange = @Sendable (CacheMessage) async -> Data?
 /// This hook supplies a lookup hint only. The coordinator verifies contributions against GitHub.
 private actor Pickup {
     private let file: URL
-    private var job: (run: Int64, branchPush: Bool)?
+    private var job: (run: Int64, canStage: Bool)?
 
     init(file: URL) { self.file = file }
 
-    func current() -> (run: Int64, branchPush: Bool)? {
+    func current() -> (run: Int64, canStage: Bool)? {
         if job == nil {
             let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else { return nil }
@@ -96,14 +96,14 @@ private actor Pickup {
             guard let data = try? handle.read(upToCount: 128) else { return nil }
             let fields = String(decoding: data, as: UTF8.self).split(separator: " ")
             guard fields.count == 2, let run = Int64(fields[0]), run > 0 else { return nil }
-            job = (run, fields[1] == "branch")
+            job = (run, fields[1] == "branch" || fields[1] == "review")
         }
         return job
     }
 
     func message(_ operation: CacheOperation) -> CacheMessage? {
         guard let job = current() else { return nil }
-        if !job.branchPush {
+        if !job.canStage {
             guard case .read = operation else { return nil }
         }
         return CacheMessage(operation, runID: job.run)
@@ -143,7 +143,7 @@ package final class CompilerService: Sendable {
         let file = folder.appending(component: "job")
         let pickup = github ? Pickup(file: file) : nil
         let service = CompilerService(folder: folder, root: root, github: github, acceptsWrites: {
-            if let pickup, await pickup.current()?.branchPush != true { return false }
+            if let pickup, await pickup.current()?.canStage != true { return false }
             return await acceptsWrites()
         }) { request in
             guard let pickup else { return await exchange(request) }
@@ -155,7 +155,8 @@ package final class CompilerService: Sendable {
             #!/bin/bash
             case "$GITHUB_EVENT_NAME/$GITHUB_REF" in
                 push/refs/heads/*) mode=branch ;;
-                pull_request/*|workflow_dispatch/*) mode=read ;;
+                pull_request/*) mode=review ;;
+                workflow_dispatch/*) mode=read ;;
                 *) exit 0 ;;
             esac
             printf '%s %s' "$GITHUB_RUN_ID" "$mode" > '\(file.path)' || true

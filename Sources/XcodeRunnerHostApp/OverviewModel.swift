@@ -217,6 +217,13 @@ enum CoordinatorSource {
         }
     }
 
+    func setCacheBranch(_ branch: String?, repository: Int, login: String) async throws {
+        switch self {
+        case .local(let settings): try await settings.github.setCacheBranch(branch, repository: repository, login: login)
+        case .remote(let hosts, let host): try await hosts.setCacheBranch(branch, repository: repository, login: login, of: host.id)
+        }
+    }
+
     func applyRepositorySelection(_ selection: RepositoryEdits?) async {
         switch self {
         case .local(let settings): settings.github.applyRepositorySelection(selection)
