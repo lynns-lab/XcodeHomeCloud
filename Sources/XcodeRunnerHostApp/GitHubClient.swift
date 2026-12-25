@@ -664,11 +664,11 @@ struct GitHubClient: Sendable {
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
-        decode: (Data) throws -> [Element]
+        path: String, accessToken: String, source: ReadSource? = nil,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy, decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var unused: [URL: Page<[Element]>] = [:]
-        return try await pages(path: path, accessToken: accessToken, source: nil, cachePolicy: cachePolicy,
+        return try await pages(path: path, accessToken: accessToken, source: source, cachePolicy: cachePolicy,
                                previous: [:], saving: &unused, decode: decode)
     }
 
@@ -746,7 +746,6 @@ struct GitHubClient: Sendable {
         // References embedded in an Actions run omit these fields.
         let state: String?
         let merged_at: String?
-        let merge_commit_sha: String?
     }
 
     struct CompilerRun: Decodable, Sendable {
@@ -800,7 +799,7 @@ struct GitHubClient: Sendable {
         if pull.state == "open" {
             guard (branch ?? pull.base.repo?.default_branch)?.utf8.elementsEqual(review.branch.utf8) == true else { return (.read, nil) }
         } else {
-            guard pull.state == "closed", pull.merged_at != nil, pull.merge_commit_sha != nil else { return (.read, nil) }
+            guard pull.state == "closed", pull.merged_at != nil else { return (.read, nil) }
         }
 
         // Retain both validators until this attempt finishes. A later successful
@@ -814,12 +813,11 @@ struct GitHubClient: Sendable {
         let run = attempt.contents
         guard run.id == review.run, run.run_attempt == review.attempt else { return (.read, nil) }
         if run.status == "completed", run.conclusion != "success" { return (.read, nil) }
-        guard pull.state == "closed", run.status == "completed" else {
-            return (.pending, CompilerPoll(pull: page, attempt: attempt))
-        }
+        let poll = CompilerPoll(pull: page, attempt: attempt)
+        guard pull.state == "closed", run.status == "completed" else { return (.pending, poll) }
         let access = try await checkCompilerRun(review.run, job: nil, completed: true, merged: (pull, run),
                                                in: scope, token: token, quota: quota, branch: branch)
-        return (access, nil)
+        return (access, access == .pending ? poll : nil)
     }
 
     private func checkCompilerRun(_ runID: Int64, job: CompilerJobID?, completed: Bool, merged: (pull: CompilerPull, run: CompilerRun)?,
@@ -874,13 +872,24 @@ struct GitHubClient: Sendable {
         let target = branch ?? repo.default_branch
         if let pull = merged?.pull {
             guard run.event == "pull_request", run.head_sha == pull.head.sha, target.utf8.elementsEqual(pull.base.ref.utf8),
-                  let sourceID = run.head_repository?.id, sourceID == pull.head.repo?.id, run.head_branch?.utf8.elementsEqual(pull.head.ref.utf8) == true,
-                  let sha = pull.merge_commit_sha else { return .read }
+                  let sourceID = run.head_repository?.id, sourceID == pull.head.repo?.id,
+                  run.head_branch?.utf8.elementsEqual(pull.head.ref.utf8) == true else { return .read }
             if run.pull_requests?.isEmpty == false, run.pullRequest(in: scope.repository, targeting: target) != pull.number {
                 return .read
             }
             let current: Branch = try await load("\(base)/branches/\(target)")
             guard current.name.utf8.elementsEqual(target.utf8), !scope.isPublic || current.protected else { return .read }
+            // GitHub REST 2026-03-10 removed merge_commit_sha from pull requests.
+            // Only the merged event identifies the integrated commit after a squash or rebase.
+            struct Event: Decodable {
+                let event: String
+                let commit_id: String?
+            }
+            let events: [Event] = try await client.pages(path: "\(base)/issues/\(pull.number)/events", accessToken: token,
+                                                         source: source, cachePolicy: fresh) {
+                try JSONDecoder().decode([Event].self, from: $0)
+            }
+            guard let sha = events.first(where: { $0.event == "merged" })?.commit_id else { return .pending }
             if sha != current.commit.sha {
                 let comparison: Comparison = try await load("\(base)/compare/\(sha)...\(current.commit.sha)")
                 guard comparison.status == "ahead" else { return .read }
