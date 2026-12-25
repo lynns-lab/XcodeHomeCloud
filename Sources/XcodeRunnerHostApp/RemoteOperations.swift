@@ -363,9 +363,15 @@ final class RemoteOperations {
         let checkout: URL
         let executable: URL
         let arguments: [String]
+        let swiftBatchCount: Int?
         // Complete the checks that can refuse the operation before allocating its folders and accepting the checkout.
         do {
             try await Self.requireStorage(storage)
+            let defaults = try host?.optionsForJobs()
+            swiftBatchCount = defaults?.swiftBatchCount
+            if let release = defaults?.swiftBuild {
+                try operation.command.configureSwiftBuild(release, environment: &hostEnvironment, root: installation.hostRoot)
+            }
             switch operation.command {
             case .workflow(let workflow):
                 guard let slot, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
@@ -407,7 +413,6 @@ final class RemoteOperations {
         hostEnvironment["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
         let environment = hostEnvironment
-        let swiftBatchCount = host?.jobOptions?.swiftBatchCount
         let runner = runnerName
         let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)
         let receive: @Sendable () async throws -> HostLinkRequest = {
@@ -1619,7 +1624,7 @@ extension HostSettingsModel {
                 }
                 do {
                     do {
-                        _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint)
+                        _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint, for: routed.command)
                         routed.submissionHold = try await operations.retainSubmission(request, on: mac, at: endpoint)
                     } catch let error as HostLinkError where error.isConnectionFailure {
                         throw HostAvailability.retryDispatch(error.localizedDescription)
@@ -1861,6 +1866,18 @@ extension RemoteOperations {
     }
 }
 
+extension RemoteOperation.Command {
+    var overridesSwiftBuild: Bool {
+        guard case .xcode(let invocation) = self else { return false }
+        return invocation.value("--environment=SWBBUILDSERVICE_PATH=") != nil
+    }
+
+    func configureSwiftBuild(_ release: SwiftBuildRelease, environment: inout [String: String], root: URL) throws {
+        guard !overridesSwiftBuild else { return }
+        try release.configure(&environment, in: root)
+    }
+}
+
 extension XcodeInvocation {
     private var options: ArraySlice<String> { arguments.prefix { $0 != "--" } }
 
@@ -1898,7 +1915,7 @@ extension XcodeInvocation {
     }
 
     /// The paired Mac joins each option to its value, except for empty values, which ArgumentParser reads separately.
-    private func value(_ key: String) -> String? {
+    fileprivate func value(_ key: String) -> String? {
         let options = self.options
         for index in options.indices.reversed() {
             let argument = options[index]

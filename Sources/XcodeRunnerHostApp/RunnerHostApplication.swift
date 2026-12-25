@@ -424,6 +424,94 @@ struct NativeRunnerFolder: Equatable, Sendable {
         })
         pinnedDeveloperDirectory = labels.contains(where: RunnerEnvironment.requiresSelectedXcode) ? xcode?.developerDirectory : nil
     }
+
+    /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
+    /// that the coordinator uses to identify this work directory.
+    @concurrent func jobRuntime(installation: HostInstallation, jobBin: String?, swiftBuild: SwiftBuildRelease?) async throws -> URL {
+        let directory = self.directory.url
+        let files = FileManager.default
+        let runtime = directory.appending(path: ".xcode-home-runner-job")
+        if !files.fileExists(atPath: runtime.path) {
+            let staging = directory.appending(path: ".xcode-home-runner-installing")
+            if files.fileExists(atPath: staging.path) { try files.removeItem(at: staging) }
+            try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            do {
+                for component in ["bin", "externals"] {
+                    try Task.checkCancellation()
+                    let source = directory.appending(path: component).resolvingSymlinksInPath()
+                    try files.copyItem(at: source, to: staging.appending(path: component))
+                }
+                try files.copyItem(at: staging.appending(path: "bin/runsvc.sh"), to: staging.appending(path: "runsvc.sh"))
+                try files.moveItem(at: staging, to: runtime)
+            } catch {
+                let original = error
+                do { try files.removeItem(at: staging) }
+                catch { throw HostSettingsError("\(original.localizedDescription) Could not clean up the runner installation: \(error.localizedDescription)") }
+                throw original
+            }
+        }
+        for name in [".path", ".env"] {
+            let target = runtime.appending(path: name)
+            do {
+                var data = try Data(contentsOf: directory.appending(path: name))
+                if name == ".path", FileManager.default.fileExists(atPath: installation.packageGitConfiguration.path) {
+                    let front = installation.hostRoot.appending(path: "package-git-bin").path(percentEncoded: false)
+                    data.insert(contentsOf: (front + ":").utf8, at: data.startIndex)
+                }
+                if name == ".path", let jobBin {
+                    data.insert(contentsOf: (jobBin + ":").utf8, at: data.startIndex)
+                }
+                if name == ".env", pinnedDeveloperDirectory != nil || swiftBuild != nil {
+                    // Runner.Listener loads .env after inheriting the service's environment.
+                    var keys = pinnedDeveloperDirectory != nil ? ["DEVELOPER_DIR"] : []
+                    if swiftBuild != nil { keys += ["SWBBUILDSERVICE_PATH", "XCBBUILDSERVICE_PATH", "XCODE_RUNNER_SWIFT_BUILD"] }
+                    data = Self.removing(keys, from: data)
+                }
+                try data.write(to: target, options: .atomic)
+            }
+            catch CocoaError.fileReadNoSuchFile {
+                do { try files.removeItem(at: target) } catch CocoaError.fileNoSuchFile { }
+            }
+        }
+        return runtime
+    }
+
+    private static func removing(_ names: [String], from data: Data) -> Data {
+        // .NET's reader accepts these BOMs and defaults to UTF-8. Match encoded keys and
+        // line endings so that the listener still decodes every other value itself.
+        let formats: [(bom: [UInt8], encoding: String.Encoding, unitSize: Int)] = [
+            ([0xff, 0xfe, 0, 0], .utf32LittleEndian, 4),
+            ([0, 0, 0xfe, 0xff], .utf32BigEndian, 4),
+            ([0xff, 0xfe], .utf16LittleEndian, 2),
+            ([0xfe, 0xff], .utf16BigEndian, 2),
+            ([0xef, 0xbb, 0xbf], .utf8, 1),
+        ]
+        let (bom, encoding, unitSize) = formats.first { data.starts(with: $0.bom) } ?? ([], .utf8, 1)
+        let keys = names.compactMap { ($0 + "=").data(using: encoding) }
+        guard let lf = "\n".data(using: encoding), let cr = "\r".data(using: encoding) else { return data }
+
+        var result = Data(bom)
+        var lineStart = data.startIndex + bom.count
+        var cursor = lineStart
+        while cursor + unitSize <= data.endIndex {
+            var end = cursor + unitSize
+            let unit = data[cursor..<end]
+            if unit == lf || unit == cr {
+                if unit == cr, end + unitSize <= data.endIndex, data[end..<(end + unitSize)] == lf {
+                    end += unitSize
+                }
+                let line = data[lineStart..<end]
+                // Keep the line break so that removing the first key cannot turn a later BOM
+                // into the file's encoding marker.
+                result.append(keys.contains { line.starts(with: $0) } ? data[cursor..<end] : line)
+                lineStart = end
+            }
+            cursor = end
+        }
+        let tail = data[lineStart...]
+        if !keys.contains(where: { tail.starts(with: $0) }) { result.append(tail) }
+        return result
+    }
 }
 
 extension NativeReport {
@@ -521,23 +609,22 @@ extension NativeReport {
         }
         if let coordinator {
             return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
-                try await self.receive(over: link, prepare: prepare)
+                try await self.receive(over: link, root: host.installation.hostRoot, prepare: prepare)
             }
         }
         let location = GitHubJobDispatch.Slot(mac: host.management.hostID, number: offer.number)
         return try await host.github.native[offer.workload]!.offer(location, pinned: nil, native: offer, prepare: prepare) { _ in }
     }
 
-    func receive(over link: HostLink.Exchange, timeout: Duration = PairedMacs.changeTimeout,
+    func receive(over link: HostLink.Exchange, root: URL = HostInstallation().hostRoot, timeout: Duration = PairedMacs.changeTimeout,
                  prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
         try await link.send(.nativeReady(offer))
-        guard case .prepareNative(let repository) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+        guard case .prepareNative(let repository) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
         let target = try await prepare(repository)
         return try await HostLink.within(timeout) {
             try await link.send(.nativePrepared(target))
-            guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
-            try await link.send(.runnerReceived(job.id))
-            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
+            try await job.acknowledge(over: link, root: root)
             return job
         }
     }
@@ -1307,8 +1394,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }, observed: { record(.workerObserved) }) { descriptor in
                 let pinned = folder.pinnedDeveloperDirectory
                 try await self.requireJobStorage()
-                let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinned != nil, installation: self.installation,
-                                                        jobBin: measurements?.path)
+                let runtime = try await folder.jobRuntime(installation: self.installation, jobBin: measurements?.path,
+                                                          swiftBuild: job.swiftBuild)
                 if pinned != nil { try await self.validate(folder) }
                 let cache = self.settings.sharedCompilerCache
                 let session = CompilerJobSession { run in
@@ -1324,7 +1411,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
-                                         measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount,
+                                         measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount, swiftBuild: job.swiftBuild,
                                          audit: audit, launched: { record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
@@ -1435,94 +1522,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
-    /// that the coordinator uses to identify this work directory.
-    @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool, installation: HostInstallation, jobBin: String?) async throws -> URL {
-        let files = FileManager.default
-        let runtime = directory.appending(path: ".xcode-home-runner-job")
-        if !files.fileExists(atPath: runtime.path) {
-            let staging = directory.appending(path: ".xcode-home-runner-installing")
-            if files.fileExists(atPath: staging.path) { try files.removeItem(at: staging) }
-            try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            do {
-                for component in ["bin", "externals"] {
-                    try Task.checkCancellation()
-                    let source = directory.appending(path: component).resolvingSymlinksInPath()
-                    try files.copyItem(at: source, to: staging.appending(path: component))
-                }
-                try files.copyItem(at: staging.appending(path: "bin/runsvc.sh"), to: staging.appending(path: "runsvc.sh"))
-                try files.moveItem(at: staging, to: runtime)
-            } catch {
-                let original = error
-                do { try files.removeItem(at: staging) }
-                catch { throw HostSettingsError("\(original.localizedDescription) Could not clean up the runner installation: \(error.localizedDescription)") }
-                throw original
-            }
-        }
-        for name in [".path", ".env"] {
-            let target = runtime.appending(path: name)
-            do {
-                var data = try Data(contentsOf: directory.appending(path: name))
-                if name == ".path", FileManager.default.fileExists(atPath: installation.packageGitConfiguration.path) {
-                    let front = installation.hostRoot.appending(path: "package-git-bin").path(percentEncoded: false)
-                    data.insert(contentsOf: (front + ":").utf8, at: data.startIndex)
-                }
-                if name == ".path", let jobBin {
-                    data.insert(contentsOf: (jobBin + ":").utf8, at: data.startIndex)
-                }
-                if pinsXcode, name == ".env" {
-                    // Runner.Listener loads .env after inheriting the service's environment.
-                    data = removingDeveloperDirectory(from: data)
-                }
-                try data.write(to: target, options: .atomic)
-            }
-            catch CocoaError.fileReadNoSuchFile {
-                do { try files.removeItem(at: target) } catch CocoaError.fileNoSuchFile { }
-            }
-        }
-        return runtime
-    }
-
-    private nonisolated static func removingDeveloperDirectory(from data: Data) -> Data {
-        // .NET's reader accepts these BOMs and defaults to UTF-8. Match encoded keys and
-        // line endings so that the listener still decodes every other value itself.
-        let formats: [(bom: [UInt8], encoding: String.Encoding, unitSize: Int)] = [
-            ([0xff, 0xfe, 0, 0], .utf32LittleEndian, 4),
-            ([0, 0, 0xfe, 0xff], .utf32BigEndian, 4),
-            ([0xff, 0xfe], .utf16LittleEndian, 2),
-            ([0xfe, 0xff], .utf16BigEndian, 2),
-            ([0xef, 0xbb, 0xbf], .utf8, 1),
-        ]
-        let (bom, encoding, unitSize) = formats.first { data.starts(with: $0.bom) } ?? ([], .utf8, 1)
-        guard let key = "DEVELOPER_DIR=".data(using: encoding),
-              let lf = "\n".data(using: encoding), let cr = "\r".data(using: encoding) else { return data }
-
-        var result = Data(bom)
-        var lineStart = data.startIndex + bom.count
-        var cursor = lineStart
-        while cursor + unitSize <= data.endIndex {
-            var end = cursor + unitSize
-            let unit = data[cursor..<end]
-            if unit == lf || unit == cr {
-                if unit == cr, end + unitSize <= data.endIndex, data[end..<(end + unitSize)] == lf {
-                    end += unitSize
-                }
-                let line = data[lineStart..<end]
-                // Keep the line break so that removing the first key cannot turn a later BOM
-                // into the file's encoding marker.
-                result.append(line.starts(with: key) ? data[cursor..<end] : line)
-                lineStart = end
-            }
-            cursor = end
-        }
-        let tail = data[lineStart...]
-        if !tail.starts(with: key) { result.append(tail) }
-        return result
-    }
-
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
                            slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
-                           measurements: GitHubBuildCache?, repository: Int, swiftBatchCount: Int?, audit: RunnerAudit,
+                           measurements: GitHubBuildCache?, repository: Int, swiftBatchCount: Int?, swiftBuild: SwiftBuildRelease?, audit: RunnerAudit,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1556,6 +1558,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let jobStorage {
             try await RemoteOperations.requireStorage(jobStorage)
             jobEnvironment = installation.environment(for: jobStorage, hostExecutable: executable, cacheStorage: settings.operations.storage)
+        }
+        if let swiftBuild {
+            try swiftBuild.configure(&jobEnvironment, in: installation.hostRoot)
         }
         if let cache, jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil,
            ProcessInfo.processInfo.environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil {

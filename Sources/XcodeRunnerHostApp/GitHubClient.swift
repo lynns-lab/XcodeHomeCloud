@@ -374,7 +374,9 @@ struct GitHubClient: Sendable {
         return result.token
     }
 
-    func runnerDownload(accessToken: String) async throws -> GitHubRunnerDownload {
+    private struct Release: Decodable {
+        let tag_name: String?
+        let assets: [Asset]
         struct Asset: Decodable {
             let name: String
             let browserDownloadURL: URL
@@ -384,7 +386,28 @@ struct GitHubClient: Sendable {
                 case browserDownloadURL = "browser_download_url"
             }
         }
-        struct Release: Decodable { let assets: [Asset] }
+    }
+
+    func installSwiftBuild(_ selection: String, in root: URL) async throws -> SwiftBuildRelease {
+        let releases = URL(string: "https://api.github.com/repos/lynns-lab/swift-build/releases")!
+        let url = selection == "latest"
+            ? releases.appending(component: "latest")
+            : releases.appending(path: "tags").appending(component: selection)
+        var request = apiRequest(url: url, accessToken: nil)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let release = try JSONDecoder().decode(Release.self, from: await self.request(request).0)
+        guard let version = release.tag_name, selection == "latest" || version == selection,
+              let asset = release.assets.first(where: { $0.name == SwiftBuildRelease.assetName }),
+              let checksum = asset.digest else {
+            throw HostSettingsError("Choose a Swift Build release with an arm64 package and a SHA-256 checksum.")
+        }
+        let archive = try await self.request(URLRequest(url: asset.browserDownloadURL)).0
+        let selected = try SwiftBuildRelease(version: version, archive: archive, expectedDigest: checksum)
+        try await selected.install(archive, in: root)
+        return selected
+    }
+
+    func runnerDownload(accessToken: String) async throws -> GitHubRunnerDownload {
         // This public download must not require Contents permission on an unrelated repository.
         let release: Release = try await api(path: "repos/actions/runner/releases/latest", accessToken: nil)
         guard let asset = release.assets.first(where: {

@@ -47,6 +47,8 @@ struct HostControl: AsyncParsableCommand {
         var xcode: String?
         @Option(help: "The build service for jobs that name none: the path of its executable, or `none` to save no path.")
         var buildService: String?
+        @Option(help: "Select a Swift Build release on the coordinator. Use a tag, latest to pin the current release, or none to restore runner defaults.")
+        var swiftBuild: String?
         @Option(help: "Storage folder on the runner. Private runners apply it at restart. Public runners copy the template to a new folder between jobs.")
         var storage: String?
         @Option(help: "Move the public VM image after active jobs finish.") var vmStorage: String?
@@ -59,6 +61,9 @@ struct HostControl: AsyncParsableCommand {
         @OptionGroup var mac: MacOption
 
         func validate() throws {
+            if swiftBuild != nil && mac.mac != nil {
+                throw ValidationError("Select Swift Build on the coordinator. Omit --mac.")
+            }
             if let vmCount, !HostExecutionPool.Configuration.supportedVMCounts.contains(vmCount) {
                 throw ValidationError("Use --vm-count 0, 1 or 2.")
             }
@@ -99,6 +104,9 @@ struct HostControl: AsyncParsableCommand {
             }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
+            if let swiftBuild {
+                requests.append(.saveJobDefaults(.init(swiftBuild: swiftBuild == "none" ? .runnerDefault : .release(swiftBuild))))
+            }
             if let storage = nativeStorage ?? storage { requests.append(.saveStorage(directory: storage)) }
             return requests
         }
@@ -662,7 +670,7 @@ struct HostControl: AsyncParsableCommand {
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
                 case savedDeveloperDirectory, installedXcodes, savedXcodeIsMissing, xcodeStorageAccessDeniedOnVolume, xcodeStorageWarning, xcodeError
                 case savedBuildService, buildServiceIsMissing, buildServiceError
-                case jobOptions, jobOptionsReadError, canApplyPoolConfiguration, canEditStorage, canRestart
+                case jobOptions, jobOptionsReadError, swiftBuildInstalled, canApplyPoolConfiguration, canEditStorage, canRestart
             }
 
             func encode(to encoder: any Encoder) throws {
@@ -728,6 +736,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.savedBuildServiceIsMissing, forKey: .buildServiceIsMissing)
                 try container.encodeIfPresent(report.buildServiceError, forKey: .buildServiceError)
                 try container.encodeIfPresent(report.jobOptions, forKey: .jobOptions)
+                try container.encodeIfPresent(report.swiftBuildInstalled, forKey: .swiftBuildInstalled)
                 try container.encodeIfPresent(report.jobOptionsReadError, forKey: .jobOptionsReadError)
                 try container.encode(report.canApplyPoolConfiguration, forKey: .canApplyPoolConfiguration)
                 try container.encode(report.canEditStorage, forKey: .canEditStorage)
@@ -936,7 +945,7 @@ struct HostControl: AsyncParsableCommand {
             switch request {
             case .prepareVM(let setup): .prepareVM(setup, mac: id)
             case .changeVM(let operation, let target): .changeHostedVM(operation, target: target, mac: id)
-            case .saveJobOptions: throw HostSettingsError("Job defaults belong to the coordinator.")
+            case .saveJobDefaults: throw HostSettingsError("Job defaults belong to the coordinator.")
             case .read: .read(refreshing: id)
             case .configureRunner(let changes): .configureRunner(changes, mac: id)
             case .configureSharedRunner(let changes): .configureSharedRunner(changes, mac: id)

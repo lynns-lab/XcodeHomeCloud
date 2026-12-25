@@ -658,6 +658,8 @@ int main(int argc, char **argv) {
                           "XRK_FIXTURE_BUNDLED_SERVICE": str(bundled_service),
                           "SWBBUILDSERVICE_PATH": str(root / "missing inherited SWB service"),
                           "XCBBUILDSERVICE_PATH": str(root / "missing inherited XCB service")}
+    # This fixture exercises a separate host with its own local service selection.
+    hosted_environment.pop("XCODE_RUNNER_SWIFT_BUILD", None)
     build = [str(executable), "build", "--package", str(package), "--scheme", "BuildProbe",
              "--destination", "platform=macOS,arch=arm64", "--", "-jobs", "2"]
     missing_configuration = subprocess.run(build, env=hosted_environment, capture_output=True, text=True, timeout=HANG_LIMIT)

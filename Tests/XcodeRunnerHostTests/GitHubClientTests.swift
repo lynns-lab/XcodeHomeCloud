@@ -1836,7 +1836,7 @@ struct GitHubClientTests {
         let agent = Task {
             defer { shutdown(guest.fd, SHUT_WR) }
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
-            guard case .run("one-job", let access, 8) = job else { throw HostLinkError.unexpectedReply }
+            guard case .run("one-job", let access, 8, nil) = job else { throw HostLinkError.unexpectedReply }
             if report.error == nil || report.lostGuestReport == true {
                 var forwarded = VMReport()
                 forwarded.forwarded = true

@@ -339,7 +339,7 @@ struct HostPairingTests {
             .github(.read), .github(.selectRepositoriesWithPrivateRunners([])), .actions(repository: 17, attempt: nil),
             .repositoryEntries(.init(repository: repository, kind: .secret, action: .set("TOKEN", "value", replacing: false))),
             .repositoryEntries(.init(repository: repository, kind: .variable, action: .list)),
-            .settings(.saveJobOptions(.init())), .macs(.read(refreshing: nil)), .activity(mac: mac.id, after: nil),
+            .settings(.saveJobDefaults(.init())), .macs(.read(refreshing: nil)), .activity(mac: mac.id, after: nil),
             .simulatorRuntimes(.list(available: false), mac: mac.id), .runs, .operation(.start(build)),
             .operation(.dispatch(build, allowRuntimeDownload: false)),
             .operation(.workflow(workflow, dispatch: true)), .distribution(.list)
@@ -1650,7 +1650,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
         defer { await closeAuditLogs(host) }
-        _ = await host.answer(.saveJobOptions(.init([.environment: [.init(name: "TOKEN", value: "private-default")]])))
+        _ = await host.answer(.saveJobDefaults(.init([.environment: [.init(name: "TOKEN", value: "private-default")]])))
         _ = await host.answer(.saveBuildService(path: "/private/path/to/service"))
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "configuration"))) else {
             Issue.record("No settings changes")
@@ -2279,7 +2279,7 @@ struct HostPairingTests {
         defer { await closeAuditLogs(coordinator, worker) }
         let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        try coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
+        try await coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
         let reads = Mutex(0)
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
             switch request {
@@ -2303,6 +2303,343 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func swiftBuildFollowsTheCoordinatorIntoDisposableGuests() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileManager.default
+        let source = root.appending(component: "Package")
+        let bundle = source.appending(path: "libexec/swift-build/SWBBuildService.bundle")
+        try files.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try Data(#"{"version":"v1.2.3","architecture":"arm64"}"#.utf8).write(to: source.appending(component: "manifest.json"))
+        let executable = bundle.appending(component: "SWBBuildServiceBundle")
+        try Data("original".utf8).write(to: executable)
+        let plugin = bundle.appending(path: "PlugIns/Platform.bundle")
+        try files.createDirectory(at: plugin, withIntermediateDirectories: true)
+        try Data("platform".utf8).write(to: plugin.appending(component: "Info.plist"))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let file = root.appending(component: "service.tar.gz")
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.arguments = ["-czf", file.path, "-C", source.path, "libexec", "manifest.json"]
+        try await withCheckedThrowingContinuation { (exit: CheckedContinuation<Void, any Error>) in
+            tar.terminationHandler = { _ in exit.resume() }
+            do { try tar.run() } catch { exit.resume(throwing: error) }
+        }
+        try #require(tar.terminationStatus == 0)
+        let archive = try Data(contentsOf: file)
+        let checksum = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
+        let release = """
+        {"tag_name":"v1.2.3","assets":[{"name":"\(SwiftBuildRelease.assetName)",
+          "browser_download_url":"https://github.com/lynns-lab/swift-build/asset","digest":"sha256:\(checksum)"}]}
+        """
+        let overlaps: [HostJobOptions.Edits] = [
+            .init([.environment: [.init(name: "LANG", value: "en")]]),
+            .init(swiftBatching: .fixed(7)),
+            .init(swiftBuild: .runnerDefault)
+        ]
+        let saves = overlaps.map { ($0, AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream()) }
+        var replies: [GitHubTestTransport.Reply] = [
+            .init(path: "/repos/lynns-lab/swift-build/releases/latest", body: release),
+            .init(path: "/lynns-lab/swift-build/asset", body: ""),
+            .init(path: "/repos/lynns-lab/swift-build/releases/tags/v1.2.4", body: release.replacingOccurrences(of: "v1.2.3", with: "v1.2.4")),
+            .init(path: "/lynns-lab/swift-build/asset", body: "incomplete"),
+        ]
+        for (_, downloading, resume) in saves {
+            replies.append(.init(path: "/repos/lynns-lab/swift-build/releases/latest", body: release))
+            replies.append(.init(path: "/lynns-lab/swift-build/asset", body: "", beforeReply: {
+                downloading.continuation.finish()
+                for await _ in resume.stream {}
+            }))
+        }
+        let requests = GitHubTestTransport(replies)
+        let client = GitHubClient { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+            let (data, response) = try await requests.send(request)
+            return (data.isEmpty ? archive : data, response)
+        }
+        let coordinator = managedMac(at: root.appending(component: "Coordinator"), github: { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client)
+        })
+        let runner = managedMac(at: root.appending(component: "Runner"))
+        defer { await closeAuditLogs(coordinator, runner) }
+        let macs = coordinator.managedMacs
+        let mac = try await pair(macs, with: runner.management)
+        try await waitForObservation { runner.management.managementPort != nil }
+        let endpoint = try local(runner.management.managementPort)
+        await macs.checkStatus(of: mac.id, at: endpoint)
+        try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(10), swiftBuild: .release("latest")))
+        let selected = try #require(coordinator.jobOptions?.swiftBuild)
+        #expect(selected.version == "v1.2.3")
+        let message = HostLinkRequest.syncJobOptions(try coordinator.optionsForJobs(), archive: archive)
+        #expect(throws: HostLinkError.messageTooLarge(limit: archive.count)) {
+            _ = try HostLink.payload(message, binary: message.isChunk, limit: archive.count)
+        }
+        let report = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(report.swiftBuildInstalled == true)
+        #expect(report.jobOptions?.swiftBuild == selected)
+        try await checkStalledPackageDelivery(coordinator, in: root)
+        let mislabeled = try SwiftBuildRelease(version: "v1.2.4", archive: archive, expectedDigest: "sha256:" + checksum)
+        await #expect(throws: HostSettingsError.self) {
+            try await mislabeled.install(archive, in: coordinator.installation.hostRoot)
+        }
+        let path = runner.installation.hostRoot
+        let installed = try selected.executable(in: path)
+        let dedicatedRoot = root.appending(component: "Dedicated")
+        async let one: Void = selected.install(archive, in: dedicatedRoot)
+        async let two: Void = selected.install(archive, in: dedicatedRoot)
+        _ = try await (one, two)
+        try archive.dropLast().write(to: selected.archiveURL(in: dedicatedRoot))
+        let job = GitHubRunnerJob(id: UUID(), repositoryID: 9, repository: "owner/Project", runnerID: 3,
+                                  jit: "one-job", policy: nil, swiftBuild: selected)
+        let key = SymmetricKey(size: .bits256)
+        let server = try await listener(key: key) { first, reply, next in
+            guard case .requestSwiftBuild(job.id) = first else { throw HostLinkError.unexpectedReply }
+            try await reply(.swiftBuild(archive))
+            for _ in 0..<2 {
+                guard case .runnerReceived(job.id) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(.completed)
+            }
+        }
+        defer { server.task.cancel() }
+        try await HostLink.exchange(with: server.endpoint, key: key, identity: "listener") { link in
+            try await job.acknowledge(over: link, root: dedicatedRoot)
+            try await job.acknowledge(over: link, root: dedicatedRoot)
+        }
+        #expect(try Data(contentsOf: selected.executable(in: dedicatedRoot)) == Data("original".utf8))
+        let failed = try await listener(key: key) { first, reply, _ in
+            guard case .requestSwiftBuild(job.id) = first else { throw HostLinkError.unexpectedReply }
+            try await reply(.swiftBuild(archive))
+        }
+        defer { failed.task.cancel() }
+        let blocked = root.appending(component: "NotAFolder")
+        try Data().write(to: blocked)
+        let failure = await #expect(throws: HostSettingsError.self) {
+            try await HostLink.exchange(with: failed.endpoint, key: key, identity: "listener") { link in
+                try await job.acknowledge(over: link, root: blocked)
+            }
+        }
+        #expect(failure?.localizedDescription.contains(selected.version) == true)
+        var environment: [String: String] = [:]
+        try selected.configure(&environment, in: path)
+        #expect(environment["SWBBUILDSERVICE_PATH"] == installed.path)
+        let folder = try nativeFolder(at: root, repository: 1)
+        let original = "DEVELOPER_DIR=/other\r\nSWBBUILDSERVICE_PATH=/old\nXCBBUILDSERVICE_PATH=/old\nXCODE_RUNNER_SWIFT_BUILD=old"
+        let envFile = folder.directory.url.appending(component: ".env")
+        try original.write(to: envFile, atomically: true, encoding: .utf16)
+        let runtime = folder.directory.url.appending(component: ".xcode-home-runner-job")
+        try files.createDirectory(at: runtime, withIntermediateDirectories: false)
+        for version in [selected, nil] {
+            let job = try await folder.jobRuntime(installation: runner.installation, jobBin: nil, swiftBuild: version)
+            let rendered = try String(contentsOf: job.appending(component: ".env"), encoding: .utf16)
+            #expect(rendered == (version == nil ? original : "DEVELOPER_DIR=/other\r\n\n\n"))
+        }
+        let localService = URL(filePath: "/usr/bin/true")
+        _ = try runner.installation.saveBuildServiceExecutableURL(localService)
+        environment["XCODE_RUNNER_HOST_ROOT"] = path.path
+        environment["XCODE_RUNNER_HOST_STORAGE_DIRECTORY"] = root.path
+        environment["GITHUB_REPOSITORY_ID"] = "1"
+        let configured = try #require(try HostInstallation.hostedConfiguration(environment: environment))
+        #expect(configured.buildServiceExecutableURL == nil)
+        #expect(try runner.installation.parameters.read().options(managedBy: UUID()).swiftBuild == nil)
+        try Data("different".utf8).write(to: installed)
+        try #require(files.isExecutableFile(atPath: installed.path))
+        let repaired = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(repaired.swiftBuildInstalled == true)
+        #expect(try Data(contentsOf: installed) == Data("original".utf8))
+        let resource = installed.deletingLastPathComponent().appending(path: "PlugIns/Platform.bundle/Info.plist")
+        try files.removeItem(at: resource)
+        #expect(!selected.isInstalled(in: path))
+        runner.storageDidBecomeAvailable(try runner.installation.initializeStorage())
+        runner.hostState = .running
+        try await runner.pool.configure(maximumConcurrentJobs: 1)
+        await #expect(throws: HostSettingsError.self) { _ = try await runner.archiveSlot() }
+        let explicit = RemoteOperation.Command.xcode(.init(.build, arguments: ["--environment=SWBBUILDSERVICE_PATH=/custom"]))
+        var defaults: [String: String] = [:]
+        try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(11)))
+        let overridden = try await macs.synchronizedSettings(of: mac, at: endpoint, for: explicit)
+        #expect(overridden.jobOptions?.swiftBatchCount == 11)
+        #expect(overridden.jobOptions?.swiftBuild == selected)
+        #expect(overridden.swiftBuildInstalled == false)
+        try explicit.configureSwiftBuild(selected, environment: &defaults, root: path)
+        #expect(defaults.isEmpty)
+        let automatic = RemoteOperation.Command.xcode(.init(.build))
+        #expect(throws: HostSettingsError.self) {
+            try automatic.configureSwiftBuild(selected, environment: &defaults, root: path)
+        }
+        _ = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(try String(contentsOf: resource, encoding: .utf8) == "platform")
+        let admitted = try await runner.archiveSlot()
+        #expect(admitted.buildService == installed)
+        try await admitted.reservation.withDescriptor { _ in }
+        try archive.dropLast().write(to: selected.archiveURL(in: path))
+        try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(8)))
+        let refreshed = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(refreshed.jobOptions?.swiftBatchCount == 8)
+        #expect(try selected.archive(in: path) == archive)
+        await #expect(throws: HostSettingsError.self) {
+            try await coordinator.saveJobOptions(.init(swiftBuild: .release("v1.2.4")))
+        }
+        #expect(try coordinator.optionsForJobs().swiftBuild == selected)
+        await #expect(throws: HostSettingsError.self) {
+            try await selected.install(archive.dropLast(), in: path)
+        }
+        #if arch(arm64)
+        let package = try VMSwiftBuild(selected, in: path)
+        let task = VMTask.run(jit: "one-job", swiftBuild: package)
+        var fds: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer { for fd in fds { close(fd) } }
+        let hostWire = try VMWire(fds[0])
+        let guestWire = try VMWire(fds[1])
+        async let sent: Void = hostWire.send(task, limit: VMWire.jobLimit)
+        let received = try await guestWire.receive(VMTask.self, timeout: .seconds(5), limit: VMWire.jobLimit)
+        try await sent
+        guard case .run(_, _, _, let incoming?) = received else {
+            Issue.record("The guest did not receive Swift Build.")
+            return
+        }
+        for index in 1...2 {
+            let home = root.appending(component: "Guest-\(index)")
+            try await incoming.prepare(in: home)
+            let copy = try selected.executable(in: home)
+            #expect(try Data(contentsOf: copy) == Data("original".utf8))
+            try Data("guest".utf8).write(to: copy)
+        }
+        #expect(try Data(contentsOf: installed) == Data("original".utf8))
+        #endif
+        for (edits, downloading, resume) in saves {
+            let previous = Task {
+                try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(9), swiftBuild: .release("latest")))
+            }
+            for await _ in downloading.stream {}
+            try await coordinator.saveJobOptions(edits)
+            resume.continuation.finish()
+            if edits.entries[.environment] != nil {
+                let before = try await previous.value
+                #expect(before["environment"] == "1")
+                #expect(try coordinator.optionsForJobs().swiftBatchCount == 9)
+            } else {
+                await #expect(throws: HostSettingsError.self) { _ = try await previous.value }
+                #expect(try coordinator.optionsForJobs().swiftBatchCount == 7)
+            }
+        }
+        let cleared = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(cleared.jobOptions?.swiftBuild == nil)
+        #expect(cleared.jobOptions?.swiftBatchCount == 7)
+
+        // The installer outlives its connection. A new connection sees the previous
+        // settings again after the coordinator switches back to the runner default.
+        let installing = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        defer { finish.continuation.finish() }
+        var superseded = try #require(cleared.jobOptions)
+        superseded.swiftBuild = selected
+        let pending = Task {
+            defer { installing.continuation.finish() }
+            try await runner.applyJobOptions(superseded, from: mac.id, archive: archive) { release, bytes, root in
+                installing.continuation.finish()
+                for await _ in finish.stream {}
+                try await release.install(bytes, in: root)
+            }
+        }
+        for await _ in installing.stream {}
+        let confirmed = try await macs.synchronizedSettings(of: mac, at: endpoint)
+        #expect(confirmed.jobOptions == cleared.jobOptions)
+        finish.continuation.finish()
+        await #expect(throws: HostSettingsError.self) { try await pending.value }
+        #expect(try runner.optionsForJobs() == cleared.jobOptions)
+        environment["XCODE_RUNNER_SWIFT_BUILD"] = nil
+        #expect(try HostInstallation.hostedConfiguration(environment: environment, overridesBuildService: true)?.buildServiceExecutableURL == nil)
+        #expect(try HostInstallation.hostedConfiguration(environment: environment)?.buildServiceExecutableURL?.path == localService.path)
+        #expect(files.isExecutableFile(atPath: installed.path))
+        await runner.management.shutDown()
+        await macs.shutDown()
+    }
+
+    private func checkStalledPackageDelivery(_ coordinator: HostSettingsModel, in root: URL) async throws {
+        let dispatch = coordinator.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [22, 23, 24])
+        try dispatch.restore(in: root)
+        dispatch.open(intake)
+        defer { dispatch.close(intake) }
+
+        let selected = try #require(coordinator.jobOptions?.swiftBuild)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        let legacy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let unsupported = Task.immediate {
+            try await dispatch.offer(legacy, pinned: nil, supportsSwiftBuild: false) { job in
+                #expect(job.swiftBuild == nil)
+            }
+        }
+        let plan = dispatch.plan([.init(id: 1, fullName: "owner/Project1", isPrivate: false, visibility: "public")], for: legacy.mac)
+        #expect(plan.readySlots.isEmpty && plan.errors[1] != nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        let defaults = coordinator.installation.hostRoot.appending(path: "JobDefaults/options.json")
+        let contents = try Data(contentsOf: defaults)
+        try Data("invalid".utf8).write(to: defaults)
+        coordinator.refreshJobOptions()
+        #expect(coordinator.jobOptionsReadError != nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        try contents.write(to: defaults)
+        try await coordinator.saveJobOptions(.init(swiftBuild: .runnerDefault))
+        let resumed = try await unsupported.value
+        #expect(resumed.runnerID == 22)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try await dispatch.finish(legacy, id: resumed.id, error: nil)
+        _ = try coordinator.installation.parameters.update(.init(swiftBuild: .release(selected.version)), release: selected)
+        coordinator.refreshJobOptions()
+
+        for withdrawn in [true, false] {
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+            let clock = ManualClock()
+            let sending = AsyncStream<Void>.makeStream()
+            let offered = AsyncStream<UUID>.makeStream()
+            let notified = Mutex(false)
+            let requests = AsyncStream<HostLinkRequest>.makeStream()
+            let stalled = AsyncStream<Void>.makeStream()
+            let pickup = Task {
+                defer { sending.continuation.finish(); offered.continuation.finish() }
+                try await HostLink.$clock.withValue(clock) {
+                    try await dispatch.transfer(.init(mac: UUID(), number: 1), pinned: nil, reply: { message in
+                        switch message {
+                        case .runnerJob(let job):
+                            offered.continuation.yield(job.id)
+                            requests.continuation.yield(.requestSwiftBuild(job.id))
+                        case .runnerWithdrawn:
+                            #expect(await transport.requests.last?.httpMethod == "POST")
+                            notified.withLock { $0 = true }
+                        case .swiftBuild:
+                            sending.continuation.finish()
+                            for await _ in stalled.stream {}
+                            try Task.checkCancellation()
+                        default: throw HostLinkError.unexpectedReply
+                        }
+                    }, next: {
+                        var iterator = requests.stream.makeAsyncIterator()
+                        guard let request = await iterator.next() else { throw CancellationError() }
+                        return request
+                    }, paired: { true })
+                }
+            }
+            defer { pickup.cancel() }
+            for await _ in sending.stream {}
+            if withdrawn {
+                var iterator = offered.stream.makeAsyncIterator()
+                let id = try #require(await iterator.next())
+                try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+                stalled.continuation.finish()
+                requests.continuation.yield(.runnerReceived(id))
+                await #expect(throws: CancellationError.self) { try await pickup.value }
+            } else {
+                try await clock.waitForTimer(after: PairedMacs.changeTimeout)
+                clock.advance(by: PairedMacs.changeTimeout)
+                await #expect(throws: HostLinkError.timedOut) { try await pickup.value }
+            }
+            #expect(notified.withLock { $0 } == withdrawn)
+            #expect(await transport.requests.last?.httpMethod == "DELETE")
+        }
+    }
+
     @Test func aMacChangesEndpointsWhileReceivingJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2311,10 +2648,10 @@ struct HostPairingTests {
         defer { await closeAuditLogs(coordinator, worker) }
         let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        try coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "en")]]))
+        try await coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "en")]]))
 
         @Sendable @MainActor func answer(_ request: HostLinkRequest) async throws -> HostLinkReply {
-            if case .syncJobOptions(let options) = request { try worker.applyJobOptions(options, from: mac.id) }
+            if case .syncJobOptions(let options, let archive) = request { try await worker.applyJobOptions(options, from: mac.id, archive: archive) }
             return await worker.answer(.read)
         }
 
@@ -2333,7 +2670,13 @@ struct HostPairingTests {
         let first = Task { await macs.checkStatus(of: mac.id, at: old.endpoint) }
         var arrivals = requested.stream.makeAsyncIterator()
         _ = await arrivals.next()
-        try coordinator.saveJobOptions(.init([.environment: []]))
+        let snapshot = await coordinator.managedMacsRelay.answer(.read(refreshing: mac.id), from: nil, on: coordinator)
+        guard case .macs(let report) = snapshot.reply else {
+            release.continuation.finish()
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(report.macs.first?.status == .online)
+        try await coordinator.saveJobOptions(.init([.environment: []]))
         let moved = Task { await macs.checkStatus(of: mac.id, at: replacement.endpoint) }
         try await waitUntil { macs.endpoint(for: mac) == replacement.endpoint }
         // The old write completes after the endpoint changes. The new read must observe that write.
@@ -2362,7 +2705,7 @@ struct HostPairingTests {
         let firstRead = AsyncStream<Void>.makeStream()
         let resumeRead = AsyncStream<Void>.makeStream()
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            if case .syncJobOptions(let options) = request { try await worker.applyJobOptions(options, from: mac.id) }
+            if case .syncJobOptions(let options, let archive) = request { try await worker.applyJobOptions(options, from: mac.id, archive: archive) }
             let snapshot = await worker.answer(.read)
             if case .settings(.read) = request, concurrentReads.withLock({ value in
                 guard let count = value else { return false }
@@ -2383,15 +2726,19 @@ struct HostPairingTests {
         let started = AsyncStream<Void>.makeStream()
         let two = Task {
             started.continuation.yield(())
-            return try await macs.synchronizedSettings(of: mac, at: runner.endpoint)
+            return try await macs.synchronizedSettings(beforeRegistering: mac.id)
         }
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
+        defer { resumeRead.continuation.finish() }
+        let explicit = RemoteOperation.Command.xcode(.init(.build, arguments: ["--environment=SWBBUILDSERVICE_PATH=/custom"]))
+        let independent = try await macs.synchronizedSettings(of: mac, at: runner.endpoint, for: explicit)
+        #expect(independent.jobOptions == worker.jobOptions)
         let options = [HostJobOptions.Entry(name: "DEVELOPER_DIR", value: "")]
-        try coordinator.saveJobOptions(.init([.environment: options]))
+        try await coordinator.saveJobOptions(.init([.environment: options]))
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
-        #expect(concurrentReads.withLock { $0 } == 1)
+        #expect(concurrentReads.withLock { $0 } == 2)
         #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
         #expect(try coordinator.distributionDeveloperDirectory() == "")
         #expect(try worker.distributionDeveloperDirectory() == "")
@@ -3177,7 +3524,7 @@ struct HostPairingTests {
         _ = try await pair(host.managedMacs, with: runner.management)
         var options = HostJobOptions()
         options.environment = [.init(name: "GROUP", value: "managed")]
-        try runner.applyJobOptions(options, from: #require(runner.management.coordinator?.id))
+        try await runner.applyJobOptions(options, from: #require(runner.management.coordinator?.id))
         let file = runner.installation.hostRoot.appending(path: "JobDefaults/options.json")
         try Data("damaged".utf8).write(to: file)
         await runner.management.stopManagement()
@@ -3312,6 +3659,11 @@ struct HostPairingTests {
         managed.management.start()
         try await waitForObservation { managed.management.managementPort.map { $0 != stoppedPort } ?? false }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
+        let defaults = managed.installation.hostRoot.appending(path: "JobDefaults/options.json")
+        try FileManager.default.createDirectory(at: defaults.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("damaged".utf8).write(to: defaults)
+        managed.refreshJobOptions()
+        #expect(managed.jobOptionsReadError != nil)
         await coordinator.github.synchronize()
         #expect(coordinator.github.errorMessage == nil)
         #expect(try RunnerDirectory(url: newRunnerFolder).isRemoved())
@@ -5839,7 +6191,7 @@ struct HostPairingTests {
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9, 10])
         try dispatch.restore(in: root)
         dispatch.open(intake)
-        let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil)
+        let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil, supportsSwiftBuild: true)
         try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
             try await link.send(request)
             try await waitUntil { await dispatch.capacity(for: 1) == 1 }
@@ -6561,7 +6913,7 @@ struct HostPairingTests {
         let mountedVolumes = try #require(runner.externalVolumes)
         var ownDefaults = HostJobOptions()
         ownDefaults.environment = [.init(name: "RUN_GROUP", value: "local")]
-        try runner.saveJobOptions(.init([.environment: ownDefaults.environment]))
+        try await runner.saveJobOptions(.init([.environment: ownDefaults.environment]))
         let managed = try await pair(host.managedMacs, with: runner.management)
         try await waitForObservation { runner.management.managementPort != nil }
         runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
@@ -6597,9 +6949,10 @@ struct HostPairingTests {
         overview[jobOptions: .buildSettings] = [batchMode]
         overview[jobOptions: .environment] = [enabled, disabled]
         overview.save()
-        try await waitUntil { !overview.isSaving }
+        try await waitForObservation { !overview.isSaving }
         #expect(overview.jobOptionsError == nil)
         #expect(host.jobOptions?.environment == [enabled, disabled])
+        try await waitForObservation { runner.jobOptions == host.jobOptions?.enabledEntries }
         #expect(runner.jobOptions?.swiftBatchCount == 10)
         overview.swiftBatchCount = nil
         #expect(runner.jobOptions?.environment == [enabled])
@@ -8677,7 +9030,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         defer { await closeAuditLogs(host) }
-        try host.saveJobOptions(.init(swiftBatching: .fixed(12)))
+        try await host.saveJobOptions(.init(swiftBatching: .fixed(12)))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
@@ -8974,7 +9327,7 @@ struct HostPairingTests {
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root,
             githubRepository: knownRepository ? repository : nil)
         defer { await closeAuditLogs(host) }
-        try host.saveJobOptions(.init(swiftBatching: .fixed(9)))
+        try await host.saveJobOptions(.init(swiftBatching: .fixed(9)))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 3)
         await host.refreshPoolStatus()

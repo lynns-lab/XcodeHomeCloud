@@ -19,7 +19,7 @@ package struct ArchiveTools {
     }
 
     private func command(_ executable: String, _ arguments: [String], step: String, archiveStep: Bool = false,
-                         capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
+                         capture: Bool = false, inheriting descriptor: Int32? = nil, buildService: URL? = nil) async throws -> String {
         if archiveStep { try Task.checkCancellation() }
         let log = root.appending(path: "build.log")
         let fd = open(log.path, (archiveStep ? O_RDWR : O_WRONLY) | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
@@ -27,6 +27,7 @@ package struct ArchiveTools {
         defer { close(fd) }
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
         if let developer { environment["DEVELOPER_DIR"] = developer }
+        if let buildService { environment["SWBBUILDSERVICE_PATH"] = buildService.path(percentEncoded: false) }
         var platform = PlatformOptions()
         platform.inheritRemoteOperation(lease, slot: descriptor)
         if archiveStep {
@@ -96,12 +97,13 @@ package struct ArchiveTools {
                 "DEVELOPMENT_TEAM=\(job.team)", "CODE_SIGNING_ALLOWED=NO", "CURRENT_PROJECT_VERSION=\(job.number)"]
     }
 
-    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32, xcodebuild: String = "/usr/bin/xcodebuild") async throws {
+    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32, xcodebuild: String = "/usr/bin/xcodebuild",
+                         buildService: URL? = nil) async throws {
         let checkout = root.appending(path: "Source")
         try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
         _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout", archiveStep: true)
         let args = try Self.buildArguments(job, source: checkout, root: root)
-        _ = try await command(xcodebuild, args, step: "Archive", archiveStep: true, inheriting: slot)
+        _ = try await command(xcodebuild, args, step: "Archive", archiveStep: true, inheriting: slot, buildService: buildService)
         try await verify(job, applications: archiveURL.appending(path: "Products/Applications"), signed: false)
         _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive", archiveStep: true)
     }

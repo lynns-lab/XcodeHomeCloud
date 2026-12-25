@@ -217,26 +217,31 @@ final class PublicRunnerControls {
 
     private func requestJob(at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob {
         let pinned = controls.pinnedRepositoryID
+        let supportsSwiftBuild = worker?.supportsSwiftBuild == true
         while true {
             try controls.checkAdmission(slot: number)
             state = .waitingForJob
             do {
                 if let coordinator {
                     return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
-                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned))
-                        guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned, supportsSwiftBuild: supportsSwiftBuild))
+                        guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
                         try await self.claim(job.repositoryID, name: job.repository)
-                        try await link.send(.runnerReceived(job.id))
-                        guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                        try await HostLink.within(PairedMacs.changeTimeout) {
+                            try await job.acknowledge(over: link, root: self.controls.installation.hostRoot)
+                        }
                         return job
                     }
                 }
                 guard let host = controls.host else { throw HostLinkError.unexpectedReply }
-                return try await host.github.dispatch.offer(location, pinned: pinned) { job in
+                return try await host.github.dispatch.offer(location, pinned: pinned, supportsSwiftBuild: supportsSwiftBuild) { job in
                     try await self.claim(job.repositoryID, name: job.repository)
                 }
             } catch let pause as PublicRunnerControls.Paused {
                 throw pause
+            } catch let failure as HostSettingsError {
+                release()
+                throw failure
             } catch {
                 release()
                 try Task.checkCancellation()
@@ -626,7 +631,7 @@ extension VMImage {
                                     let signing = ReleaseSigning(repository: job.repositoryID, runner: job.runnerID, publicVM: true)
                                     await signing.serve(listener.signingWire, coordinator: coordinator, settings: settings, localVM: pairing)
                                 }()
-                                try await Self.dispatchJob(on: wire, job: job, cacheWire: listener.cacheWire, openCache: { runner in
+                                try await Self.dispatchJob(on: wire, job: job, root: installation.hostRoot, cacheWire: listener.cacheWire, openCache: { runner in
                                     guard let cache, await cache.hasPublicCache(for: job.repositoryID) else { return nil }
                                     return CompilerJobSession { run in
                                         let identity = CompilerJobID(run: run, runner: runner, name: location.name)
@@ -778,7 +783,7 @@ extension VMImage {
     }
 
     static func dispatchJob(
-        on wire: VMWire, job: GitHubRunnerJob,
+        on wire: VMWire, job: GitHubRunnerJob, root: URL = HostInstallation().hostRoot,
         cacheWire: VMWire? = nil, openCache: @MainActor (Int) async -> CompilerJobSession? = { _ in nil },
         measured: (CompilationCacheUsage) -> Void = { _ in }, audit: RunnerAudit? = nil,
         launched: @escaping @MainActor @Sendable () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
@@ -788,11 +793,12 @@ extension VMImage {
             let session = cacheWire == nil ? nil : await openCache(job.runnerID)
             async let _: Void = serveCompiler(session, on: cacheWire)
             let access = session != nil
+            let swiftBuild = try job.swiftBuild.map { try VMSwiftBuild($0, in: root) }
             if let policy = job.policy {
-                let task = VMTask.networkJob(jit: job.jit, repositoryID: job.repositoryID, policy: policy, cache: access, swiftBatchCount: job.swiftBatchCount)
+                let task = VMTask.networkJob(jit: job.jit, repositoryID: job.repositoryID, policy: policy, cache: access, swiftBatchCount: job.swiftBatchCount, swiftBuild: swiftBuild)
                 try await wire.send(task, limit: VMWire.jobLimit)
             } else {
-                try await wire.send(VMTask.run(jit: job.jit, cache: access, swiftBatchCount: job.swiftBatchCount))
+                try await wire.send(VMTask.run(jit: job.jit, cache: access, swiftBatchCount: job.swiftBatchCount, swiftBuild: swiftBuild), limit: VMWire.jobLimit)
             }
             // GitHub permits five days of execution in addition to listener startup and pickup.
             let outcome = try await withThrowingTaskGroup(of: (VMReport, TimeInterval)?.self) { group in

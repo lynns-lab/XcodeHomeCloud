@@ -197,10 +197,12 @@ struct HostSettingsBridgeTests {
 
         var wire = try fields(HostSettingsReport(settings))
         wire.removeValue(forKey: "buildProvenance")
+        wire.removeValue(forKey: "isInstallingSwiftBuild")
         func decode(_ fields: [String: Any]) throws -> HostSettingsReport {
             try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         let older = try decode(wire)
+        #expect(older.isInstallingSwiftBuild == nil)
         #expect(older.defaultPoolError == nil)
         #expect(older.runnerLabelsReadError == nil)
         #expect(older.storageReadError == nil)

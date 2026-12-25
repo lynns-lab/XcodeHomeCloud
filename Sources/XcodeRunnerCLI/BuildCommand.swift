@@ -192,7 +192,9 @@ struct BuildOptions: ParsableArguments {
             throw ValidationError("--warm-cache needs fresh DerivedData. Omit --derived-data and -derivedDataPath.")
         }
         let processEnvironment = ProcessInfo.processInfo.environment
-        let host = try HostInstallation.hostedConfiguration()
+        let requestedEnvironment = try Self.assignments(environment)
+        let explicitService = requestedEnvironment["SWBBUILDSERVICE_PATH"]
+        let host = try HostInstallation.hostedConfiguration(overridesBuildService: explicitService != nil || buildServicePath != nil)
         if host == nil, !local, action != .testWithoutBuilding, HostApp.executable() != nil,
            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
             try runRemotely(action, warmCache: warmCache)
@@ -260,7 +262,7 @@ struct BuildOptions: ParsableArguments {
         } else {
             cache = nil
         }
-        request.environment = try Self.assignments(environment)
+        request.environment = requestedEnvironment
         // The worker provides the same default Xcode as its routing labels. Workflow and CLI overrides
         // still apply, even if the coordinator's job defaults changed after it registered the labels.
         let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
@@ -288,6 +290,9 @@ struct BuildOptions: ParsableArguments {
             let coordinator = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
             try host.jobOptions.options(managedBy: coordinator).apply(to: &request)
             if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
+            if processEnvironment["XCODE_RUNNER_SWIFT_BUILD"] != nil {
+                request.environment["SWBBUILDSERVICE_PATH"] = explicitService
+            }
         }
         if clientCheckout != nil, processEnvironment["XCODE_RUNNER_REPOSITORY_INPUT"] == "1" {
             unsetenv("XCODE_RUNNER_REPOSITORY_INPUT")

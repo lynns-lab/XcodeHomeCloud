@@ -322,6 +322,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let buildServiceError: String?
     let jobOptions: HostJobOptions?
     let jobOptionsReadError: String?
+    let swiftBuildInstalled: Bool?
+    let isInstallingSwiftBuild: Bool?
     let canApplyPoolConfiguration: Bool
     let canEditStorage: Bool
     let canRestart: Bool
@@ -372,6 +374,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         savedBuildServiceIsMissing = settings.savedBuildServiceIsMissing
         buildServiceError = settings.buildServiceError
         jobOptions = settings.jobOptions
+        swiftBuildInstalled = settings.swiftBuildInstalled
+        isInstallingSwiftBuild = settings.pendingSwiftBuild != nil
         jobOptionsReadError = settings.jobOptionsReadError
         canApplyPoolConfiguration = settings.canApplyPoolConfiguration
         canEditStorage = settings.canEditStorage
@@ -754,11 +758,26 @@ final class HostSettingsModel {
     }
     private(set) var savedBuildServiceIsMissing = false
     private(set) var buildServiceError: String?
-    private(set) var jobOptions: HostJobOptions?
+    private(set) var jobOptions: HostJobOptions? {
+        didSet {
+            refreshSwiftBuildStatus()
+            if let jobOptions, jobOptions.swiftBuild == nil, oldValue == nil || oldValue?.swiftBuild != nil {
+                github.dispatch.schedule()
+            }
+        }
+    }
     private(set) var jobOptionsReadError: String?
+    private(set) var swiftBuildInstalled: Bool?
+    @ObservationIgnored fileprivate private(set) var pendingSwiftBuild: UUID?
+
+    // Local views reuse this sample. Synchronization checks the receipt on every read.
+    private func refreshSwiftBuildStatus() {
+        swiftBuildInstalled = jobOptions?.swiftBuild?.isInstalled(in: installation.hostRoot)
+    }
 
     /// A pairing change immediately selects the new owner's defaults, even on read-only storage.
-    func refreshJobOptions() {
+    func refreshJobOptions(managementChanged: Bool = false) {
+        if managementChanged { pendingSwiftBuild = nil }
         do { _ = try optionsForJobs() }
         catch {
             jobOptions = nil
@@ -773,14 +792,64 @@ final class HostSettingsModel {
         return options
     }
 
-    func saveJobOptions(_ edits: HostJobOptions.Edits) throws {
+    @discardableResult
+    func saveJobOptions(_ edits: HostJobOptions.Edits) async throws -> [String: String] {
         guard management.coordinator == nil else { throw HostSettingsError("Edit job defaults on the coordinator.") }
-        jobOptions = try installation.parameters.update(edits)
+        let release: SwiftBuildRelease?
+        switch edits.swiftBuild {
+        case .release(let selection):
+            let id = UUID()
+            pendingSwiftBuild = id
+            let initial = jobOptions
+            defer { if pendingSwiftBuild == id { pendingSwiftBuild = nil } }
+            release = try await github.installSwiftBuild(selection)
+            guard management.coordinator == nil, pendingSwiftBuild == id else {
+                throw HostSettingsError("The Swift Build selection changed during the download. The previous request was not applied.")
+            }
+            guard edits.swiftBatching == nil || initial?.swiftBatchCount == jobOptions?.swiftBatchCount,
+                  edits.entries.keys.allSatisfy({ initial?[$0] == jobOptions?[$0] }) else {
+                throw HostSettingsError("Job defaults changed during the download. Reload them before saving these edits.")
+            }
+        case .runnerDefault:
+            pendingSwiftBuild = nil
+            release = nil
+        case nil: release = nil
+        }
+        let previous = HostSettingsReport(self).auditValues("jobDefaults")
+        jobOptions = try installation.parameters.update(edits, release: release) { options in
+            // A fresh Mac needs both the enabled defaults and the archive in one frame.
+            if let release = options.swiftBuild {
+                let archive = try Data(contentsOf: release.archiveURL(in: installation.hostRoot), options: .mappedIfSafe)
+                let message = HostLinkRequest.syncJobOptions(options.enabledEntries, archive: archive)
+                _ = try HostLink.payload(message, binary: message.isChunk, limit: HostLink.messageLimit)
+            }
+        }
         jobOptionsReadError = nil
+        recordSetting("jobDefaults", previous: previous, current: HostSettingsReport(self).auditValues("jobDefaults"))
+        return previous
     }
 
-    func applyJobOptions(_ options: HostJobOptions, from coordinator: UUID) throws {
+    func applyJobOptions(
+        _ options: HostJobOptions, from coordinator: UUID, archive: Data? = nil,
+        install: (SwiftBuildRelease, Data, URL) async throws -> Void = { try await $0.install($1, in: $2) }
+    ) async throws {
         guard management.coordinator?.id == coordinator else { throw HostSettingsError("Only the coordinator can supply job defaults.") }
+        // A reconnect may deliver a newer snapshot while the previous package is unpacking.
+        pendingSwiftBuild = nil
+        if let release = options.swiftBuild {
+            if let archive {
+                let id = UUID()
+                pendingSwiftBuild = id
+                defer { if pendingSwiftBuild == id { pendingSwiftBuild = nil } }
+                try await install(release, archive, installation.hostRoot)
+                try Task.checkCancellation()
+                guard management.coordinator?.id == coordinator, pendingSwiftBuild == id else {
+                    throw HostSettingsError("Job defaults changed during installation. The previous settings were not applied.")
+                }
+            } else if release != jobOptions?.swiftBuild, !release.isInstalled(in: installation.hostRoot) {
+                throw HostSettingsError("Waiting for the coordinator to send Swift Build.")
+            }
+        }
         try installation.parameters.inherit(options, from: coordinator)
         jobOptions = options
         jobOptionsReadError = nil
@@ -1160,6 +1229,7 @@ final class HostSettingsModel {
 
     /// Reads the saved build service, which the CLI and MCP can change.
     private func refreshBuildService() {
+        refreshSwiftBuildStatus()
         do {
             savedBuildService = try installation.buildServiceExecutableURL()
             buildServiceError = nil
@@ -1336,22 +1406,19 @@ final class HostSettingsModel {
     /// Answers a paired Mac's request to read or change this Mac's settings, the way this Mac's window does.
     func answer(_ request: HostSettingsRequest, requester: UUID? = nil) async -> HostLinkReply {
         let field = request.auditedField
-        let previous = field.map { HostSettingsReport(self).auditValues($0) }
+        var previous = field == "jobDefaults" ? nil : field.map { HostSettingsReport(self).auditValues($0) }
         do {
             switch request {
-            case .read: break
+            case .read: refreshSwiftBuildStatus()
             case .prepareVM(let setup): try prepareVM(setup)
             case .changeVM(let operation, let target): try await changeVM(operation, target: target, requester: requester, source: "service")
             case .configureRunner(let changes), .configureSharedRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
             case .saveBuildService(let path): try saveBuildService(path)
-            case .saveJobOptions(let options):
-                try saveJobOptions(options)
-                if let previous {
-                    recordSetting("jobDefaults", previous: previous, current: HostSettingsReport(self).auditValues("jobDefaults"))
-                }
-                await managedMacs.distributeJobOptions()
+            case .saveJobDefaults(let options):
+                previous = try await saveJobOptions(options)
+                managedMacs.distributeJobOptions()
             case .setPaused(let isPaused): try savePaused(isPaused, requester: requester, source: "service")
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
             case .restart:
@@ -1417,7 +1484,7 @@ final class HostSettingsModel {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
         case .configureRunner(let changes), .configureSharedRunner(let changes): changes.changesLimits
-        case .saveRunnerLabels, .saveXcode, .saveJobOptions: true
+        case .saveRunnerLabels, .saveXcode, .saveJobDefaults: true
         default: false
         }
         if registersRunners, registrationsChanged { await github.synchronize() }
