@@ -13,13 +13,41 @@ struct RunnerHostProbe {
             home = .homeDirectory
         }
         let actions = Actions(home: home)
-        RunnerHostApplication.main(authorization: { id, issueToken in
+        RunnerHostApplication.main(probe: (authorize: { id, issueToken in
             guard !FileManager.default.fileExists(atPath: home.appending(path: "disconnected").path) else {
                 try Data().write(to: home.appending(path: "denied-\(id)"))
                 throw CocoaError(.userCancelled)
             }
             return issueToken ? .init(repository: "fixture/Project", registrationToken: String(id)) : nil
-        }, transport: { try await actions.send($0) })
+        }, transport: { try await actions.send($0) }, waitForRetry: { id in
+            let denied = home.appending(path: "denied-\(id)")
+            guard FileManager.default.fileExists(atPath: denied.path) else {
+                try await Task.sleep(for: .seconds(60))
+                return
+            }
+            try await waitForReconnect(home.appending(path: "disconnected"))
+            try FileManager.default.removeItem(at: denied)
+        }))
+    }
+
+    /// The fixture removes this marker once it has checked that the disconnected runner was refused.
+    private static func waitForReconnect(_ marker: URL) async throws {
+        let file = open(marker.path, O_EVTONLY | O_CLOEXEC)
+        guard file >= 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        let (events, done) = AsyncStream<Void>.makeStream()
+        let changes = DispatchSource.makeFileSystemObjectSource(fileDescriptor: file, eventMask: .delete, queue: .global())
+        changes.setEventHandler { done.finish() }
+        changes.setRegistrationHandler {
+            if !FileManager.default.fileExists(atPath: marker.path) { done.finish() }
+        }
+        changes.setCancelHandler { close(file) }
+        changes.activate()
+        defer { changes.cancel() }
+        for await _ in events {}
+        try Task.checkCancellation()
     }
 }
 

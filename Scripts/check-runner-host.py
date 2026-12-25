@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the XcodeHomeRunner process against service fixtures and a launchd job."""
 from datetime import datetime
+import concurrent.futures
 import json
 import fcntl
 import os
@@ -12,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from execution_pool_probe import build_probe
@@ -43,6 +45,7 @@ assert subprocess.check_output([cli, '--version'], text=True).strip() == f"xcode
 
 # Steps wait for the state they need. This limit only reports a process that hangs.
 HANG_LIMIT = 120
+interrupted = threading.Event()
 
 
 def wait_for(predicate, description, seconds=HANG_LIMIT):
@@ -50,7 +53,8 @@ def wait_for(predicate, description, seconds=HANG_LIMIT):
     while time.monotonic() < deadline:
         if predicate():
             return
-        time.sleep(0.1)
+        if interrupted.wait(0.1):
+            raise KeyboardInterrupt
     raise AssertionError(description)
 
 
@@ -179,6 +183,14 @@ def stop_host(host, runners):
                 if alive(pid): os.kill(pid, signal.SIGTERM)
 
 
+def timeline_records(timeline):
+    if not timeline.exists():
+        return []
+    # The service appends complete lines. A concurrent read may end inside the latest line.
+    complete_lines = timeline.read_bytes().split(b'\n')[:-1]
+    return [json.loads(line) for line in complete_lines]
+
+
 def fixture(root, name):
     directory = root / name
     directory.mkdir()
@@ -190,12 +202,14 @@ def fixture(root, name):
     (directory / '.xcode-home-runner-job.json').write_text(json.dumps({
         'name': name + '-ci-fixture', 'repositoryID': zlib.crc32(name.encode()), 'labels': ['fixture']}))
     (directory / '.xcode-runner-host').touch()
-    (directory / 'worker.py').write_text('''import json, os, signal, time
+    (directory / 'worker.py').write_text('''import fcntl, json, os, signal
 from pathlib import Path
 def stop(*args):
     Path('stopping').touch()
-    delay = Path('stop-delay')
-    if delay.exists(): time.sleep(float(delay.read_text()))
+    gate = Path('stop-gate')
+    if gate.exists():
+        with gate.open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
     Path('stopped').touch()
     raise SystemExit(0)
 signal.signal(signal.SIGINT, stop)
@@ -208,7 +222,7 @@ pending.write_text(json.dumps({'pid':os.getpid(), 'group':os.getpgrp(),
                               'storage':os.environ.get('XCODE_RUNNER_HOST_STORAGE_DIRECTORY'),
                               'hostRoot':os.environ.get('XCODE_RUNNER_HOST_ROOT')}))
 pending.replace('pid.json')
-while True: time.sleep(1)
+while True: signal.pause()
 ''')
     (directory / 'fixture-job.sh').write_text('''#!/bin/bash
 trap 'kill -INT "$PID"' TERM INT
@@ -256,8 +270,8 @@ with tempfile.TemporaryDirectory(prefix='Client test ') as temporary:
 # The probe runs the same service with a local Actions message queue and a registration grant.
 executable = str(Path(sys.argv[3]).resolve()) if len(sys.argv) == 4 else str(build_probe(scripts.parent, 'RunnerHostProbe'))
 
-with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as temporary:
-    root = Path(temporary)
+
+def check_service(root):
     home = root / 'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     installed_cli = host_root/'bin/xcode-runner'
@@ -324,7 +338,6 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as tempora
     # Like the installed app, launchd's executable lives on the Mac even when the checkout is on a removable volume.
     launchd_executable = shutil.copy2(executable, root/'RunnerHostProbe')
     launched = fixture(runners, 'launchd')
-    (launched/'stop-delay').write_text('8')
     label = f'lynnpd.xcodehomerunner.test.{os.getpid()}'
     target = f'gui/{os.getuid()}/{label}'
     plist = root/'service.plist'
@@ -343,13 +356,15 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as tempora
                 if output.exists(): print(output.name, output.read_text()[-2000:], file=sys.stderr)
             raise
         process = json.loads((launched/'pid.json').read_text())
-        subprocess.run(['launchctl','kill','SIGKILL',target],check=True)
-        wait_for(lambda:(launched/'stopping').exists(), 'Old service did not start shutdown')
-        # The old helper still owns the lock during this delayed shutdown.
-        assert alive(process['pid'])
-        failed_start = subprocess.run(arguments, capture_output=True, timeout=HANG_LIMIT)
-        assert failed_start.returncode != 0 and b'Another XcodeHomeRunner service' in failed_start.stderr
-        assert json.loads((launched/'pid.json').read_text())['pid'] == process['pid']
+        with (launched/'stop-gate').open('wb') as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            subprocess.run(['launchctl','kill','SIGKILL',target],check=True)
+            wait_for(lambda:(launched/'stopping').exists(), 'Old service did not start shutdown')
+            # The old helper must hold the service lock until its worker exits.
+            wait_for(lambda: b'Another XcodeHomeRunner service' in (root/'launchd.stderr').read_bytes(),
+                     'LaunchAgent did not retry while the old worker held the service lock')
+            assert alive(process['pid'])
+            assert json.loads((launched/'pid.json').read_text())['pid'] == process['pid']
         wait_for(lambda:not alive(process['pid']), 'Runner helper left a runner alive after the service crashed')
         # The installed LaunchAgent retries while any old helper holds the shared ownership lock.
         wait_for(lambda:json.loads((launched/'pid.json').read_text())['pid'] != process['pid'],
@@ -379,9 +394,9 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as tempora
     assert rejected.returncode != 0 and b'certificate signing identity' in rejected.stderr
     assert not (root/'home/Applications').exists()
 
+
 # A paused runner stops the services of idle runners, lets a runner finish its job, and starts them again when resumed.
-with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
-    root = Path(temporary)
+def check_pause(root):
     home = root/'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -394,9 +409,27 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
         try:
             wait_for(lambda:(idle/'subscribed').exists() and (busy/'pid.json').exists(), 'Runner did not accept its job')
             busy_pid = json.loads((busy/'pid.json').read_text())['pid']
+            timeline = host_root/'logs/github-job-timeline.jsonl'
+            idle_id = json.loads((idle/'.runner').read_text())['agentId']
+
+            def idle_polls():
+                return [record['capacity'] for record in timeline_records(timeline)
+                        if record['event'] == 'pollSent' and record.get('repositoryID') == idle_id]
+
+            def next_capacity(available):
+                previous = len(idle_polls())
+                def offered():
+                    polls = idle_polls()
+                    return len(polls) > previous and (polls[-1] > 0) == available
+                wait_for(offered, f'Expected available capacity to be {available} after the latest transition')
+
+            next_capacity(True)
             (host_root/'paused').touch()
+            next_capacity(False)
             (idle/'no-work').unlink()
-            time.sleep(3)
+            paused = len(idle_polls())
+            wait_for(lambda: len(idle_polls()) > paused, 'The paused listener did not poll the queued job')
+            assert not any(idle_polls()[paused:])
             assert not (idle/'provisioned').exists() and alive(busy_pid)
             os.kill(busy_pid, signal.SIGTERM)
             wait_for(lambda:not alive(busy_pid), 'The completed job did not exit')
@@ -406,10 +439,11 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
             stop_host(watched.process, runners)
             watched.close()
 
+
 # GitHub jobs use the Xcode recorded with their labels even when discovery would now select another toolchain.
-for remove_xcode, wide_environment in ((None, False), (None, True), ('before-acquire', False), ('during-jit', False)):
-    with tempfile.TemporaryDirectory(prefix='RunnerHost Xcode ') as temporary:
-        root = Path(temporary)
+def check_xcode(parent):
+    for remove_xcode, wide_environment in ((None, False), (None, True), ('before-acquire', False), ('during-jit', False)):
+        root = parent/f'{remove_xcode}-{wide_environment}'
         home = root/'home'
         host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
         runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -511,9 +545,9 @@ printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
                 stop_host(watched.process, runners)
                 watched.close()
 
+
 # One direct build fills the pool. A disconnected coordinator must not stop an accepted job.
-with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
-    root = Path(temporary)
+def check_admission(root):
     home = root/'home'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
     runners.mkdir(parents=True)
@@ -527,13 +561,6 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
     timeline = host_root/'logs/github-job-timeline.jsonl'
     request_id = json.loads((job/'.runner').read_text())['agentId']
 
-    def timeline_records():
-        if not timeline.exists():
-            return []
-        # The service appends complete lines. A concurrent read may end inside the latest line.
-        complete_lines = timeline.read_bytes().split(b'\n')[:-1]
-        return [json.loads(line) for line in complete_lines]
-
     pool.mkdir(parents=True)
     subprocess.run([cli, 'pool', 'configure', '--pool-directory', pool, '--maximum-concurrent-jobs', '1'], check=True, capture_output=True)
     with (pool/'slot-0.lock').open('wb') as slot, (root/'host.log').open('wb') as log:
@@ -541,15 +568,15 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
         host = subprocess.Popen([executable, '--host', '--home-directory', str(home)], stdout=log, stderr=log)
         try:
             wait_for(lambda:any(record['event'] == 'pollSent' and record['capacity'] == 0
-                                for record in timeline_records()), 'Occupied slot was advertised to GitHub')
+                                for record in timeline_records(timeline)), 'Occupied slot was advertised to GitHub')
             assert not list(pool.glob('waiter-*.lock'))
             assert not (job/'provisioned').exists()
             fcntl.flock(slot, fcntl.LOCK_UN)
             wait_for(lambda:(job/'pid.json').exists(), 'No job started after the slot opened')
             wait_for(lambda:any(record['event'] == 'jobStarted' and record.get('runnerID') == request_id
-                                for record in timeline_records()), 'The timeline did not record the GitHub job start')
+                                for record in timeline_records(timeline)), 'The timeline did not record the GitHub job start')
             assert (job/'acquired').exists() and (job/'acknowledged').exists()
-            records = [r for r in timeline_records() if r.get('repositoryID') == request_id]
+            records = [r for r in timeline_records(timeline) if r.get('repositoryID') == request_id]
             offer = next(r for r in records if r['event'] == 'offerReceived')
             assert offer['listener']['labels'] == ['fixture', 'xcode-runnerkit-simulator']
             assert offer['requestedLabels'] == ['fixture'] and offer['workflowRunID'] == 47
@@ -595,8 +622,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             wait_for(lambda:not alive(unused_pid), 'An unused worker kept its slot after GitHub withdrew the job')
             wait_for(reclaim_slot, 'The withdrawn job left its execution slot occupied')
             wait_for(lambda:any(record['event'] == 'admissionEnded' and record.get('repositoryID') == second_id
-                                for record in timeline_records()), 'The timeline did not record the withdrawn assignment')
-            second_records = [record for record in timeline_records() if record.get('repositoryID') == second_id]
+                                for record in timeline_records(timeline)), 'The timeline did not record the withdrawn assignment')
+            second_records = [record for record in timeline_records(timeline) if record.get('repositoryID') == second_id]
             unavailable = next(record for record in second_records if record['event'] == 'listenerUnavailable')
             assigned = next(record for record in second_records if record['event'] == 'assignmentReceived')
             completed = next(record for record in second_records if record['event'] == 'jobCompleted')
@@ -610,8 +637,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
         finally:
             stop_host(host, runners)
 
-with tempfile.TemporaryDirectory(prefix='RunnerHost blocked storage ') as temporary:
-    root = Path(temporary)
+
+def check_blocked_storage(root):
     home = root/'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -675,8 +702,8 @@ with open(sys.argv[1], 'a+b') as coordinator:
         holder.terminate()
         holder.wait(timeout=HANG_LIMIT)
 
-with tempfile.TemporaryDirectory(prefix='RunnerHost stalled filesystem ') as temporary:
-    root = Path(temporary)
+
+def check_stalled_filesystem(root):
     home = root/'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -738,8 +765,8 @@ static const struct { const void *replacement; const void *original; } entry = {
                 host.wait(timeout=HANG_LIMIT)
             watched.close()
 
-with tempfile.TemporaryDirectory(prefix='RunnerHost unavailable storage ') as temporary:
-    root = Path(temporary)
+
+def check_unavailable_storage(root):
     home = root/'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -771,8 +798,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost unavailable storage ') as te
             stop_host(host, runners)
             watched.close()
 
-with tempfile.TemporaryDirectory(prefix='RunnerHost blocked pool ') as temporary:
-    root = Path(temporary)
+
+def check_blocked_pool(root):
     home = root/'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -813,8 +840,8 @@ with open(sys.argv[1], 'a+b') as coordinator:
         holder.wait(timeout=HANG_LIMIT)
     assert json.loads((pool/'configuration.json').read_text())['maximumConcurrentJobs'] == 1
 
-with tempfile.TemporaryDirectory(prefix='RunnerHost storage change ') as temporary:
-    root = Path(temporary)
+
+def check_storage_change(root):
     home = root/'home'
     host_root = home/'Library/Application Support/XcodeRunnerKit.noindex'
     runners = home/'Library/XcodeRunnerKit.noindex/runners'
@@ -885,5 +912,24 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost storage change ') as tempora
             assert (replacement/'Work/retained').read_text() == 'preserved job data'
         finally:
             stop_host(host, runners)
+
+
+def run_check(check):
+    if interrupted.is_set():
+        return
+    with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as temporary:
+        check(Path(temporary))
+
+
+# Each probe has its own home, settings, job queue and execution pool.
+# Start the slow service restarts and the blocked I/O case first.
+checks = (check_service, check_stalled_filesystem, check_xcode, check_storage_change, check_admission,
+          check_pause, check_unavailable_storage, check_blocked_pool, check_blocked_storage)
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as workers:
+    try:
+        list(workers.map(run_check, checks))
+    except KeyboardInterrupt:
+        interrupted.set()
+        raise
 
 print('PASS: client launch without service files, a remote submission handed to the app, pausing and resuming runner services around a job, runner lifecycle, hidden runner discovery, removal of runners unregistered from GitHub, prompt shutdown while storage is locked, recovery when unavailable storage returns, pool-lock independence, storage snapshot, next-launch migration, retained source and credentials, visible failure without listeners, and recovery with another storage folder')

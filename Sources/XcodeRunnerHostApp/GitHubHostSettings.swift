@@ -35,7 +35,7 @@ final class GitHubHostSettings {
     let dispatch = GitHubJobDispatch()
     let native = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobDispatch(workload: $0)) })
     var jobQueues: [GitHubJobDispatch] { [dispatch] + Array(native.values) }
-    @ObservationIgnored var probe: (authorize: RunnerHostApplication.Authorization, transport: GitHubClient.Transport)?
+    @ObservationIgnored var probe: RunnerHostApplication.Probe?
     private let installation: HostInstallation
     private let record: URL
     private let authentication: GitHubAuthentication
@@ -1874,7 +1874,10 @@ extension GitHubHostSettings {
                 trace?.record(.listenerUnavailable)
                 let source = dispatch.workload?.rawValue ?? "Public"
                 FileHandle.standardError.write(Data("\(source) repository \(id): \(error.localizedDescription)\n".utf8))
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                do {
+                    if let probe { try await probe.waitForRetry(id) }
+                    else { try await Task.sleep(for: .seconds(60)) }
+                } catch { return }
             }
         }
     }
