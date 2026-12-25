@@ -756,19 +756,19 @@ struct HostInstallationTests {
         defer { try? files.removeItem(at: root) }
         let now = Date()
         let maintenance = CompilationCacheMaintenance(directory: root)
-        func generation(_ name: String, age: TimeInterval) throws -> URL {
+        func generation(_ name: String, age: TimeInterval, store: String = "builtin") throws -> URL {
             let folder = root.appending(path: name)
-            let generation = folder.appending(path: "builtin/v1.1")
+            let generation = folder.appending(path: "\(store)/v1.1")
             try files.createDirectory(at: generation, withIntermediateDirectories: true)
-            for marker in ["lock", "v1.validation"] {
-                try Data().write(to: folder.appending(path: "builtin/\(marker)"))
+            for marker in store == "plugin" ? ["lock"] : ["lock", "v1.validation"] {
+                try Data().write(to: folder.appending(path: "\(store)/\(marker)"))
             }
             for url in [generation, folder] {
                 try files.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
             }
             return generation
         }
-        let busy = try generation("remote", age: 95_000)
+        let busy = try generation("remote", age: 95_000, store: "plugin")
         let idle = try #require(try maintenance.reserve(root.appending(path: "remote")))
         let modified = try root.appending(path: "remote").resourceValues(forKeys: [.contentModificationDateKey])
         let lastUse = try #require(modified.contentModificationDate)
@@ -776,11 +776,26 @@ struct HostInstallationTests {
         try idle.handle.close()
         let lease = try #require(try maintenance.beginBuild(in: root.appending(path: "remote")))
         let old = try generation("101", age: 94_000)
-        let newer = try generation("102", age: 93_000)
+        let plugin = try generation("101", age: 94_000, store: "plugin")
+        let obsolete = plugin.deletingLastPathComponent().appending(path: "corrupt.0.v1.4")
+        try files.createDirectory(at: obsolete, withIntermediateDirectories: false)
+        maintenance.stage("101")
+        #expect(!files.fileExists(atPath: obsolete.path))
+        let newer = try generation("102", age: 93_000, store: "plugin")
+        let sameNamespace = try generation("102", age: 93_000)
         let recent = try generation("103", age: 86_399)
         let unrelated = try generation("unknown", age: 95_000)
         let unmarked = try generation("104", age: 95_000)
         try files.removeItem(at: unmarked.deletingLastPathComponent().appending(path: "v1.validation"))
+        let invalid = try generation("105", age: 95_000, store: "plugin")
+        let malformed = invalid.deletingLastPathComponent()
+        try files.createSymbolicLink(at: malformed.appending(path: "v1.validation"),
+                                     withDestinationURL: malformed.appending(path: "lock"))
+        let retired = malformed.appending(path: "corrupt.0.v1.1")
+        try files.createDirectory(at: retired, withIntermediateDirectories: false)
+        try files.setAttributes([.modificationDate: now.addingTimeInterval(-95_000)], ofItemAtPath: retired.path)
+        maintenance.stage("105")
+        #expect(files.fileExists(atPath: retired.path))
         let full = CacheVolume(available: 299_999_999_999, total: 1_000_000_000_000)
         let threshold = CacheVolume(available: 300_000_000_000, total: full.total)
         let recovered = CacheVolume(available: 500_000_000_000, total: full.total)
@@ -790,14 +805,24 @@ struct HostInstallationTests {
             files.fileExists(atPath: old.path) ? full : recovered
         }, now: now)
         #expect(!files.fileExists(atPath: old.path))
+        #expect(files.fileExists(atPath: plugin.path))
         #expect(files.fileExists(atPath: newer.path))
         let staged = root.appending(path: "101/.obsolete-generations/\(UUID().uuidString)")
         try files.createDirectory(at: staged, withIntermediateDirectories: true)
         try files.setAttributes([.modificationDate: now.addingTimeInterval(-94_000)], ofItemAtPath: staged.path)
+        let lock = newer.deletingLastPathComponent().appending(path: "lock")
+        let reader = open(lock.path, O_RDONLY | O_SHLOCK | O_NONBLOCK)
+        try #require(reader >= 0)
+        defer { close(reader) }
         let moreNeeded = try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
             files.fileExists(atPath: staged.path) ? full : threshold
         }, now: now)
         #expect(moreNeeded)
+        #expect(!files.fileExists(atPath: plugin.path))
+        #expect(files.fileExists(atPath: newer.path))
+        #expect(!files.fileExists(atPath: sameNamespace.path))
+        try #require(flock(reader, LOCK_UN) == 0)
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now)
         #expect(!files.fileExists(atPath: newer.path))
         #expect(files.fileExists(atPath: recent.path))
         try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now.addingTimeInterval(86_401))
@@ -809,6 +834,7 @@ struct HostInstallationTests {
         #expect(files.fileExists(atPath: busy.path))
         #expect(files.fileExists(atPath: unrelated.path))
         #expect(files.fileExists(atPath: unmarked.path))
+        #expect(files.fileExists(atPath: invalid.path))
     }
 
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
@@ -827,6 +853,16 @@ struct HostInstallationTests {
             try files.createDirectory(at: root.appending(path: "\(namespace)/generic/corrupt.0.v1.7"),
                                       withIntermediateDirectories: true)
         }
+        // Xcode's remote plugin uses the same generations but has no validation file.
+        let plugin = root.appending(path: "remote/plugin")
+        for name in ["v1.1", "v1.2", "v1.3", "unrecognized"] {
+            let folder = plugin.appending(path: name)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("plugin-\(name)".utf8).write(to: folder.appending(path: "data"))
+        }
+        let rotating = open(plugin.appending(path: "lock").path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+        try #require(rotating >= 0)
+        defer { close(rotating) }
         let validation = root.appending(path: "remote/builtin/v1.validation")
         let recovery = open(validation.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
         try #require(recovery >= 0)
@@ -838,12 +874,15 @@ struct HostInstallationTests {
         let maintenance = CompilationCacheMaintenance(directory: root) { _ in }
         #expect(!maintenance.stage("remote"))
         #expect(files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
-        let release = Task {
-            try await Task.sleep(for: .milliseconds(50))
-            try #require(flock(recovery, LOCK_UN) == 0)
+        #expect(files.fileExists(atPath: plugin.appending(path: "v1.1/data").path))
+        try #require(flock(recovery, LOCK_UN) == 0)
+        // The first attempt can stage the builtin store. Once it reports completion,
+        // allow the next attempt to stage the plugin alongside an active reader.
+        let retry = CompilationCacheMaintenance(directory: root) { _ in
+            _ = flock(rotating, LOCK_SH | LOCK_NB)
         }
-        await maintenance.stageBeforeBuild(root.appending(path: "remote"))
-        try await release.value
+        await retry.stageBeforeBuild(root.appending(path: "remote"))
+        #expect(Set(try files.contentsOfDirectory(atPath: plugin.path)) == ["lock", "v1.2", "v1.3", "unrecognized"])
         #expect(!files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
 
         for namespace in namespaces where namespace != "remote" {
@@ -854,7 +893,7 @@ struct HostInstallationTests {
             let queue = location.appending(path: ".obsolete-generations")
             let staged = try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil)
             let stagedNames = try staged.map { try String(contentsOf: $0.appending(path: "data"), encoding: .utf8) }
-            #expect(Set(stagedNames) == Set(obsolete))
+            #expect(Set(stagedNames) == Set(namespace == "remote" ? obsolete + ["plugin-v1.1"] : obsolete))
             let expected = Set(retained + ["lock", "v1.validation"])
             #expect(Set(try files.contentsOfDirectory(atPath: location.appending(path: "builtin").path)) == expected)
         }
