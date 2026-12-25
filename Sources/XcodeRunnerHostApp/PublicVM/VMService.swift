@@ -707,17 +707,70 @@ extension VMImage {
     nonisolated static func serveCompiler(_ session: CompilerJobSession?, on wire: VMWire?) async {
         guard let session, let wire else { return }
         do {
+            // Retain only this job's untransmitted outputs. Starting any new
+            // exchange drops the remainder of a cancelled or expired group.
+            var pending: [Data?] = []
+            @Sendable func receive() async throws -> VMCacheRequest {
+                try await wire.receive(VMCacheRequest.self, timeout: nil, limit: VMWire.cacheLimit)
+            }
             while !Task.isCancelled {
-                let request = try await wire.receive(VMCacheRequest.self, timeout: nil, limit: VMWire.cacheLimit)
-                // A closed socket can mean a partial frame. Only an explicit finish submits staged results.
-                guard case .exchange(let message) = request else {
+                let request: VMCacheRequest
+                if pending.isEmpty {
+                    request = try await receive()
+                } else {
+                    // All remaining readers can expire without another request.
+                    // Release their bytes but keep positions for a late .next.
+                    request = try await withThrowingTaskGroup(of: VMCacheRequest?.self) { group in
+                        group.addTask { try await receive() }
+                        group.addTask {
+                            try await HostLink.clock.sleep(for: CompilerService.guestRequestTimeout)
+                            return nil
+                        }
+                        defer { group.cancelAll() }
+                        for try await message in group {
+                            if let message { return message }
+                            pending = Array(repeating: nil, count: pending.count)
+                        }
+                        throw CancellationError()
+                    }
+                }
+                switch request {
+                case .finish:
+                    // A closed socket can mean a partial frame. Only an explicit finish submits staged results.
                     await session.finish()
                     try await wire.send(VMCacheReply(nil, available: false, acceptsWrites: false))
                     return
+                case .exchange(let message):
+                    pending = [await session.handle(message)]
+                case .read(let keys, let runID):
+                    guard !keys.isEmpty, keys.count <= VMCacheRequest.readLimit else { throw HostLinkError.rejected }
+                    pending = []
+                    pending = await withTaskGroup(of: (Int, Data?).self) { group in
+                        for (index, key) in keys.enumerated() {
+                            group.addTask { (index, await session.handle(CacheMessage(.read(key), runID: runID))) }
+                        }
+                        var values = [Data?](repeating: nil, count: keys.count)
+                        for await (index, result) in group { values[index] = result }
+                        return values
+                    }
+                case .next(let skipped):
+                    guard pending.indices.contains(skipped) else { throw HostLinkError.unexpectedReply }
+                    pending.removeFirst(skipped)
                 }
-                let response = await session.handle(message)
-                let reply = await VMCacheReply(response, available: session.available, acceptsWrites: session.acceptsWrites)
+
+                let first = pending.removeFirst()
+                var bytes = first?.count ?? 0
+                var additional: [Data?] = []
+                for result in pending {
+                    bytes += result?.count ?? 0
+                    guard bytes <= CacheKey.maxBytes else { break }
+                    additional.append(result)
+                }
+                pending.removeFirst(additional.count)
+                let reply = await VMCacheReply(first, available: session.available, acceptsWrites: session.acceptsWrites,
+                                               additionalValues: additional)
                 try await wire.send(reply, limit: VMWire.cacheLimit)
+                if !reply.available { return }
             }
         } catch {
             shutdown(wire.fd, SHUT_RDWR)

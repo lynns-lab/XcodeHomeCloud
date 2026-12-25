@@ -462,7 +462,7 @@ actor CompilerSession {
 actor CompilerJobSession {
     private let open: (@Sendable (Int64) async -> CompilerSession?)?
     private var opening: (task: Task<Void, Never>, started: ContinuousClock.Instant)?
-    private var admittedAt: ContinuousClock.Instant?
+    private var lastProgress: ContinuousClock.Instant?
     private var session: CompilerSession?
     private var disconnected = false
     private var canUpload = true
@@ -479,7 +479,7 @@ actor CompilerJobSession {
         opening = nil
         guard !ended else { return }
         session = result
-        admittedAt = HostLink.clock.now
+        lastProgress = HostLink.clock.now
         canUpload = writable
         disconnected = result == nil
     }
@@ -534,13 +534,14 @@ actor CompilerJobSession {
         }
         for await (value, active, writable) in responses {
             if !active { disconnected = true }
+            if case .read = message.operation, active { lastProgress = HostLink.clock.now }
             canUpload = canUpload && writable
             return disconnected || ended ? nil : value
         }
         guard !Task.isCancelled, opening == nil, available else { return nil }
-        // A check that left less than one full coordinator read can explain this
-        // miss. A stalled read with the full budget should fall back for the job.
-        if let admittedAt, admittedAt + CompilerStore.coordinatorTimeout > deadline { return nil }
+        // Admission and replies to other reads can use the same serialized
+        // backend. Only abandon a job after a full window without progress.
+        if let lastProgress, lastProgress + CompilerStore.coordinatorTimeout > deadline { return nil }
         disconnected = true
         if let session {
             self.session = nil

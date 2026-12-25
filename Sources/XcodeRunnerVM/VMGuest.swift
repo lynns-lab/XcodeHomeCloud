@@ -376,8 +376,20 @@ package actor GuestCompilerCache {
     private var closed = false
     private var acceptsWrites = true
     private var accessCheck: Task<Data?, Never>?
-    private var busy = false
-    private var waiting: [Int: CheckedContinuation<Bool, Never>] = [:]
+
+    private struct Waiter {
+        let message: CacheMessage
+        let deadline: ContinuousClock.Instant
+        let timeout: Duration
+        let reply: CheckedContinuation<Data?, Never>
+        var admittedAt: ContinuousClock.Instant?
+    }
+
+    private var groupsReads = false
+    private var pendingReplies: [Int] = []
+    private var draining: Task<Void, Never>?
+    private var finishing = false
+    private var waiting: [Int: Waiter] = [:]
     private var firstTicket = 0
     private var nextTicket = 0
     private var waitingBytes = 0
@@ -405,63 +417,144 @@ package actor GuestCompilerCache {
 
     private var canStage: Bool { !closed && acceptsWrites }
 
-    private func acquire(_ operation: CacheOperation, until deadline: ContinuousClock.Instant) async -> Bool {
-        guard busy else {
-            busy = true
-            return true
-        }
+    private func send(_ message: CacheMessage, timeout: Duration) async -> Data? {
+        guard !closed, !finishing, !Task.isCancelled, timeout > .zero else { return nil }
         // Keep room for one full-size output per vCPU. Lookups only retain a key
         // and must still get through while a batch of writes is waiting.
-        let bytes = if case .stage(_, let data) = operation { data.count } else { 0 }
-        guard waiting.count < CacheKey.maxEntries, bytes <= byteLimit - waitingBytes else { return false }
-        waitingBytes += bytes
-        defer { waitingBytes -= bytes }
+        let bytes = if case .stage(_, let data) = message.operation { data.count } else { 0 }
+        guard waiting.count < CacheKey.maxEntries, bytes <= byteLimit - waitingBytes else { return nil }
         let ticket = nextTicket
         nextTicket += 1
-        let timeout = Task {
-            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-            withdraw(ticket)
+        waitingBytes += bytes
+        let deadline = ContinuousClock.now + timeout
+        let timer = Task {
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                if let start = waiting[ticket]?.admittedAt {
+                    try await Task.sleep(until: start + timeout, clock: .continuous)
+                }
+            } catch { return }
+            complete(ticket, with: nil)
         }
-        defer { timeout.cancel() }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { waiting[ticket] = $0 }
+        defer { timer.cancel() }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                waiting[ticket] = Waiter(message: message, deadline: deadline, timeout: timeout, reply: reply)
+                if draining == nil { draining = Task { await drain() } }
+            }
         } onCancel: {
-            Task { await self.withdraw(ticket) }
+            Task { await self.complete(ticket, with: nil) }
         }
+        return Task.isCancelled ? nil : result
     }
 
-    private func withdraw(_ ticket: Int) {
-        waiting.removeValue(forKey: ticket)?.resume(returning: false)
+    private func complete(_ ticket: Int, with result: Data?) {
+        guard let waiter = waiting.removeValue(forKey: ticket) else { return }
+        if ticket >= firstTicket, case .stage(_, let data) = waiter.message.operation { waitingBytes -= data.count }
+        waiter.reply.resume(returning: result)
     }
 
-    private func release() {
-        // Expired or cancelled requests leave gaps. Visit each ticket only once.
+    private func drain() async {
+        defer { draining = nil }
+        // One task owns the socket. A caller can expire or cancel while the
+        // worker drains an in-flight frame for the next caller or finish().
         while firstTicket < nextTicket {
             let ticket = firstTicket
             firstTicket += 1
-            if let turn = waiting.removeValue(forKey: ticket) {
-                turn.resume(returning: true)
-                return
+            guard let waiter = waiting[ticket] else { continue }
+            if case .stage(_, let data) = waiter.message.operation {
+                waitingBytes -= data.count
+                if !canStage { complete(ticket, with: nil); continue }
+            }
+            let now = ContinuousClock.now
+            // A split reply can arrive after the queue deadline but before
+            // the end of the caller's original transfer budget.
+            let start = now < waiter.deadline ? now : waiter.admittedAt
+            guard !closed, let start, now < start + waiter.timeout else {
+                complete(ticket, with: nil)
+                continue
+            }
+            waiting[ticket]?.admittedAt = start
+            do {
+                let value = try await exchange(waiter.message, ticket: ticket, until: now + waiter.timeout)
+                complete(ticket, with: value)
+            } catch is VMWire.UnsentTimeout {
+                complete(ticket, with: nil)
+            } catch {
+                closed = true
+                shutdown(wire.fd, SHUT_RDWR)
+                NSLog("Lost the shared compiler cache connection. Compiling locally.")
+                complete(ticket, with: nil)
             }
         }
-        busy = false
     }
 
     package func finish() async {
-        guard !closed, !busy else { return }
+        guard !closed, !finishing else { return }
+        finishing = true
+        // The host retires a completed guest after ten seconds. Drain and
+        // submit within the same budget so the job report can still follow.
+        let deadline = ContinuousClock.now + CompilerService.guestRequestTimeout
+        if let draining {
+            let timer = Task {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                draining.cancel()
+            }
+            defer { timer.cancel() }
+            await draining.value
+        }
+        guard !closed else { return }
         closed = true
         do {
-            let deadline = ContinuousClock.now + .seconds(6)
             try await wire.send(VMCacheRequest.finish, deadline: deadline)
-            _ = try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline))
+            _ = try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
         } catch {
             NSLog("Could not confirm the compiler cache submission.")
         }
     }
 
-    private func exchange(_ message: CacheMessage, until deadline: ContinuousClock.Instant) async throws -> VMCacheReply {
-        try await wire.send(VMCacheRequest.exchange(message), limit: VMWire.cacheLimit, deadline: deadline)
-        return try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
+    private func exchange(_ message: CacheMessage, ticket: Int, until deadline: ContinuousClock.Instant) async throws -> Data? {
+        var request = VMCacheRequest.exchange(message)
+        var tickets: [Int] = []
+        let offset = pendingReplies.firstIndex(of: ticket)
+        if let offset {
+            // The host already read these objects. Skip any callers that left
+            // the queue before their results could fit in a frame.
+            request = .next(skipping: offset)
+            tickets = Array(pendingReplies.dropFirst(offset + 1))
+        } else if groupsReads, case .read(let first) = message.operation {
+            // Never group across a write or an access check. Keep the tickets so
+            // cancellation cannot shift another caller onto the wrong reply.
+            var keys = [first]
+            let admittedAt = ContinuousClock.now
+            for ticket in firstTicket..<nextTicket {
+                guard let waiter = waiting[ticket] else { continue }
+                guard case .read(let key) = waiter.message.operation, waiter.message.runID == message.runID else { break }
+                guard admittedAt < waiter.deadline else { continue }
+                waiting[ticket]?.admittedAt = admittedAt
+                keys.append(key)
+                tickets.append(ticket)
+                if keys.count == VMCacheRequest.readLimit { break }
+            }
+            if !tickets.isEmpty { request = .read(keys, runID: message.runID) }
+        }
+        let started = ContinuousClock.now
+        try await wire.send(request, limit: VMWire.cacheLimit, deadline: deadline)
+        let reply = try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
+        closed = !reply.available
+        acceptsWrites = reply.acceptsWrites
+        // A serialized store needs enough time for the whole group. A
+        // continuation only transfers bytes the host has already fetched.
+        if offset == nil, case .read = message.operation {
+            let latency = started.duration(to: .now)
+            groupsReads = reply.additionalValues != nil && latency * VMCacheRequest.readLimit < CompilerService.coordinatorTimeout
+        }
+        let additional = reply.additionalValues ?? []
+        pendingReplies = Array(tickets.dropFirst(additional.count))
+        for (ticket, value) in zip(tickets, additional) {
+            complete(ticket, with: value)
+        }
+        return reply.value
     }
 
     package func request(_ operation: CacheMessage, timeout: Duration = CompilerService.guestRequestTimeout) async -> Data? {
@@ -474,31 +567,6 @@ package actor GuestCompilerCache {
         accessCheck = check
         defer { accessCheck = nil }
         return await check.value
-    }
-
-    private func send(_ operation: CacheMessage, timeout: Duration) async -> Data? {
-        let deadline = ContinuousClock.now + timeout
-        guard await acquire(operation.operation, until: deadline) else { return nil }
-        defer { release() }
-        guard !closed, !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
-        if case .stage = operation.operation, !canStage { return nil }
-        do {
-            // Once admitted, drain the reply even if the caller cancels. A queued
-            // request may have spent its whole wait budget before reaching the wire.
-            let reply = try await Task.immediate {
-                try await self.exchange(operation, until: .now + timeout)
-            }.value
-            closed = !reply.available
-            acceptsWrites = reply.acceptsWrites
-            return reply.value
-        } catch is VMWire.UnsentTimeout {
-            return nil
-        } catch {
-            closed = true
-            shutdown(wire.fd, SHUT_RDWR)
-            NSLog("Lost the shared compiler cache connection. Compiling locally.")
-            return nil
-        }
     }
 }
 #endif

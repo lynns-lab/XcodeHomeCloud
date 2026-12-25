@@ -35,7 +35,11 @@ package enum VMTask: Codable, Sendable {
 }
 
 package enum VMCacheRequest: Codable, Sendable {
+    // Eight full-size replies use at most 128 MiB before encoding.
+    package static let readLimit = 8
     case exchange(CacheMessage)
+    case read([CacheKey], runID: Int64?)
+    case next(skipping: Int)
     case finish
 }
 
@@ -43,7 +47,10 @@ package struct VMCacheReply: Codable, Sendable {
     package let value: Data?
     package let available: Bool
     package let acceptsWrites: Bool
-    package init(_ value: Data?, available: Bool, acceptsWrites: Bool) {
+    // Older workers omit this field. An empty array advertises grouped reads.
+    package let additionalValues: [Data?]?
+    package init(_ value: Data?, available: Bool, acceptsWrites: Bool, additionalValues: [Data?]? = nil) {
+        self.additionalValues = additionalValues
         self.available = available
         self.value = value
         self.acceptsWrites = acceptsWrites
