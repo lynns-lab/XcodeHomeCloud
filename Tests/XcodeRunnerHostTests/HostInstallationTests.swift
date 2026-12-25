@@ -378,7 +378,7 @@ struct HostInstallationTests {
                 Issue.record("Missing compiler result on the other repository.")
                 return
             }
-            #expect(value == bytes)
+            #expect(value?.bytes == bytes)
         }
         try await published
         await #expect(throws: HostLinkError.rejected) {
