@@ -842,20 +842,24 @@ final class GitHubHostSettings {
                 return Self.unreconciled([], unlinked: unlinked, problem: .failed(error.localizedDescription))
             }
         }
-        // A Mac that does not answer keeps its runners until both sides are read again at the next synchronization.
-        let report: HostSettingsReport
-        // Inventory derives its Xcode labels from the runner's active job defaults.
-        do { report = try await pairedMacs.synchronizedSettings(beforeRegistering: mac.id) }
-        catch { return Self.unreconciled(repositories, unlinked: unlinked, problem: .failed(error.localizedDescription)) }
-        guard report.hasLoadedPoolStatus, report.poolError == nil else {
-            let message = report.poolError ?? "The Mac has not read its job limit yet."
-            return Self.unreconciled(repositories, unlinked: unlinked, problem: .failed(message))
+        // New registrations need the current Xcode labels. Removing a registration
+        // needs only the inventory, even when a package cannot be installed.
+        var capacity: Int?
+        var missingLimit = "Set Maximum concurrent jobs in its pane under Runners and choose Save to register runners."
+        if !repositories.isEmpty {
+            do {
+                let report = try await pairedMacs.synchronizedSettings(beforeRegistering: mac.id)
+                if report.hasLoadedPoolStatus, report.poolError == nil {
+                    capacity = report.poolStatus?.configuration.maximumConcurrentJobs
+                } else {
+                    missingLimit = report.poolError ?? "The Mac has not read its job limit yet."
+                }
+            } catch { missingLimit = error.localizedDescription }
         }
         let provisioner = pairedProvisioners[mac.id] ?? RunnerProvisioner(mac: PairedRunnerMac(id: mac.id, macs: pairedMacs), client: client)
         pairedProvisioners[mac.id] = provisioner
         return try await reconcile(
-            provisioner, mac: mac.id, capacity: report.poolStatus?.configuration.maximumConcurrentJobs,
-            missingLimit: "Set Maximum concurrent jobs in its pane under Runners and choose Save to register runners.",
+            provisioner, mac: mac.id, capacity: capacity, missingLimit: missingLimit,
             repositories: repositories, unlinked: unlinked, token: token
         )
     }

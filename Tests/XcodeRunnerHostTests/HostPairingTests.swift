@@ -2370,6 +2370,10 @@ struct HostPairingTests {
         try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(10), swiftBuild: .release("latest")))
         let selected = try #require(coordinator.jobOptions?.swiftBuild)
         #expect(selected.version == "v1.2.3")
+        let message = HostLinkRequest.syncJobOptions(try coordinator.optionsForJobs(), archive: archive)
+        #expect(throws: HostLinkError.messageTooLarge(limit: archive.count)) {
+            _ = try HostLink.payload(message, binary: message.isChunk, limit: archive.count)
+        }
         let report = try await macs.synchronizedSettings(of: mac, at: endpoint)
         #expect(report.swiftBuildInstalled == true)
         #expect(report.jobOptions?.swiftBuild == selected)
@@ -3544,6 +3548,11 @@ struct HostPairingTests {
         managed.management.start()
         try await waitForObservation { managed.management.managementPort.map { $0 != stoppedPort } ?? false }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
+        let defaults = managed.installation.hostRoot.appending(path: "JobDefaults/options.json")
+        try FileManager.default.createDirectory(at: defaults.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("damaged".utf8).write(to: defaults)
+        managed.refreshJobOptions()
+        #expect(managed.jobOptionsReadError != nil)
         await coordinator.github.synchronize()
         #expect(coordinator.github.errorMessage == nil)
         #expect(try RunnerDirectory(url: newRunnerFolder).isRemoved())

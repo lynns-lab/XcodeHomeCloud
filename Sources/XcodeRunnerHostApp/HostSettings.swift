@@ -801,7 +801,14 @@ final class HostSettingsModel {
         case nil: release = nil
         }
         let previous = HostSettingsReport(self).auditValues("jobDefaults")
-        jobOptions = try installation.parameters.update(edits, release: release)
+        jobOptions = try installation.parameters.update(edits, release: release) { options in
+            // A fresh Mac needs both the enabled defaults and the archive in one frame.
+            if let release = options.swiftBuild {
+                let archive = try Data(contentsOf: release.archiveURL(in: installation.hostRoot), options: .mappedIfSafe)
+                let message = HostLinkRequest.syncJobOptions(options.enabledEntries, archive: archive)
+                _ = try HostLink.payload(message, binary: message.isChunk, limit: HostLink.messageLimit)
+            }
+        }
         jobOptionsReadError = nil
         recordSetting("jobDefaults", previous: previous, current: HostSettingsReport(self).auditValues("jobDefaults"))
         return previous

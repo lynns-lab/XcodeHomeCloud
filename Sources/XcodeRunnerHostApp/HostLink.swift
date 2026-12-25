@@ -753,6 +753,19 @@ enum HostLink {
     static let pairingMessageLimit = 64 * 1024
     static let messageLimit = 64 * 1024 * 1024
 
+    static func payload(_ message: some Encodable, binary: Bool, limit: Int) throws -> Data {
+        let bytes: Data
+        if binary {
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            bytes = try encoder.encode(message)
+        } else {
+            bytes = try JSONEncoder().encode(message)
+        }
+        guard bytes.count <= limit else { throw HostLinkError.messageTooLarge(limit: limit) }
+        return bytes
+    }
+
     struct Messages<Outgoing: Encodable & Sendable, Incoming: Decodable & Sendable>: Sendable {
         let connection: NetworkConnection<TLS>
         let limit: Int
@@ -771,15 +784,7 @@ enum HostLink {
         }
 
         func send(_ message: Outgoing, isChunk: Bool = false) async throws {
-            let bytes: Data
-            if binaryChunks && isChunk {
-                let encoder = PropertyListEncoder()
-                encoder.outputFormat = .binary
-                bytes = try encoder.encode(message)
-            } else {
-                bytes = try JSONEncoder().encode(message)
-            }
-            guard bytes.count <= limit else { throw HostLinkError.messageTooLarge(limit: limit) }
+            let bytes = try HostLink.payload(message, binary: binaryChunks && isChunk, limit: limit)
             let header = withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { Data($0) }
             try await connection.send(header + bytes)
         }
