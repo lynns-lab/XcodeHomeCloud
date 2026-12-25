@@ -675,7 +675,11 @@ package struct CompilationCacheMaintenance: Sendable {
             let descriptor = openat(fd, name, flags, 0o600)
             if descriptor < 0, errno == EWOULDBLOCK { throw LockBusy.busy }
             guard descriptor >= 0 else { throw fileError(name) }
-            defer { close(descriptor) }
+            defer {
+                // A concurrent process launch can retain the open file description until exec.
+                flock(descriptor, LOCK_UN)
+                close(descriptor)
+            }
             var info = stat()
             guard fstat(descriptor, &info) == 0 else { throw fileError(name) }
             guard info.st_mode & S_IFMT == S_IFREG else { throw fileError(name, code: EINVAL) }
