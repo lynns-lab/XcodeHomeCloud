@@ -403,7 +403,7 @@ struct HostSettingsBridgeTests {
         )))
         let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"team/Project","private":true,"visibility":"private"}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"team/Project","private":true,"visibility":"private","owner":{"id":42}}]}"#),
         ]
         let transport = GitHubTestTransport(listing + [
             .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
@@ -459,6 +459,12 @@ struct HostSettingsBridgeTests {
         // GitHub no longer lists the removed repository, so only the newly selected one remains.
         let listed = try #require(try await output("list") as? [NSDictionary])
         #expect(listed == [added as NSDictionary])
+        let updated = try #require(try await output("cache-branch", "team/project", "--branch", "release/main") as? [String: Any])
+        #expect(updated["cacheBranch"] as? String == "release/main")
+        #expect(try GitHubHostConfiguration.load(from: record).cacheBranches?[2] == "release/main")
+        let cleared = try #require(try await output("cache-branch", "team/project", "--branch", "") as? [String: Any])
+        #expect(cleared["cacheBranch"] == nil)
+        #expect(try GitHubHostConfiguration.load(from: record).cacheBranches?[2] == nil)
 
         // A directory at the settings path prevents the coordinator from saving the next edit.
         try FileManager.default.removeItem(at: record)

@@ -128,7 +128,7 @@ struct HostInstallationTests {
         #expect(try action.references(in: lookup.serializedData()) == [key])
     }
 
-    @Test(arguments: [("workflow_dispatch", false), ("push", false), ("push", true)])
+    @Test(arguments: [("workflow_dispatch", false), ("pull_request", true), ("push", false), ("push", true)])
     func compilerServiceKeepsItsJobSocketLocal(event: String, writable: Bool) async throws {
         let directory = URL.temporaryDirectory.appending(component: UUID().uuidString)
         let job = CompilerJobSession { run in
@@ -145,12 +145,12 @@ struct HostInstallationTests {
 
         let hook = Process()
         hook.executableURL = service.startHook
-        hook.environment = ["GITHUB_EVENT_NAME": event, "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "42"]
+        hook.environment = ["GITHUB_EVENT_NAME": event, "GITHUB_REF": event == "pull_request" ? "refs/pull/42/merge" : "refs/heads/main", "GITHUB_RUN_ID": "42"]
         try hook.run()
         hook.waitUntilExit()
         #expect(hook.terminationStatus == 0)
         let pickup = service.socket.deletingLastPathComponent().appending(component: "job")
-        #expect(try String(contentsOf: pickup, encoding: .utf8) == (event == "push" ? "42 branch" : "42 read"))
+        #expect(try String(contentsOf: pickup, encoding: .utf8) == (event == "push" ? "42 branch" : event == "pull_request" ? "42 review" : "42 read"))
         let warm = try await CompilerService.warmCache(at: service.socket.path)
         #expect(warm == (writable ? pickup.deletingLastPathComponent().appending(component: "warm").path : nil))
         await job.finish()
@@ -192,6 +192,24 @@ struct HostInstallationTests {
             try await store.commit([action: value], expecting: [action], in: scope)
         }
         #expect(try await store.read(action, in: scope) == nil)
+        let review = CompilerReview(run: 47, attempt: 1, number: 2, head: "current", branch: "development")
+        let unrelated = CompilerReview(run: 47, attempt: 2, number: 2, head: "current", branch: "development")
+        try await store.commit([key: bytes], expecting: [key], in: scope, review: review)
+        try await store.commit([action: value], expecting: [action], in: scope, review: review)
+        await #expect(throws: (any Error).self) {
+            try await store.commit([action: value], expecting: [action], in: scope, review: unrelated)
+        }
+        let reopened = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
+        #expect(try await reopened.reviews(in: scope) == [review])
+        #expect(try await reopened.missing(manifest, in: scope) == manifest)
+        #expect(try await reopened.read(action, in: scope) == nil)
+        #expect(try await reopened.read(key, in: scope) == nil)
+        let full = CompilerStore(storage: storage) { _ in CacheVolume(available: 0, total: 100_000_000_000) }
+        await #expect(throws: POSIXError(.ENOSPC)) { try await full.finish(review, in: scope, publish: true) }
+        #expect(try await reopened.reviews(in: scope) == [review])
+        try await full.finish(review, in: scope, publish: false)
+        #expect(try await store.reviews(in: scope).isEmpty)
+        #expect(try await store.missing(manifest, in: scope) == manifest)
         let invalid = CacheKey(.action, hashing: Data("incomplete".utf8))
         let skipped = try await store.commit([invalid: Data([1]), action: value, key: bytes], jobs: [[invalid], manifest], in: scope)
         #expect(skipped == 1)
@@ -208,6 +226,16 @@ struct HostInstallationTests {
         var update = CompilerActionValue()
         update.entries = ["value": try embedded.serializedData()]
         let replacement = try update.serializedData()
+        let concurrent = CacheKey(.action, hashing: Data("concurrent".utf8))
+        try await store.commit([concurrent: value], expecting: [concurrent], in: scope, review: review)
+        try await store.commit([concurrent: replacement], expecting: [concurrent], in: scope, review: unrelated)
+        try await store.finish(unrelated, in: scope, publish: true)
+        #expect(try await store.read(concurrent, in: scope) == replacement)
+        try await store.finish(review, in: scope, publish: true)
+        #expect(try await store.read(concurrent, in: scope) == replacement)
+        try await store.commit([concurrent: value], expecting: [concurrent], in: scope)
+        #expect(try await store.read(concurrent, in: scope) == replacement)
+
         let refetch = store.publicReader(in: scope, from: pairing) { _, _ in replacement }
         #expect(try await refetch(action) == replacement)
         #expect(try await first(key) == bytes)
@@ -311,6 +339,77 @@ struct HostInstallationTests {
                                          copiesOnly: true, standalone: .init(directory: root))
         #expect(try await previous.read(key, in: scope, from: pairing) == nil)
         #expect(try await selected.read(key, in: scope, from: pairing) == bytes)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func publishingDoesNotBlockAnotherRepository() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root.appending(path: "Home"))
+            .initializeStorage(at: root.appending(path: "Jobs"))
+        let available = CacheVolume(available: 40_000_000_000, total: 100_000_000_000)
+        let setup = CompilerStore(storage: storage) { _ in available }
+        let source = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        let other = CompilerScope(repository: 4, owner: 2, isPublic: true)
+        let review = CompilerReview(run: 8, attempt: 1, number: 5, head: "current", branch: "main")
+        var object = CompilerObject()
+        object.blob.data = Data("output".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        try await setup.commit([key: bytes], expecting: [key], in: source, review: review)
+        try await setup.commit([key: bytes], expecting: [key], in: other)
+
+        let saving = AsyncStream<Void>.makeStream()
+        let stalled = DispatchGroup()
+        stalled.enter()
+        let store = CompilerStore(storage: storage) { _ in
+            saving.continuation.finish()
+            if stalled.wait(timeout: .now() + 5) == .timedOut {
+                Issue.record("The other repository waited for publication.")
+            }
+            return available
+        }
+        async let published: Void = store.finish(review, in: source, publish: true)
+        do {
+            defer { stalled.leave() }
+            for await _ in saving.stream {}
+            guard case .data(let value) = try await store.readForRunner(key, in: other, hasObject: false) else {
+                Issue.record("Missing compiler result on the other repository.")
+                return
+            }
+            #expect(value == bytes)
+        }
+        try await published
+        await #expect(throws: HostLinkError.rejected) {
+            _ = try await store.commit([key: bytes], jobs: [[key]], in: source, authorized: { false })
+        }
+        #expect(try await store.read(key, in: source) == bytes)
+        #expect(try await store.missing([key], in: source).isEmpty)
+        let late = CompilerStore(storage: storage) { _ in available }
+        var extra = CompilerObject()
+        extra.blob.data = Data(repeating: 1, count: 1024 * 1024)
+        let data = try extra.serializedData()
+        let otherKey = CacheKey(.object, hashing: data)
+        try await late.commit([otherKey: data], expecting: [otherKey], in: source, review: review)
+        #expect(try await store.read(otherKey, in: source) == nil)
+        #expect(try await store.reviews(in: source) == [review])
+        let file = storage.compilationCacheDirectory.appending(path: "Shared/Public").appending(component: source.filename)
+        func size() throws -> Int {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            return try #require(attributes[.size] as? NSNumber).intValue
+        }
+        let stagedSize = try size()
+        try await late.finish(review, in: source, publish: false)
+        #expect(try size() < stagedSize)
+        #expect(try await store.read(key, in: source) == bytes)
+
+        let second = CompilerReview(run: 9, attempt: 1, number: 6, head: "other", branch: "main")
+        try await late.commit([otherKey: data], expecting: [otherKey], in: source, review: review)
+        try await late.commit([otherKey: data], expecting: [otherKey], in: source, review: second)
+        try await late.finish(second, in: source, publish: true)
+        let duplicateSize = try size()
+        try await late.finish(review, in: source, publish: true)
+        #expect(try size() < duplicateSize)
+        #expect(try await store.read(otherKey, in: source) == data)
     }
 
     @Test(.timeLimit(.minutes(1))) func aStalledPublicCacheDiskDoesNotBlockCoordinatorHits() async throws {
@@ -463,11 +562,21 @@ struct HostInstallationTests {
         #expect(try await store.missing([key, action], in: scope) == [key, action])
         try await store.commit([key: data], expecting: [key], in: scope)
         #expect(try await store.read(key, in: scope) == data)
-        // Damage the first table's B-tree page without touching the database header or application ID.
-        let contents = try Data(contentsOf: database)
-        let pageSize = Int(contents[16]) * 256 + Int(contents[17])
+        // Locate the entries B-tree without assuming where SQLite places its pointer map.
+        func tableOffset() throws -> UInt64 {
+            var databaseHandle: OpaquePointer?
+            try #require(sqlite3_open_v2(database.path, &databaseHandle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+            defer { sqlite3_close(databaseHandle) }
+            let sql = "SELECT (rootpage-1)*page_size FROM sqlite_schema, pragma_page_size WHERE name='entries'"
+            var query: OpaquePointer?
+            try #require(sqlite3_prepare_v2(databaseHandle, sql, -1, &query, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(query) }
+            try #require(sqlite3_step(query) == SQLITE_ROW)
+            return try #require(UInt64(exactly: sqlite3_column_int64(query, 0)))
+        }
+        let offset = try tableOffset()
         let handle = try FileHandle(forWritingTo: database)
-        try handle.seek(toOffset: UInt64(pageSize == 1 ? 65536 : pageSize))
+        try handle.seek(toOffset: offset)
         try handle.write(contentsOf: Data([0xff]))
         try handle.close()
         #expect(try await store.read(key, in: scope) == nil)
@@ -748,6 +857,11 @@ struct HostInstallationTests {
         _ = await shared.handle(.stage(action, complete))
         await shared.finish()
         #expect(uploads.withLock { $0 } == [[key: value, action: complete, output: bytes], [other: value], [key: value], [action: complete]])
+        let replica = CompilerSession(usesReplica: true, read: { $0 == output ? bytes : nil }, submit: submit)
+        #expect(await replica.handle(.read(output)) == bytes)
+        _ = await replica.handle(.stage(action, complete))
+        await replica.finish()
+        #expect(uploads.withLock { $0.last } == [action: complete, output: bytes])
     }
 
     @Test func storageAboveSeventyPercentReclaimsOnlyIdleBuildCachesInAgeOrder() throws {

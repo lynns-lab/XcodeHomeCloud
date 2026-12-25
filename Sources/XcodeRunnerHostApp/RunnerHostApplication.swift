@@ -888,7 +888,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 compilationCacheMaintenance = Task {
                     async let staging: Void = maintenance.watchForObsoleteGenerations()
                     async let deletion: Void = deleteObsoleteCompilationCache(in: cache)
-                    _ = await (staging, deletion)
+                    async let publication: Void = publishMergedCompilerReviews()
+                    _ = await (staging, deletion, publication)
                 }
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
@@ -1171,6 +1172,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             } else {
                 NSApplication.shared.terminate(nil)
             }
+        }
+    }
+
+    private func publishMergedCompilerReviews() async {
+        while !Task.isCancelled {
+            await settings.sharedCompilerCache.publishMergedReviews()
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
         }
     }
 

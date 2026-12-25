@@ -462,6 +462,17 @@ Restrict the signing environment to the configured branch and any allowed tags a
 
 ### Compiler cache
 
+Ordinary pull request builds collect missing compiler results automatically on both native runners and public VMs. Give the coordinator’s GitHub App **Pull requests** read access and approve the permission for each installation. The coordinator checks the [pull request](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) and the successful workflow before publishing. Until then, the results stay isolated. See [shared compilation cache](CLI.md#shared-compilation-cache) for how jobs qualify.
+
+By default, the coordinator follows each repository’s current default branch on GitHub. To change it, sign in with Admin access and select **Environments → your repository → Compilation Cache**. Set **Merge into** to the branch name and choose **Save**. Choose **Use Repository Default** and save to clear the override. Public repositories require a protected branch.
+
+You can also set or clear the branch from a paired administrator Mac. Match `--visibility` to the selected repository.
+
+```sh
+xcode-runner host repositories cache-branch OWNER/REPO --visibility private --branch develop
+xcode-runner host repositories cache-branch OWNER/REPO --visibility private --branch ""
+```
+
 GitHub Actions jobs on native runners and public VMs enable compilation caching by default for `xcodebuild`, `xcrun xcodebuild` and `xcode-runner`. To disable it for a build, pass `COMPILATION_CACHE_ENABLE_CACHING=NO`. You can supply your own `XCODE_XCCONFIG_FILE` or cache path. When you pass `-xcconfig`, configure any remote plugin in that file because it can also change the cache directory. For public push and pull request jobs, the VM uses its seed and the [coordinator’s compiler cache](CLI.md#shared-compilation-cache) when available. The coordinator’s storage stays outside the guest. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
 
 Update the app inside the VM template as well as the host. Use the tool names on the job’s `PATH` so the runner can collect Xcode’s counts even when you redirect output. For `-quiet` and `-json`, it reads the build log from your result bundle or creates a temporary bundle. An absolute path such as `/usr/bin/xcodebuild` bypasses the collector and uses Xcode’s cache location. If a job mixes both forms, **Measured builds only** covers the builds the runner captured. The coordinator reads the GitHub log for a job only when the runner supplied no counts.

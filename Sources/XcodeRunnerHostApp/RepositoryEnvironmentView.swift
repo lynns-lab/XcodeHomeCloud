@@ -14,7 +14,7 @@ extension RepositoryKeyKind {
 final class RepositoryEnvironmentModel {
     let repository: GitHubRepository
     let login: String
-    enum Section { case distribution, entries, testFlight }
+    enum Section { case distribution, entries, testFlight, cache }
     var section = Section.distribution
     var preferredKey: UUID?
 
@@ -94,10 +94,14 @@ struct RepositoryEnvironmentView: View {
                 Picker("Settings", selection: $environment.section) {
                     Text("App Distribution").tag(RepositoryEnvironmentModel.Section.distribution)
                     Text("Secrets & Variables").tag(RepositoryEnvironmentModel.Section.entries)
+                    Text("Compilation Cache").tag(RepositoryEnvironmentModel.Section.cache)
                 }.labelsHidden().pickerStyle(.segmented).padding()
             }
             Divider()
             switch environment.section {
+            case .cache:
+                RepositoryCacheView(model: model, environment: environment)
+                    .id(repository.id)
             case .entries:
                 if let entries = environment.entries {
                     RepositoryEntriesView(model: model, data: entries)
@@ -123,6 +127,53 @@ struct RepositoryEnvironmentView: View {
         }.onChange(of: environment.section, initial: true) {
             if environment.section == .testFlight { environment.signing = SigningModel(model) }
         }
+    }
+}
+
+private struct RepositoryCacheView: View {
+    let model: OverviewModel
+    let environment: RepositoryEnvironmentModel
+    @State private var draft: String?
+    @State private var saving = false
+    @State private var error: String?
+
+    private var saved: String { model.github?.cacheBranches?[environment.repository.id] ?? "" }
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Merge into", text: Binding(get: { draft ?? saved }, set: { draft = $0 }),
+                          prompt: Text("Repository default branch"))
+                if let error { Text(error).foregroundStyle(.red) }
+                HStack {
+                    Button("Use Repository Default") { draft = "" }
+                        .disabled((draft ?? saved).isEmpty)
+                    Spacer()
+                    Button("Save") {
+                        guard let draft else { return }
+                        saving = true
+                        error = nil
+                        Task {
+                            defer { saving = false }
+                            do {
+                                try await model.coordinator.setCacheBranch(draft, repository: environment.repository.id, login: environment.login)
+                                self.draft = nil
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    .disabled((draft ?? saved).utf8.elementsEqual(saved.utf8))
+                }
+            } header: {
+                Text("Shared compilation cache")
+            } footer: {
+                Text("The coordinator shares results from successful pull requests after they merge into this branch. Leave it empty to follow the repository’s default branch.")
+                if !environment.repository.allowsNativeRunner {
+                    Text("For a public repository, choose a protected branch.")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .disabled(!model.coordinator.canAdminister || model.github == nil || saving)
     }
 }
 

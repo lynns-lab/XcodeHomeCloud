@@ -122,7 +122,77 @@ struct GitHubClientTests {
         #expect(!listener.belongs(to: id, scope: .init(repository: 5, owner: 2, isPublic: false), runners: [row]))
     }
 
-    @Test func compilerContributionsRequireSuccessfulJobsFromTheProtectedDefaultBranch() async throws {
+    @Test func onlyMergedHeadsOnTheIntegrationBranchCanPublishCompilerResults() async throws {
+        let path = "/repositories/7"
+        let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
+        let review = CompilerReview(run: 8, attempt: 1, number: 33, head: "current", branch: "develop")
+        func access(head: String = "current", base: String = "develop", target: String? = "develop",
+                    merged: Bool = true, protected: Bool = true, conclusion: String = "success",
+                    linked: Int = 33, ambiguous: Bool = false, attempt: Int = 1, tip: String = "accepted") async throws -> GitHubClient.CompilerAccess {
+            let time = merged ? #""2026-01-01T01:00:00Z""# : "null"
+            let refs = #"""
+                "base":{"repo":{"id":7},"sha":"initial","ref":"\#(base)"},
+                "head":{"repo":{"id":7},"sha":"\#(head)","ref":"work"}
+                """#
+            let also = ambiguous ? #",{"number":37,\#(refs)}"# : ""
+            let transport = GitHubTestTransport([
+                .init(path: path + "/pulls/33",
+                      body: #"{"number":33,"state":"closed","merged_at":\#(time),"merge_commit_sha":"accepted",\#(refs)}"#),
+                .init(path: path + "/actions/runs/8/attempts/1", body: #"""
+                    {"id":8,"run_attempt":\#(attempt),"event":"pull_request","status":"completed","conclusion":"\#(conclusion)",
+                     "head_repository":{"id":7},"head_branch":"work","head_sha":"current",
+                     "pull_requests":[{"number":\#(linked),\#(refs)}\#(also)]}
+                    """#),
+                .init(path: path, body: #"{"id":7,"visibility":"public","owner":{"id":2},"default_branch":"main"}"#),
+                .init(path: path + "/branches/develop", body: #"{"name":"develop","protected":\#(protected),"commit":{"sha":"\#(tip)"}}"#),
+                .init(path: path + "/compare/accepted..." + tip, body: #"{"status":"diverged"}"#)
+            ])
+            let (access, _) = try await transport.client.compilerAccess(for: review, in: scope, token: "fixture", quota: .init(), branch: target)
+            return access
+        }
+        #expect(try await access() == .contribute)
+        #expect(try await access(head: "superseded") == .read)
+        #expect(try await access(base: "other") == .read)
+        #expect(try await access(target: nil) == .read)
+        #expect(try await access(merged: false) == .read)
+        #expect(try await access(protected: false) == .read)
+        #expect(try await access(conclusion: "failure") == .read)
+        #expect(try await access(attempt: 2) == .read)
+        #expect(try await access(linked: 34) == .read)
+        #expect(try await access(ambiguous: true) == .read)
+        #expect(try await access(tip: "unrelated") == .read)
+    }
+
+    @Test func aWorkflowNeedsExactlyOnePullRequestAssociation() async throws {
+        let path = "/repositories/7"
+        let main = #"{"number":33,"head":{"repo":{"id":7},"sha":"current","ref":"work"},"base":{"repo":{"id":7},"ref":"main","sha":"a"}}"#
+        let release = #"{"number":34,"head":{"repo":{"id":7},"sha":"current","ref":"work"},"base":{"repo":{"id":7},"ref":"release","sha":"b"}}"#
+        func access(_ linked: [String], completed: Bool = true, failed: Bool = false, branch: String? = nil) async throws -> GitHubClient.CompilerAccess {
+            let run = #"""
+                {"id":8,"run_attempt":1,"event":"pull_request","head_repository":{"id":7},"head_branch":"work",
+                 "status":"\#(failed ? "completed" : "in_progress")","conclusion":"\#(failed ? "failure" : "")",
+                 "head_sha":"current","pull_requests":[\#(linked.joined(separator: ","))]}
+                """#
+            let transport = GitHubTestTransport([
+                .init(path: path + "/actions/runs/8", body: run),
+                .init(path: path, body: #"{"id":7,"visibility":"private","owner":{"id":2},"default_branch":"main"}"#),
+                .init(path: path + "/actions/runs/8/jobs", body: #"""
+                    {"jobs":[{"runner_id":11,"run_attempt":1,"runner_name":"runner","status":"completed","conclusion":"success"}]}
+                    """#),
+                .init(path: path + "/actions/runs/8/attempts/1", body: run)
+            ])
+            return try await transport.client.compilerAccess(.init(run: 8, runner: 11, name: "runner"),
+                in: .init(repository: 7, owner: 2, isPublic: false), token: "fixture", quota: .init(), completed: completed, branch: branch)
+        }
+        #expect(try await access([]) == .read)
+        #expect(try await access([main, release]) == .read)
+        #expect(try await access([release], completed: false) == .read)
+        #expect(try await access([main], failed: true) == .read)
+        let decomposed = main.replacingOccurrences(of: "main", with: "de\u{301}v")
+        #expect(try await access([decomposed], completed: false, branch: "dév") == .read)
+    }
+
+    @Test func compilerContributionsRequireSuccessfulJobsOnTheSelectedBranch() async throws {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let job = CompilerJobID(run: 8, runner: 11, name: "vm")
         func access(event: String = "push", visibility: String = "public", owner: Int = 2, protected: Bool = true, runner: Int = 11,
@@ -152,7 +222,7 @@ struct GitHubClientTests {
         #expect(try await access() == .contribute)
         #expect(try await access(visibility: "private") == .contribute)
         #expect(try await access(visibility: "internal") == .denied)
-        #expect(try await access(event: "pull_request") == .read)
+        #expect(try await access(event: "pull_request", completed: false) == .stage)
         #expect(try await access(event: "workflow_dispatch") == .read)
         #expect(try await access(event: "workflow_dispatch", visibility: "private", completed: false) == .read)
         #expect(try await access(event: "pull_request_target") == .denied)

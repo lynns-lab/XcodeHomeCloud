@@ -4,6 +4,7 @@ import Foundation
 import Network
 import Observation
 import RunnerBuildKit
+import Subprocess
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -13,6 +14,7 @@ import XcodeRunnerVM
 struct GitHubHostConfiguration: Codable, Equatable {
     var repositories: [GitHubRepository] = []
     var viewOnly: Set<Int> = []
+    var cacheBranches: [Int: String]?
     /// Repositories that left the selection while this Mac still had their runners.
     var unlinkedRepositories: [GitHubRepository] = []
 
@@ -44,6 +46,7 @@ final class GitHubHostSettings {
     private struct CompilerRun: Hashable {
         let generation: Int
         let scope: CompilerScope
+        let branch: [UInt8]
         let run: Int64
     }
     private struct CompilerCheck {
@@ -51,6 +54,12 @@ final class GitHubHostSettings {
         var waiters = 0
     }
     @ObservationIgnored private var compilerChecks: [CompilerRun: CompilerCheck] = [:]
+
+    private struct CompilerPullRead {
+        var page: GitHubClient.Page<GitHubClient.CompilerPull>?
+        var retry: (delay: Duration, after: ContinuousClock.Instant)?
+    }
+    @ObservationIgnored private var compilerPulls: [Int: [CompilerReview: CompilerPullRead]] = [:]
 
     private final class CompletedRuns {
         var page: GitHubClient.Page<[GitHubClient.CompletedRun]>?
@@ -437,7 +446,7 @@ final class GitHubHostSettings {
                       url.scheme == "https", url.host == "github.com" else { return nil }
                 return (login, url)
             }, uniquingKeysWith: { first, _ in first }),
-            changedVisibility: changedVisibility
+            changedVisibility: changedVisibility, cacheBranches: configuration.cacheBranches
         )
     }
 
@@ -551,6 +560,7 @@ final class GitHubHostSettings {
                 return repository
             }
             next.viewOnly.formIntersection(selectedIDs)
+            next.cacheBranches = next.cacheBranches?.filter { selectedIDs.contains($0.key) }
             for repo in next.repositories where !savedRepositoryIDs.contains(repo.id) && RepositoryScope(repo) == .other {
                 next.viewOnly.insert(repo.id)
             }
@@ -622,6 +632,8 @@ final class GitHubHostSettings {
             case .reloadRepositories:
                 guard canReloadRepositories else { throw Self.busy }
                 await reloadRepositories()
+            case .setCacheBranch(let repository, let login, let branch):
+                try await setCacheBranch(branch, repository: repository, login: login)
             case .editRepositories(let edits):
                 try beginSelectionUpdate(edits.applying(to: report))
             case .selectRepositoriesWithPrivateRunners(let selectedIDs):
@@ -925,14 +937,86 @@ final class GitHubHostSettings {
         return CompilerScope(repository: id, owner: owner, isPublic: isPublic)
     }
 
+    func cacheBranch(for repository: Int) -> String? { configuration.cacheBranches?[repository] }
+
+    func matchesCacheBranch(_ branch: String?, for repository: Int) -> Bool {
+        (cacheBranch(for: repository) ?? "").utf8.elementsEqual((branch ?? "").utf8)
+    }
+
+    func setCacheBranch(_ value: String?, repository: Int, login: String) async throws {
+        let branch = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !branch.isEmpty {
+            let check = try await Subprocess.run(.path("/usr/bin/git"), arguments: ["check-ref-format", "--branch", branch],
+                                                 workingDirectory: "/", output: .discarded, error: .discarded)
+            guard check.terminationStatus.isSuccess else {
+                throw HostSettingsError("Enter a branch name, or leave it empty to use the repository default.")
+            }
+        }
+        guard account?.login == login, compilerScope(repository: repository, isPublic: nil) != nil else {
+            throw HostSettingsError("Select the repository on this coordinator before changing its cache branch.")
+        }
+        try updateConfiguration { settings in
+            var branches = settings.cacheBranches ?? [:]
+            branches[repository] = branch.isEmpty ? nil : branch
+            settings.cacheBranches = branches.isEmpty ? nil : branches
+        }
+        management?.settings?.recordChange("github.cacheBranch", repository: repository)
+    }
+
+    func deferCompilerCheck(for review: CompilerReview, in repository: Int) {
+        let delay = Duration.seconds(15 * 60)
+        compilerPulls[repository, default: [:]][review] = CompilerPullRead(retry: (delay, queueNow().advanced(by: delay)))
+    }
+
+    func retainCompilerChecks(for reviews: [CompilerReview], in repository: Int) {
+        guard let checks = compilerPulls[repository] else { return }
+        let pending = Set(reviews)
+        compilerPulls[repository] = pending.isEmpty ? nil : checks.filter { pending.contains($0.key) }
+    }
+
+    func compilerAccess(for review: CompilerReview, in scope: CompilerScope) async throws -> GitHubClient.CompilerAccess {
+        guard let account, compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        let generation = accountGeneration
+        let branch = cacheBranch(for: scope.repository)
+        let quota = quota(for: account.id)
+        let previous = compilerPulls[scope.repository]?[review]
+        if let retry = previous?.retry, queueNow() < retry.after { return .pending }
+        let result: GitHubClient.CompilerAccess
+        let page: GitHubClient.Page<GitHubClient.CompilerPull>?
+        do {
+            (result, page) = try await authenticated { token in
+                try await client.compilerAccess(for: review, in: scope, token: token, quota: quota, branch: branch, previous: previous?.page)
+            }
+        } catch GitHubError.response(let status, _) where [403, 404, 410].contains(status) {
+            // QueueQuota handles rate limits before GitHub returns a permission
+            // error here. A deleted run or inaccessible pull cannot authorize reuse.
+            (result, page) = (.read, nil)
+        } catch {
+            try Task.checkCancellation()
+            if generation == accountGeneration, !(error is GitHubClient.QueueQuota.Pause) {
+                let delay = min((previous?.retry?.delay ?? .seconds(30)) * 2, .seconds(15 * 60))
+                compilerPulls[scope.repository, default: [:]][review] = CompilerPullRead(
+                    page: previous?.page, retry: (delay, queueNow().advanced(by: delay))
+                )
+            }
+            throw error
+        }
+        try Task.checkCancellation()
+        guard generation == accountGeneration, matchesCacheBranch(branch, for: scope.repository),
+              compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        compilerPulls[scope.repository, default: [:]][review] = page.map { CompilerPullRead(page: $0) }
+        return result
+    }
+
     func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, completed: Bool) async throws -> GitHubClient.CompilerAccess {
         guard let account, compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
         try Task.checkCancellation()
-        let key = CompilerRun(generation: accountGeneration, scope: scope, run: job.run)
+        let branch = cacheBranch(for: scope.repository)
+        let key = CompilerRun(generation: accountGeneration, scope: scope, branch: Array((branch ?? "").utf8), run: job.run)
         let quota = quota(for: account.id)
         func verify() async throws -> GitHubClient.CompilerAccess {
             try await authenticated { token in
-                try await client.compilerAccess(job, in: scope, token: token, quota: quota, completed: completed)
+                try await client.compilerAccess(job, in: scope, token: token, quota: quota, completed: completed, branch: branch)
             }
         }
 
@@ -961,7 +1045,7 @@ final class GitHubHostSettings {
             }
         }
         try Task.checkCancellation()
-        guard accountGeneration == key.generation,
+        guard accountGeneration == key.generation, matchesCacheBranch(branch, for: scope.repository),
               compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
         return allowed
     }
@@ -1386,6 +1470,7 @@ final class GitHubHostSettings {
     }
 
     private func clearActionReads(where matches: (Int) -> Bool = { _ in true }) {
+        compilerPulls = compilerPulls.filter { !matches($0.key) }
         for repository in Array(completedRuns.keys) where matches(repository) {
             completionTasks.removeValue(forKey: repository)?.cancel()
             completedRuns[repository] = nil

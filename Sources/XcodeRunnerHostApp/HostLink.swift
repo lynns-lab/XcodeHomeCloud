@@ -212,6 +212,7 @@ enum GitHubRequest: Codable, Sendable {
     case reloadRepositories
     case selectRepositoriesWithPrivateRunners(Set<Int>)
     case editRepositories(RepositoryEdits)
+    case setCacheBranch(repository: Int, login: String, branch: String?)
     /// Reconciles the coordinator's current saved selection without writing repositories from a paired Mac's last read.
     case retryPrivateRunnerRegistration
 
@@ -607,7 +608,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 74
+    static let version = 75
 
     private struct Greeting: Codable, Sendable {
         let version: Int
