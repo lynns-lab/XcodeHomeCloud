@@ -89,18 +89,14 @@ extension HostPairingTests {
         let limits = try await pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 0))
         #expect(NativeRunnerFolder.enabled(a.registration, limits: limits, access: host.xcodeStorageAccess))
         #expect(!NativeRunnerFolder.enabled(mac.registration, limits: limits, access: host.xcodeStorageAccess))
-        func choices() async throws -> [[Int: NativeRunnerFolder]] {
-            NativeRunnerSlot.choices([a, b], status: try await pool.status(), failures: [:])
-        }
-        #expect(try await choices() == [[1: a, 2: b]])
-        let direct = try #require(try await pool.reserveAvailableSlot())
-        #expect(try await choices().isEmpty)
+        let idle = try await pool.status()
+        #expect(NativeRunnerSlot.choices([a, b], status: idle, failures: [:]) == [[1: a, 2: b]])
         let waiter = try await pool.enqueue(requestedAt: .now)
-        try await direct.withDescriptor { _ in }
-        #expect(try await choices().isEmpty)
-        let next = try #require(try await pool.reserve(waiter))
-        try await next.withDescriptor { _ in }
-        #expect(try await choices().count == 1)
+        let queued = try await pool.status()
+        #expect(NativeRunnerSlot.choices([a, b], status: queued, failures: [:]).isEmpty)
+        let busy = try await pool.withSlotDescriptor(waiting: waiter) { _ in try await pool.status() }
+        #expect(busy?.waitingJobCount == 0)
+        #expect(NativeRunnerSlot.choices([a, b], status: busy, failures: [:]).isEmpty)
     }
 
     @Test func macOSJobsUseTheVerifiedDiskImageAcrossRestarts() async throws {
@@ -343,11 +339,14 @@ extension HostPairingTests {
         #expect(request["workFolder"] == folder.directory.url.appending(path: "Work").path)
         #expect(try await host.pool.status()?.freeSlots == 0)
         let (started, signal) = AsyncStream<Void>.makeStream()
+        let (running, stop) = AsyncStream<Void>.makeStream()
+        defer { stop.finish() }
         let run = Task {
             try await slot.run(withdrawn: { dispatch.plan([], for: host.management.hostID).withdrawn.contains(job.id) },
                                worker: { false }, observed: { Issue.record("No worker has started") }) { _ in
                 signal.yield()
-                try await Task.sleep(for: .seconds(5))
+                for await _ in running {}
+                try Task.checkCancellation()
             }
         }
         defer { run.cancel() }
@@ -357,8 +356,8 @@ extension HostPairingTests {
         slot.release(on: host)
         try await slot.finish(job, error: nil, on: host) { _ in throw HostLinkError.unexpectedReply }
         #expect(await transport.requests.last?.httpMethod == "DELETE")
-        #expect(try await host.pool.status()?.freeSlots == 1)
         #expect(!host.github.reservations.contains(folder.directory.url))
+        try await host.pool.withSlot {}
     }
 
     @Test(arguments: [false, true])
@@ -372,7 +371,12 @@ extension HostPairingTests {
         let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 7, count: 32))
         let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: coordinator, folders: [1: folder])
         let key = try coordinator.coordinatorKey
+        let idle = try #require(try await runner.pool.status())
+        let clock = ManualClock()
+        let timeout = PairedMacs.changeTimeout
         let waiting = Mutex(false)
+        let (stalled, finish) = AsyncStream<Void>.makeStream()
+        defer { finish.finish() }
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
             guard case .nativeReady = request else { throw HostLinkError.unexpectedReply }
             try await reply(.prepareNative(1))
@@ -384,19 +388,21 @@ extension HostPairingTests {
                 guard case .runnerReceived(job.id) = try await next() else { throw HostLinkError.unexpectedReply }
             }
             waiting.withLock { $0 = true }
-            try await Task.sleep(for: .seconds(3))
-            waiting.withLock { $0 = false }
-            try await reply(.refused("The runner was still waiting"))
+            try await clock.waitForTimer(after: timeout)
+            clock.advance(by: timeout)
+            for await _ in stalled {}
         }
         defer { server.cancel() }
         var failures: [URL: NativeRunnerFolder.Failure] = [:]
         do {
             _ = try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
-                try await slot.receive(over: link, timeout: .milliseconds(300)) { id in
-                    let target = try await slot.claim(id, on: runner)
-                    #expect(try await runner.pool.status()?.freeSlots == 0)
-                    #expect(runner.github.reservations.contains(folder.directory.url))
-                    return target
+                try await HostLink.$clock.withValue(clock) {
+                    try await slot.receive(over: link) { id in
+                        let target = try await slot.claim(id, on: runner)
+                        #expect(try await runner.pool.status()?.freeSlots == 0)
+                        #expect(runner.github.reservations.contains(folder.directory.url))
+                        return target
+                    }
                 }
             }
             Issue.record("An incomplete handoff started a runner")
@@ -406,11 +412,9 @@ extension HostPairingTests {
         }
         #expect(waiting.withLock { $0 })
         #expect(!runner.github.reservations.contains(folder.directory.url))
-        let status = try await runner.pool.status()
-        #expect(status?.freeSlots == 1)
-        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures).isEmpty)
-        let direct = try #require(try await runner.pool.reserveAvailableSlot())
-        try await direct.withDescriptor { _ in }
+        #expect(NativeRunnerSlot.choices([folder], status: idle, failures: failures).isEmpty)
+        // Another process may still hold an inherited descriptor. A new job must be able to take the slot.
+        try await runner.pool.withSlot {}
     }
 
     enum NativeRunnerExit: CaseIterable { case unused, ranJob, withdrawn, cancelled }
