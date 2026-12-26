@@ -2650,6 +2650,58 @@ struct HostSettingsTests {
         #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2 && host.poolError == nil)
     }
 
+    @Test func lateStorageReadersWaitEvenBeforeTheirSharedPoolReadStarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let poolReads = Mutex(0), storageReads = Mutex(0)
+        let (poolStarted, capturePool) = AsyncStream<Void>.makeStream()
+        let (storageFinished, captureStorage) = AsyncStream<Void>.makeStream()
+        let (releasePool, finishPool) = AsyncStream<Void>.makeStream()
+        defer { capturePool.finish(); captureStorage.finish(); finishPool.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                let sample = poolReads.withLock { value in defer { value += 1 }; return value }
+                if sample == 1 {
+                    capturePool.yield(())
+                    for await _ in releasePool { break }
+                }
+                return result
+            }, storageAvailabilityReader: { storage in
+                let sample = storageReads.withLock { value in defer { value += 1 }; return value }
+                try await RemoteOperations.requireStorage(storage)
+                if sample == 2 { captureStorage.yield(()) }
+            })
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Active"))
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let background = Task { await host.refreshPoolStatus() }
+        defer { background.cancel() }
+        var pool = poolStarted.makeAsyncIterator()
+        await pool.next()
+        try await waitForObservation { host.runnerSlots.status == .unavailable }
+        try FileManager.default.createDirectory(at: storage.workDirectory, withIntermediateDirectories: true)
+        let first = Task { await host.readRunnerSlots() }
+        defer { first.cancel() }
+        var checkedStorage = storageFinished.makeAsyncIterator()
+        await checkedStorage.next()
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let later = Task {
+            finishPool.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { later.cancel() }
+        _ = await first.value
+        await background.value
+        let unavailable = await later.value
+        #expect(unavailable.status == .unavailable && unavailable.reason?.contains("storage") == true)
+        #expect(host.poolError == nil && host.poolStatus?.configuration.maximumConcurrentJobs == 2)
+    }
+
     @Test func capacityWaitsForItsFirstStorageVerdict() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2724,7 +2776,10 @@ struct HostSettingsTests {
             #expect((await second.value).status == .unknown)
             #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
             #expect(host.poolStatus?.activeJobCount == 0 && host.poolError == nil)
-            #expect(host.runnerSlots.status == .available)
+            #expect(host.runnerSlots.status == .refreshing && host.runnerSlots.available == nil && host.runnerSlots.active == nil)
+            #expect(HostSettingsReport(host).jobCounts == nil)
+            let shown = CoordinatorSource.local(host).inventory(samples: [], session: nil, failed: false)
+            #expect(shown?.first?.slots.status == .refreshing && shown?.first?.slots.available == nil)
             finishStorage.finish()
             finishPool.finish()
             #expect((await host.readRunnerSlots()).available == 2)

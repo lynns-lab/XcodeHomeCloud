@@ -1531,12 +1531,13 @@ final class HostSettingsModel {
     }
 
     private var sampledSlots: RunnerSlots {
-        guard runnerStorageStatus != .unchecked, poolAppliedGeneration == poolSampleGeneration else {
+        guard capacityObservation.minimum == nil, runnerStorageStatus != .unchecked,
+              poolAppliedGeneration == poolSampleGeneration else {
             if let error = runnerStorageStatus.error ?? storageError {
                 return RunnerSlots(state: .unavailable, available: 0, reason: error)
             }
             return RunnerSlots(state: .refreshing, available: nil,
-                               reason: "Refreshing execution capacity. Read status for current counts.")
+                               reason: capacityObservation.reason ?? "Refreshing execution capacity. Read status for current counts.")
         }
         let additional = Dictionary(uniqueKeysWithValues: additionalPoolStatus.compactMap { key, value in
             RunnerWorkload(rawValue: key).map { ($0, value) }
@@ -1599,9 +1600,31 @@ final class HostSettingsModel {
     }
     private var runnerStorageStatus = RunnerStorageStatus.unchecked
     @ObservationIgnored private let storageAvailabilityReader: @Sendable (HostInstallation.Storage) async throws -> Void
-    @ObservationIgnored private var storageRead: Task<Void, Never>?
+    @ObservationIgnored private var storageReadSequence: UInt64 = 0
+    @ObservationIgnored private var storageRead: Task<UInt64, Never>?
     @ObservationIgnored private var slotRead: Task<Void, Never>?
-    @ObservationIgnored private var slotReaders: [UUID: (sample: UInt64, continuation: AsyncStream<RunnerSlots>.Continuation)] = [:]
+    @ObservationIgnored private var slotReaders: [UUID: (minimum: RunnerSlotMinimum, continuation: AsyncStream<RunnerSlots>.Continuation)] = [:]
+    private struct RunnerSlotMinimum {
+        let pool: UInt64
+        let storage: UInt64
+
+        func hasReached(_ minimum: Self) -> Bool { pool >= minimum.pool && storage >= minimum.storage }
+        func merging(_ other: Self) -> Self { .init(pool: max(pool, other.pool), storage: max(storage, other.storage)) }
+    }
+    // A reader deadline makes the display stale without declaring shared IO unsuccessful.
+    private enum CapacityObservation {
+        case current, refreshing(RunnerSlotMinimum, String)
+
+        var minimum: RunnerSlotMinimum? {
+            if case .refreshing(let minimum, _) = self { return minimum }
+            return nil
+        }
+        var reason: String? {
+            if case .refreshing(_, let reason) = self { return reason }
+            return nil
+        }
+    }
+    private var capacityObservation = CapacityObservation.current
 
     var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
 
@@ -1617,7 +1640,8 @@ final class HostSettingsModel {
     func readRunnerSlots() async -> RunnerSlots {
         let id = UUID()
         let (events, continuation) = AsyncStream<RunnerSlots>.makeStream()
-        slotReaders[id] = (poolReadSequence &+ 1, continuation)
+        let minimum = RunnerSlotMinimum(pool: poolReadSequence &+ 1, storage: storageReadSequence &+ 1)
+        slotReaders[id] = (minimum, continuation)
         defer { slotReaders[id] = nil }
         startRunnerSlotSample()
         do {
@@ -1628,6 +1652,11 @@ final class HostSettingsModel {
             }
             return sample.forHost(self)
         } catch {
+            if !Task.isCancelled {
+                let required = capacityObservation.minimum.map { $0.merging(minimum) } ?? minimum
+                capacityObservation = .refreshing(required, error.localizedDescription)
+                startRunnerSlotSample()
+            }
             let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
             return unavailable.forHost(self)
         }
@@ -1639,27 +1668,32 @@ final class HostSettingsModel {
             while true {
                 let storage = startRunnerStorageSample()
                 async let pool = readPoolSnapshot()
-                await storage.value
-                guard let sample = await pool else { break }
-                // A late reader may arrive after either result, so the next batch checks both again.
-                let ready = slotReaders.filter { $0.value.sample <= sample }
+                let storageSample = await storage.value
+                guard let poolSample = await pool else { break }
+                let sample = RunnerSlotMinimum(pool: poolSample, storage: storageSample)
+                if let minimum = capacityObservation.minimum, sample.hasReached(minimum) { capacityObservation = .current }
+                // Each independent IO must have begun after this reader's request.
+                let ready = slotReaders.filter { sample.hasReached($0.value.minimum) }
                 for (id, reader) in ready {
                     reader.continuation.yield(sampledSlots)
                     reader.continuation.finish()
                     slotReaders[id] = nil
                 }
-                if slotReaders.isEmpty { break }
+                if slotReaders.isEmpty, capacityObservation.minimum == nil { break }
             }
             slotRead = nil
         }
     }
 
-    private func startRunnerStorageSample() -> Task<Void, Never> {
+    private func startRunnerStorageSample() -> Task<UInt64, Never> {
         if let storageRead { return storageRead }
         let read = Task {
+            storageReadSequence &+= 1
+            let sample = storageReadSequence
             let error = await readRunnerStorageError()
             runnerStorageStatus = error.map(RunnerStorageStatus.unavailable) ?? .available
             storageRead = nil
+            return sample
         }
         storageRead = read
         return read
