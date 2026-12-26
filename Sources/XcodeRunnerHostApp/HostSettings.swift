@@ -1092,6 +1092,7 @@ final class HostSettingsModel {
     /// A restart waits for a save in progress, whose folder or limit the next launch would otherwise not have.
     var canRestart: Bool {
         restartHost != nil && vmSetup?.isRunning != true && hostState != .stopping && !hasAcceptedRestart && writes.isDisjoint(with: [.pool, .storage])
+            && (try? isUpdatingHost()) == false
     }
 
     /// Restarts the service, which applies a saved storage folder. Runner services stop until it has started again.
@@ -1640,10 +1641,11 @@ final class HostSettingsModel {
 
     /// Takes a paired Mac's request to restart. From here on this Mac takes no other change, so that none starts
     /// between the reply and the restart, which `finish(_:answeredWith:registersRunners:)` starts.
-    private func acceptRestart() throws(HostSettingsError) {
+    private func acceptRestart() throws {
         guard restartHost != nil else {
             throw HostSettingsError("\(HostPane.macName) cannot restart XcodeHomeRunner by itself. Restart it on that Mac.")
         }
+        try requireConfigurationAdmission()
         // The pane that asked may show settings from before a save started here.
         guard canRestart else {
             throw HostSettingsError("\(HostPane.macName) cannot restart now. Try again in a moment.")

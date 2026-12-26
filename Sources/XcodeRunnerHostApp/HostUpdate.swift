@@ -207,6 +207,7 @@ extension HostSettingsModel {
             "runtimeInstallations": simulatorRuntimes.activeCount,
             "nativeStorage": nativeStorageWorkForUpdate,
             "configuration": configurationWorkForUpdate + github.configurationWorkForUpdate,
+            "restart": hasAcceptedRestart ? 1 : 0,
             "packageTransfers": github.activePackageTransfers,
             "compilerCacheContributions": sharedCompilerCache.workForHostUpdate,
         ]

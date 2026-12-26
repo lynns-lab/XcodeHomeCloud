@@ -15,6 +15,30 @@ private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, remove
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func anAcceptedRestartKeepsTheUpdateHandoffPending() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
+        settings.hostState = .running
+        settings.restartHost = {}
+        try await settings.pool.configure(maximumConcurrentJobs: 1)
+        let updateID = UUID()
+        #expect(try settings.pauseForUpdate(updateID) == .acquired)
+        guard case .settings = await settings.answer(.restart) else { throw HostLinkError.unexpectedReply }
+        let handoff = settings.installation.updateHandoffLock
+        try Data(("P" + updateID.uuidString).utf8).write(to: handoff)
+        let descriptor = try FileHandle(forUpdating: handoff)
+        defer { try? descriptor.close() }
+        #expect(flock(descriptor.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let status = try await settings.updateStatus(confirming: updateID)
+        #expect(status.pending["restart"] == 1)
+        #expect(!status.ready)
+        #expect(try !settings.isUpdatingHost())
+        try settings.finishUpdate(updateID)
+    }
+
     @Test func unavailableVMRuntimeIsNotAnErrorOnANativeHost() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -218,6 +242,8 @@ struct HostSettingsBridgeTests {
         defer { await closeAuditLogs(settings) }
         settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
         settings.hostState = .running
+        var restarts = 0
+        settings.restartHost = { restarts += 1 }
         try settings.management.prepareLocalSubmission()
         try await settings.pool.configure(maximumConcurrentJobs: 1)
         let (server, bridge) = serve(settings)
@@ -290,6 +316,11 @@ struct HostSettingsBridgeTests {
         #expect(committed.ready)
         #expect(try settings.installation.updateHandoffState() == .committed(updateID))
         #expect(try settings.isUpdatingHost())
+        #expect(!settings.canRestart)
+        settings.restart()
+        #expect(restarts == 0)
+        guard case .refused(let restart) = await settings.answer(.restart) else { throw HostLinkError.unexpectedReply }
+        #expect(restart.contains("updated"))
         let cancelledWait = Task { try await settings.installation.waitForUpdateHandoffRelease() }
         cancelledWait.cancel()
         await #expect(throws: CancellationError.self) { try await cancelledWait.value }
