@@ -864,12 +864,18 @@ struct HostSettingsBridgeTests {
         let (server, bridge) = serve(settings)
         defer { server.stop() }
 
-        guard case .repositories(let before, _) = try await bridge.request(.getRepositories) else {
+        guard case .repositories(let before, _, let supportsWorkloadPauses) = try await bridge.request(.getRepositories(root: installation.hostRoot)) else {
             throw HostLinkError.unexpectedReply
         }
+        #expect(supportsWorkloadPauses == true)
+        let legacyRequest = try JSONDecoder().decode(HostSettingsBridgeRequest.self, from: Data(#"{"getRepositories":{}}"#.utf8))
+        guard case .repositories(_, _, let legacySupport) = try await bridge.request(legacyRequest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(legacySupport == false)
         #expect(before.selectedRepositoryIDs == [1, 2])
         #expect(before.choices.map(\.fullName) == ["owner/First", "owner/Second"])
-        guard case .repositories(let updated, let error) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1])) else {
+        guard case .repositories(let updated, let error, _) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1])) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(updated.selectedRepositoryIDs == [1])
@@ -930,8 +936,18 @@ struct HostSettingsBridgeTests {
 
         let differentRoot = root.appending(path: "Different")
         await #expect(throws: HostSettingsError.self) {
+            try await bridge.request(.getRepositories(root: differentRoot))
+        }
+        await #expect(throws: HostSettingsError.self) {
             try await bridge.request(.updateRunnerLimits(.init(macOSJobs: 1, vmCount: 0), root: differentRoot))
         }
+        await #expect(throws: HostSettingsError.self) {
+            try await bridge.request(.setWorkloadPaused(true, workload: .simulator, root: differentRoot))
+        }
+        #expect(installation.pausedWorkloads().isEmpty)
+        _ = try await bridge.request(.setWorkloadPaused(true, workload: .simulator, root: installation.hostRoot))
+        #expect(installation.pausedWorkloads() == [.simulator] && !installation.isPaused())
+        _ = try await bridge.request(.setWorkloadPaused(false, workload: .simulator, root: installation.hostRoot))
         let capacity = try await bridge.request(.getVMCapacity(root: installation.hostRoot))
         guard case .vmCapacity(0) = capacity else {
             Issue.record("A service without a template must allow disabling VMs.")
@@ -1086,8 +1102,8 @@ struct HostSettingsBridgeTests {
         )
         var shared = try #require(dedicated.publicVM)
         shared.details?.hosted = true
-        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "available", available: 3))
-        let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown"), publicVM: shared)
+        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .available, available: 3))
+        let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .unknown), publicVM: shared)
         let merged = runner.withNativeCapacity(from: [capacity])
         #expect(merged.slots == capacity.slots && merged.publicVM == shared)
         var polledVM = merged
@@ -1096,8 +1112,11 @@ struct HostSettingsBridgeTests {
         #expect(merged.withNativeCapacity(from: [polledVM]).publicVM?.state == .waitingForMemory)
         #expect(polledVM.withNativeCapacity(from: [merged]).publicVM?.state == .waitingForMemory)
         #expect(capacity.withNativeCapacity(from: [polledVM]).publicVM == nil)
-        let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown", reason: "Timeout"))
+        let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .unknown, reason: "Timeout"))
         #expect(merged.withNativeCapacity(from: [failed]).publicVM?.state == .offline)
+        let refreshing = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .refreshing, available: nil))
+        let pending = merged.withNativeCapacity(from: [refreshing])
+        #expect(pending.publicVM == shared && pending.slots.active == nil && pending.slots.available == nil)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
         let group = HostControl.Runners.Group(host: "Coordinator", runnerMacs: [merged], error: "One peer was unreachable.")
         let inventory = try RunnerInventory(report: encoder.encode([group]))
@@ -1395,6 +1414,39 @@ struct HostSettingsBridgeTests {
         #expect(report.selectableRepositories.map(\.fullName) == ["owner/Existing", "owner/New"])
     }
 
+    @Test func scopedPauseKeepsTheRunnerCheckedForSupportWhenItsNameIsReused() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let original = UUID(), replacement = UUID()
+        var checked = false
+        var changed: UUID?
+        var inventory = settings.managedMacsRelay.report(for: UUID(), on: settings)
+        func report(_ id: UUID) -> HostLinkReply {
+            inventory.macs = [.init(id: id, name: "Runner", status: .online, settings: HostSettingsReport(settings), readAt: .now)]
+            inventory.runnerMacs = []
+            return .macs(inventory)
+        }
+        let server = ScriptedSettingsServer { request in
+            switch request {
+            case .macs(.read(refreshing: nil)): return report(checked ? replacement : original)
+            case .macs(.read(refreshing: let id)):
+                #expect(id == original)
+                checked = true
+                return report(original)
+            case .macs(.setWorkloadPaused(let paused, let workload, let id)):
+                #expect(paused && workload == .simulator)
+                changed = id
+                return report(id)
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.stop() }
+        try await HostControl.setWorkloadPaused(true, workload: .simulator, host: nil, mac: "Runner", over: server.bridge)
+        #expect(checked && changed == original)
+    }
+
     @Test func commandsReachAManagedRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1599,4 +1651,37 @@ struct HostSettingsBridgeTests {
         server.start()
         return (server, HostSettingsBridge(endpoint: listener.endpoint))
     }
+}
+
+@MainActor
+private final class ScriptedSettingsServer: NSObject, NSXPCListenerDelegate, HostSettingsBridgeProtocol {
+    private let listener = NSXPCListener.anonymous()
+    private let answer: @MainActor (HostLinkRequest) async throws -> HostLinkReply
+    var bridge: HostSettingsBridge { HostSettingsBridge(endpoint: listener.endpoint) }
+
+    init(answer: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) {
+        self.answer = answer
+        super.init()
+        listener.delegate = self
+        listener.activate()
+    }
+
+    func stop() { listener.invalidate() }
+
+    nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        connection.exportedInterface = NSXPCInterface(with: HostSettingsBridgeProtocol.self)
+        connection.exportedObject = self
+        connection.activate()
+        return true
+    }
+
+    nonisolated func link(_ request: Data, withReply reply: @escaping HostServiceReply) {
+        Task { @MainActor in
+            do { reply(try JSONEncoder().encode(await answer(JSONDecoder().decode(HostLinkRequest.self, from: request))), nil) }
+            catch { reply(nil, error.localizedDescription) }
+        }
+    }
+
+    nonisolated func settings(_ request: Data, withReply reply: @escaping HostServiceReply) { reply(nil, "Unexpected settings request") }
+    nonisolated func pairing(_ request: Data, withReply reply: @escaping HostServiceReply) { reply(nil, "Unexpected pairing request") }
 }

@@ -330,19 +330,20 @@ extension HostSettingsReport {
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
     var jobCounts: (active: Int, waiting: Int, limit: Int)? {
-        poolStatus?.jobCounts(including: workloadStatuses)
+        guard runnerSlots.active != nil, runnerSlots.waiting != nil else { return nil }
+        return poolStatus?.jobCounts(including: workloadStatuses)
     }
 
     /// VM reservations and native execution leases are separate, but restarting ends both.
     var activeJobsForRestart: Int? {
-        guard let poolStatus else { return nil }
+        guard runnerSlots.active != nil, let poolStatus else { return nil }
         let native = workloadStatuses.values.reduce(poolStatus.activeJobCount) { $0 + $1.activeJobCount }
         return native + (activeVMJobs ?? 0)
     }
 
     var jobSummary: String {
         guard let counts = jobCounts else {
-            if !hasLoadedPoolStatus { return "Checking…" }
+            if !hasLoadedPoolStatus || poolStatus != nil { return "Checking…" }
             return poolError == nil ? "Not configured" : "Unavailable"
         }
         return "\(counts.active) running · \(counts.waiting) waiting · Limit \(counts.limit)"
@@ -399,7 +400,11 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
+    /// Missing on hosts that cannot pause native queues independently. Empty means no independent queue pauses.
+    var pausedWorkloads: Set<RunnerWorkload>?
     let savedPaused: Bool?
+    /// The policy was saved, but one or more queued jobs could not change visibility.
+    let pausePublicationWarning: String?
     /// Only a change reply carries the previous safe fields, observed by the Mac that applied the edit.
     var previousAuditValues: [String: String]?
     let runnerLabels: [String]
@@ -455,7 +460,9 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         } else { vmError = settings.vmError }
         hostState = settings.hostState
         isPaused = settings.isPaused
+        pausedWorkloads = settings.pausedWorkloads
         savedPaused = settings.savedPaused
+        pausePublicationWarning = settings.pausePublicationError
         runnerLabels = settings.runnerLabels
         runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels
@@ -800,7 +807,11 @@ final class HostSettingsModel {
     private var pause: Pause
     var savedPaused: Bool { pause == .paused }
     var isPaused: Bool { pause != .accepting }
-    private(set) var pauseError: String?
+    private(set) var pausedWorkloads: Set<RunnerWorkload>
+    private var pauseChangeError: String?
+    private(set) var pausePublicationError: String?
+    var pauseError: String? { pauseChangeError ?? pausePublicationError }
+    private(set) var workloadPauseErrors: [RunnerWorkload: String] = [:]
     var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = [] {
         didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels, wasUnreadable: runnerLabelsReadError != nil) }
@@ -872,7 +883,7 @@ final class HostSettingsModel {
     private(set) var defaultPoolError: String?
     private(set) var simulatorPoolError: String?
     private(set) var configurationCleanupError: String?
-    private(set) var hasLoadedPoolStatus = false
+    var hasLoadedPoolStatus: Bool { poolAppliedSample != nil }
     let hostDraft = HostSettingsDraft()
     private(set) var activeStorageDirectory: URL?
     var jobStorage: RunnerStorageSample?
@@ -1024,12 +1035,16 @@ final class HostSettingsModel {
 
     /// - Parameters:
     ///   - installedXcodes: Lists the Xcode apps on this Mac. Tests pass a list in place of Launch Services.
+    ///   - poolStatusReader: Reads execution leases and limits. Tests can suspend an actual IO result.
+    ///   - storageAvailabilityReader: Checks job directories. Tests can suspend the actual IO result.
     ///   - operationTool: The command-line tool that runs a paired Mac's build or test. Tests pass a script in place
     ///     of the app's `xcode-runner`.
     init(
         installation: HostInstallation, github: GitHubHostSettings? = nil,
         management: HostManagement? = nil, managedMacs: PairedMacs? = nil,
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
+        poolStatusReader: @escaping @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status] = { try await $0.workloadStatuses() },
+        storageAvailabilityReader: @escaping @Sendable (HostInstallation.Storage) async throws -> Void = { try await RemoteOperations.requireStorage($0) },
         operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
         beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
@@ -1040,8 +1055,11 @@ final class HostSettingsModel {
         }
         self.installation = installation
         pause = Pause(installation)
+        self.pausedWorkloads = installation.pausedWorkloads()
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
+        self.poolStatusReader = poolStatusReader
+        self.storageAvailabilityReader = storageAvailabilityReader
         self.listInstalledXcodes = installedXcodes
         let hostManagement = management ?? HostManagement(
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
@@ -1170,18 +1188,60 @@ final class HostSettingsModel {
 
     /// Reads the record again, which can change outside this window as the saved storage folder and Xcode can. The
     /// scan of the runner services calls this, because reading the pool's status can wait for another process.
-    func refreshPause() {
+    func refreshPause() throws(HostSettingsError) {
+        let previous = pause
+        let previousWorkloads = pausedWorkloads
         pause = Pause(installation)
+        pausedWorkloads = installation.pausedWorkloads()
+        do {
+            let changed = try operations.refreshWaiterPublication()
+            pausePublicationError = nil
+            if changed || previous != pause || previousWorkloads != pausedWorkloads { admissionQueueDidChange() }
+        } catch {
+            pausePublicationError = error.localizedDescription
+            admissionQueueDidChange()
+            throw error
+        }
+    }
+
+    func pausePublicationFailed(_ error: HostSettingsError) {
+        pausePublicationError = error.localizedDescription
+        admissionQueueDidChange()
     }
 
     /// Pauses or resumes this Mac from its own window.
     func setPaused(_ isPaused: Bool) {
         do {
             try savePaused(isPaused, requester: nil, source: "app")
-            pauseError = nil
+            pauseChangeError = nil
         } catch {
-            pauseError = error.localizedDescription
+            pauseChangeError = error.localizedDescription
         }
+    }
+
+    func setWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload) {
+        do {
+            try saveWorkloadPaused(isPaused, workload: workload, requester: nil, source: "app")
+            workloadPauseErrors[workload] = nil
+        } catch { workloadPauseErrors[workload] = error.localizedDescription }
+    }
+
+    private func saveWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload,
+                                    requester: UUID?, source: String) throws(HostSettingsError) {
+        let event = pauseEvent(isPaused, workload: workload, requester: requester, source: source)
+        var saved = false
+        defer { recordPause(event, succeeded: saved) }
+        guard hostState != .stopping, !hasAcceptedRestart else {
+            throw HostSettingsError("\(HostPane.macName) cannot change queue admission now. Try again in a moment.")
+        }
+        do {
+            try installation.saveWorkloadPaused(isPaused, workload: workload)
+            saved = true
+        } catch {
+            throw HostSettingsError("Could not change \(workload.commandName) admission on \(HostPane.macName): \(error.localizedDescription)")
+        }
+        // A persisted edit succeeds; refreshPause retains any publication warning in its report.
+        try? refreshPause()
     }
 
     var nativeStorageWorkForUpdate: Int {
@@ -1194,7 +1254,7 @@ final class HostSettingsModel {
         recoverVMGuestCleanupForUpdate()
         guard try !updateNeedsExecution() else { return .waiting }
         try installation.pauseForUpdate(id)
-        refreshPause()
+        try refreshPause()
         return .acquired
     }
 
@@ -1204,11 +1264,13 @@ final class HostSettingsModel {
         }
     }
 
-    func finishUpdate(_ id: UUID) throws {
+    @discardableResult
+    func finishUpdate(_ id: UUID) throws -> HostSettingsError? {
         // A disconnected XPC client may still have an acquisition task queued on this actor.
         finishedHostUpdates.insert(id)
         try installation.finishUpdate(id)
-        refreshPause()
+        do { try refreshPause(); return nil }
+        catch { return error }
     }
 
     /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops
@@ -1222,11 +1284,12 @@ final class HostSettingsModel {
         }
         do {
             try installation.savePaused(isPaused)
-            refreshPause()
             saved = true
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")
         }
+        // Keep a confirmed saved policy distinct from its fallible queue publication.
+        try? refreshPause()
     }
 
     func saveStorageSelection() async {
@@ -1472,77 +1535,227 @@ final class HostSettingsModel {
         refreshStorageSelection()
         refreshXcodes()
         refreshBuildService()
-        do {
-            var statuses = try await pool.workloadStatuses()
-            let status = statuses.removeValue(forKey: .simulator)
-            additionalPoolStatus = Dictionary(uniqueKeysWithValues: statuses.map { ($0.key.rawValue, $0.value) })
-            poolStatus = status
-            poolError = nil
-            hasLoadedPoolStatus = true
-            runnerDraft.pool.update(from: status?.configuration)
-        } catch is CancellationError {
-            return
-        } catch {
-            additionalPoolStatus = [:]
-            poolStatus = nil
-            poolError = "Could not read the execution pool: \(error.localizedDescription)"
-            hasLoadedPoolStatus = true
-        }
-        startRunnerSlotSample()
+        _ = startRunnerStorageSample()
+        await readPoolSnapshot()
+        if poolError == nil { runnerDraft.pool.update(from: poolStatus?.configuration) }
     }
 
-    private var sampledSlots = RunnerSlots(state: "unknown", available: nil, reason: "No runner slot report.")
+    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status], generation: UInt64, sample: UInt64) {
+        var statuses = statuses
+        let status = statuses.removeValue(forKey: .simulator)
+        additionalPoolStatus = Dictionary(uniqueKeysWithValues: statuses.map { ($0.key.rawValue, $0.value) })
+        poolStatus = status
+        poolError = nil
+        poolAppliedSample = (generation, sample)
+    }
+
+    private func admissionSnapshotFailed(_ error: any Error, generation: UInt64, sample: UInt64) {
+        additionalPoolStatus = [:]
+        poolStatus = nil
+        poolError = "Could not read the execution pool: \(error.localizedDescription)"
+        poolAppliedSample = (generation, sample)
+    }
+
+    func admissionQueueDidChange() {
+        poolSampleGeneration &+= 1
+        startPoolSample()
+    }
+
+    private var sampledSlots: RunnerSlots {
+        guard capacityObservation.minimum == nil, runnerStorageStatus != .unchecked,
+              poolAppliedSample?.generation == poolSampleGeneration else {
+            if let error = runnerStorageStatus.error ?? storageError {
+                return RunnerSlots(state: .unavailable, available: 0, reason: error)
+            }
+            return RunnerSlots(state: capacityObservation.minimum == nil ? .refreshing : .stale, available: nil,
+                               reason: capacityObservation.reason ?? "Refreshing execution capacity. Read status for current counts.")
+        }
+        let additional = Dictionary(uniqueKeysWithValues: additionalPoolStatus.compactMap { key, value in
+            RunnerWorkload(rawValue: key).map { ($0, value) }
+        })
+        return RunnerSlots(pool: poolStatus, additional: additional, poolError: poolError,
+                           storageError: runnerStorageStatus.error ?? storageError)
+    }
+    private var poolSampleGeneration: UInt64 = 0
+    private var poolAppliedSample: (generation: UInt64, sample: UInt64)?
+    @ObservationIgnored private var poolReadSequence: UInt64 = 0
+    @ObservationIgnored private let poolStatusReader: @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status]
+    @ObservationIgnored private var poolRead: Task<Void, Never>?
+    @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, sample: UInt64, continuation: AsyncStream<UInt64>.Continuation)] = [:]
+
+    @discardableResult
+    private func readPoolSnapshot(minimum: UInt64? = nil) async -> UInt64? {
+        if let minimum, let applied = poolAppliedSample,
+           applied.generation == poolSampleGeneration, applied.sample >= minimum { return applied.sample }
+        let id = UUID()
+        let (events, continuation) = AsyncStream<UInt64>.makeStream()
+        poolReaders[id] = (poolSampleGeneration, minimum ?? (poolReadSequence &+ 1), continuation)
+        defer { poolReaders[id] = nil }
+        startPoolSample()
+        var iterator = events.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    private func startPoolSample() {
+        guard poolRead == nil else { return }
+        poolRead = Task {
+            while true {
+                poolReadSequence &+= 1
+                let sample = poolReadSequence
+                let generation = poolSampleGeneration
+                let result: Result<[RunnerWorkload: HostExecutionPool.Status], any Error>
+                do { result = .success(try await poolStatusReader(pool)) }
+                catch { result = .failure(error) }
+                switch result {
+                case .success(let statuses): applyAdmissionSnapshot(statuses, generation: generation, sample: sample)
+                case .failure(let error): admissionSnapshotFailed(error, generation: generation, sample: sample)
+                }
+                // Each reader needs a sample begun after its request, not a quiet queue. Newer
+                // changes keep capacity refreshing while the same background sampler continues.
+                let completed = poolReaders.filter { $0.value.generation <= generation && $0.value.sample <= sample }
+                for (id, reader) in completed {
+                    reader.continuation.yield(sample)
+                    reader.continuation.finish()
+                    poolReaders[id] = nil
+                }
+                if generation == poolSampleGeneration, poolReaders.isEmpty { break }
+            }
+            poolRead = nil
+        }
+    }
+    private enum RunnerStorageStatus: Equatable {
+        case unchecked, available(UInt64), unavailable(UInt64, String)
+
+        var sample: UInt64? {
+            switch self {
+            case .unchecked: nil
+            case .available(let sample), .unavailable(let sample, _): sample
+            }
+        }
+        var error: String? {
+            if case .unavailable(_, let error) = self { return error }
+            return nil
+        }
+    }
+    private var runnerStorageStatus = RunnerStorageStatus.unchecked
+    @ObservationIgnored private let storageAvailabilityReader: @Sendable (HostInstallation.Storage) async throws -> Void
+    @ObservationIgnored private var storageReadSequence: UInt64 = 0
+    @ObservationIgnored private var storageRead: Task<UInt64, Never>?
     @ObservationIgnored private var slotRead: Task<Void, Never>?
-    @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
+    @ObservationIgnored private var slotReaders: [UUID: (minimum: RunnerSlotMinimum, continuation: AsyncStream<RunnerSlotSample>.Continuation)] = [:]
+    private struct RunnerSlotSample: Sendable {
+        let generation: UInt64?
+        let slots: RunnerSlots
+    }
+    private struct RunnerSlotMinimum {
+        let pool: UInt64
+        let storage: UInt64
+
+        func hasReached(_ minimum: Self) -> Bool { pool >= minimum.pool && storage >= minimum.storage }
+        func merging(_ other: Self) -> Self { .init(pool: max(pool, other.pool), storage: max(storage, other.storage)) }
+        func earliest(_ other: Self) -> Self { .init(pool: min(pool, other.pool), storage: min(storage, other.storage)) }
+    }
+    // A reader deadline makes the display stale without declaring shared IO unsuccessful.
+    private enum CapacityObservation {
+        case current, refreshing(RunnerSlotMinimum, String)
+
+        var minimum: RunnerSlotMinimum? {
+            if case .refreshing(let minimum, _) = self { return minimum }
+            return nil
+        }
+        var reason: String? {
+            if case .refreshing(_, let reason) = self { return reason }
+            return nil
+        }
+    }
+    private var capacityObservation = CapacityObservation.current
 
     var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
 
     private func readRunnerStorageError() async -> String? {
         guard let storage = operations.storage else { return "Storage unavailable." }
         do {
-            try await RemoteOperations.requireStorage(storage)
+            try await storageAvailabilityReader(storage)
             return nil
         } catch { return error.localizedDescription }
     }
 
-    /// A live reader can leave a stalled volume probe without changing anyone else's observation.
+    /// A reader's cancellation or deadline does not change the outcome of shared IO that remains in progress.
     func readRunnerSlots() async -> RunnerSlots {
+        let deadline = HostLink.clock.now + HostLink.requestTimeout + HostLink.requestTimeout / 2
         let id = UUID()
-        let (events, continuation) = AsyncStream<RunnerSlots>.makeStream()
-        slotReaders[id] = continuation
+        let minimum = RunnerSlotMinimum(pool: poolReadSequence &+ 1, storage: storageReadSequence &+ 1)
         defer { slotReaders[id] = nil }
-        startRunnerSlotSample()
-        do {
-            let sample = try await HostLink.within(HostLink.requestTimeout + HostLink.requestTimeout / 2) {
-                var iterator = events.makeAsyncIterator()
-                guard let sample = await iterator.next() else { throw CancellationError() }
-                return sample
+        while true {
+            let (events, continuation) = AsyncStream<RunnerSlotSample>.makeStream()
+            slotReaders[id] = (minimum, continuation)
+            startRunnerSlotSample()
+            do {
+                let sample = try await HostLink.before(deadline) {
+                    var iterator = events.makeAsyncIterator()
+                    guard let sample = await iterator.next() else { throw CancellationError() }
+                    return sample
+                }
+                // Policy and waiter publication may change after yield, before this actor resumes.
+                guard sample.generation == poolSampleGeneration else { continue }
+                return sample.slots.forHost(self)
+            } catch {
+                if !Task.isCancelled {
+                    let required = capacityObservation.minimum.map { $0.merging(minimum) } ?? minimum
+                    capacityObservation = .refreshing(required, error.localizedDescription)
+                    startRunnerSlotSample()
+                }
+                let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
+                return unavailable.forHost(self)
             }
-            return sample.forHost(self)
-        } catch {
-            let unavailable = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
-            if !Task.isCancelled, slotRead != nil { sampledSlots = unavailable }
-            return unavailable.forHost(self)
         }
+    }
+
+    private var minimumPendingSlotRead: RunnerSlotMinimum? {
+        var minimum = capacityObservation.minimum
+        for reader in slotReaders.values { minimum = minimum.map { $0.earliest(reader.minimum) } ?? reader.minimum }
+        return minimum
     }
 
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
         slotRead = Task {
-            let storageError = await readRunnerStorageError()
-            do {
-                var statuses = try await pool.workloadStatuses()
-                let status = statuses.removeValue(forKey: .simulator)
-                sampledSlots = RunnerSlots(pool: status, additional: statuses, poolError: nil, storageError: storageError)
-            } catch {
-                sampledSlots = RunnerSlots(pool: nil, poolError: error.localizedDescription, storageError: storageError)
+            while let minimum = minimumPendingSlotRead {
+                async let storage = readRunnerStorageSample(minimum: minimum.storage)
+                async let pool = readPoolSnapshot(minimum: minimum.pool)
+                let storageSample = await storage
+                guard let poolSample = await pool else { break }
+                let sample = RunnerSlotMinimum(pool: poolSample, storage: storageSample)
+                if let minimum = capacityObservation.minimum, sample.hasReached(minimum),
+                   poolAppliedSample?.generation == poolSampleGeneration { capacityObservation = .current }
+                let ready = slotReaders.filter { sample.hasReached($0.value.minimum) }
+                for (id, reader) in ready {
+                    reader.continuation.yield(.init(generation: poolAppliedSample?.generation, slots: sampledSlots))
+                    reader.continuation.finish()
+                    slotReaders[id] = nil
+                }
             }
             slotRead = nil
-            for reader in slotReaders.values {
-                reader.yield(sampledSlots)
-                reader.finish()
-            }
         }
+    }
+
+    private func readRunnerStorageSample(minimum: UInt64) async -> UInt64 {
+        if let sample = runnerStorageStatus.sample, sample >= minimum { return sample }
+        return await startRunnerStorageSample().value
+    }
+
+    private func startRunnerStorageSample() -> Task<UInt64, Never> {
+        if let storageRead { return storageRead }
+        let read = Task {
+            storageReadSequence &+= 1
+            let sample = storageReadSequence
+            let error = await readRunnerStorageError()
+            runnerStorageStatus = error.map { .unavailable(sample, $0) } ?? .available(sample)
+            storageRead = nil
+            return sample
+        }
+        storageRead = read
+        return read
     }
 
     private func refreshStorageSelection() {
@@ -1563,6 +1776,7 @@ final class HostSettingsModel {
             let saved = try pool.configuration()
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
                 try await pool.configureHosted(defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
+                admissionQueueDidChange()
             }
             defaultPoolError = nil
         } catch is CancellationError {
@@ -1618,6 +1832,8 @@ final class HostSettingsModel {
                 previous = try await saveJobOptions(options)
                 managedMacs.distributeJobOptions()
             case .setPaused(let isPaused): try savePaused(isPaused, requester: requester, source: "service")
+            case .setWorkloadPaused(let isPaused, let workload):
+                try saveWorkloadPaused(isPaused, workload: workload, requester: requester, source: "service")
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
             case .restart:
                 guard vmControls?.activeSlots.isEmpty != false else {
@@ -1720,6 +1936,7 @@ final class HostSettingsModel {
             saved = failure.savedConfiguration
             configurationCleanupError = failure.localizedDescription
         }
+        admissionQueueDidChange()
         defaultPoolError = nil
         return saved
     }

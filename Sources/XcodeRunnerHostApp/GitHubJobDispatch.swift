@@ -47,7 +47,7 @@ struct GitHubRunnerJob: Codable, Sendable {
 
     /// A dedicated VM host only has this reverse connection. A native Mac may also
     /// receive a job before the latest settings have reached it.
-    func acknowledge(over link: HostLink.Exchange, root: URL) async throws {
+    func acknowledge(over link: HostLink.Exchange, root: URL, beforeReceipt: @Sendable () throws -> Void = {}) async throws {
         if let swiftBuild, !swiftBuild.isInstalled(in: root) {
             try await link.send(.requestSwiftBuild(id))
             let response = try await link.receiveJobReply()
@@ -57,6 +57,7 @@ struct GitHubRunnerJob: Codable, Sendable {
             catch is CancellationError { throw CancellationError() }
             catch { throw HostSettingsError("Could not install Swift Build \(swiftBuild.version): \(error.localizedDescription)") }
         }
+        try beforeReceipt()
         try await link.send(.runnerReceived(id))
         guard case .completed = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
     }

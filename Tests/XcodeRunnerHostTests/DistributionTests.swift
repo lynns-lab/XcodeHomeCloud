@@ -750,7 +750,8 @@ struct DistributionTests {
         await client.shutDown()
     }
 
-    @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
+    @Test(arguments: [false, true])
+    func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest(pausesWholeMac: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -803,9 +804,10 @@ struct DistributionTests {
         let archive = Task {
             try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
                                                        mac: mac, endpoint: endpoint) {
-                // An already accepted archive keeps its execution lease when this Mac pauses.
+                // An already accepted archive keeps its execution lease when its queue pauses.
                 #expect(guest != nil)
-                runner.setPaused(true)
+                if pausesWholeMac { runner.setPaused(true) }
+                else { runner.setWorkloadPaused(true, workload: .simulator) }
                 guest = nil
             }
         }
@@ -833,7 +835,9 @@ struct DistributionTests {
         let updateID = UUID()
         #expect(try runner.pauseForUpdate(updateID) == .acquired)
         try runner.finishUpdate(updateID)
-        #expect(runner.installation.savedPaused)
+        #expect(runner.installation.savedPaused == pausesWholeMac)
+        #expect(runner.pausedWorkloads == (pausesWholeMac ? [] : [.simulator]))
+        #expect(try runner.installation.updatePauseID() == nil)
     }
 
     @Test(arguments: [(false, false), (true, false), (true, true)])

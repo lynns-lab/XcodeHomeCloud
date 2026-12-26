@@ -73,7 +73,7 @@ package enum HostSettingsUpdate: Decodable, Sendable {
     /// The labels that this Mac's runners get beside the ones that GitHub sets.
     case runnerLabels(labels: [String])
     /// Whether this Mac takes no new jobs.
-    case paused(Bool)
+    case paused(Bool, workload: RunnerWorkload? = nil)
 
     package var scope: HostSettingsScope {
         switch self {
@@ -89,7 +89,7 @@ package enum HostSettingsUpdate: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case scope, path, developerDirectory, directory, selectedRepositoryIDs
-        case labels, paused
+        case labels, paused, workload
     }
     private struct AnyKey: CodingKey {
         let stringValue: String
@@ -141,8 +141,16 @@ package enum HostSettingsUpdate: Decodable, Sendable {
             fields = ["scope", "labels"]
             self = .runnerLabels(labels: try container.decode([String].self, forKey: .labels))
         case .paused:
-            fields = ["scope", "paused"]
-            self = .paused(try container.decode(Bool.self, forKey: .paused))
+            fields = ["scope", "paused", "workload"]
+            let workload: RunnerWorkload?
+            if container.contains(.workload) {
+                let name = try container.decode(String.self, forKey: .workload)
+                guard let value = RunnerWorkload(commandName: name) else {
+                    throw HostSettingsError("Choose simulator, macos or checks for workload.")
+                }
+                workload = value
+            } else { workload = nil }
+            self = .paused(try container.decode(Bool.self, forKey: .paused), workload: workload)
         }
         let allKeys = try decoder.container(keyedBy: AnyKey.self).allKeys.map(\.stringValue)
         if let unknown = allKeys.first(where: { !fields.contains($0) }) {
@@ -213,11 +221,15 @@ package struct HostSettingsService: Sendable {
             let repositories = await savedRepositories()
             var unavailableReason: String?
             if case .failure(let error) = repositories { unavailableReason = error.localizedDescription }
-            if scope == nil || scope == .githubRepositories { settings.append(repositorySetting(repositories)) }
-            for var item in [runnerLabelsSetting(), pausedSetting()] where scope == nil || scope == item.scope {
+            if scope == nil || scope == .githubRepositories { settings.append(repositorySetting(repositories.map(\.settings))) }
+            if scope == nil || scope == .runnerLabels {
+                var item = runnerLabelsSetting()
                 item.editable = unavailableReason == nil
                 item.unavailableReason = unavailableReason
                 settings.append(item)
+            }
+            if scope == nil || scope == .paused {
+                settings += pausedSettings(service: repositories.map(\.supportsWorkloadPauses))
             }
         }
         return HostSettingsSnapshot(settings: settings)
@@ -291,7 +303,7 @@ package struct HostSettingsService: Sendable {
             onSave(previous, configuration { saved })
         case .githubRepositories(let ids):
             switch try await send(.selectRepositoriesWithPrivateRunners(ids)) {
-            case .repositories(let saved, let synchronizationError):
+            case .repositories(let saved, let synchronizationError, _):
                 if let synchronizationError { errors.append(synchronizationError) }
                 return HostSettingsUpdateResult(
                     scope: update.scope, state: errors.isEmpty ? "saved" : "savedWithErrors",
@@ -302,8 +314,14 @@ package struct HostSettingsService: Sendable {
             }
         case .runnerLabels(let labels):
             _ = try await send(.updateRunnerLabels(labels))
-        case .paused(let isPaused):
-            _ = try await send(.setPaused(isPaused))
+        case .paused(let isPaused, let workload):
+            let response: HostSettingsBridgeResponse
+            if let workload {
+                let service = try await savedRepositories().get()
+                guard service.supportsWorkloadPauses else { throw HostSettingsError(Self.workloadPauseUnavailable) }
+                response = try await send(.setWorkloadPaused(isPaused, workload: workload, root: installation.hostRoot))
+            } else { response = try await send(.setPaused(isPaused)) }
+            if case .cleanupFailed(let warning) = response { errors.append(warning) }
         }
         let snapshot = await getSettings(scope: update.scope)
         errors += snapshot.settings.compactMap(\.readError)
@@ -420,23 +438,43 @@ package struct HostSettingsService: Sendable {
         return item
     }
 
-    private func pausedSetting() -> HostSetting {
-        var item = HostSetting(
-            key: "paused", scope: .paused, type: "boolean", defaultValue: .bool(false), constraints: [:], choices: [],
-            appliesAt: "afterRunningJobs"
-        )
-        item.value = .bool(installation.savedPaused)
-        item.activeValue = .bool(installation.isPaused())
-        return item
+    private static let workloadPauseUnavailable = "Update the running XcodeHomeRunner service to pause individual workloads."
+
+    private func pausedSettings(service: Result<Bool, any Error>) -> [HostSetting] {
+        let savedPaused = installation.savedPaused
+        let allPaused = savedPaused || installation.intake.isUpdating
+        let workloads = installation.pausedWorkloads()
+        func setting(_ workload: RunnerWorkload?) -> HostSetting {
+            var item = HostSetting(
+                key: workload.map { $0.commandName + "Paused" } ?? "paused", scope: .paused, type: "boolean",
+                defaultValue: .bool(false), constraints: [:], choices: [], appliesAt: "afterRunningJobs"
+            )
+            switch service {
+            case .success(let supported):
+                item.editable = workload == nil || supported
+                item.unavailableReason = item.editable ? nil : Self.workloadPauseUnavailable
+                item.activeValue = .bool(allPaused || (supported && workload.map(workloads.contains) == true))
+            case .failure(let error):
+                item.editable = false
+                item.unavailableReason = error.localizedDescription
+            }
+            if let workload {
+                item.value = .bool(workloads.contains(workload))
+            } else {
+                item.value = .bool(savedPaused)
+            }
+            return item
+        }
+        return [setting(nil)] + RunnerWorkload.allCases.map { setting($0) }
     }
 
     /// Asks the running service for its repository selection, which fails only when the service does not answer.
-    private func savedRepositories() async -> Result<HostGitHubRepositorySettings, any Error> {
+    private func savedRepositories() async -> Result<(settings: HostGitHubRepositorySettings, supportsWorkloadPauses: Bool), any Error> {
         do {
-            guard case .repositories(let settings, _) = try await hostRequest(.getRepositories) else {
+            guard case .repositories(let settings, _, let supportsWorkloadPauses) = try await hostRequest(.getRepositories(root: installation.hostRoot)) else {
                 throw HostSettingsError("The service did not return repository settings.")
             }
-            return .success(settings)
+            return .success((settings, supportsWorkloadPauses == true))
         } catch {
             return .failure(error)
         }

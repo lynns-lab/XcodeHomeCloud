@@ -1,6 +1,7 @@
 import ComputeKit
 import Foundation
 import Observation
+import XcodeRunnerKit
 
 /// A Mac in a list of paired Macs.
 struct ListedMac: Codable, Equatable, Identifiable, Sendable {
@@ -59,6 +60,7 @@ protocol MacList: AnyObject, Observable {
     @discardableResult func saveRunnerLabels(of id: HostPairing.ID) async -> Bool
     /// Pauses or resumes a Mac, which stops or starts its runner services without changing their registrations.
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async
+    func setWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload, of id: HostPairing.ID) async
     func prepareVM(_ setup: VMSetupRequest, on id: HostPairing.ID) async throws
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws
     /// Restarts the service on a Mac, which applies its saved storage folder.
@@ -105,14 +107,14 @@ extension MacList {
     func runnerStatus(of mac: ListedMac) -> RunnerMacStatus {
         if let vm = settings(of: mac.id)?.publicVM {
             return RunnerMacStatus(id: mac.id, name: mac.name,
-                                   slots: RunnerSlots(state: "unavailable", reason: vm.state.rawValue), publicVM: vm)
+                                   slots: RunnerSlots(state: .unavailable, reason: vm.state.rawValue), publicVM: vm)
         }
         let connection = status(of: mac.id)
         let slots: RunnerSlots
         if connection == .online {
-            slots = settings(of: mac.id)?.report?.runnerSlots ?? RunnerSlots(state: "unknown", available: nil, reason: "No runner slot report.")
+            slots = settings(of: mac.id)?.report?.runnerSlots ?? RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.")
         } else {
-            slots = RunnerSlots(state: "unavailable", reason: connection.title)
+            slots = RunnerSlots(state: .unavailable, reason: connection.title)
         }
         var vm = settings(of: mac.id)?.report?.publicVM
         if connection != .online { vm?.state = .offline }

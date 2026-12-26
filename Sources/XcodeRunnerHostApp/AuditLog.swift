@@ -3,6 +3,7 @@ import OSLog
 import SQLiteData
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// Only fields approved for sharing belong here. In particular, an error is a reason code, never its description.
 @Table("auditEvents")
@@ -957,12 +958,13 @@ extension HostSettingsModel {
         catch { return .refused("The coordinator could not access its audit log. Check storage and permissions.") }
     }
 
-    func pauseEvent(_ paused: Bool, vm: PublicRunnerChange.Target? = nil, requester: UUID? = nil,
+    func pauseEvent(_ paused: Bool, vm: PublicRunnerChange.Target? = nil, workload: RunnerWorkload? = nil, requester: UUID? = nil,
                     source: String = "app", mac: UUID? = nil) -> AuditEvent {
         let target = vm == nil ? "runner" : "publicVM"
         var event = auditEvent(target + (paused ? ".pause" : ".resume"), category: "configuration",
                                requester: requester, source: source, mac: mac)
         if let vm, vm.repository != PublicRunnerStatus.poolTarget { event.repository = String(vm.repository) }
+        if let workload { event.details["workload"] = workload.commandName }
         return event
     }
 

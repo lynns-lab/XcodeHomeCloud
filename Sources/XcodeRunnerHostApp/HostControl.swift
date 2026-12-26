@@ -679,7 +679,7 @@ struct HostControl: AsyncParsableCommand {
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
                 case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, jobStorageFreeBytes, jobStorageVolumeUUID
-                case additionalPoolStatus, hostState, isPaused, savedPaused
+                case additionalPoolStatus, hostState, isPaused, savedPaused, pausedWorkloads, pausePublicationWarning
                 case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, nativeListenerErrors, poolStatus, hasLoadedPoolStatus
                 case poolError, defaultPoolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
@@ -722,7 +722,9 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.additionalPoolStatus, forKey: .additionalPoolStatus)
                 try container.encode(report.hostState, forKey: .hostState)
                 try container.encode(report.isPaused, forKey: .isPaused)
+                try container.encodeIfPresent(report.pausedWorkloads, forKey: .pausedWorkloads)
                 try container.encodeIfPresent(report.savedPaused, forKey: .savedPaused)
+                try container.encodeIfPresent(report.pausePublicationWarning, forKey: .pausePublicationWarning)
                 try container.encode(report.runnerLabels, forKey: .runnerLabels)
                 try container.encodeIfPresent(report.runnerLabelsReadError, forKey: .runnerLabelsReadError)
                 try container.encodeIfPresent(report.environmentLabels, forKey: .environmentLabels)
@@ -853,7 +855,50 @@ struct HostControl: AsyncParsableCommand {
         }
     }
 
-    enum IntakeScope: String, ExpressibleByArgument { case all, publicVM = "public" }
+    enum IntakeScope: String, ExpressibleByArgument {
+        case all, publicVM = "public", simulator, macOS = "macos", checks
+
+        var workload: RunnerWorkload? { RunnerWorkload(commandName: rawValue) }
+    }
+
+    @MainActor static func setPaused(_ paused: Bool, scope: IntakeScope, mac: MacOption) async throws {
+        let host = try await mac.destination()
+        if let workload = scope.workload {
+            try await setWorkloadPaused(paused, workload: workload, host: host, mac: mac.mac)
+        } else if scope == .publicVM {
+            try await publicChange(.setPaused(paused), host: host, mac: mac.mac)
+        } else {
+            try await perform(.setPaused(paused), host: host, mac: mac.mac)
+        }
+    }
+
+    @MainActor static func setWorkloadPaused(
+        _ paused: Bool, workload: RunnerWorkload, host: PairedMac?, mac: String?,
+        over bridge: HostSettingsBridge = .init()
+    ) async throws {
+        func requireSupport(_ report: HostSettingsReport?) throws {
+            guard let report else { throw HostSettingsError("The selected Mac has no native queue settings.") }
+            guard report.pausedWorkloads != nil else {
+                throw HostSettingsError("Update XcodeHomeRunner on the selected Mac to pause individual workloads.")
+            }
+        }
+        if let mac {
+            try write(try await managed(mac, on: host, over: bridge) { id in
+                let current = try await macs(.read(refreshing: id), on: host, over: bridge)
+                try requireSupport(current.macs.first { $0.id == id }?.settings)
+                return .setWorkloadPaused(paused, workload: workload, mac: id)
+            })
+        } else {
+            guard case .settings(let current) = try await reply(to: .settings(.read), on: host, over: bridge) else {
+                throw unexpectedAnswer
+            }
+            try requireSupport(current)
+            guard case .settings(let updated) = try await reply(to: .settings(.setWorkloadPaused(paused, workload: workload)), on: host, over: bridge) else {
+                throw unexpectedAnswer
+            }
+            try write(updated)
+        }
+    }
 
     struct Pause: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
@@ -862,13 +907,11 @@ struct HostControl: AsyncParsableCommand {
 
         @OptionGroup var mac: MacOption
 
-        @Option(help: "Apply to the whole Mac (all) or just the VM service (public).")
+        @Option(help: "Pause all managed jobs, public VMs, or one native queue: all, public, simulator, macos, checks.")
         var scope: IntakeScope = .all
 
         func run() async throws {
-            let host = try await mac.destination()
-            if scope == .publicVM { try await HostControl.publicChange(.setPaused(true), host: host, mac: mac.mac) }
-            else { try await HostControl.perform(.setPaused(true), host: host, mac: mac.mac) }
+            try await HostControl.setPaused(true, scope: scope, mac: mac)
         }
     }
 
@@ -877,13 +920,11 @@ struct HostControl: AsyncParsableCommand {
 
         @OptionGroup var mac: MacOption
 
-        @Option(help: "Apply to the whole Mac (all) or just the VM service (public).")
+        @Option(help: "Resume all managed jobs, public VMs, or one native queue: all, public, simulator, macos, checks.")
         var scope: IntakeScope = .all
 
         func run() async throws {
-            let host = try await mac.destination()
-            if scope == .publicVM { try await HostControl.publicChange(.setPaused(false), host: host, mac: mac.mac) }
-            else { try await HostControl.perform(.setPaused(false), host: host, mac: mac.mac) }
+            try await HostControl.setPaused(false, scope: scope, mac: mac)
         }
     }
 
@@ -970,6 +1011,7 @@ struct HostControl: AsyncParsableCommand {
             case .saveBuildService(let path): .saveBuildService(path: path, mac: id)
             case .saveRunnerLabels(let labels): .saveRunnerLabels(labels, mac: id)
             case .setPaused(let isPaused): .setPaused(isPaused, mac: id)
+            case .setWorkloadPaused(let isPaused, let workload): .setWorkloadPaused(isPaused, workload: workload, mac: id)
             case .restart: .restart(mac: id)
             case .restartStoppingVMs: .restartStoppingVMs(mac: id)
             }
@@ -1085,10 +1127,10 @@ struct HostControl: AsyncParsableCommand {
     @MainActor static func managed(
         _ mac: String, on host: PairedMac?,
         over bridge: HostSettingsBridge = .init(),
-        _ request: (HostPairing.ID) throws -> ManagedMacsRequest
+        _ request: (HostPairing.ID) async throws -> ManagedMacsRequest
     ) async throws -> ManagedMacsReport.Mac {
         let (id, publicVM) = try await managedRunner(mac, on: host, over: bridge)
-        var change = try request(id)
+        var change = try await request(id)
         if let publicVM {
             switch change {
             case .read, .changePublic: break

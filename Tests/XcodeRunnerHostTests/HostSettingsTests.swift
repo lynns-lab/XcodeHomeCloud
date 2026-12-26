@@ -18,6 +18,25 @@ enum ImageActivationFailure: CaseIterable, Equatable {
 }
 enum GuestCapacityChange: CaseIterable, Equatable { case none, cancel, limitReduced }
 
+private final class CapacityDeliveryClock: HostDeadlineClock {
+    typealias Instant = ContinuousClock.Instant
+    private let clock = ManualClock()
+    let delivery = AsyncStream<Void>.makeStream()
+    let release = AsyncStream<Void>.makeStream()
+    var now: Instant { clock.now }
+    var minimumResolution: Duration { clock.minimumResolution }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        do { try await clock.sleep(until: deadline, tolerance: tolerance) }
+        catch {
+            delivery.continuation.yield(())
+            let cleanup = Task { for await _ in release.stream {} }
+            await cleanup.value
+            throw error
+        }
+    }
+}
+
 @MainActor
 func closeAuditLogs(_ hosts: HostSettingsModel...) async {
     for host in hosts {
@@ -1297,6 +1316,139 @@ struct HostSettingsTests {
         #expect(!replacement.isSwitching)
     }
 
+    @Test(arguments: RunnerWorkload.allCases)
+    func nativeQueuePausesKeepLimitsAndSurviveWholeMacPause(_ workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.hostState = .running
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 2, macOSJobs: 3, checkJobs: 1, vmCount: 2, shareSimulatorSlots: true))
+        let before = try #require(try host.pool.configuration())
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 2)
+        host.vmControls = controls
+        host.maximumVMCount = 2
+
+        let busyPool = workload.pool(in: host.pool)
+        try await busyPool.withSlot { @MainActor in
+            host.setWorkloadPaused(true, workload: workload)
+            #expect(host.workloadPauseErrors[workload] == nil)
+            #expect(!host.isPaused)
+            #expect(host.pausedWorkloads == [workload])
+            #expect(!controls.shouldDrain && !controls.isPaused)
+            let slots = await host.readRunnerSlots()
+            let own = try #require(slots.workloads?.first { $0.id == workload.rawValue })
+            #expect(own.admission == .paused)
+            #expect(own.limit == before.limit(for: workload) && own.active == 1)
+            #expect(own.summary.hasPrefix("Paused · "))
+            #expect(slots.available == 6 - before.limit(for: workload))
+            #expect(slots.sharedSimulatorLimit == 2)
+            #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(slots)).sharedSimulatorLimit == 2)
+            if workload == .simulator {
+                #expect(throws: HostSettingsError.self) { try host.requireArchiveAdmission() }
+            } else { try host.requireArchiveAdmission() }
+            #expect(slots.workloads?.filter { $0.admission == .paused }.map(\.id) == [workload.rawValue])
+            #expect(try host.pool.configuration() == before)
+        }
+
+        host.setPaused(true)
+        #expect(host.isPaused && controls.shouldDrain)
+        #expect((await host.readRunnerSlots()).workloads?.allSatisfy { $0.admission == .paused } == true)
+        host.setPaused(false)
+        #expect(!host.isPaused && !controls.shouldDrain)
+        #expect(host.pausedWorkloads == [workload])
+        let restored = model(at: root)
+        defer { await closeAuditLogs(restored) }
+        #expect(restored.pausedWorkloads == [workload] && !restored.isPaused)
+
+        host.setPaused(true)
+        host.setWorkloadPaused(false, workload: workload)
+        #expect(host.isPaused && host.pausedWorkloads.isEmpty)
+        host.setPaused(false)
+        #expect(try host.pool.configuration() == before)
+        #expect(await host.readRunnerSlots().available == 6)
+        #expect(host.pauseEvent(true, workload: workload).details["workload"] == workload.commandName)
+        let updateID = UUID()
+        try host.installation.pauseForUpdate(updateID)
+        try host.refreshPause()
+        host.setWorkloadPaused(true, workload: workload)
+        host.setPaused(false)
+        #expect(host.isPaused && !host.savedPaused && host.pausedWorkloads == [workload])
+        #expect((await host.readRunnerSlots()).available == 0)
+        host.setPaused(true)
+        try host.installation.finishUpdate(updateID)
+        try host.refreshPause()
+        #expect(host.savedPaused && host.isPaused)
+        host.setPaused(false)
+        #expect(!host.isPaused && host.pausedWorkloads == [workload])
+        #expect(try host.pool.configuration() == before)
+        if workload == .simulator {
+            for kind in RunnerWorkload.allCases { host.setWorkloadPaused(true, workload: kind) }
+            let paused = await host.readRunnerSlots()
+            #expect(paused.status == .nativePaused && paused.available == 0 && paused.limit == 6)
+            #expect(!host.isPaused && !controls.shouldDrain)
+            #expect(paused.status != .paused)
+            #expect(paused.summary == "Native queues paused")
+            #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(paused)).state == "nativePaused")
+            host.setWorkloadPaused(false, workload: .checks)
+            let checksOnly = await host.readRunnerSlots()
+            #expect(checksOnly.status == .available && checksOnly.available == 1)
+            #expect(try host.pool.configuration() == before)
+        }
+    }
+
+    @Test func nativePauseWireFieldsAreAdditiveAndCLIScopesMatchTheirQueue() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        let encoded = try JSONEncoder().encode(HostSettingsReport(host))
+        var fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        fields.removeValue(forKey: "pausedWorkloads")
+        let legacy = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(legacy.pausedWorkloads == nil)
+        let oldHost = PairedMacSettings()
+        oldHost.show(legacy)
+        var sent = false
+        await oldHost.setPaused(true, workload: .macOS, on: "Old host") { _ in sent = true }
+        #expect(!sent && oldHost.workloadPauseErrors[.macOS]?.contains("Update XcodeHomeRunner") == true)
+        #expect(!host.installation.isPaused())
+        #expect(HostLink.version == 76)
+        let future = RunnerSlots(state: .available, workloads: [.init(id: RunnerWorkload.macOS.rawValue, limit: 2,
+                                 active: 0, waiting: 0, admission: .unknown("Maintenance"))])
+        let futureReport = try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(future))
+        #expect(futureReport.workloads?.first?.admission == .unknown("Maintenance"))
+        #expect(futureReport.workloads?.first?.summary.hasPrefix("Maintenance · ") == true)
+        #expect(futureReport.workloads?.first?.capacity.hasPrefix("Maintenance · ") == true)
+        #expect(try HostControl.Pause.parse([]).scope == .all)
+        for workload in RunnerWorkload.allCases {
+            #expect(try HostControl.Pause.parse(["--scope", workload.commandName]).scope.workload == workload)
+            #expect(try HostControl.Resume.parse(["--scope", workload.commandName]).scope.workload == workload)
+            let request = HostSettingsRequest.setWorkloadPaused(true, workload: workload)
+            guard case .setWorkloadPaused(true, let decoded) = try JSONDecoder().decode(HostSettingsRequest.self, from: JSONEncoder().encode(request)) else {
+                Issue.record("A native pause did not retain its workload on the wire.")
+                return
+            }
+            #expect(decoded == workload)
+        }
+    }
+
+    @Test(arguments: ["available", "busy", "paused", "unavailable", "unknown", "refreshing", "stale", "waitingForMaintenance", ""])
+    func runnerCapacityKeepsKnownAndFutureStateStrings(_ value: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: ["state": value, "available": 0])
+        let decoded = try JSONDecoder().decode(RunnerSlots.self, from: data)
+        #expect(decoded.state == value)
+        #expect(decoded.status == RunnerSlots.State(rawValue: value))
+        if case .unrecognized = decoded.status { #expect(decoded.summary == value && decoded.activity == value) }
+        let fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any])
+        #expect(fields["state"] as? String == value)
+        #expect(fields["status"] == nil)
+        struct PreviousSlots: Decodable { let state: String }
+        #expect(try JSONDecoder().decode(PreviousSlots.self, from: JSONEncoder().encode(decoded)).state == value)
+    }
+
     @Test func publicPauseAndCapacityAreIndependentOfNativeAdmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1346,6 +1498,7 @@ struct HostSettingsTests {
             let slot = PublicVMSlot(1, controls: controls)
             settings.restartHost = {}
             try await slot.claim(7, name: "owner/App")
+            await settings.refreshPoolStatus()
             #expect(HostSettingsReport(settings).jobCounts?.active == 0)
             #expect(HostSettingsReport(settings).activeJobsForRestart == 1)
             settings.setPaused(true)
@@ -1354,7 +1507,7 @@ struct HostSettingsTests {
             try await settings.changeVM(.setPaused(true), target: target)
             let report = HostSettingsReport(settings)
             let mac = RunnerMacStatus(id: UUID(), name: "Mini", slots: report.runnerSlots, publicVM: report.publicVM)
-            let failed = RunnerMacStatus(id: mac.id, name: mac.name, slots: .init(state: "unknown", reason: "Timed out."))
+            let failed = RunnerMacStatus(id: mac.id, name: mac.name, slots: .init(state: .unknown, reason: "Timed out."))
             let offline = mac.withNativeCapacity(from: [failed])
             #expect(offline.publicVM?.availability == nil)
             try await settings.changeVM(.setPaused(false), target: target)
@@ -1363,6 +1516,7 @@ struct HostSettingsTests {
                 return
             }
             slot.release()
+            await settings.refreshPoolStatus()
             #expect(HostSettingsReport(settings).activeJobsForRestart == 0)
         }
         #endif
@@ -1496,16 +1650,16 @@ struct HostSettingsTests {
     }
 
     @Test func runnerActivityDescribesJobsWhileTheCLIReportsFreeSlots() {
-        let idle = RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)
+        let idle = RunnerSlots(state: .available, available: 3, limit: 3, active: 0, waiting: 0)
         #expect(idle.activity == "Idle")
         #expect(idle.summary == "3 free")
-        #expect(RunnerSlots(state: "available", available: 1, limit: 3, active: 2, waiting: 0).activity == "2 running")
-        #expect(RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 1).activity == "2 running · 1 waiting")
-        #expect(RunnerSlots(state: "busy", limit: 1, active: 2, waiting: 0).activity == "2 running · Limit 1")
-        #expect(RunnerSlots(state: "paused", active: 0).activity == "Paused")
-        #expect(RunnerSlots(state: "paused", active: 1).activity == "Paused · 1 running")
-        #expect(RunnerSlots(state: "unknown", reason: "No report.").activity == "No report.")
-        #expect(RunnerSlots(state: "unavailable", reason: "Storage unavailable.").activity == "Storage unavailable.")
+        #expect(RunnerSlots(state: .available, available: 1, limit: 3, active: 2, waiting: 0).activity == "2 running")
+        #expect(RunnerSlots(state: .busy, limit: 2, active: 2, waiting: 1).activity == "2 running · 1 waiting")
+        #expect(RunnerSlots(state: .busy, limit: 1, active: 2, waiting: 0).activity == "2 running · Limit 1")
+        #expect(RunnerSlots(state: .paused, active: 0).activity == "Paused")
+        #expect(RunnerSlots(state: .paused, active: 1).activity == "Paused · 1 running")
+        #expect(RunnerSlots(state: .unknown, reason: "No report.").activity == "No report.")
+        #expect(RunnerSlots(state: .unavailable, reason: "Storage unavailable.").activity == "Storage unavailable.")
     }
 
     @Test func aSavedPauseDoesNotHideStorageProblemsAtStartup() async throws {
@@ -1539,7 +1693,7 @@ struct HostSettingsTests {
         #expect(failed.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(failed.sidebarStatus?.warning == host.storageError)
 
-        let running = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: "busy", limit: 1, active: 1, waiting: 0))
+        let running = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: .busy, limit: 1, active: 1, waiting: 0))
         let resumed = RunnerActivity(sample: running, report: report)
         #expect(resumed.sidebarStatus?.warning == host.storageError)
 
@@ -1555,7 +1709,7 @@ struct HostSettingsTests {
     @Test func aFailedSettingsReadLeavesLiveRunnerActivityVisible() {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = ListedMac(id: UUID(), name: "Runner")
-        let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 1)
+        let slots = RunnerSlots(state: .busy, limit: 2, active: 2, waiting: 1)
         let sample = RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
         let checking = RunnerActivity(sample: sample, report: nil, connection: .checking)
         #expect(checking.sidebarStatus == nil)
@@ -1565,7 +1719,7 @@ struct HostSettingsTests {
         #expect(timeout.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(timeout.sidebarStatus?.warning == "The request timed out.")
 
-        let unknown = RunnerSlots(state: "unknown", available: nil, reason: "The request timed out.")
+        let unknown = RunnerSlots(state: .unknown, available: nil, reason: "The request timed out.")
         let failed = RunnerActivity(sample: RunnerMacStatus(name: mac.name, slots: unknown), report: nil,
                                     connection: timeout.connection)
         #expect(failed.sidebarStatus?.warning == "The request timed out.")
@@ -1578,7 +1732,7 @@ struct HostSettingsTests {
     }
 
     @Test func unknownRunnerCapacityNeedsAttentionEvenWhileConnected() {
-        let slots = RunnerSlots(state: "unknown", available: nil, reason: "The request timed out.")
+        let slots = RunnerSlots(state: .unknown, available: nil, reason: "The request timed out.")
         let activity = RunnerActivity(sample: RunnerMacStatus(name: "Coordinator", slots: slots), report: nil)
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(activity.sidebarStatus?.warning == "Could not check runner capacity.")
@@ -1588,7 +1742,7 @@ struct HostSettingsTests {
         host.storageDidBecomeAvailable(.init(directory: root))
         host.hostState = .running
         let report = HostSettingsReport(host)
-        #expect(report.runnerSlots.state == "unknown")
+        #expect(report.runnerSlots.status == .refreshing && report.runnerSlots.active == nil && report.runnerSlots.available == nil)
         #expect(report.runnerUnavailableReason == nil)
         #expect(report.overviewStatus.warning == nil)
         let initial = RunnerActivity(sample: nil, report: report)
@@ -1596,7 +1750,7 @@ struct HostSettingsTests {
         #expect(serviceWindow(host).sidebarGroups.last?.rows.last?.status == nil)
         #expect(RunnerActivity(sample: activity.sample, report: report).sidebarStatus == activity.sidebarStatus)
 
-        let unavailable = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: "unavailable", reason: "Storage unavailable."))
+        let unavailable = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: .unavailable, reason: "Storage unavailable."))
         let missingStorage = RunnerActivity(sample: unavailable, report: nil)
         #expect(missingStorage.runnerDetail == nil)
         #expect(missingStorage.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
@@ -1610,7 +1764,7 @@ struct HostSettingsTests {
         host.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 16_000_000_000, guest: nil,
                            hostSample: critical, hosted: true))
-        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "available", available: 1))
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: .available, available: 1))
         let encoder = JSONEncoder()
         let data = try encoder.encode(HostSettingsReport(host))
         var wire = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -1731,7 +1885,7 @@ struct HostSettingsTests {
     @Test func jobStorageWarningsUseTheActiveVolumesFreeSpace() {
         let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
         host.hostState = .running
-        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "available", available: 1))
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: .available, available: 1))
         func activity(free: Int64) -> RunnerActivity {
             host.jobStorage = .init(startedAt: .now, freeBytes: free, volumeUUID: nil)
             return RunnerActivity(sample: mac, report: HostSettingsReport(host))
@@ -1789,7 +1943,7 @@ struct HostSettingsTests {
         let vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .running,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 0, guest: nil, hostSample: metrics,
                            slots: [.init(number: 1, state: .waitingForMemory, guest: nil, error: nil)]))
-        var mac = RunnerMacStatus(name: "Mini", slots: .init(state: "unavailable"), publicVM: vm)
+        var mac = RunnerMacStatus(name: "Mini", slots: .init(state: .unavailable), publicVM: vm)
         let activity = RunnerActivity(sample: mac, report: nil)
         #expect(activity.sidebarStatus?.warning?.contains("Memory pressure is critical.") == true)
         #expect(activity.sidebarStatus?.warning?.contains("Public VM storage is low on space") == true)
@@ -1805,7 +1959,7 @@ struct HostSettingsTests {
         let message = "A public VM is waiting for memory. It will retry automatically."
         var vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .waitingForMemory)
         func activity() -> RunnerActivity {
-            let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "unavailable", reason: vm.state.rawValue), publicVM: vm)
+            let mac = RunnerMacStatus(name: "Mini", slots: .init(state: .unavailable, reason: vm.state.rawValue), publicVM: vm)
             return RunnerActivity(sample: mac, report: nil)
         }
         #expect(activity().sidebarStatus?.warning == message)
@@ -1825,7 +1979,7 @@ struct HostSettingsTests {
     @Test func aFailedPublicVMExplainsTheWarningAlongsideNativeActivity() {
         let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
         host.hostState = .running
-        let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
+        let idle = RunnerSlots(state: .available, available: 1, limit: 1, active: 0, waiting: 0)
         let sample = RunnerMacStatus(name: "Coordinator", slots: idle)
         host.vmError = "Could not open the VM image."
         let unattached = RunnerActivity(sample: sample, report: HostSettingsReport(host))
@@ -1875,12 +2029,12 @@ struct HostSettingsTests {
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
                            hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil),
                            vmCount: 2, slots: [running, failed], hosted: true))
-        let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
+        let idle = RunnerSlots(state: .available, available: 1, limit: 1, active: 0, waiting: 0)
         let activity = RunnerActivity(sample: RunnerMacStatus(name: "Coordinator", slots: idle, publicVM: vm), report: nil)
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(activity.sidebarStatus?.warning == "A public VM needs attention.")
 
-        let disabled = RunnerSlots(state: "busy", limit: 0, active: 0, waiting: 0)
+        let disabled = RunnerSlots(state: .busy, limit: 0, active: 0, waiting: 0)
         let vmOnly = RunnerActivity(sample: RunnerMacStatus(name: "Coordinator", slots: disabled, publicVM: vm), report: nil)
         #expect(vmOnly.sidebarStatus?.warning == "A public VM needs attention.")
 
@@ -1918,7 +2072,7 @@ struct HostSettingsTests {
         let host = HostSettingsModel(installation: installation)
         defer { await closeAuditLogs(host) }
         host.hostState = .running
-        let sample = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: "available", available: 1))
+        let sample = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: .available, available: 1))
         let report = HostSettingsReport(host)
         let activity = RunnerActivity(sample: sample, report: report)
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
@@ -1997,7 +2151,10 @@ struct HostSettingsTests {
         host.hostState = .running
         let older = try await pool.enqueue(requestedAt: Date())
         let slots = await host.readRunnerSlots()
-        #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2, active: 0, waiting: 1))
+        #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
+            .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
+                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) })),
+        ]))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")
         await host.refreshPoolStatus()
@@ -2371,6 +2528,372 @@ struct HostSettingsTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func anExplicitRefreshDoesNotJoinAnOlderPoolSnapshot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (captured, capture) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        defer { capture.finish(); finish.finish() }
+        let reads = Mutex(0)
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let snapshot = try await pool.workloadStatuses()
+                let first = reads.withLock { count in defer { count += 1 }; return count == 0 }
+                if first {
+                    capture.yield(())
+                    for await _ in release { break }
+                }
+                return snapshot
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let earlier = Task { await host.refreshPoolStatus() }
+        defer { earlier.cancel() }
+        var capturedRead = captured.makeAsyncIterator()
+        await capturedRead.next()
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        defer { occupied = nil }
+        try #require(occupied != nil)
+        let fresh = Task {
+            // This MainActor turn registers the new refresh before the released result can be applied.
+            finish.yield(())
+            await host.refreshPoolStatus()
+        }
+        defer { fresh.cancel() }
+        await earlier.value
+        await fresh.value
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 3)
+        #expect(host.poolStatus?.activeJobCount == 1)
+        #expect(host.runnerDraft.pool.capacityInput == "3")
+    }
+
+    @Test(arguments: [false, true])
+    func lateCapacityReadersDoNotJoinAnEarlierFullSample(storageStillPending: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let holdPool = Mutex(false), holdStorage = Mutex(false)
+        let (poolStarted, capturePool) = AsyncStream<Void>.makeStream()
+        let (storageStarted, captureStorage) = AsyncStream<Void>.makeStream()
+        let (releasePool, finishPool) = AsyncStream<Void>.makeStream()
+        let (releaseStorage, finishStorage) = AsyncStream<Void>.makeStream()
+        defer { capturePool.finish(); captureStorage.finish(); finishPool.finish(); finishStorage.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                if holdPool.withLock({ value in defer { value = false }; return value }) {
+                    capturePool.yield(())
+                    for await _ in releasePool { break }
+                }
+                return result
+            }, storageAvailabilityReader: { storage in
+                try await RemoteOperations.requireStorage(storage)
+                if holdStorage.withLock({ value in defer { value = false }; return value }) {
+                    captureStorage.yield(())
+                    for await _ in releaseStorage { break }
+                }
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        try await host.pool.configure(maximumConcurrentJobs: 4)
+        holdPool.withLock { $0 = true }
+        holdStorage.withLock { $0 = true }
+        let first = Task { await host.readRunnerSlots() }
+        defer { first.cancel() }
+        var pool = poolStarted.makeAsyncIterator(), storage = storageStarted.makeAsyncIterator()
+        await pool.next()
+        await storage.next()
+        if storageStillPending {
+            finishPool.finish()
+            try await waitForObservation { host.poolStatus?.configuration.maximumConcurrentJobs == 4 }
+        } else {
+            finishStorage.finish()
+        }
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        defer { occupied = nil }
+        try #require(occupied != nil)
+        let later = Task {
+            // Register before the released first result can be delivered on this actor.
+            finishPool.finish()
+            finishStorage.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { later.cancel() }
+        _ = await first.value
+        let current = await later.value
+        #expect(current.limit == 3 && current.active == 1 && current.available == 2)
+    }
+
+    @Test func lateCapacityReadersRecheckStorageAfterTheFirstReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reads = Mutex(0)
+        let (firstStarted, captureFirst) = AsyncStream<Void>.makeStream()
+        let (secondStarted, captureSecond) = AsyncStream<Void>.makeStream()
+        let (releaseFirst, finishFirst) = AsyncStream<Void>.makeStream()
+        let (releaseSecond, finishSecond) = AsyncStream<Void>.makeStream()
+        defer { captureFirst.finish(); captureSecond.finish(); finishFirst.finish(); finishSecond.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                let sample = reads.withLock { value in defer { value += 1 }; return value }
+                if sample == 1 {
+                    captureFirst.yield(())
+                    for await _ in releaseFirst { break }
+                } else if sample == 2 {
+                    captureSecond.yield(())
+                    for await _ in releaseSecond { break }
+                }
+                return result
+            })
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Active"))
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        let first = Task { await host.readRunnerSlots() }
+        defer { first.cancel() }
+        var firstRead = firstStarted.makeAsyncIterator()
+        await firstRead.next()
+        let second = Task {
+            finishFirst.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { second.cancel() }
+        #expect((await first.value).available == 2)
+        var secondRead = secondStarted.makeAsyncIterator()
+        await secondRead.next()
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let later = Task {
+            finishSecond.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { later.cancel() }
+        _ = await second.value
+        let unavailable = await later.value
+        #expect(unavailable.status == .unavailable && unavailable.reason?.contains("storage") == true)
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2 && host.poolError == nil)
+    }
+
+    @Test func lateStorageReadersWaitEvenBeforeTheirSharedPoolReadStarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let poolReads = Mutex(0), storageReads = Mutex(0)
+        let (poolStarted, capturePool) = AsyncStream<Void>.makeStream()
+        let (storageFinished, captureStorage) = AsyncStream<Void>.makeStream()
+        let (releasePool, finishPool) = AsyncStream<Void>.makeStream()
+        defer { capturePool.finish(); captureStorage.finish(); finishPool.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                let sample = poolReads.withLock { value in defer { value += 1 }; return value }
+                if sample == 1 {
+                    capturePool.yield(())
+                    for await _ in releasePool { break }
+                }
+                return result
+            }, storageAvailabilityReader: { storage in
+                let sample = storageReads.withLock { value in defer { value += 1 }; return value }
+                try await RemoteOperations.requireStorage(storage)
+                if sample == 2 { captureStorage.yield(()) }
+            })
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Active"))
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let background = Task { await host.refreshPoolStatus() }
+        defer { background.cancel() }
+        var pool = poolStarted.makeAsyncIterator()
+        await pool.next()
+        try await waitForObservation { host.runnerSlots.status == .unavailable }
+        try FileManager.default.createDirectory(at: storage.workDirectory, withIntermediateDirectories: true)
+        let first = Task { await host.readRunnerSlots() }
+        defer { first.cancel() }
+        var checkedStorage = storageFinished.makeAsyncIterator()
+        await checkedStorage.next()
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let later = Task {
+            finishPool.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { later.cancel() }
+        _ = await first.value
+        await background.value
+        let unavailable = await later.value
+        #expect(unavailable.status == .unavailable && unavailable.reason?.contains("storage") == true)
+        #expect(host.poolError == nil && host.poolStatus?.configuration.maximumConcurrentJobs == 2)
+    }
+
+    @Test func capacityDeliveryRechecksAQueueResumedAfterSampling() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resumed = Mutex(false), resumedReads = Mutex(0)
+        let (resampleStarted, capture) = AsyncStream<Void>.makeStream()
+        let (releaseResample, finish) = AsyncStream<Void>.makeStream()
+        defer { capture.finish(); finish.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                if resumed.withLock({ $0 }) {
+                    let sample = resumedReads.withLock { count in defer { count += 1 }; return count }
+                    if sample == 0 {
+                        capture.yield(())
+                        for await _ in releaseResample { break }
+                    }
+                }
+                return result
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(.init(maximumConcurrentJobs: 1, vmCount: 0, shareSimulatorSlots: true))
+        host.setWorkloadPaused(true, workload: .simulator)
+        let waiting = try await host.pool.enqueue(requestedAt: .now, work: .paired(.simulator, intake: host.installation.intake))
+        defer { try? waiting.withdraw() }
+        let paused = await host.readRunnerSlots()
+        #expect(paused.available == 1 && paused.waiting == 1)
+        let clock = CapacityDeliveryClock()
+        defer { clock.delivery.continuation.finish(); clock.release.continuation.finish() }
+        let reading = Task { await HostLink.$clock.withValue(clock) { await host.readRunnerSlots() } }
+        defer { reading.cancel() }
+        var delivered = clock.delivery.stream.makeAsyncIterator()
+        await delivered.next()
+        resumed.withLock { $0 = true }
+        host.setWorkloadPaused(false, workload: .simulator)
+        var resampling = resampleStarted.makeAsyncIterator()
+        await resampling.next()
+        clock.release.continuation.finish()
+        finish.finish()
+        let current = await reading.value
+        #expect(current.available == 0 && current.waiting == 1)
+        #expect(resumedReads.withLock { $0 } == 1)
+        #expect(try await host.pool.reserveAvailableSlot() == nil)
+    }
+
+    @Test func capacityWaitsForItsFirstStorageVerdict() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (started, capture) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        defer { capture.finish(); finish.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            storageAvailabilityReader: { storage in
+                try await RemoteOperations.requireStorage(storage)
+                capture.yield(())
+                for await _ in release { break }
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        await host.refreshPoolStatus()
+        var captured = started.makeAsyncIterator()
+        await captured.next()
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
+        #expect(host.runnerSlots.status == .refreshing)
+        #expect(host.runnerSlots.available == nil && host.runnerSlots.active == nil)
+        #expect(HostSettingsReport(host).jobCounts == nil)
+        finish.finish()
+        #expect((await host.readRunnerSlots()).available == 2)
+    }
+
+    @Test func capacityReaderTimeoutsDoNotChangeCompletedIOResults() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blocking = Mutex(false)
+        let (storageStarted, captureStorage) = AsyncStream<Void>.makeStream()
+        let (poolStarted, capturePool) = AsyncStream<Void>.makeStream()
+        let (releaseStorage, finishStorage) = AsyncStream<Void>.makeStream()
+        let (releasePool, finishPool) = AsyncStream<Void>.makeStream()
+        defer { captureStorage.finish(); capturePool.finish(); finishStorage.finish(); finishPool.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                if blocking.withLock({ $0 }) {
+                    capturePool.yield(())
+                    for await _ in releasePool { break }
+                }
+                return result
+            }, storageAvailabilityReader: { storage in
+                try await RemoteOperations.requireStorage(storage)
+                if blocking.withLock({ $0 }) {
+                    captureStorage.yield(())
+                    for await _ in releaseStorage { break }
+                }
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        blocking.withLock { $0 = true }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            let first = Task { await host.readRunnerSlots() }
+            defer { first.cancel() }
+            var storage = storageStarted.makeAsyncIterator()
+            var pool = poolStarted.makeAsyncIterator()
+            await storage.next()
+            await pool.next()
+            let second = Task { await host.readRunnerSlots() }
+            defer { second.cancel() }
+            let timeout = HostLink.requestTimeout + HostLink.requestTimeout / 2
+            try await clock.waitForTimer(after: timeout, count: 2)
+            clock.advance(by: timeout)
+            #expect((await first.value).status == .unknown)
+            #expect((await second.value).status == .unknown)
+            #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
+            #expect(host.poolStatus?.activeJobCount == 0 && host.poolError == nil)
+            #expect(host.runnerSlots.status == .stale && host.runnerSlots.available == nil && host.runnerSlots.active == nil)
+            let timedOut = HostSettingsReport(host)
+            #expect(timedOut.jobCounts == nil)
+            #expect(timedOut.overviewStatus.warning == "Could not check runner capacity.")
+            #expect(timedOut.runnerUnavailableReason == nil)
+            let shown = CoordinatorSource.local(host).inventory(samples: [], session: nil, failed: false)
+            #expect(shown?.first?.slots.status == .stale && shown?.first?.slots.available == nil)
+            let activity = RunnerActivity(sample: shown?.first, report: timedOut)
+            #expect(activity.sidebarStatus?.warning?.contains("Could not check runner capacity.") == true)
+            finishStorage.finish()
+            finishPool.finish()
+            #expect((await host.readRunnerSlots()).available == 2)
+        }
+    }
+
+    @Test func poolRefreshPreservesTheLastStorageFailureUntilANewProbeSucceeds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Active"))
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        #expect((await host.readRunnerSlots()).status == .available)
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let unavailable = await host.readRunnerSlots()
+        #expect(unavailable.status == .unavailable && unavailable.reason?.contains("storage") == true)
+        host.setWorkloadPaused(true, workload: .checks)
+        #expect(host.runnerSlots.status == .unavailable && host.runnerSlots.reason == unavailable.reason)
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        await host.refreshPoolStatus()
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 3)
+        #expect(host.runnerDraft.pool.capacityInput == "3")
+        #expect(host.runnerSlots.status == .unavailable && host.runnerSlots.reason == unavailable.reason)
+        #expect((await host.readRunnerSlots()).status == .unavailable)
+        try FileManager.default.createDirectory(at: storage.workDirectory, withIntermediateDirectories: true)
+        #expect((await host.readRunnerSlots()).status == .available)
+    }
+
     @Test func runnerNameComesFromRegistrationAndReportsReadFailures() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "installation")
@@ -2402,7 +2925,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus == nil)
         #expect(settings.poolError != nil)
         let report = HostSettingsReport(settings)
-        let sample = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: "available", available: 1))
+        let sample = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: .available, available: 1))
         let activity = RunnerActivity(sample: sample, report: report)
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(activity.sidebarStatus?.warning == report.poolError)

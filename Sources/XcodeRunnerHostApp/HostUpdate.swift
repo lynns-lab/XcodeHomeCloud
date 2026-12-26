@@ -124,10 +124,15 @@ extension HostSettingsModel {
             if !nativeQueues.isEmpty, sample.isDedicatedVM {
                 throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
             }
-            if !nativeQueues.isEmpty, (sample.slots.active ?? 0) == 0, let report {
+            if !nativeQueues.isEmpty, sample.slots.status != .refreshing, let report {
                 if let error = Self.nativeReconciliationFailure(hostState: report.hostState, storageError: report.storageError,
                                                                runnerScanError: report.runnerScanError, poolError: report.poolError) {
-                    throw HostSettingsError("Native GitHub assignments on \(sample.name) need reconciliation (\(nativeQueues.joined(separator: ", "))): \(error) Restore its native service before updating.")
+                    if sample.slots.active == 0 {
+                        throw HostSettingsError("Native GitHub assignments on \(sample.name) need reconciliation (\(nativeQueues.joined(separator: ", "))): \(error) Restore its native service before updating.")
+                    }
+                    if sample.slots.active == nil {
+                        throw HostSettingsError("Native GitHub assignments on \(sample.name) could not be counted: \(error) Restore capacity reporting before updating.")
+                    }
                 }
             }
             let assigned = github.dispatch.assignedSlots(on: mac)
@@ -144,7 +149,7 @@ extension HostSettingsModel {
             let idleGuests = (vm.details?.slots ?? []).filter {
                 $0.guest != nil && $0.state != .running && $0.state != .startingJob && $0.state != .finishing
             }.count
-            let capacity = VMReconciliation(count: count, paused: vm.details?.isPaused == true || vm.state == .paused || sample.slots.state == "paused",
+            let capacity = VMReconciliation(count: count, paused: vm.details?.isPaused == true || vm.state == .paused || sample.slots.status == .paused,
                                             hasRepositories: vm.state != .waitingForRepositories && vm.details?.repositories?.isEmpty != true,
                                             sharedSimulatorLimit: sample.slots.sharedSimulatorLimit, idleGuests: idleGuests)
             let blocked = capacity.blockedSlots(assigned, excluding: active)

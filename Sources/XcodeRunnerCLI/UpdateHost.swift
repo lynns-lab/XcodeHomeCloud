@@ -32,8 +32,11 @@ extension Host {
             if identity { try HostApp.run(["update-identity"]) }
             if finishUpdate {
                 guard let value = updateID, let updateID = UUID(uuidString: value) else { throw ValidationError("Supply --update-id with a UUID.") }
-                guard case .saved = try await HostSettingsBridge().request(.finishUpdate(updateID)) else {
-                    throw HostSettingsError("The service did not release the update pause.")
+                switch try await HostSettingsBridge().request(.finishUpdate(updateID)) {
+                case .saved: break
+                case .cleanupFailed(let warning):
+                    try? FileHandle.standardError.write(contentsOf: Data("Warning after finishing this update pause: \(warning)\n".utf8))
+                default: throw HostSettingsError("The service did not release the update pause.")
                 }
                 try write(true)
                 return

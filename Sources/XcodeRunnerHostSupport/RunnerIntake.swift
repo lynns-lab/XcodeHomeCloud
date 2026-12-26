@@ -7,8 +7,19 @@ extension HostInstallation {
     package func isPaused() -> Bool { intake.isPaused }
     package var savedPaused: Bool { intake.savedPaused }
 
+    package func pausedWorkloads() -> Set<RunnerWorkload> { intake.pausedWorkloads }
+
+    package func isPaused(for workload: RunnerWorkload) -> Bool { intake.isPaused(for: workload) }
+
     package func savePaused(_ isPaused: Bool) throws {
-        let pausedRecord = intake.pausedRecord
+        try savePause(isPaused, at: intake.pausedRecord)
+    }
+
+    package func saveWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload) throws {
+        try savePause(isPaused, at: intake.pausedRecord(for: workload))
+    }
+
+    private func savePause(_ isPaused: Bool, at pausedRecord: URL) throws {
         guard isPaused else {
             do { try FileManager.default.removeItem(at: pausedRecord) }
             catch let error as CocoaError where error.code == .fileNoSuchFile { }

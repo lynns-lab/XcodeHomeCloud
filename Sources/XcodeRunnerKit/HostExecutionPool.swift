@@ -8,6 +8,19 @@ package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
     case macOS = "xcode-runnerkit-macos"
     case checks = "xcode-runnerkit-checks"
 
+    package var commandName: String {
+        switch self {
+        case .simulator: "simulator"
+        case .macOS: "macos"
+        case .checks: "checks"
+        }
+    }
+
+    package init?(commandName: String) {
+        guard let workload = Self.allCases.first(where: { $0.commandName == commandName }) else { return nil }
+        self = workload
+    }
+
     package init(labels: [String]) {
         self = labels.compactMap { Self(rawValue: $0.lowercased()) }.first ?? .simulator
     }
@@ -53,7 +66,19 @@ package struct RunnerIntake: Codable, Sendable {
     package var savedPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
     package var isPaused: Bool { savedPaused || isUpdating }
 
-    /// Admission follows its writer's host even when another process opens the pool through an alias.
+    package func pausedRecord(for workload: RunnerWorkload) -> URL {
+        hostRoot.appending(path: "paused-" + workload.commandName)
+    }
+
+    package var pausedWorkloads: Set<RunnerWorkload> {
+        Set(RunnerWorkload.allCases.filter { FileManager.default.fileExists(atPath: pausedRecord(for: $0).path(percentEncoded: false)) })
+    }
+
+    package func isPaused(for workload: RunnerWorkload) -> Bool {
+        isPaused || FileManager.default.fileExists(atPath: pausedRecord(for: workload).path(percentEncoded: false))
+    }
+
+    /// A command can open the same Pool through a different symlink. Only the writer knows which host admitted it.
     package enum Work: Codable, Sendable {
         case continuingWork
         case paired(RunnerWorkload, intake: RunnerIntake)
@@ -85,7 +110,7 @@ package struct RunnerIntake: Codable, Sendable {
         var isPaused: Bool {
             switch self {
             case .continuingWork: false
-            case .paired(_, let intake): intake.isPaused
+            case .paired(let workload, let intake): intake.isPaused(for: workload)
             case .standalone(let intake): intake.isUpdating
             }
         }
@@ -239,9 +264,11 @@ public struct HostExecutionPool: Sendable {
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
+        package var admissionWaitingJobCount: Int?
         package var sharedVMJobs: Int?
         package var usedSlots: Int { activeJobCount + (sharedVMJobs ?? 0) }
         package var freeSlots: Int { max(0, configuration.maximumConcurrentJobs - usedSlots) }
+        package var availableSlots: Int { max(0, freeSlots - (admissionWaitingJobCount ?? waitingJobCount)) }
     }
 
     /// Reads the pool without initializing an unconfigured directory.
@@ -264,7 +291,7 @@ public struct HostExecutionPool: Sendable {
     /// An update pause is saved before this read. Serialize with any admission that started before it.
     package func workloadStatusesForUpdate() async throws -> [RunnerWorkload: Status] {
         guard try configurationForStatus() != nil else { return [:] }
-        return try await withCoordinator {
+        return try await withCoordinator { _ in
             guard let configuration = try configuration() else { return [:] }
             return try readWorkloadStatuses(configuration)
         }
@@ -289,10 +316,10 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func readStatus(_ configuration: Configuration) throws -> Status {
-        let waitingJobCount: Int
+        let waiting: [String]
         do {
-            waitingJobCount = try entryNames().count { name in
-                guard Self.isWaiterName(name) else { return false }
+            waiting = try entryNames().filter { name in
+                guard let location = WaiterLocation(name: name), location != .claimed else { return false }
                 let entry = directory.appending(path: name)
                 guard try Self.isLocked(entry) else { return false }
                 _ = try Self.waiterSequence(in: name, at: entry)
@@ -304,8 +331,20 @@ public struct HostExecutionPool: Sendable {
         // Observe waiters first. A job that takes a slot during the sample can
         // be counted twice, but does not disappear from both counts.
         let slots = try inspectSlots(in: entryNames())
-        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waitingJobCount,
+        let admissionWaiting = waiting.count { name in
+            WaiterLocation(name: name) == .published && !Self.isPausedWaiter(directory.appending(path: name))
+        }
+        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waiting.count,
+                      admissionWaitingJobCount: admissionWaiting == waiting.count ? nil : admissionWaiting,
                       sharedVMJobs: try sharedVMJobs(configuration)?.count)
+    }
+
+    private static func isPausedWaiter(_ file: URL) -> Bool {
+        // Status is a sample, without registration locks. A disappearing or partially written
+        // record remains conservatively counted as waiting; strict admission validates it.
+        guard let data = try? Data(contentsOf: file), !data.isEmpty,
+              let work = try? JSONDecoder().decode(RunnerIntake.Work.self, from: data) else { return false }
+        return work.isPaused
     }
 
     /// Darwin can query a flock without acquiring a conflicting lock, including
@@ -327,6 +366,33 @@ public struct HostExecutionPool: Sendable {
 
     private static func isWaiterName(_ name: String) -> Bool {
         name.hasPrefix("waiter-") && name.hasSuffix(".lock")
+    }
+
+    private enum WaiterLocation {
+        case published, retained, claimed
+
+        init?(name: String) {
+            if HostExecutionPool.isWaiterName(name) { self = .published }
+            else if name.hasPrefix("retained-"), HostExecutionPool.isWaiterName(String(name.dropFirst(9))) { self = .retained }
+            else if name.hasPrefix("claimed-"), HostExecutionPool.isWaiterName(String(name.dropFirst(8))) { self = .claimed }
+            else { return nil }
+        }
+
+        func name(_ canonical: String) -> String {
+            switch self {
+            case .published: canonical
+            case .retained: "retained-" + canonical
+            case .claimed: "claimed-" + canonical
+            }
+        }
+
+        func canonical(_ name: String) -> String {
+            switch self {
+            case .published: name
+            case .retained: String(name.dropFirst(9))
+            case .claimed: String(name.dropFirst(8))
+            }
+        }
     }
 
     /// Reads saved settings without creating the pool.
@@ -569,26 +635,72 @@ public struct HostExecutionPool: Sendable {
         package func withDescriptor(_ operation: @Sendable (Int32) async throws -> Void) async throws {
             try await HostExecutionPool.withHandle(handle) { try await operation(handle.fileDescriptor) }
         }
+
+        /// Keep preparation private to the host until the worker is about to inherit its slot.
+        package func prepareForWorkerInheritance() throws -> Int32 {
+            let descriptor = handle.fileDescriptor
+            guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else { throw HostExecutionPool.posixError() }
+            return descriptor
+        }
     }
 
-    /// Keeps a request visible between client retries.
+    /// Keeps a request and its queue order between client retries, including while unpublished.
     /// Dropping the handle releases ownership. Admission and registration remove abandoned records.
     package struct WaitingJob: Sendable {
+        package enum Publication: Sendable { case published, retained }
         fileprivate let waiter: Waiter
         fileprivate let ownership: FileHandle
         package var identifier: String { waiter.url.lastPathComponent }
 
         /// Withdraw this waiter even if an admission attempt still holds a copy of its handle.
-        package func withdraw() throws { try HostExecutionPool.removeWaiter(waiter.url) }
+        package func withdraw() throws {
+            guard let file = try currentFile() else { return }
+            try HostExecutionPool.removeWaiter(file)
+        }
+
+        /// Older pool readers only see published names. A claimed waiter belongs to the ongoing
+        /// acceptance attempt and is returned to the queue only if that attempt does not finish.
+        @discardableResult package func setPublication(_ publication: Publication) throws -> Bool {
+            try relocate(publication, includingClaimed: false)
+        }
+
+        @discardableResult package func returnToQueue(_ publication: Publication) throws -> Bool {
+            try relocate(publication, includingClaimed: true)
+        }
+
+        private func currentFile() throws -> URL? {
+            var info = stat()
+            guard fstat(ownership.fileDescriptor, &info) == 0 else { throw HostExecutionPool.posixError() }
+            guard info.st_nlink != 0 else { return nil }
+            do { return try HostExecutionPool.slotFile(ownership.fileDescriptor) }
+            catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
+        }
+
+        private func relocate(_ publication: Publication, includingClaimed: Bool) throws -> Bool {
+            guard let current = try currentFile() else { return false }
+            guard let location = WaiterLocation(name: current.lastPathComponent) else {
+                throw ConfigurationError.invalidStoredWaiter(current)
+            }
+            if location == .claimed, !includingClaimed { return false }
+            let desired: WaiterLocation = publication == .published ? .published : .retained
+            let target = current.deletingLastPathComponent().appending(path: desired.name(waiter.url.lastPathComponent))
+            guard current != target else { return false }
+            if renamex_np(current.path, target.path, UInt32(RENAME_EXCL)) == 0 { return true }
+            if errno == ENOENT { return false }
+            throw HostExecutionPool.posixError()
+        }
     }
 
-    package func enqueue(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> WaitingJob {
-        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, work: work)
+    package func enqueue(requestedAt: Date, work: RunnerIntake.Work = .continuingWork,
+                         publication: WaitingJob.Publication = .published) async throws -> WaitingJob {
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, work: work, publication: publication)
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
-    package func reserve(_ job: WaitingJob, for owner: SlotOwner = .local) async throws -> Reservation? {
-        try await claimSlot(for: job.waiter, owner: owner)
+    /// Paired acceptance keeps ownership until the client receives its receipt, so a failed
+    /// attempt can return the original waiter to its original place.
+    package func reserve(_ job: WaitingJob, preservingWaiter: Bool = false) async throws -> Reservation? {
+        try await claimSlot(for: job.waiter, owner: .local, preservingWaiter: preservingWaiter)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.
@@ -719,7 +831,7 @@ public struct HostExecutionPool: Sendable {
     }
 
     package func reserveVM(_ number: Int, forJob: Bool) async throws -> VMReservation? {
-        try await withCoordinator {
+        try await withCoordinator { _ in
             guard let configuration = try configuration(), number <= (configuration.vmCount ?? 0) else { return nil }
             if let jobs = try sharedVMJobs(configuration) {
                 let native = try inspectSlots(in: entryNames()).activeJobCount
@@ -747,7 +859,7 @@ public struct HostExecutionPool: Sendable {
     /// The caller has retired this slot before requesting capacity from other idle guests.
     package func reserveVMForMaintenance(_ number: Int, whileRequested: @Sendable () async throws -> Bool = { true }) async throws -> VMReservation? {
         guard try await whileRequested() else { return nil }
-        let job = try await withCoordinator { () throws -> FileHandle? in
+        let job = try await withCoordinator { _ throws -> FileHandle? in
             let configuration = try configurationForVMMaintenance()
             if let jobs = try sharedVMJobs(configuration) {
                 let entries = try entryNames()
@@ -765,7 +877,7 @@ public struct HostExecutionPool: Sendable {
         while true {
             try Task.checkCancellation()
             guard try await whileRequested() else { return nil }
-            let reservation = try await withCoordinator { () throws -> VMReservation? in
+            let reservation = try await withCoordinator { _ throws -> VMReservation? in
                 let configuration = try configurationForVMMaintenance()
                 if let jobs = try sharedVMJobs(configuration) {
                     let native = try inspectSlots(in: entryNames()).activeJobCount
@@ -783,7 +895,7 @@ public struct HostExecutionPool: Sendable {
 
     // A Simulator reservation requests the handoff. Prefer keeping the lowest-numbered idle guests.
     package func excessVMs() async throws -> [Int] {
-        try await withCoordinator {
+        try await withCoordinator { _ in
             guard let configuration = try configuration(), let jobs = try sharedVMJobs(configuration) else { return [] }
             let native = try inspectSlots(in: entryNames()).activeJobCount
             let keep = max(0, configuration.maximumConcurrentJobs - native - jobs.count)
@@ -791,14 +903,14 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func claimSlot(for waiter: Waiter?, owner: SlotOwner) async throws -> Reservation? {
+    private func claimSlot(for waiter: Waiter?, owner: SlotOwner, preservingWaiter: Bool = false) async throws -> Reservation? {
         // A full pool or an earlier waiter does not need another turn at the
         // coordinator. Repeat the admission decision under the lock before claiming.
         if let waiter {
             try Task.checkCancellation()
             guard try mayClaimSlot(for: waiter) else { return nil }
         }
-        return try await withCoordinator {
+        return try await withCoordinator { _ in
             guard updateIntake?.isUpdating != true else { return nil }
             guard let configuration = try configuration() else {
                 throw ConfigurationError.notConfigured(directory: directory)
@@ -820,7 +932,14 @@ public struct HostExecutionPool: Sendable {
             do {
                 if try Self.tryLock(handle) {
                     if let waiter {
-                        try Self.removeWaiter(waiter.url)
+                        if preservingWaiter {
+                            let claimed = waiter.url.deletingLastPathComponent().appending(path: WaiterLocation.claimed.name(waiter.url.lastPathComponent))
+                            if renamex_np(waiter.url.path, claimed.path, UInt32(RENAME_EXCL)) != 0 {
+                                if errno != ENOENT { throw Self.posixError() }
+                                try handle.close()
+                                return nil
+                            }
+                        } else { try Self.removeWaiter(waiter.url) }
                         recordSlot(for: waiter, index: slots.availableIndex)
                     }
                     let shared = workload == .simulator && configuration.shareSimulatorSlots == true
@@ -892,19 +1011,21 @@ public struct HostExecutionPool: Sendable {
         let url: URL
     }
 
-    private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> (waiter: Waiter, ownership: FileHandle) {
+    private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork,
+                                publication: WaitingJob.Publication = .published) async throws -> (waiter: Waiter, ownership: FileHandle) {
         let admission: RunnerIntake.Work
         if case .continuingWork = work, let updateIntake { admission = .standalone(updateIntake) }
         else { admission = work }
-        return try await withCoordinator {
+        return try await withCoordinator { coordinator in
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
                 .map(\.sequence).max() ?? -1
-            let (sequence, overflow) = previousSequence.addingReportingOverflow(1)
-            guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
+            let sequence = try allocateWaiterSequence(after: previousSequence, coordinator: coordinator)
             let url = directory.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
-            let handle = try Self.open(url)
+            let location: WaiterLocation = publication == .published ? .published : .retained
+            let stored = directory.appending(path: location.name(url.lastPathComponent))
+            let handle = try Self.open(stored)
             do {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
@@ -912,7 +1033,7 @@ public struct HostExecutionPool: Sendable {
                 if case .continuingWork = admission {} else {
                     try handle.write(contentsOf: JSONEncoder().encode(admission))
                 }
-                try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
+                try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: stored.path)
                 return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
                 return try Self.withHandle(handle) { throw error }
@@ -920,9 +1041,41 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
+    /// The coordinator is already held. Its inode remains unchanged for older CLI processes.
+    private func allocateWaiterSequence(after observed: Int, coordinator handle: FileHandle) throws -> Int {
+        let file = root.appending(path: "pool.lock")
+        let bytes = try handle.read(upToCount: 32) ?? Data()
+        let values: [Int?] = (0..<2).map { index in
+            let offset = index * 16
+            guard bytes.count >= offset + 16 else { return nil }
+            return bytes.withUnsafeBytes { buffer in
+                let value = UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                let inverse = UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: offset + 8, as: UInt64.self))
+                guard value == ~inverse else { return nil }
+                return Int(exactly: value)
+            }
+        }
+        if bytes.count >= 16, values.allSatisfy({ $0 == nil }) {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: file.path])
+        }
+        let previous = max(observed, values.compactMap { $0 }.max() ?? -1)
+        let (sequence, overflow) = previous.addingReportingOverflow(1)
+        guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
+        // Keep the newest complete record while replacing the older one. A short write
+        // leaves either its old value, the new value, or an invalid pair; the other survives.
+        let index = (values[0] ?? -1) <= (values[1] ?? -1) ? 0 : 1
+        let value = UInt64(sequence)
+        let words = [value.littleEndian, (~value).littleEndian]
+        let data = words.withUnsafeBufferPointer { Data(buffer: $0) }
+        try handle.seek(toOffset: UInt64(index * 16))
+        try handle.write(contentsOf: data)
+        return sequence
+    }
+
     private func inspectWaiters(in entries: [String], removingAbandoned: Bool, includingPaused: Bool = false) throws -> [Waiter] {
         var waiters: [Waiter] = []
-        for name in entries where Self.isWaiterName(name) {
+        for name in entries {
+            guard let location = WaiterLocation(name: name) else { continue }
             let entry = directory.appending(path: name)
             // Cancellation can remove a record after the directory listing.
             guard let handle = try Self.openIfPresent(entry) else { continue }
@@ -930,6 +1083,7 @@ public struct HostExecutionPool: Sendable {
                 if try !Self.isLocked(handle) {
                     if removingAbandoned { try Self.removeWaiter(entry) }
                 } else {
+                    if !includingPaused, location != .published { return }
                     let sequence = try Self.waiterSequence(in: name, at: entry)
                     var info = stat()
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
@@ -949,7 +1103,8 @@ public struct HostExecutionPool: Sendable {
     }
 
     private static func waiterSequence(in name: String, at url: URL) throws -> Int {
-        let parts = name.dropFirst(7).dropLast(5).split(separator: "-", maxSplits: 1)
+        let canonical = WaiterLocation(name: name)?.canonical(name) ?? name
+        let parts = canonical.dropFirst(7).dropLast(5).split(separator: "-", maxSplits: 1)
         guard parts.count == 2, let sequence = Int(parts[0]), sequence >= 0,
               UUID(uuidString: String(parts[1])) != nil else {
             throw ConfigurationError.invalidStoredWaiter(url)
@@ -1028,7 +1183,7 @@ public struct HostExecutionPool: Sendable {
         throw posixError()
     }
 
-    private func withCoordinator<Result: Sendable>(_ operation: @Sendable () throws -> Result) async throws -> Result {
+    private func withCoordinator<Result: Sendable>(_ operation: @Sendable (FileHandle) throws -> Result) async throws -> Result {
         let coordinator = try Self.open(root.appending(path: "pool.lock"))
         do {
             // Run the critical section and close the handle before the next suspension.
@@ -1040,7 +1195,7 @@ public struct HostExecutionPool: Sendable {
         } catch {
             return try Self.withHandle(coordinator) { throw error }
         }
-        return try Self.withHandle(coordinator, operation: operation)
+        return try Self.withHandle(coordinator) { try operation(coordinator) }
     }
 
     private static func lock(_ handle: FileHandle) async throws {

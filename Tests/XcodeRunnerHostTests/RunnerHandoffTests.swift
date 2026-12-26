@@ -112,6 +112,131 @@ extension HostPairingTests {
         #expect(NativeRunnerSlot.choices([a, b], status: busy, failures: [:]).isEmpty)
     }
 
+    @Test func sharedPoolPausedWaitersLeaveNativeOffersAndVMSlotsAvailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer { await host.management.shutDown(); await closeAuditLogs(host) }
+        try host.management.setAdmin(true, for: shown.id)
+        host.hostState = .running
+        let pool = host.pool
+        let configuration = try await pool.configure(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
+        #expect(configuration.macOSJobs == nil && configuration.checkJobs == nil)
+        let folder = try nativeFolder(at: root, repository: 1)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+            command: .xcode(.init(.build, arguments: ["--destination=platform=macOS"])), submission: submission, submissionHold: token)
+        var occupiedSlot = try await pool.reserveAvailableSlot()
+        try #require(occupiedSlot != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect((try await pool.status())?.waitingJobCount == 1)
+        occupiedSlot = nil
+        _ = await host.readRunnerSlots()
+        let original = try #require(try FileManager.default.contentsOfDirectory(at: pool.directory, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("waiter-") })
+        let collision = pool.directory.appending(path: "retained-" + original.lastPathComponent)
+        try Data("keep".utf8).write(to: collision)
+        let answer = try await HostLink.send(.settings(.setWorkloadPaused(true, workload: .macOS)),
+            to: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString)
+        guard case .settings(let saved) = answer else { throw HostSettingsError("Pause reply: \(answer)") }
+        #expect(saved.pausedWorkloads == [.macOS] && saved.pausePublicationWarning?.contains("saved") == true)
+        #expect(saved.runnerSlots.status == .refreshing && saved.runnerSlots.available == nil && saved.runnerSlots.active == nil)
+        #expect(saved.jobCounts == nil && saved.activeJobsForRestart == nil)
+        let output = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostControl.Status.Output(saved))) as? [String: Any])
+        #expect(output["pausePublicationWarning"] as? String == saved.pausePublicationWarning)
+        let listener = NSXPCListener.anonymous()
+        let server = HostSettingsServer(settings: host, listener: listener)
+        server.start()
+        defer { server.stop() }
+        let bridge = HostSettingsBridge(endpoint: listener.endpoint)
+        let bridgeAnswer = try await bridge.request(.setWorkloadPaused(true, workload: .macOS, root: host.installation.hostRoot))
+        guard case .cleanupFailed(let warning) = bridgeAnswer else { throw HostSettingsError("Pause bridge reply: \(bridgeAnswer)") }
+        #expect(warning == saved.pausePublicationWarning)
+        let updateID = UUID()
+        try await waitForObservation { host.configurationWorkForUpdate == 0 }
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(updateID)) }
+        #expect(try host.installation.updatePauseID() == updateID)
+        guard case .cleanupFailed = try await bridge.request(.finishUpdate(updateID)) else { throw HostLinkError.unexpectedReply }
+        #expect(try host.installation.updatePauseID() == nil)
+        #expect(!host.isPaused && host.pausedWorkloads == [.macOS])
+        #expect(host.pausedWorkloads == [.macOS] && host.workloadPauseErrors[.macOS] == nil)
+        #expect(host.pauseError?.contains("saved") == true && host.runnerScanError == nil)
+        #expect(HostSettingsReport(host).pausePublicationWarning?.contains("saved") == true)
+        let failedPublication = try #require(try await pool.status())
+        #expect(failedPublication.waitingJobCount == 1 && failedPublication.admissionWaitingJobCount == 0)
+        #expect(NativeRunnerSlot.choices([folder], status: failedPublication, failures: [:]) == [[1: folder]])
+        await host.audit.flush()
+        guard case .audit(let changes) = await host.answerAudit(.list(.init(category: "configuration"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(changes.events.contains { $0.event == "runner.pause" && $0.details["workload"] == "macos" && $0.outcome == "succeeded" })
+        #expect(try Data(contentsOf: collision) == Data("keep".utf8))
+        try FileManager.default.removeItem(at: collision)
+        host.setWorkloadPaused(true, workload: .macOS)
+        try await waitForObservation { host.runnerSlots.status == .available && host.runnerSlots.available == 1 }
+        #expect(host.workloadPauseErrors[.macOS] == nil)
+        #expect(host.pauseError == nil)
+        #expect(host.runnerSlots.waiting == 1 && host.runnerSlots.available == 1)
+        #expect(host.poolStatus?.waitingJobCount == 1 && host.poolStatus?.availableSlots == 1)
+        #expect(HostSettingsReport(host).jobSummary == "0 running · 1 waiting · Limit 1")
+        let queued = await host.operations.history.report().runs
+        #expect(queued.map(\.state) == [.queued] && queued.first?.id.submission == submission.id)
+        #expect(queued.first?.requestedAt == submission.requestedAt)
+        let status = try #require(try await pool.status())
+        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.admissionWaitingJobCount == 0)
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: [:]) == [[1: folder]])
+        let report = await host.readRunnerSlots()
+        #expect(report.available == 1 && report.waiting == 1 && report.limit == 1)
+        #expect(report.workloads?.count == 1)
+        let shared = try #require(report.workloads?.first)
+        #expect(shared.name == "Shared native jobs" && shared.reason == nil && shared.admissionWaiting == 0)
+        let sharedWorkloads = try #require(shared.sharedWorkloads)
+        #expect(sharedWorkloads[RunnerWorkload.macOS.rawValue] == .paused)
+        #expect(Set(sharedWorkloads.keys) == Set(RunnerWorkload.allCases.map(\.rawValue)))
+        #expect(shared.capacity.contains("Paused queues: macOS") && shared.available == 1)
+        #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(report)) == report)
+        var guest = try await pool.reserveVM(1, forJob: true)
+        #expect(guest != nil)
+        let occupied = await host.readRunnerSlots()
+        #expect(occupied.active == 0 && occupied.occupiedSlots == 1)
+        #expect(occupied.workloads?.first?.capacity.hasPrefix("1 of 1") == true)
+        #expect(RunnerActivity(sample: .init(name: "Runner", slots: occupied), report: nil).runnerDetail == "1 of 1 in use · 1 waiting")
+        guest = nil
+        let checks = try await pool.enqueue(requestedAt: .now)
+        defer { try? checks.withdraw() }
+        let checkSlot = try #require(try await pool.reserve(checks))
+        try await checkSlot.withDescriptor { _ in }
+        host.setWorkloadPaused(true, workload: .simulator)
+        #expect((await host.readRunnerSlots()).available == 1)
+        host.setWorkloadPaused(true, workload: .checks)
+        let paused = await host.readRunnerSlots()
+        #expect(paused.status == .nativePaused && paused.available == 0 && paused.waiting == 1)
+        try Data("keep".utf8).write(to: original)
+        guard case .settings(let unpublished) = await host.answer(.setWorkloadPaused(false, workload: .macOS)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(unpublished.pausedWorkloads == [.simulator, .checks] && unpublished.pausePublicationWarning != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(FileManager.default.fileExists(atPath: collision.path))
+        #expect(try Data(contentsOf: original) == Data("keep".utf8))
+        let retrying = await host.operations.history.report().runs
+        #expect(retrying.map(\.state) == [.queued] && retrying.first?.id.submission == submission.id)
+        #expect(retrying.first?.requestedAt == submission.requestedAt)
+        try FileManager.default.removeItem(at: original)
+        guard case .settings(let resumed) = await host.answer(.setWorkloadPaused(false, workload: .macOS)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(resumed.runnerSlots.status == .refreshing && resumed.runnerSlots.available == nil && resumed.pausePublicationWarning == nil)
+        let current = await host.readRunnerSlots()
+        #expect(current.available == 0 && current.waiting == 1)
+        #expect((try await pool.status())?.waitingJobCount == 1)
+        guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(try pool.configuration() == configuration)
+    }
+
     @Test func macOSJobsUseTheVerifiedDiskImageAcrossRestarts() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let host = managedMac(at: root)
@@ -330,6 +455,43 @@ extension HostPairingTests {
         #expect(NativeRunnerSlot.choices([a], status: status, failures: failures, now: before).isEmpty)
         #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: before) == [[2: b]])
         #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: start.advanced(by: .seconds(60))) == [[1: a, 2: b]])
+    }
+
+    @Test(arguments: RunnerWorkload.allCases, [false, true])
+    func nativePauseIsCheckedBeforeHandingTheJobToTheRunner(workload: RunnerWorkload, afterPreparing: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1, kind: workload)
+        let slot = NativeRunnerSlot(service: UUID(), workload: workload, number: 0, coordinator: nil, folders: [1: folder])
+        defer { slot.release(on: host) }
+        let dispatch = try #require(host.github.native[workload])
+        let (base, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        let intake = GitHubJobDispatch.Intake(set: base.set, trace: base.trace, authorize: {
+            if afterPreparing { host.setWorkloadPaused(true, workload: workload) }
+            return nil
+        })
+        try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
+        dispatch.open(intake)
+        let other: RunnerWorkload = workload == .checks ? .simulator : .checks
+        host.setWorkloadPaused(true, workload: other)
+        let requestsBeforePreparing = await transport.requests.count
+        await #expect(throws: CancellationError.self) {
+            _ = try await slot.receive(on: host) { prepared in
+                #expect(prepared == folder)
+                if !afterPreparing { host.setWorkloadPaused(true, workload: workload) }
+            }
+        }
+        #expect(await transport.requests.count == requestsBeforePreparing + (afterPreparing ? 2 : 0))
+        slot.release(on: host)
+        #expect(!host.github.reservations.contains(folder.directory.url))
+        #expect(try await workload.pool(in: host.pool).status()?.activeJobCount == 0)
+        await #expect(throws: CancellationError.self) { _ = try await slot.claim(1, on: host) }
+        host.setWorkloadPaused(false, workload: workload)
+        #expect(host.installation.isPaused(for: other))
+        #expect(try await slot.claim(1, on: host) == folder.target)
     }
 
     @Test func nativeCoordinatorClaimsItsFolderAndStopsOnlyAnUnusedRunner() async throws {

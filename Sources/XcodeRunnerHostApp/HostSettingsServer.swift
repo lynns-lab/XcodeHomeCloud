@@ -88,6 +88,13 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
            let error = report.configurationCleanupError {
             return (.cleanupFailed(error), answer.followUp)
         }
+        switch request {
+        case .setPaused, .setWorkloadPaused:
+            if case .settings(let report) = answer.reply, let warning = report.pausePublicationWarning {
+                return (.cleanupFailed(warning), answer.followUp)
+            }
+        default: break
+        }
         return (.saved, answer.followUp)
     }
 
@@ -130,7 +137,9 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         switch request {
         case .mcp(let edit): return try await handle(edit)
         case .pauseForUpdate(let id): return (.updatePause(try settings.pauseForUpdate(id)), nil)
-        case .finishUpdate(let id): try settings.finishUpdate(id); return (.saved, nil)
+        case .finishUpdate(let id):
+            if let warning = try settings.finishUpdate(id) { return (.cleanupFailed(warning.message), nil) }
+            return (.saved, nil)
         case .getUpdateHealth: return (.updateHealth(try settings.updateHealth()), nil)
         case .confirmUpdateHandoff(let id): return (.updateStatus(try await settings.updateStatus(confirming: id)), nil)
         case .getUpdateStatus: return (.updateStatus(try await settings.updateStatus()), nil)
@@ -138,14 +147,20 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
+        case .setWorkloadPaused(let isPaused, let workload, let root):
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
+            return try await change(.setWorkloadPaused(isPaused, workload: workload))
         case .getVMCapacity(let root):
             guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
             return (.vmCapacity(settings.maximumVMCount), nil)
         case .updateRunnerLimits(let changes, let root), .updateSharedRunnerLimits(let changes, let root):
             guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
             return try await change(.configureRunner(changes))
-        case .getRepositories:
-            return (.repositories(github.repositorySettings), nil)
+        case .getRepositories(let root):
+            if let root, root != settings.installation.hostRoot {
+                throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.")
+            }
+            return (.repositories(github.repositorySettings, supportsWorkloadPauses: root != nil), nil)
         case .selectRepositoriesWithPrivateRunners(let repositoryIDs):
             do {
                 let synchronizationError = try await github.updateRepositorySelection(Set(repositoryIDs))

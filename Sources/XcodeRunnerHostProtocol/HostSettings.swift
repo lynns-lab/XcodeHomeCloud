@@ -46,10 +46,11 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case getVMCapacity(root: URL)
     case updateRunnerLimits(HostExecutionPool.ConfigurationUpdate, root: URL)
     case updateSharedRunnerLimits(HostExecutionPool.ConfigurationUpdate, root: URL)
-    case getRepositories
+    case getRepositories(root: URL?)
     case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])
     case setPaused(Bool)
+    case setWorkloadPaused(Bool, workload: RunnerWorkload, root: URL)
     case getUpdateStatus
     case getUpdateHealth
     case confirmUpdateHandoff(UUID)
@@ -58,7 +59,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
 }
 
 package enum HostSettingsBridgeResponse: Codable, Sendable {
-    case repositories(HostGitHubRepositorySettings, synchronizationError: String? = nil)
+    case repositories(HostGitHubRepositorySettings, synchronizationError: String? = nil, supportsWorkloadPauses: Bool? = nil)
     case rejectedSelection(HostGitHubRepositorySettings, reason: String)
     case saved
     case cleanupFailed(String)

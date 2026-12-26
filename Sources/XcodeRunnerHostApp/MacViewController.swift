@@ -105,10 +105,14 @@ private struct JobsSection: View {
 
     var body: some View {
         Section {
-            limit("Simulator jobs", $draft.pool.capacityInput, report.poolStatus)
+            limit(report.poolStatus.map { $0.configuration.macOSJobs == nil && $0.configuration.checkJobs == nil } == true ? "Shared native jobs" : "Simulator jobs",
+                  $draft.pool.capacityInput, report.poolStatus)
                 .accessibilityIdentifier("execution-limit")
+            takeJobsToggle(.simulator, title: "Take new Simulator jobs")
             limit("macOS builds and tests", $draft.pool.macOSInput, report.workloadStatuses[RunnerWorkload.macOS.rawValue])
+            takeJobsToggle(.macOS, title: "Take new macOS jobs")
             limit("Short checks", $draft.pool.checksInput, report.workloadStatuses[RunnerWorkload.checks.rawValue])
+            takeJobsToggle(.checks, title: "Take new short checks")
             if let error = report.poolError { ErrorText(error) }
             if let error = report.defaultPoolError { ErrorText(error) }
             if let error = draft.errors[.pool] { ErrorText(error) }
@@ -117,13 +121,34 @@ private struct JobsSection: View {
             Text("Jobs")
         } footer: {
             if report.hasLoadedPoolStatus && report.isNewPool { Text(HostSettingsReport.poolSetupMessage) }
+            if report.isPaused && report.pausedWorkloads != nil {
+                Text("This Mac is paused. The queue switches are remembered and apply when the Mac resumes taking jobs.")
+            }
+        }
+    }
+
+    @ViewBuilder private func takeJobsToggle(_ workload: RunnerWorkload, title: LocalizedStringKey) -> some View {
+        if let paused = report.pausedWorkloads {
+            LabeledContent(title) {
+                if let error = model.workloadPauseError(workload) {
+                    StatusDetails(title: error, messages: [error])
+                }
+                Toggle(title, isOn: Binding(get: { !paused.contains(workload) }, set: { model.setWorkloadPaused(!$0, workload: workload) }))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(model.isChangingPause)
+                    .accessibilityIdentifier("take-\(workload.commandName)-jobs")
+            }
         }
     }
 
     private func limit(_ name: LocalizedStringKey, _ input: Binding<String>, _ status: HostExecutionPool.Status?) -> some View {
         TextField(text: input) {
             Text(name)
-            if let status { Text(status.usage).monospacedDigit() }
+            if let status {
+                if report.runnerSlots.active == nil { Text("Refreshing capacity…") }
+                else { Text(status.usage).monospacedDigit() }
+            }
         }
         .disabled(model.isSaving(.pool))
     }

@@ -3,6 +3,7 @@ import DistributionKit
 import Darwin
 import Foundation
 import Network
+import Observation
 import RunnerBuildKit
 import Synchronization
 import Testing
@@ -37,6 +38,7 @@ extension HostPairingTests {
         #expect(activities.active == 1)
         clock.advance(by: .seconds(5))
         try await waitForObservation { activities.active == 0 }
+        #expect(host.poolError == nil)
         #expect(try await host.pool.status()?.waitingJobCount == 0)
     }
 
@@ -518,7 +520,158 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
-    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator, jobDefaultsDuringUpdate }
+    @Test func anUnavailableLocalCheckoutDoesNotBlockOtherSubmissions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, storage, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        defer {
+            await host.management.shutDown(); await host.managedMacs.shutDown()
+            await worker.management.shutDown(); await closeAuditLogs(host, worker)
+        }
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let (_, server) = try await pairedRunner(worker, for: host, state: .full)
+        defer { server.cancel() }
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
+                                        submission: submission, submissionHold: token)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        try #require(occupied != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        let next = try await host.pool.enqueue(requestedAt: submission.requestedAt.addingTimeInterval(1))
+        defer { try? next.withdraw() }
+        try Data("not a directory".utf8).write(to: storage.workDirectory.appending(path: "Remote"))
+        occupied = nil
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect((try await host.pool.status())?.waitingJobCount == 1)
+        let slot = try #require(try await host.pool.reserve(next))
+        try await slot.withDescriptor { _ in }
+    }
+
+    @Test func aPauseBeforeAcceptanceKeepsTheOriginalWaiterAndItsTimeline() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer { await host.management.shutDown(); await closeAuditLogs(host) }
+        let logs = host.installation.logsDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+                                        command: .xcode(.init(.build, arguments: ["--destination=platform=iOS Simulator"])),
+                                        submission: submission, submissionHold: token)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        try #require(occupied != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        let directory = host.pool.directory
+        let original = try #require(try FileManager.default.contentsOfDirectory(atPath: directory.path).first { $0.hasPrefix("waiter-") })
+        let younger = try await host.pool.enqueue(requestedAt: submission.requestedAt)
+        defer { try? younger.withdraw() }
+        occupied = nil
+        let attempted = Mutex(false)
+        try await host.dispatch(operation, from: shown.id, includingManagedMacs: true, allowRuntimeDownload: false,
+            next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                if case .operation(.dispatching) = answer { return }
+                if case .operation(.busy) = answer { return }
+                guard case .operation(.accepted) = answer else { throw HostLinkError.unexpectedReply }
+                attempted.withLock { $0 = true }
+                #expect(FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+                try Data("keep".utf8).write(to: directory.appending(path: "retained-" + original))
+                await host.setWorkloadPaused(true, workload: .simulator)
+                throw HostAvailability.busy
+            })
+        #expect(attempted.withLock { $0 })
+        #expect(host.pauseError != nil)
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+        try FileManager.default.removeItem(at: directory.appending(path: "retained-" + original))
+        host.setWorkloadPaused(true, workload: .simulator)
+        #expect(host.pauseError == nil)
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: "retained-" + original).path))
+        #expect((try await host.pool.status())?.waitingJobCount == 2)
+        #expect((try await host.pool.status())?.activeJobCount == 0)
+        host.setWorkloadPaused(false, workload: .simulator)
+        #expect(try await host.pool.reserve(younger) == nil)
+        guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        await host.operations.timeline.flush()
+        let log = logs.appending(path: "github-job-timeline.jsonl")
+        let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").filter { $0.contains(submission.id.uuidString) }
+        #expect(entries.filter { $0.contains("\"event\":\"admissionQueued\"") }.count == 1)
+        #expect(!entries.contains { $0.contains("\"event\":\"admissionEnded\"") && $0.contains("runnerUnavailable") })
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+    }
+
+    @Test(arguments: [RunnerWorkload.simulator, .macOS])
+    func independentlyPausedQueuesKeepPairedSubmissionsWaiting(workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let physicalPool = root.appending(path: "SharedPool")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: physicalPool, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: installation.poolDirectory, withDestinationURL: physicalPool)
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer {
+            await host.management.shutDown()
+            await closeAuditLogs(host)
+        }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let destination = workload == .simulator ? "platform=iOS Simulator" : "platform=macOS"
+        let invocation = XcodeInvocation(.build, arguments: ["--destination=\(destination)"])
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
+                                        submission: submission, submissionHold: token)
+        host.setWorkloadPaused(true, workload: workload)
+        _ = await host.readRunnerSlots()
+        let changed = Mutex(false)
+        withObservationTracking { _ = host.runnerSlots } onChange: { changed.withLock { $0 = true } }
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(changed.withLock { $0 })
+        let pool = workload.pool(in: host.pool)
+        let status = try #require(try await pool.status())
+        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.admissionWaitingJobCount == 0)
+        #expect((await host.readRunnerSlots()).waiting == 1)
+        let laterHold = RemoteOperationClient.SubmissionHold()
+        defer { laterHold.close() }
+        let later = RemoteOperation.Submission(id: UUID(), requestedAt: submission.requestedAt.addingTimeInterval(1))
+        let laterToken = try await laterHold.connect(later.id, to: shown, at: endpoint)
+        let younger = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
+                                      submission: later, submissionHold: laterToken)
+        guard case .busy = try await admission(younger, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect((try await pool.status())?.waitingJobCount == 2)
+        #expect((await host.readRunnerSlots()).waiting == 2)
+        let other: RunnerWorkload = workload == .simulator ? .macOS : .simulator
+        let free = try #require(try await other.pool(in: host.pool).reserveAvailableSlot())
+        try await free.withDescriptor { _ in }
+        // A reader opening the physical path still uses the writer's host root for the older paused waiter.
+        let physical = workload.pool(in: HostExecutionPool(directory: physicalPool))
+        let local = try await physical.enqueue(requestedAt: submission.requestedAt.addingTimeInterval(1))
+        defer { try? local.withdraw() }
+        let step = try #require(try await physical.reserve(local))
+        try await step.withDescriptor { _ in }
+        host.setPaused(true)
+        host.setWorkloadPaused(false, workload: workload)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        host.setPaused(false)
+        #expect((try await pool.status())?.activeJobCount == 0)
+        guard case .busy = try await admission(younger, on: shown, at: endpoint) else {
+            Issue.record("A younger held submission overtook the older one after resume.")
+            return
+        }
+        guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+    }
+
+    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator, jobDefaultsDuringUpdate, anotherRunnerBecomesAvailable }
 
     @Test(arguments: QueuedAction.allCases)
     func aPausedRunnerKeepsTheSubmissionQueuedWithoutTakingASlot(action: QueuedAction) async throws {
@@ -535,6 +688,7 @@ extension HostPairingTests {
         let activities = RunActivityCounter()
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: activities)
         var worker: HostSettingsModel?
+        var alternateID: UUID?
         var handoff: FileHandle?
         let updateID = UUID()
         defer { try? handoff?.close() }
@@ -560,10 +714,15 @@ extension HostPairingTests {
         let runner = worker ?? host
         try await runner.pool.configure(maximumConcurrentJobs: 1)
         runner.setPaused(true)
+        let executionLog = root.appending(path: "executions")
+        let tool = root.appending(path: "xcode-runner")
+        let script = try String(contentsOf: tool, encoding: .utf8)
+        try script.replacingOccurrences(of: "#!/bin/bash\n", with: "#!/bin/bash\nprintf 'start\\n' >> \"\(executionLog.path)\"\n")
+            .write(to: tool, atomically: false, encoding: .utf8)
         if action == .jobDefaultsDuringUpdate {
             try await host.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
             try runner.installation.pauseForUpdate(updateID)
-            runner.refreshPause()
+            try runner.refreshPause()
             try Data(("A" + updateID.uuidString).utf8).write(to: runner.installation.updateHandoffLock)
             handoff = try FileHandle(forUpdating: runner.installation.updateHandoffLock)
             #expect(flock(try #require(handoff).fileDescriptor, LOCK_EX | LOCK_NB) == 0)
@@ -610,6 +769,7 @@ extension HostPairingTests {
         #expect(queued.first?.id.submission == id)
         let status = try #require(try await runner.pool.status())
         #expect(status.activeJobCount == 0 && status.waitingJobCount == (action == .jobDefaultsDuringUpdate ? 0 : 1))
+        #expect((await runner.readRunnerSlots()).waiting == (action == .jobDefaultsDuringUpdate ? 0 : 1))
         let first = try #require(queued.first)
         if action == .resume {
             // A command using --pool-directory can open the same pool by its physical path.
@@ -622,7 +782,7 @@ extension HostPairingTests {
             let slot = try #require(try await pool.reserve(step))
             #expect(try await pool.reserve(local) == nil)
             try await slot.withDescriptor { _ in }
-            // The original submission is eligible immediately on resume, before its next retry.
+            // Resume republishes the same older ticket before the next client retry.
             runner.setPaused(false)
             #expect(try await pool.reserve(local) == nil)
         }
@@ -631,8 +791,21 @@ extension HostPairingTests {
             await #expect(throws: CancellationError.self) { try await task.value }
             try await waitForObservation { activities.active == 0 }
             #expect(host.operations.history.unfinishedRuns.isEmpty)
+            #expect((await runner.readRunnerSlots()).waiting == 0)
             #expect(try await runner.pool.status()?.waitingJobCount == 0)
+            #expect(!FileManager.default.fileExists(atPath: executionLog.path))
         } else {
+            if action == .anotherRunnerBecomesAvailable {
+                let available = managedMac(named: "Worker", at: root.appending(path: "Worker"), operationTool: tool)
+                worker = available
+                available.storageDidBecomeAvailable(try available.installation.initializeStorage())
+                available.hostState = .running
+                try await available.pool.configure(maximumConcurrentJobs: 1)
+                let paired = try await pair(host.managedMacs, with: available.management)
+                alternateID = paired.id
+                try await waitForObservation { available.management.managementPort != nil }
+                await host.managedMacs.checkStatus(of: paired.id, at: try local(available.management.managementPort))
+            }
             if action == .restartCoordinator {
                 await host.management.shutDown()
                 try await waitForObservation { activities.active == 0 }
@@ -645,7 +818,7 @@ extension HostPairingTests {
                 try handoff?.close()
                 handoff = nil
                 try runner.installation.finishUpdate(updateID)
-                runner.refreshPause()
+                try runner.refreshPause()
             }
             if action == .restartWorker, let worker {
                 let paired = try #require(host.managedMacs.nativeMacs.first)
@@ -654,7 +827,7 @@ extension HostPairingTests {
                 try await waitForObservation { worker.management.managementPort != nil }
                 await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
             }
-            runner.setPaused(false)
+            if action != .anotherRunnerBecomesAvailable { runner.setPaused(false) }
             // A restart can close the monitor either before or after the first retry.
             let retries = Task {
                 while !Task.isCancelled {
@@ -667,6 +840,8 @@ extension HostPairingTests {
             let runs = await host.operations.history.report().runs
             #expect(runs.map(\.id) == queued.map(\.id))
             #expect(runs.first?.requestedAt == queued.first?.requestedAt)
+            #expect(try String(contentsOf: executionLog, encoding: .utf8).split(separator: "\n").count == 1)
+            if action == .anotherRunnerBecomesAvailable { #expect(runs.first?.runnerID == alternateID) }
             if action == .jobDefaultsDuringUpdate { #expect(runner.jobOptions == host.jobOptions?.enabledEntries) }
         }
     }

@@ -25,6 +25,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     case saveBuildService(path: String?, mac: HostPairing.ID)
     case saveRunnerLabels([String], mac: HostPairing.ID)
     case setPaused(Bool, mac: HostPairing.ID)
+    case setWorkloadPaused(Bool, workload: RunnerWorkload, mac: HostPairing.ID)
     case restart(mac: HostPairing.ID)
     case restartStoppingVMs(mac: HostPairing.ID)
     /// Ends the pairing between the coordinator and a Mac.
@@ -44,6 +45,17 @@ enum ManagedMacsRequest: Codable, Sendable {
 extension RunnerSlots {
     @MainActor func forHost(_ host: HostSettingsModel) -> Self {
         var slots = self
+        if let workloads = slots.workloads {
+            for (index, workload) in workloads.enumerated() {
+                let members = workload.sharedWorkloads.map { Array($0.keys) } ?? [workload.id]
+                let admissions = Dictionary(uniqueKeysWithValues: members.map { id -> (String, Workload.Admission) in
+                    let paused = host.isPaused || RunnerWorkload(rawValue: id).map(host.pausedWorkloads.contains) == true
+                    return (id, paused ? .paused : .accepting)
+                })
+                slots.workloads?[index].admission = admissions.values.allSatisfy { $0 == .paused } ? .paused : .accepting
+                if workload.sharedWorkloads != nil { slots.workloads?[index].sharedWorkloads = admissions }
+            }
+        }
         // Direct builds can still use the macOS slots, so keep the counts.
         if let volume = host.xcodeStorageAccess.deniedVolume,
            let index = workloads?.firstIndex(where: { $0.id == RunnerWorkload.macOS.rawValue && $0.limit > 0 }) {
@@ -51,8 +63,15 @@ extension RunnerSlots {
         }
         if host.isPaused || host.hostState != .running || host.activeStorageDirectory == nil {
             let reason = host.isPaused ? nil : (host.storageError ?? host.hostState.rawValue)
-            return Self(state: host.isPaused ? "paused" : "unavailable", limit: limit, active: active,
+            return Self(state: host.isPaused ? .paused : .unavailable, limit: limit, active: active,
                               waiting: waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
+        }
+        if (status == .available || status == .busy || status == .paused), let workloads = slots.workloads {
+            let free = workloads.reduce(0) { $0 + $1.available }
+            let enabled = workloads.filter { $0.limit > 0 }
+            let allPaused = !enabled.isEmpty && enabled.allSatisfy { $0.admission == .paused }
+            return Self(state: allPaused ? .nativePaused : free > 0 ? .available : .busy, available: free, limit: limit, active: active,
+                        waiting: waiting, reason: reason, workloads: workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
         return slots
     }
@@ -187,7 +206,7 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
         var latest = publicVM
-        if id != nil && sample.slots.state == "unknown" && sample.publicVM == nil {
+        if id != nil && sample.slots.status == .unknown && sample.publicVM == nil {
             latest?.state = .offline
         }
         if let current = publicVM?.details?.hostSample.clock, publicVM?.state != .offline,
@@ -305,6 +324,8 @@ final class ManagedMacsRelay {
         switch request {
         case .setPaused(let paused, let mac):
             event = host.pauseEvent(paused, requester: requester, source: "service", mac: mac)
+        case .setWorkloadPaused(let paused, let workload, let mac):
+            event = host.pauseEvent(paused, workload: workload, requester: requester, source: "service", mac: mac)
         case .changePublic(.setPaused(let paused), let target, let mac), .changeHostedVM(.setPaused(let paused), let target, let mac):
             event = host.pauseEvent(paused, vm: target, requester: requester, source: "service", mac: mac)
         default: event = nil
@@ -382,6 +403,8 @@ final class ManagedMacsRelay {
                 }
             case .setPaused(let isPaused, let mac):
                 try await relay(.setPaused(isPaused), to: mac)
+            case .setWorkloadPaused(let isPaused, let workload, let mac):
+                try await relay(.setWorkloadPaused(isPaused, workload: workload), to: mac)
             case .restartStoppingVMs(let mac):
                 try await relay(.restartStoppingVMs, to: mac)
             case .restart(let mac):

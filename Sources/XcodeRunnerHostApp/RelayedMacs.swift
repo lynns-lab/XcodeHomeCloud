@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import XcodeRunnerKit
 
 /// A client reads and changes runner settings through its coordinator without pairing with each runner.
 @MainActor @Observable
@@ -153,6 +154,13 @@ final class RelayedMacs: MacList {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
             settings.show(try await self.change(.setPaused(isPaused, mac: id), of: id))
+        }
+    }
+
+    func setWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload, of id: HostPairing.ID) async {
+        guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return }
+        await settings.setPaused(isPaused, workload: workload, on: mac.name) { value in
+            settings.show(try await self.change(.setWorkloadPaused(value, workload: workload, mac: id), of: id))
         }
     }
 

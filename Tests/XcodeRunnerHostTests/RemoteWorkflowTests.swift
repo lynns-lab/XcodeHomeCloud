@@ -627,6 +627,7 @@ extension HostPairingTests {
             with open(__file__ + '.plans', 'a') as log:
                 log.write('plan')
         else:
+            os.fstat(int(os.environ['XCODE_RUNNER_WORKFLOW_SLOT_FD']))
             for note in ['note: 0 hits / 3 cacheable tasks (0%)', 'note: 2 hits / 2 cacheable tasks (100%)']:
                 print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'raw_output': True, 'msg': note}))
             print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'jobResult': 'success'}))
@@ -655,6 +656,14 @@ extension HostPairingTests {
             #expect(try Data(contentsOf: plans) == initial)
             host.operations.storage = storage
             host.hostState = .running
+            host.setWorkloadPaused(true, workload: .checks)
+            guard case .busy = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            let pausedPlans = try Data(contentsOf: plans)
+            guard case .busy = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            #expect(try Data(contentsOf: plans) == pausedPlans)
+            host.setWorkloadPaused(false, workload: .checks)
+            guard case .accepted = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            #expect(try Data(contentsOf: plans).count > pausedPlans.count)
         }
         @Sendable func run(_ event: String) async throws -> String {
             let output = Output()
@@ -858,7 +867,10 @@ extension HostPairingTests {
         }
         #expect(inventory.macs.isEmpty)
         #expect(inventory.runnerMacs == [
-            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)),
+            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: .available, available: 3, limit: 3, active: 0, waiting: 0, workloads: [
+                .init(id: RunnerWorkload.simulator.rawValue, limit: 3, active: 0, waiting: 0, admission: .accepting,
+                      sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) })),
+            ])),
         ])
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         #expect(checkout.directory == "App/Empty")

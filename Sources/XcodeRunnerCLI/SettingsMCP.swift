@@ -94,7 +94,7 @@ struct SettingsMCP: AsyncParsableCommand {
                 outputSchema: .object(["type": .string("object"), "oneOf": .array([snapshotSchema, errorSchema])])
             ),
             Tool(
-                name: "update_settings", description: "Update one settings group, preserving unspecified fields. Pool maximum and retention are saved together. Running jobs continue. Returns saved values, application timing, and any cleanup or repository synchronization errors. The build service and Xcode apply to the next xcode-runner operation that names none. Storage changes take effect when XcodeHomeRunner restarts. The running service applies runner labels at the next synchronization. Pausing stops new jobs and lets active jobs finish. This command leaves the service running.",
+                name: "update_settings", description: "Update one settings group, preserving unspecified fields. Pool maximum and retention are saved together. Running jobs continue. Returns saved values, application timing, and any cleanup or repository synchronization errors. The build service and Xcode apply to the next xcode-runner operation that names none. Storage changes take effect when XcodeHomeRunner restarts. The running service applies runner labels at the next synchronization. In the paused scope, workload selects simulator, macos or checks; omit it to pause the whole Mac. Each queue retains its pause and capacity across whole-Mac pause/resume. This command leaves the service running.",
                 inputSchema: try schema(#"""
                 {
                   "type":"object",
@@ -111,7 +111,7 @@ struct SettingsMCP: AsyncParsableCommand {
                     {"type":"object","additionalProperties":false,"required":["scope","directory"],"properties":{"scope":{"const":"storage"},"directory":{"type":"string","pattern":"^/"}}},
                     {"type":"object","additionalProperties":false,"required":["scope","selectedRepositoryIDs"],"properties":{"scope":{"const":"githubRepositories"},"selectedRepositoryIDs":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1}}}},
                     {"type":"object","additionalProperties":false,"required":["scope","labels"],"properties":{"scope":{"const":"runnerLabels"},"labels":{"type":"array","uniqueItems":true,"items":{"type":"string","minLength":1}}}},
-                    {"type":"object","additionalProperties":false,"required":["scope","paused"],"properties":{"scope":{"const":"paused"},"paused":{"type":"boolean"}}}
+                    {"type":"object","additionalProperties":false,"required":["scope","paused"],"properties":{"scope":{"const":"paused"},"paused":{"type":"boolean"},"workload":{"enum":["simulator","macos","checks"]}}}
                   ]
                 }
                 """#),

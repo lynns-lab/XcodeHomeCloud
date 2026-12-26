@@ -193,6 +193,8 @@ enum HostSettingsRequest: Codable, Sendable {
     case saveRunnerLabels([String])
     /// Pauses or resumes execution on this Mac. Existing jobs finish and paired submissions can wait in the queue.
     case setPaused(Bool)
+    /// Stops new managed work in one native queue without changing its capacity or the public VM service.
+    case setWorkloadPaused(Bool, workload: RunnerWorkload)
     /// Restarts XcodeHomeRunner after sending the reply. The restart applies a saved storage folder
     /// and temporarily stops runner services.
     case restart

@@ -345,7 +345,7 @@ extension HostSettingsModel {
     func requireArchiveAdmission() throws {
         guard try !isUpdatingHost() else { throw HostAvailability.busy }
         if isPaused, try installation.updatePauseID() != nil { throw HostAvailability.busy }
-        guard !isPaused, hostState == .running else { throw HostSettingsError("The runner is paused or unavailable.") }
+        guard !installation.isPaused(for: .simulator), hostState == .running else { throw HostSettingsError("The runner is paused or unavailable.") }
     }
 
     func archiveSlot() async throws -> ArchiveSlot {
