@@ -44,9 +44,9 @@ extension HostSettingsModel {
         let sharedSimulatorLimit: Int?
         let idleGuests: Int
 
-        func blockedSlots(_ restored: Set<Int>, excluding active: Set<Int>) -> Set<Int> {
+        func blockedSlots(_ assigned: Set<Int>, excluding active: Set<Int>) -> Set<Int> {
             let sharedCapacityUnavailable = sharedSimulatorLimit.map { $0 == 0 || idleGuests >= $0 } ?? false
-            return restored.subtracting(active).filter {
+            return assigned.subtracting(active).filter {
                 $0 > count || paused || !hasRepositories || sharedCapacityUnavailable
             }
         }
@@ -62,7 +62,7 @@ extension HostSettingsModel {
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         let publicID = try publicVMPairingForUpdate()
-        let remoteAssignments = github.dispatch.restoredMacs.subtracting([publicID])
+        let remoteAssignments = github.dispatch.assignedMacs.subtracting([publicID])
         let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlots(for: remoteAssignments)
         let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
@@ -90,7 +90,13 @@ extension HostSettingsModel {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
         for sample in remoteCapacity {
-            guard let mac = sample.id, managedMacs.status(of: mac) == .online,
+            guard let mac = sample.id, managedMacs.status(of: mac) == .online else { continue }
+            let assigned = github.dispatch.assignedSlots(on: mac)
+            guard !assigned.isEmpty else { continue }
+            if let error = sample.publicVMError {
+                throw HostSettingsError("Public VM assignments on \(sample.name), slots \(assigned.sorted().map(String.init).joined(separator: ", ")), cannot finish without their deployment: \(error) Restore its image or storage and reconcile its GitHub registrations before updating the coordinator.")
+            }
+            guard
                   let vm = sample.publicVM, vm.state != .offline,
                   let count = vm.details?.vmCount else { continue }
             let active = Set((vm.details?.slots ?? []).filter {
@@ -102,18 +108,18 @@ extension HostSettingsModel {
             let capacity = VMReconciliation(count: count, paused: vm.details?.isPaused == true || vm.state == .paused || sample.slots.state == "paused",
                                             hasRepositories: vm.state != .waitingForRepositories && vm.details?.repositories?.isEmpty != true,
                                             sharedSimulatorLimit: sample.slots.sharedSimulatorLimit, idleGuests: idleGuests)
-            let blocked = capacity.blockedSlots(github.dispatch.restoredSlots(on: mac), excluding: active)
+            let blocked = capacity.blockedSlots(assigned, excluding: active)
             if !blocked.isEmpty {
-                throw HostSettingsError("Restored public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating the coordinator.")
+                throw HostSettingsError("Public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating the coordinator.")
             }
         }
         if managedMacs.pairingMessage == nil, management.errorMessage == nil {
             let members = Set(managedMacs.macs.map(\.id) + [publicID])
-            if !github.dispatch.restoredMacs.subtracting(members).isEmpty {
-                throw HostSettingsError("Restored public VM assignments belong to removed pairings. Reconcile their GitHub registrations before updating.")
+            if !github.dispatch.assignedMacs.subtracting(members).isEmpty {
+                throw HostSettingsError("Public VM assignments belong to removed pairings. Reconcile their GitHub registrations before updating.")
             }
         }
-        let publicSlots = github.dispatch.restoredSlots(on: publicID)
+        let publicSlots = github.dispatch.assignedSlots(on: publicID)
         let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
         let unreconciledSlots = publicSlots.subtracting(reconcilingSlots)
         if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil {
@@ -124,7 +130,7 @@ extension HostSettingsModel {
                                             sharedSimulatorLimit: configuration?.shareSimulatorSlots == true ? configuration?.maximumConcurrentJobs : nil,
                                             idleGuests: idleGuests.count)
             if !capacity.blockedSlots(publicSlots, excluding: reconcilingSlots).isEmpty {
-                throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating.")
+                throw HostSettingsError("Local public VM assignments need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating.")
             }
         }
         let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()

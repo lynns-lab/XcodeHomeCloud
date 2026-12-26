@@ -1420,14 +1420,19 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 let service = await session.serve(repository: job.repositoryID, storage: self.settings.operations.storage)
                 defer {
                     withExtendedLifetime(service) {}
-                    Task { await session.finish() }
                 }
                 let signing = try? NativeSigningSocket()
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
-                try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
+                let launched: Result<Void, any Error>
+                do {
+                    try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount, swiftBuild: job.swiftBuild,
                                          audit: audit, launched: { record(.runnerLaunched) })
+                    launched = .success(())
+                } catch { launched = .failure(error) }
+                await session.finish()
+                try launched.get()
             }
             record(.admissionEnded, .finished)
         } catch {

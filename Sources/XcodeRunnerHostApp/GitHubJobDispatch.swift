@@ -246,6 +246,11 @@ final class GitHubJobDispatch {
 
     private var waiting: [Waiting] = []
     var activeAssignmentCount: Int { active.count }
+    /// Retirement already in progress no longer needs another offer from the worker slot.
+    var assignedMacs: Set<UUID> { Set(active.compactMap { $0.value.removal == nil ? $0.key.mac : nil }) }
+    func assignedSlots(on mac: UUID) -> Set<Int> {
+        Set(active.compactMap { $0.key.mac == mac && $0.value.removal == nil ? $0.key.number : nil })
+    }
     var restoredMacs: Set<UUID> { Set(active.compactMap { $0.value.intake == nil && $0.value.removal == nil ? $0.key.mac : nil }) }
     func restoredSlots(on mac: UUID) -> Set<Int> {
         Set(active.compactMap { $0.key.mac == mac && $0.value.intake == nil && $0.value.removal == nil ? $0.key.number : nil })

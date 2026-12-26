@@ -2130,8 +2130,30 @@ final class PairedMacs: MacList {
         if let selected {
             // Dedicated services push reports with their existing expiry instead of answering native probes.
             samples += macs.filter { selected.contains($0.id) && settings[$0.id]?.publicVM != nil }.map { runnerStatus(of: $0.listed) }
+            // Only an update checking assigned jobs needs deployment diagnostics. Keep the shared
+            // slot probe independent of settings reads used for this recovery decision.
+            let diagnostics = samples.map { sample in Task { await diagnoseVMForUpdate(sample) } }
+            defer { for task in diagnostics { task.cancel() } }
+            samples = []
+            for task in diagnostics { samples.append(await task.value) }
         }
         return samples
+    }
+
+    private func diagnoseVMForUpdate(_ sample: RunnerMacStatus) async -> RunnerMacStatus {
+        guard sample.publicVM == nil, let id = sample.id, let mac = mac(id),
+              let endpoint = endpoints[id], status(of: id) == .online else { return sample }
+        do {
+            let report = try await requestSettings(.read, from: mac, at: endpoint)
+            guard report.publicVM == nil, report.vmSetup?.isRunning != true, report.vmReplacement?.isRunning != true else { return sample }
+            var diagnosed = sample
+            if let error = report.vmError {
+                diagnosed.publicVMError = error
+            } else if report.vmSetup != nil {
+                diagnosed.publicVMError = "No public VM image is attached."
+            }
+            return diagnosed
+        } catch { return sample }
     }
 
     private func checkFoundMacs() {

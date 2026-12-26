@@ -86,6 +86,7 @@ struct LocalDistributionService: DistributionService {
                 throw HostSettingsError("The coordinator stopped or the repository is no longer selected.")
             }
         }
+        var queuedMacs: Set<UUID> = []
         while true {
             var busy = false
             var reasons: [String] = []
@@ -93,12 +94,22 @@ struct LocalDistributionService: DistributionService {
                 try requireDispatch()
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else {
+                        if queuedMacs.contains(mac.id) {
+                            switch peers.status(of: mac.id) {
+                            case .rejected, .incompatible: queuedMacs.remove(mac.id)
+                            default: busy = true
+                            }
+                        }
                         reasons.append("\(mac.name) is offline.")
                         continue
                     }
                     do {
                         do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
                         catch HostAvailability.busy { throw HostAvailability.busy }
+                        catch let error as HostLinkError where error.isConnectionFailure {
+                            try Task.checkCancellation()
+                            throw HostAvailability.retryDispatch(error.localizedDescription)
+                        }
                         catch {
                             try Task.checkCancellation()
                             throw HostAvailability.unavailable(error.localizedDescription)
@@ -109,8 +120,15 @@ struct LocalDistributionService: DistributionService {
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
                             try progress(.building(mac.name, mac: mac.id))
                         }
-                    } catch HostAvailability.busy { busy = true }
-                    catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
+                    } catch HostAvailability.busy { queuedMacs.insert(mac.id); busy = true }
+                    catch HostAvailability.retryDispatch(let reason) {
+                        if queuedMacs.contains(mac.id) { busy = true }
+                        reasons.append("\(mac.name): \(reason)")
+                    }
+                    catch HostAvailability.unavailable(let reason) {
+                        queuedMacs.remove(mac.id)
+                        reasons.append("\(mac.name): \(reason)")
+                    }
                 } else {
                     let slot: HostSettingsModel.ArchiveSlot
                     do { slot = try await settings.archiveSlot() }
@@ -207,6 +225,9 @@ struct LocalDistributionService: DistributionService {
                 throw error
             }
             if phase.withLock({ $0 != .requesting }) || error is HostAvailability { throw error }
+            if let failure = error as? HostLinkError, failure.isConnectionFailure {
+                throw HostAvailability.retryDispatch(failure.localizedDescription)
+            }
             throw HostAvailability.unavailable(error.localizedDescription)
         }
     }

@@ -11,7 +11,8 @@ import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
-    @Test func coordinatorUpdateReportsDisabledRestoredRemoteVMSlots() async throws {
+    @Test(arguments: [false, true])
+    func coordinatorUpdateReportsDisabledRestoredRemoteVMSlots(liveAssignment: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let coordinator = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
@@ -31,8 +32,20 @@ extension HostPairingTests {
         {"running":[{"mac":"\(mac.id)","number":2},{"id":"\(UUID())","repository":1,"runner":9}],
          "removals":{},"scaleSets":{"1":"coordinator"}}
         """
-        try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        if !liveAssignment { try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json")) }
         try coordinator.github.dispatch.restore(in: root)
+        let assignedSlot = GitHubJobDispatch.Slot(mac: mac.id, number: 2)
+        let liveJob: GitHubRunnerJob?
+        if liveAssignment {
+            let (intake, _) = try await publicIntake(1, at: root.appending(path: "Intake"), runners: [9], assigned: 1,
+                after: [.init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)])
+            coordinator.github.dispatch.open(intake)
+            liveJob = try await coordinator.github.dispatch.offer(assignedSlot, pinned: nil) { _ in }
+            #expect(coordinator.github.dispatch.restoredMacs.isEmpty)
+        } else { liveJob = nil }
+        defer {
+            if let liveJob { try? await coordinator.github.dispatch.finish(assignedSlot, id: liveJob.id, error: nil) }
+        }
         var sampler = RunnerMetricSampler()
         runner.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
@@ -83,6 +96,21 @@ extension HostPairingTests {
             } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
         }
         var dedicated = try #require(runner.publicVM?.details)
+        runner.publicVM = nil
+        runner.vmError = "Template volume unavailable"
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A confirmed image failure hid the worker's pending assignments")
+        } catch { #expect(error.localizedDescription.contains("Template volume unavailable")) }
+        runner.vmSetup = .init(step: "Attaching image")
+        #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        runner.vmSetup = .init()
+        runner.vmError = nil
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("An unattached image hid the worker's pending assignments")
+        } catch { #expect(error.localizedDescription.contains("No public VM image is attached")) }
+        runner.vmSetup = nil
         dedicated.hosted = nil
         dedicated.isPaused = false
         dedicated.repositories = nil

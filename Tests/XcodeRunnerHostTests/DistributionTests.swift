@@ -608,7 +608,8 @@ struct DistributionTests {
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
     }
 
-    @Test func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff() async throws {
+    @Test(arguments: [false, true])
+    func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff(restartBeforeRetry: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let helpers = HostPairingTests()
@@ -649,15 +650,24 @@ struct DistributionTests {
         let hold = try FileHandle(forUpdating: worker.installation.updateHandoffLock)
         defer { try? hold.close() }
         #expect(flock(hold.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
-        var waited = false
-        await #expect(throws: CancellationError.self) {
-            try await LocalDistributionService(settings: coordinator).schedule(run().plan,
+        let (waiting, signal) = AsyncStream<Void>.makeStream()
+        let scheduled = Task {
+            defer { signal.finish() }
+            return try await LocalDistributionService(settings: coordinator).schedule(run().plan,
                 tar: root.appending(path: "Source.tar.gz"), file: root.appending(path: "Result.zip")) { progress in
-                if case .waiting = progress { waited = true; throw CancellationError() }
-                Issue.record("An archive started while its job defaults were held by an update")
+                if case .waiting = progress { signal.yield(()) }
+                else { Issue.record("An archive started while its job defaults were held by an update") }
             }
         }
-        #expect(waited)
+        defer { scheduled.cancel() }
+        var events = waiting.makeAsyncIterator()
+        try #require(await events.next() != nil)
+        if restartBeforeRetry {
+            await worker.management.shutDown()
+            #expect(await events.next() != nil, "An archive already queued at a busy worker must keep waiting while its listener restarts")
+        }
+        scheduled.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await scheduled.value }
     }
 
     private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String,
