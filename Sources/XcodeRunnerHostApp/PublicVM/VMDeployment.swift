@@ -96,7 +96,7 @@ import XcodeRunnerVM
                 let path = storageRecord(saved.initial, repositoryID: saved.repositoryID, pairing: saved.pairing, installation: installation)
                 let storage = try VMStorage(record: path)
                 try await VMImage.serve(storage: storage, repositoryID: saved.repositoryID, coordinator: coordinator,
-                                        pairing: saved.pairing, settings: settings)
+                                        pairing: saved.pairing, settings: settings, deployment: saved)
             } catch {
                 if Task.isCancelled { return }
                 settings.vmError = error.localizedDescription

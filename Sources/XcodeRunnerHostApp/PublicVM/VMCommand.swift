@@ -20,7 +20,7 @@ struct VMCommand: AsyncParsableCommand {
 
     struct Setup: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Set up public VMs on a runner. The XcodeHomeRunner service must be running. Follow progress with xcode-runner host status. Public jobs stay off."
+            abstract: "Set up or replace public VMs on a running runner. Follow progress with xcode-runner host status. Initial setup keeps public jobs off; replacement preserves admission settings."
         )
         @OptionGroup var mac: MacOption
         @Option(help: "New image folder on the runner, or the trusted template folder with --existing.") var image: String?

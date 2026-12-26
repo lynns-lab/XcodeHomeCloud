@@ -8,7 +8,12 @@ import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
+
+enum ImageActivationFailure: CaseIterable, Equatable {
+    case save, cancelBeforeActivation, cancelBeforeDrainCompletes
+}
 
 @MainActor
 func closeAuditLogs(_ hosts: HostSettingsModel...) async {
@@ -213,6 +218,118 @@ struct HostSettingsTests {
         await monitor.value
         #expect(settings.vmSetup == nil)
     }
+
+    @available(macOS 27, *)
+    @Test(arguments: [false, true])
+    func failedImageReplacementPreservesTheRunningDeploymentAndCanRetry(_ paused: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.maximumVMCount = 2
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let initial = try VMStorage.createImageDirectory(root.appending(path: "OldImage"))
+        let deployment = VMDeployment(initial: initial, repositoryID: 7, coordinator: nil, pairing: settings.management.hostID)
+        let file = settings.installation.hostRoot.appending(path: "public-vm.json")
+        let data = try JSONEncoder().encode(deployment)
+        try data.write(to: file)
+        let storage = try VMStorage(initial: initial, record: VMDeployment.storageRecord(initial, repositoryID: 7,
+                                                                                       pairing: deployment.pairing, installation: settings.installation))
+        try storage.pin()
+        let controls = PublicRunnerControls(installation: settings.installation, storage: storage, pinnedRepositoryID: 7)
+        controls.attach(to: settings, count: 2)
+        settings.vmControls = controls
+        await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
+        let before = try settings.pool.configuration()
+        var activated = false
+        let watcher = Task {
+            await VMDeployment.watchForReplacement(settings, deployment: deployment, coordinator: nil, controls: controls) { _ in activated = true }
+        }
+        defer { watcher.cancel() }
+        try await waitForObservation { settings.vmSetup != nil }
+        let native = try #require(try await settings.pool.reserveAvailableSlot())
+        for _ in 0..<2 {
+            try settings.prepareVM(.existing(directory: root.appending(path: "InvalidCandidate").path))
+            try await waitForObservation { settings.vmSetup?.error != nil }
+            #expect(try Data(contentsOf: file) == data)
+            #expect(controls.storage === storage)
+            #expect(controls.pinnedRepositoryID == 7)
+            #expect(controls.isPaused == paused)
+            #expect(try settings.pool.configuration() == before)
+            #expect(!activated)
+        }
+        try settings.prepareVM(.existing(directory: initial.path))
+        try await waitForObservation { settings.vmSetup?.notice != nil }
+        #expect(settings.vmSetup?.notice == "This image is already attached. Verification was not repeated.")
+        #expect(settings.vmSetup?.error == nil)
+        #expect(try Data(contentsOf: file) == data)
+        #expect(!activated)
+        let report = HostSettingsReport(settings)
+        #expect(report.vmSetup == nil)
+        #expect(report.vmReplacement?.notice == settings.vmSetup?.notice)
+        struct LegacyVMReport: Decodable {
+            let vmSetup: VMSetupStatus?
+            let maximumVMCount: Int?
+        }
+        let legacy = try JSONDecoder().decode(LegacyVMReport.self, from: JSONEncoder().encode(report))
+        #expect(legacy.vmSetup == nil)
+        #expect(legacy.maximumVMCount == 2)
+        let output = try JSONEncoder().encode(HostControl.Status.Output(report))
+        let json = try #require(try JSONSerialization.jsonObject(with: output) as? [String: Any])
+        #expect((json["vmSetup"] as? [String: Any])?["notice"] as? String == settings.vmSetup?.notice)
+        try FileManager.default.moveItem(at: initial, to: root.appending(path: "MovedOldImage"))
+        try FileManager.default.createDirectory(at: initial, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let marker = initial.appending(path: "keep")
+        try Data([2]).write(to: marker)
+        try settings.prepareVM(.existing(directory: initial.path))
+        try await waitForObservation { settings.vmSetup?.error != nil }
+        #expect(settings.vmSetup?.notice == nil)
+        #expect(try Data(contentsOf: marker) == Data([2]))
+        #expect(try Data(contentsOf: file) == data)
+        try await native.withDescriptor { _ in }
+        watcher.cancel()
+        await watcher.value
+        #expect(settings.vmSetup == nil)
+    }
+
+    @available(macOS 27, *)
+    @Test func candidateValidationCleansBothGuestSlotsAndPreservesAReplacedFolder() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try VMStorage.createImageDirectory(root.appending(path: "Candidate"))
+        // These files exercise storage cleanup only; no VM is installed or booted.
+        let inputs = ["HardwareModel", "System.asif", "Cache.asif", "AuxiliaryStorage"]
+        for name in inputs { try Data([1]).write(to: directory.appending(path: name)) }
+        let storage = try VMStorage(initial: directory, record: root.appending(path: "selection.json"))
+        let deployment = VMDeployment(initial: directory, repositoryID: 7, coordinator: nil, pairing: UUID())
+        let candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory))
+        let guests = PublicRunnerStatus.supportedVMCounts.map { directory.appending(path: VMGuestInfo.directoryName($0)) }
+        for guest in guests {
+            try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: false)
+            try Data([1]).write(to: guest.appending(path: "interrupted"))
+        }
+        try candidate.checkStorageAndDiscardGuests()
+        #expect(guests.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        try FileManager.default.createDirectory(at: guests[1], withIntermediateDirectories: false)
+        let interrupted = guests[1].appending(path: "keep-until-inputs-are-valid")
+        try Data([1]).write(to: interrupted)
+        try FileManager.default.removeItem(at: directory.appending(path: "Cache.asif"))
+        #expect(throws: HostSettingsError.self) { try candidate.checkStorageAndDiscardGuests() }
+        #expect(try Data(contentsOf: interrupted) == Data([1]))
+        try Data([1]).write(to: directory.appending(path: "Cache.asif"))
+        try candidate.checkStorageAndDiscardGuests()
+        try FileManager.default.moveItem(at: directory, to: root.appending(path: "Original"))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let replacement = guests[1].appending(path: "keep")
+        try FileManager.default.createDirectory(at: guests[1], withIntermediateDirectories: true)
+        for name in inputs { try Data([2]).write(to: directory.appending(path: name)) }
+        try Data([2]).write(to: replacement)
+        #expect(throws: HostSettingsError.self) { try candidate.checkStorageAndDiscardGuests() }
+        #expect(try Data(contentsOf: replacement) == Data([2]))
+    }
     #endif
 
     @Test func vmLimitsShareOneSaveButNeverCountAsNativeSlots() async throws {
@@ -372,7 +489,238 @@ struct HostSettingsTests {
         // As above: a starting process can hold a copy of the job lock that the guest's cleanup released.
         try await waitUntil { try await pool.reserveAvailableSlot() != nil }
     }
+
+    @available(macOS 27, *)
+    @Test(arguments: [false, true])
+    func imageVerificationReclaimsTheOnlyIdleSharedGuestAndCanCancelDuringCleanup(_ cancel: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 2
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2, shareSimulatorSlots: true))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 2)
+        let slot = PublicVMSlot(1, controls: controls)
+        let started = AsyncStream<Void>.makeStream()
+        let idle = AsyncStream<Void>.makeStream()
+        let cleaning = AsyncStream<Void>.makeStream()
+        let cleaned = AsyncStream<Void>.makeStream()
+        let acquired = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { idle.continuation.finish(); cleaned.continuation.finish(); release.continuation.finish() }
+        let old = Task {
+            try await slot.runIfAvailable {
+                try await VMImage.withCleanup {
+                    slot.state = .waitingForJob
+                    started.continuation.yield()
+                    for await _ in idle.stream { break }
+                } cleanup: {
+                    cleaning.continuation.yield()
+                    for await _ in cleaned.stream { break }
+                }
+            }
+        }
+        defer { old.cancel() }
+        for await _ in started.stream { break }
+        var admitted = false
+        let waiting = Task {
+            defer { acquired.continuation.finish() }
+            let reservation = try #require(try await host.pool.reserveVMForMaintenance(2))
+            defer { withExtendedLifetime(reservation) {} }
+            admitted = true
+            acquired.continuation.yield()
+            for await _ in release.stream { break }
+        }
+        defer { waiting.cancel() }
+        for await _ in cleaning.stream { break }
+        #expect(!admitted)
+        if cancel { waiting.cancel() }
+        cleaned.continuation.yield()
+        try await old.value
+        if cancel {
+            await #expect(throws: CancellationError.self) { try await waiting.value }
+        } else {
+            for await _ in acquired.stream { break }
+            #expect(admitted)
+            release.continuation.yield()
+            try await waiting.value
+        }
+        try await host.pool.withSlot {}
+        #expect(try host.pool.configuration()?.vmCount == 2)
+    }
+
+    @available(macOS 27, *)
+    @Test func imageReplacementPrefersASlotWithoutAnAssignedJob() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 2
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 2)
+        controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+        let first = PublicVMSlot(1, controls: controls)
+        let second = PublicVMSlot(2, controls: controls)
+        try await second.claim(7, name: "owner/App")
+        #expect(controls.slotForImageReplacement == 1)
+        try await first.claim(7, name: "owner/App")
+        #expect(controls.slotForImageReplacement == 2)
+        second.release()
+        #expect(controls.slotForImageReplacement == 2)
+        first.release()
+        #expect(controls.slotForImageReplacement == 1)
+    }
     #endif
+
+    @Test(arguments: [false, true])
+    func imageReplacementBorrowsOneSlotWithoutChangingOperatorSettings(_ paused: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        defer { await closeAuditLogs(settings) }
+        settings.maximumVMCount = 2
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let controls = PublicRunnerControls(installation: settings.installation)
+        controls.attach(to: settings, count: 2)
+        await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
+        let before = try settings.pool.configuration()
+        controls.replacement.begin(slot: 2)
+        let parked = Task { try await controls.replacement.park(2) }
+        defer { parked.cancel(); controls.replacement.end() }
+        try await controls.replacement.waitForParkedSlot()
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        if !paused { try controls.checkAdmission(slot: 1) }
+        try await settings.pool.withSlot {}
+        // An operator edit made during setup must survive releasing the temporary reservation.
+        controls.hostedCount = 1
+        controls.replacement.end()
+        try await parked.value
+        #expect(controls.vmCount == 1)
+        #expect(controls.isPaused == paused)
+        #expect(try settings.pool.configuration() == before)
+        #expect(FileManager.default.fileExists(atPath: controls.vmPauseFile.path) == paused)
+    }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    @Test func imageSwitchWaitsForTheRemainingJobAndItsGuestCleanup() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: root))
+        let slot = PublicVMSlot(1, controls: controls)
+        let running = AsyncStream<Void>.makeStream()
+        let finishJob = AsyncStream<Void>.makeStream()
+        let cleaning = AsyncStream<Void>.makeStream()
+        let finishCleanup = AsyncStream<Void>.makeStream()
+        controls.replacement.begin(slot: 2)
+        defer {
+            finishJob.continuation.finish()
+            finishCleanup.continuation.finish()
+            controls.replacement.end()
+        }
+        let busy = Task {
+            await slot.withFreshGuest {
+                running.continuation.yield()
+                for await _ in finishJob.stream { break }
+                slot.release()
+                cleaning.continuation.yield()
+                for await _ in finishCleanup.stream { break }
+            }
+        }
+        defer { busy.cancel() }
+        for await _ in running.stream { break }
+        let parked = Task { try await controls.replacement.park(2) }
+        defer { parked.cancel() }
+        try await controls.replacement.waitForParkedSlot()
+        var image = "old"
+        let switching = Task { try await controls.replacement.switchWhenDrained { image = "new" } }
+        defer { switching.cancel() }
+        try await parked.value
+        #expect(image == "old")
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 1) }
+        finishJob.continuation.yield()
+        for await _ in cleaning.stream { break }
+        #expect(image == "old")
+        finishCleanup.continuation.yield()
+        await busy.value
+        controls.replacement.activateIfReady()
+        try await switching.value
+        #expect(image == "new")
+    }
+    #endif
+
+    @Test(arguments: ImageActivationFailure.allCases)
+    func unsuccessfulImageActivationKeepsTheOldImageAndResumesAdmission(_ failure: ImageActivationFailure) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let saved = root.appending(path: "public-vm.json")
+        try Data("old".utf8).write(to: saved)
+        let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: root))
+        controls.replacement.begin(slot: 1)
+        defer { controls.replacement.end() }
+        let parked = Task { try await controls.replacement.park(1) }
+        defer { parked.cancel() }
+        try await controls.replacement.waitForParkedSlot()
+        var image = "old"
+        var activationAttempted = false
+        let switching = Task {
+            try await controls.replacement.switchWhenDrained {
+                activationAttempted = true
+                try Data("new".utf8).write(to: saved.appending(path: "not-a-directory"), options: .atomic)
+                image = "new"
+            }
+        }
+        defer { switching.cancel() }
+        try await parked.value
+        switch failure {
+        case .save: controls.replacement.activateIfReady()
+        case .cancelBeforeActivation: switching.cancel(); controls.replacement.activateIfReady()
+        case .cancelBeforeDrainCompletes: switching.cancel()
+        }
+        await #expect(throws: (any Error).self) { try await switching.value }
+        if failure == .cancelBeforeDrainCompletes {
+            controls.replacement.end()
+            #expect(controls.replacement.isSwitching)
+        }
+        controls.replacement.activateIfReady()
+        #expect(image == "old")
+        #expect(activationAttempted == (failure == .save))
+        #expect(try Data(contentsOf: saved) == Data("old".utf8))
+        #expect(!controls.replacement.isSwitching)
+        controls.replacement.end()
+        try controls.checkAdmission()
+    }
+
+    @Test func imageSwitchDoesNotSaveTheCandidateWhenOldGuestCleanupFails() async throws {
+        let replacement = VMImageReplacement()
+        replacement.begin(slot: 1)
+        defer { replacement.end() }
+        let parked = Task { try await replacement.park(1) }
+        defer { parked.cancel() }
+        try await replacement.waitForParkedSlot()
+        var activated = false
+        let switching = Task { try await replacement.switchWhenDrained { activated = true } }
+        defer { switching.cancel() }
+        try await parked.value
+        replacement.activateIfReady { throw HostSettingsError("The old guest could not be discarded.") }
+        await #expect(throws: HostSettingsError.self) { try await switching.value }
+        #expect(!activated)
+        #expect(!replacement.isSwitching)
+    }
+
+    @Test func imageVerificationDoesNotWaitForeverAfterTheBorrowedGuestFailsCleanup() async throws {
+        let replacement = VMImageReplacement()
+        replacement.begin(slot: 1)
+        defer { replacement.end() }
+        let waiting = Task { try await replacement.waitForParkedSlot() }
+        defer { waiting.cancel() }
+        replacement.failedToRetire(HostSettingsError("Could not discard the old guest."))
+        await #expect(throws: HostSettingsError.self) { try await waiting.value }
+        #expect(!replacement.isSwitching)
+    }
 
     @Test func publicPauseAndCapacityAreIndependentOfNativeAdmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -1123,11 +1471,12 @@ struct HostSettingsTests {
         #expect(report.runnerUnavailableReason == host.storageError)
 
         host.vmSetup = VMSetupStatus(error: "Could not verify the image.")
-        #expect(HostSettingsReport(host).vmSetupWarning == nil)
+        #expect(HostSettingsReport(host).vmSetup?.error == "Could not verify the image.")
         try await base.configureHosted(.init(vmCount: 1))
         await host.refreshPoolStatus()
         let vmOnly = HostSettingsReport(host)
-        #expect(vmOnly.vmSetupWarning == "Set Concurrent VMs to Off and save before setting up a new image.")
+        #expect(vmOnly.vmSetup?.error == "Could not verify the image.")
+        #expect(vmOnly.poolStatus?.configuration.vmCount == 1)
     }
 
     @Test func poolApplySavesCapacityAndRetentionWithoutSavingRepositoryDraft() async throws {

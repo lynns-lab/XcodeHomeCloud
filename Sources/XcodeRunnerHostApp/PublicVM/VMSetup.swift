@@ -1,11 +1,15 @@
 import Foundation
+import Observation
+import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 struct VMSetupStatus: Codable, Equatable, Sendable {
     var step: String?
     var directory: String?
     var error: String?
+    var notice: String?
     var isRunning: Bool { step != nil }
 }
 
@@ -46,6 +50,115 @@ extension InstalledXcode {
     var applicationPath: String { developerDirectory.deletingLastPathComponent().deletingLastPathComponent().path }
 }
 
+/// An image update borrows one guest slot without changing the operator's admission settings.
+@MainActor @Observable final class VMImageReplacement {
+    private enum Activation {
+        case pending(() throws -> Void)
+        case cancelled(any Error)
+    }
+    private enum Phase {
+        case idle
+        case preparing
+        case waitingForSlot(Int)
+        case slotFailed(Int, any Error)
+        case draining(Activation)
+        case abandoned
+        case finished(Result<Void, any Error>)
+    }
+    private var phase: Phase = .idle
+    private var parkedSlots: Set<Int> = []
+    var isPreparing: Bool { if case .idle = phase { false } else { true } }
+    var reservedSlot: Int? {
+        switch phase {
+        case .waitingForSlot(let number), .slotFailed(let number, _): number
+        default: nil
+        }
+    }
+    var isSwitching: Bool {
+        switch phase {
+        case .draining, .abandoned: true
+        default: false
+        }
+    }
+    private var activationResult: Result<Void, any Error>? {
+        if case .finished(let result) = phase { result } else { nil }
+    }
+
+    func blocks(_ number: Int) -> Bool { reservedSlot == number || isSwitching }
+
+    func begin(slot: Int? = nil) {
+        phase = slot.map(Phase.waitingForSlot) ?? .preparing
+    }
+
+    func reserve(_ number: Int) { phase = .waitingForSlot(number) }
+
+    func end() {
+        // A cancelled request can finish before the old generation's other jobs do.
+        phase = isSwitching ? .abandoned : .idle
+    }
+
+    func park(_ number: Int) async throws {
+        parkedSlots.insert(number)
+        defer { parkedSlots.remove(number) }
+        try await wait { self.reservedSlot == number && !self.isSwitching }
+    }
+
+    func waitForParkedSlot() async throws {
+        try await wait {
+            if case .waitingForSlot(let number) = self.phase { !self.parkedSlots.contains(number) }
+            else { false }
+        }
+        if case .slotFailed(_, let error) = phase { throw error }
+    }
+
+    func failedToRetire(_ error: any Error) {
+        if case .waitingForSlot(let number) = phase { phase = .slotFailed(number, error) }
+    }
+
+    /// The serving loop calls activate only after all old guests and their writable files are gone.
+    func switchWhenDrained(_ activate: @escaping () throws -> Void) async throws {
+        try Task.checkCancellation()
+        let cancelled = Mutex(false)
+        phase = .draining(.pending {
+            // Activation runs on the serving task, so check the setup task's cancellation too.
+            try cancelled.withLock { isCancelled in
+                if isCancelled { throw CancellationError() }
+                try activate()
+            }
+        })
+        do {
+            try await withTaskCancellationHandler {
+                try await wait { self.activationResult == nil }
+            } onCancel: { cancelled.withLock { $0 = true } }
+        } catch {
+            // Once workers start retiring, finish that generation even if setup is cancelled.
+            // Otherwise a still-running worker could keep an already retired sibling offline.
+            if activationResult == nil { phase = .draining(.cancelled(error)); throw error }
+        }
+        if let activationResult { try activationResult.get() }
+    }
+
+    func activateIfReady(prepare: () throws -> Void = {}) {
+        switch phase {
+        case .draining(let activation):
+            let result: Result<Void, any Error>
+            switch activation {
+            case .pending(let operation): result = Result { try Task.checkCancellation(); try prepare(); try operation() }
+            case .cancelled(let error): result = .failure(error)
+            }
+            phase = .finished(result)
+        case .abandoned:
+            phase = .idle
+        default: break
+        }
+    }
+
+    private func wait(while waiting: @escaping @MainActor () -> Bool) async throws {
+        for await waiting in Observations(waiting) where !waiting { return }
+        throw CancellationError()
+    }
+}
+
 #if arch(arm64)
 import Subprocess
 import Virtualization
@@ -54,6 +167,138 @@ import XcodeRunnerVM
 
 @available(macOS 27, *)
 extension VMDeployment {
+    @MainActor struct PreparedImage {
+        let deployment: VMDeployment
+        let storage: VMStorage
+        let image: VMImage
+
+        func checkStorageAndDiscardGuests() throws {
+            try storage.checkActive()
+            _ = try VMFiles.guestSources(in: image.root)
+            for slot in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: slot) }
+        }
+    }
+
+    private static func prepareImage(_ request: VMSetupRequest, settings: HostSettingsModel, previous: Self? = nil,
+                                     currentDirectory: URL? = nil,
+                                     reserveGuest: @MainActor () async throws -> Void) async throws -> PreparedImage? {
+        try Task.checkCancellation()
+        try settings.management.restorePairingsIfNeeded()
+        guard settings.management.coordinator?.needsPairing != true else { throw HostLinkError.rejected }
+        let coordinator = settings.management.coordinator?.id
+        guard previous == nil || previous?.coordinator == coordinator else {
+            throw HostSettingsError("The coordinator changed. Reattach the VM image to confirm the new pairing.")
+        }
+        let pairing = identity(for: coordinator, localID: settings.management.hostID, previous: previous)
+        if case .existing(let path) = request, let currentDirectory,
+           URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath().path == currentDirectory.path {
+            return nil
+        }
+        _ = try VMWorker.executable()
+        let directory: URL
+        let localRestore: VZMacOSRestoreImage?
+        switch request {
+        case .existing(let path):
+            localRestore = nil
+            directory = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
+        case .create(let path, _, let restore, _, let macOSLicense, _):
+            if let restore {
+                settings.vmSetup?.step = "Checking the macOS restore image"
+                localRestore = try await restoreImage(at: URL(filePath: restore), acceptGuestMacOSLicense: macOSLicense)
+            } else { localRestore = nil }
+            settings.vmSetup?.step = "Checking Xcode and Swift package support"
+            if path == nil { try settings.installation.storage()?.requireAvailableParent() }
+            directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory)
+        }
+        settings.vmSetup?.directory = directory.path
+        let record = storageRecord(directory, repositoryID: previous?.repositoryID, pairing: pairing, installation: settings.installation)
+        let storage = try VMStorage(initial: directory, record: record)
+        try storage.checkActive()
+        guard storage.directory.path == directory.path, storage.pending == nil else {
+            throw HostSettingsError("This image already has a storage move. Check its saved location.")
+        }
+        if case .create(_, let xcode, _, _, let macOSLicense, let builds) = request {
+            try await createImage(storage, xcode: xcode, restore: localRestore, acceptGuestMacOSLicense: macOSLicense,
+                                  builds: builds, settings: settings, reserveGuest: reserveGuest)
+        }
+        try storage.checkActive()
+        _ = try VMFiles.guestSources(in: directory)
+        let image = try VMImage(root: directory)
+        let prepared = PreparedImage(deployment: Self(initial: directory, repositoryID: previous?.repositoryID,
+                                                      coordinator: coordinator, pairing: pairing), storage: storage, image: image)
+        settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
+        try await reserveGuest()
+        try prepared.checkStorageAndDiscardGuests()
+        settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
+        try await VMWorker.verify(image)
+        try Task.checkCancellation()
+        guard settings.management.coordinator?.id == coordinator else {
+            throw HostSettingsError("The pairing changed. Check the settings and register the image again.")
+        }
+        return prepared
+    }
+
+    private static func save(_ prepared: PreparedImage, settings: HostSettingsModel, file: URL) throws {
+        try Task.checkCancellation()
+        guard settings.management.coordinator?.id == prepared.deployment.coordinator else { throw HostLinkError.rejected }
+        try prepared.checkStorageAndDiscardGuests()
+        try prepared.storage.pin()
+        try JSONEncoder().encode(prepared.deployment).write(to: file, options: .atomic)
+    }
+
+    /// Only actual VM work holds the borrowed slot; downloading an IPSW does not stop public admission.
+    private static func reserveGuest(in settings: HostSettingsModel, number: Int) async throws -> HostExecutionPool.VMReservation {
+        var sampler = RunnerMetricSampler()
+        while true {
+            try Task.checkCancellation()
+            if let reservation = try await settings.pool.reserveVMForMaintenance(number), sampler.sample().memory?.pressure != 4 { return reservation }
+            try await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    static func watchForReplacement(_ settings: HostSettingsModel, deployment: Self, coordinator: HostPairing?, controls: PublicRunnerControls,
+                                    activate: @escaping @MainActor (PreparedImage) -> Void) async {
+        let (requests, continuation) = AsyncStream<VMSetupRequest>.makeStream()
+        settings.vmSetupRequests = continuation
+        settings.vmSetup = VMSetupStatus()
+        defer { continuation.finish(); settings.vmSetupRequests = nil; settings.vmSetup = nil }
+        for await request in requests {
+            do {
+                guard let activeStorage = controls.storage else { throw HostSettingsError("VM storage is unavailable.") }
+                guard activeStorage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
+                controls.replacement.begin()
+                defer { controls.replacement.end() }
+                var reservation: HostExecutionPool.VMReservation?
+                defer { withExtendedLifetime(reservation) {} }
+                let prepared = try await prepareImage(request, settings: settings, previous: deployment, currentDirectory: activeStorage.directory) {
+                    guard reservation == nil else { return }
+                    guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
+                    let number = controls.slotForImageReplacement
+                    controls.replacement.reserve(number)
+                    try await controls.replacement.waitForParkedSlot()
+                    reservation = try await reserveGuest(in: settings, number: number)
+                }
+                if prepared == nil { try activeStorage.checkActive() }
+                // Verification's guests have stopped. Native work can use the borrowed capacity while other public jobs finish.
+                reservation = nil
+                if let prepared {
+                    settings.vmSetup?.step = "Waiting for public jobs and VM cleanup before switching images"
+                    try await controls.replacement.switchWhenDrained {
+                        guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
+                        try save(prepared, settings: settings, file: settings.installation.hostRoot.appending(path: "public-vm.json"))
+                        activate(prepared)
+                    }
+                }
+                settings.vmSetup = VMSetupStatus(directory: prepared?.storage.directory.path ?? activeStorage.directory.path,
+                                                notice: prepared == nil ? "This image is already attached. Verification was not repeated." : nil)
+            } catch {
+                if Task.isCancelled { return }
+                let step = settings.vmSetup?.step ?? "VM setup"
+                settings.vmSetup = VMSetupStatus(directory: settings.vmSetup?.directory, error: "\(step): \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// The service already owns the installation lock. Keep one consumer until it has a verified deployment to serve.
     static func waitForSetup(_ settings: HostSettingsModel, file: URL) async {
         let (requests, continuation) = AsyncStream<VMSetupRequest>.makeStream()
@@ -71,52 +316,16 @@ extension VMDeployment {
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("Turn off public VMs before registering an image.")
                 }
-                guard settings.management.coordinator?.needsPairing != true else { throw HostLinkError.rejected }
-                let coordinator = settings.management.coordinator?.id
-                let pairing = coordinator ?? settings.management.hostID
-                _ = try VMWorker.executable()
-                let directory: URL
-                let localRestore: VZMacOSRestoreImage?
-                switch request {
-                case .existing(let path):
-                    localRestore = nil
-                    directory = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
-                case .create(let path, _, let restore, _, let macOSLicense, _):
-                    if let restore {
-                        settings.vmSetup?.step = "Checking the macOS restore image"
-                        localRestore = try await restoreImage(at: URL(filePath: restore), acceptGuestMacOSLicense: macOSLicense)
-                    } else {
-                        localRestore = nil
-                    }
-                    settings.vmSetup?.step = "Checking Xcode and Swift package support"
-                    if path == nil { try settings.installation.storage()?.requireAvailableParent() }
-                    directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory)
+                var reservation: HostExecutionPool.VMReservation?
+                defer { withExtendedLifetime(reservation) {} }
+                guard let prepared = try await prepareImage(request, settings: settings, reserveGuest: {
+                    if reservation == nil { reservation = try await reserveGuest(in: settings, number: 1) }
+                }) else { continue }
+                guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
+                    throw HostSettingsError("The VM limit changed. Check the settings and register the image again.")
                 }
-                settings.vmSetup?.directory = directory.path
-                let record = storageRecord(directory, repositoryID: nil, pairing: pairing, installation: settings.installation)
-                let storage = try VMStorage(initial: directory, record: record)
-                try storage.checkActive()
-                guard storage.directory.path == directory.path, storage.pending == nil else {
-                    throw HostSettingsError("This image already has a storage move. Check its saved location.")
-                }
-                if case .create(_, let xcode, _, _, let macOSLicense, let builds) = request {
-                    try await createImage(storage, xcode: xcode, restore: localRestore, acceptGuestMacOSLicense: macOSLicense,
-                                          builds: builds, settings: settings)
-                }
-                settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
-                try storage.checkActive()
-                _ = try VMFiles.guestSources(in: directory)
-                let image = try VMImage(root: directory)
-                try await VMWorker.verify(image)
-                try Task.checkCancellation()
-                guard settings.management.coordinator?.id == coordinator,
-                      try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
-                    throw HostSettingsError("The pairing or VM limit changed. Check the settings and register the image again.")
-                }
-                try storage.pin()
-                let deployment = Self(initial: directory, repositoryID: nil, coordinator: coordinator, pairing: pairing)
                 // The running service holds the same ownership lock as the offline attach command.
-                try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
+                try save(prepared, settings: settings, file: file)
                 return
             } catch {
                 if Task.isCancelled { return }
@@ -153,7 +362,8 @@ extension VMDeployment {
     }
 
     private static func createImage(_ storage: VMStorage, xcode: String, restore: VZMacOSRestoreImage?, acceptGuestMacOSLicense: Bool,
-                                    builds: [String], settings: HostSettingsModel) async throws {
+                                    builds: [String], settings: HostSettingsModel,
+                                    reserveGuest: @MainActor () async throws -> Void) async throws {
         let directory = storage.directory
         let tools = directory.appending(path: "Tools.asif")
         let app = Bundle.main.bundleURL
@@ -180,6 +390,8 @@ extension VMDeployment {
         func install(_ image: VZMacOSRestoreImage, runtimeBytes: Int) async throws {
             try storage.checkActive()
             settings.vmSetup?.step = "Installing macOS"
+            try await reserveGuest()
+            try storage.checkActive()
             try await VMImage(root: directory).install(from: image, runtimeBytes: runtimeBytes)
         }
         try await run(.path("/usr/bin/codesign"), ["--verify", "--strict", "-R=anchor apple and identifier \"com.apple.dt.Xcode\"", xcode])
@@ -217,6 +429,8 @@ extension VMDeployment {
         settings.vmSetup?.step = "Copying and verifying Xcode"
         try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
         try await VMImage.withCleanup {
+            try await reserveGuest()
+            try storage.checkActive()
             settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
                 : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
             try await run(.path("/usr/bin/env"), [
@@ -232,6 +446,8 @@ extension VMDeployment {
         try Task.checkCancellation()
         try storage.checkActive()
         settings.vmSetup?.step = "Building the compiler cache"
+        try await reserveGuest()
+        try storage.checkActive()
         try await VMImage(root: directory).publishCache()
     }
 }

@@ -287,6 +287,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
     let vmSetup: VMSetupStatus?
+    let vmReplacement: VMSetupStatus?
     let maximumVMCount: Int?
     let vmError: String?
     let additionalPoolStatus: [String: HostExecutionPool.Status]
@@ -338,7 +339,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
         activeVMJobs = settings.vmControls?.activeSlots.count
-        vmSetup = settings.vmSetup
+        vmSetup = settings.vmControls == nil ? settings.vmSetup : nil
+        vmReplacement = settings.vmControls == nil ? nil : settings.vmSetup
         maximumVMCount = settings.maximumVMCount
         if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
             vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
