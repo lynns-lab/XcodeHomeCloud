@@ -893,9 +893,13 @@ extension HostPairingTests {
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let selecting = AsyncStream<Void>.makeStream()
         let handshakes = Mutex(0)
-        let clock = ManualClock()
         let retryWindow = Duration.seconds(2)
-        let deadline = clock.now + retryWindow
+        let clock = ManualClock { clock, deadline in
+            guard deadline == clock.now + retryWindow else { return }
+            // Cancellation can run this handler before the caller of cancel() continues.
+            if expected != .holdLost { clock.advance(by: retryWindow + .seconds(1)) }
+            selecting.continuation.finish()
+        }
         let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
             switch request {
             case .operation(.monitorSubmission):
@@ -908,7 +912,7 @@ extension HostPairingTests {
                 }
                 try await reply(.completed)
                 if expected == .holdLost {
-                    for await _ in selecting.stream { break }
+                    for await _ in selecting.stream {}
                     try await reply(.refused("The hold expired."))
                 } else {
                     // Like a coordinator, keep the hold for as long as the test takes.
@@ -925,14 +929,11 @@ extension HostPairingTests {
                     }
                 case .holdLost:
                     try await reply(.operation(.dispatching(repositoryID: 101)))
-                    selecting.continuation.yield()
                     _ = try await next()
                 case .busy, .priorCoordinator, .dispatchLost, .dispatchInProgress:
                     try await reply(.operation(.dispatching(repositoryID: expected == .priorCoordinator ? nil : 101)))
-                    // The client must process .dispatching before the retry window expires.
-                    for await cancelled in clock.cancellations.stream where cancelled == deadline { break }
+                    for await _ in selecting.stream {}
                     try Task.checkCancellation()
-                    clock.advance(by: retryWindow + .seconds(1))
                     if expected == .dispatchLost { throw CancellationError() }
                     try await reply(.operation(expected == .dispatchInProgress ? .dispatchInProgress : .busy))
                 }
@@ -955,6 +956,7 @@ extension HostPairingTests {
                                       submission: submission, submissionHold: token, githubRepository: selection.name,
                                       repositoryEnvironment: selection)
             try #require(hold.canRetryDispatch(for: retryWindow))
+            try await clock.waitForTimer(after: retryWindow)
             let result = await #expect(throws: HostAvailability.self) {
                 try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
             }
