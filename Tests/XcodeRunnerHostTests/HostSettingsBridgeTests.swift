@@ -20,13 +20,21 @@ struct HostSettingsBridgeTests {
         try await settings.pool.configure(maximumConcurrentJobs: 1)
         let (server, bridge) = serve(settings)
         defer { server.stop() }
-        _ = try await bridge.request(.setPaused(true))
+        guard case .updatePause(let firstPause) = try await bridge.request(.pauseForUpdate) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(firstPause == true)
         let waiter = try await settings.pool.enqueue(requestedAt: .now)
         defer { try? waiter.withdraw() }
         guard case .updateStatus(let waiting) = try await bridge.request(.getUpdateStatus) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(waiting.ready)
+        #expect(waiting.hostState == "Running")
+        guard case .updatePause(let changed) = try await bridge.request(.pauseForUpdate) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(changed == false)
         let descriptor = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(descriptor >= 0)
         defer { close(descriptor) }
@@ -39,6 +47,10 @@ struct HostSettingsBridgeTests {
             if case .operation(.busy) = reply { busy.withLock { $0 = true } }
         })
         #expect(busy.withLock { $0 })
+        let remote = PairedMac(pairing: .init(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let submitted = ClientJobs().submit(RunPlan(), to: remote, installation: settings.installation)
+        #expect(submitted.task == nil)
+        #expect(submitted.issue != nil)
         #expect(flock(descriptor, LOCK_UN) == 0)
         #expect(try !settings.isUpdatingHost())
         #expect(settings.isPaused)
@@ -70,6 +82,27 @@ struct HostSettingsBridgeTests {
         #expect(try await settings.updateStatus().pending["routedRuns"] == 1)
         settings.operations.history.record(.operation(.finished(cleanupWarning: nil)), for: run.id)
         #expect(try await settings.updateStatus().pending["routedRuns"] == 0)
+    }
+
+    @Test func updateReportsCleanupThatCannotFinishWithoutIntervention() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let record = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup").appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
+        let lease = open(record.appending(path: "lease").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(lease >= 0)
+        defer { close(lease) }
+        #expect(flock(lease, LOCK_SH | LOCK_NB) == 0)
+        #expect(try await settings.updateStatus().pending["cleanupRecords"] == 1)
+        #expect(flock(lease, LOCK_UN) == 0)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An orphaned cleanup receipt was treated as work that would finish itself")
+        } catch {
+            #expect(error.localizedDescription.contains(record.path))
+        }
     }
 
     @Test func auditPreservesTheSettingsClientAcrossXPC() async throws {

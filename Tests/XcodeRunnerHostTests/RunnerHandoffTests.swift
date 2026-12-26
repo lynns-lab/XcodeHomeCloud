@@ -2,6 +2,7 @@
 import ComputeKit
 import DistributionKit
 import Foundation
+import Darwin
 import RunnerBuildKit
 import Synchronization
 import Testing
@@ -540,8 +541,17 @@ extension HostPairingTests {
         }
         try await waitForObservation { dispatch.capacity(for: 1) == 1 }
         #expect(host.github.native[.macOS]?.capacity(for: 1) == 0)
+        let handoff = open(host.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(handoff >= 0)
+        defer { close(handoff) }
+        #expect(flock(handoff, LOCK_EX | LOCK_NB) == 0)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        #expect(dispatch.activeAssignmentCount == 0)
+        #expect(flock(handoff, LOCK_UN) == 0)
+        dispatch.schedule()
         let job = try await waiting
+        #expect(dispatch.activeAssignmentCount == 1)
+        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
         #expect(job.repositoryID == 1 && job.runnerID == 9)
         try dispatch.restore(in: root)
         await dispatch.reconnect(mac.id, service: service)
@@ -562,6 +572,8 @@ extension HostPairingTests {
             async let retry: Void = {
                 if pairing != .replacedBeforeFinish {
                     try await clock.waitForTimer(after: interval)
+                    #expect(await runner.nativeFinishReports == 1)
+                    #expect(try await runner.updateStatus().pending["nativeFinishReports"] == 1)
                     clock.advance(by: interval)
                 }
             }()
@@ -573,6 +585,7 @@ extension HostPairingTests {
             }
             try await retry
         }
+        #expect(runner.nativeFinishReports == 0)
         switch pairing {
         case .unchanged:
             #expect(attempts == 2)

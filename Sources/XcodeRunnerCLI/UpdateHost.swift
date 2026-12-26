@@ -14,9 +14,10 @@ extension Host {
         @Flag(help: "Update this Mac. Omit SSH destinations.") var local = false
         @Flag(help: .hidden) var status = false
         @Flag(help: .hidden) var identity = false
+        @Flag(help: .hidden) var pauseForUpdate = false
 
         func validate() throws {
-            let reads = [status, identity].filter { $0 }.count
+            let reads = [status, identity, pauseForUpdate].filter { $0 }.count
             guard !(local && !destinations.isEmpty), reads <= 1, (reads == 0) == (application != nil), reads == 0 || destinations.isEmpty else {
                 throw ValidationError("Choose an app and optional SSH destinations.")
             }
@@ -24,6 +25,13 @@ extension Host {
 
         func run() async throws {
             if identity { try HostApp.run(["update-identity"]) }
+            if pauseForUpdate {
+                guard case .updatePause(let changed) = try await HostSettingsBridge().request(.pauseForUpdate) else {
+                    throw HostSettingsError("The installed host does not support update readiness.")
+                }
+                try write(changed)
+                return
+            }
             if status {
                 guard case .updateStatus(let report) = try await HostSettingsBridge().request(.getUpdateStatus) else {
                     throw HostSettingsError("The installed host does not support update readiness.")

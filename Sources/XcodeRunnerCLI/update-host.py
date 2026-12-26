@@ -55,24 +55,35 @@ def release(hold):
         hold.close()
 
 
+class OutboundSubmission(Exception):
+    pass
+
+
 def wait_for_handoff(tool, root):
     previous = None
     while True:
-        hold = (root / "host-update-handoff.lock").open("a+b")
-        try:
-            os.fchmod(hold.fileno(), 0o600)
-            fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            status = read_json([tool, "host", "update", "--status"])
-            if status["ready"]:
-                return hold
-            pending = {name: count for name, count in status["pending"].items() if count}
-            if pending != previous:
-                print("Waiting for existing work: " + json.dumps(pending, sort_keys=True), flush=True)
-                previous = pending
-        except BaseException:
+        # Existing work must be able to request signing and archives while draining.
+        status = read_json([tool, "host", "update", "--status"])
+        if not status["paused"]:
+            raise ValueError("This Mac was resumed while the update was waiting; retry the update.")
+        if status["pending"].get("outboundSubmissions", 0):
+            raise OutboundSubmission()
+        if status["ready"]:
+            hold = (root / "host-update-handoff.lock").open("a+b")
+            try:
+                os.fchmod(hold.fileno(), 0o600)
+                fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                status = read_json([tool, "host", "update", "--status"])
+                if status["ready"]:
+                    return hold
+            except BaseException:
+                release(hold)
+                raise
             release(hold)
-            raise
-        release(hold)
+        pending = {name: count for name, count in status["pending"].items() if count}
+        if pending != previous:
+            print("Waiting for existing work: " + json.dumps(pending, sort_keys=True), flush=True)
+            previous = pending
         # The next measured state, rather than elapsed time, authorizes the update.
         time.sleep(0.25)
 
@@ -85,6 +96,10 @@ def wait_for_host(tool, expected, timeout=60):
             status = read_json([tool, "host", "update", "--status"])
             if status["identity"] != expected:
                 raise ValueError("The running host does not match the selected signed app.")
+            if status["hostState"] == "Needs attention":
+                raise RuntimeError("The selected host could not prepare its storage; inspect the host service log.")
+            if status["hostState"] != "Running":
+                raise ValueError("The selected host has not finished startup: " + status["hostState"])
             return status
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failure = error
@@ -164,12 +179,28 @@ def update(source):
             hold = None
             started = False
             healthy = True
-            paused = current["paused"]
+            changed_pause = False
             try:
                 print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
-                if not paused:
-                    set_paused(staged_tool, True)
-                hold = wait_for_handoff(staged_tool, root)
+                waiting_submissions = False
+                while True:
+                    changed_pause = read_json([staged_tool, "host", "update", "--pause-for-update"])
+                    if changed_pause is None:
+                        if not waiting_submissions:
+                            print("Waiting for jobs submitted from this Mac's host window…", flush=True)
+                            waiting_submissions = True
+                        time.sleep(0.25)
+                        continue
+                    waiting_submissions = False
+                    try:
+                        hold = wait_for_handoff(staged_tool, root)
+                        break
+                    except OutboundSubmission:
+                        if changed_pause:
+                            set_paused(staged_tool, False)
+                            changed_pause = False
+                        # Local submissions need execution available in order to finish.
+                        time.sleep(0.25)
                 # The handoff lock prevents transfers in both the old and replacement service.
                 started = True
                 healthy = False
@@ -193,7 +224,12 @@ def update(source):
                             restore_file(path, contents)
                         link.unlink(missing_ok=True)
                         link.symlink_to(old_link)
-                        subprocess.run(["/bin/launchctl", "bootstrap", domain, plist], check=True)
+                        bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
+                        result = subprocess.run(bootstrap)
+                        if result.returncode == 5:
+                            time.sleep(1)  # launchd can briefly retain a booted-out service.
+                            result = subprocess.run(bootstrap)
+                        result.check_returncode()
                         wait_for_host(cli(installed), current["identity"])
                         healthy = True
                     except BaseException as rollback:
@@ -204,7 +240,7 @@ def update(source):
             finally:
                 try:
                     # Keep the handoff until the old or verified new service has its prior pause state.
-                    if healthy and not paused:
+                    if healthy and changed_pause:
                         set_paused(cli(installed), False)
                 finally:
                     release(hold)

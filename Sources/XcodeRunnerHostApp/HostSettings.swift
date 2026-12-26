@@ -599,6 +599,7 @@ final class HostSettingsModel {
     var runsFromCoordinator: [UUID: HostRun] = [:]
     var archivesFromCoordinator = 0
     let repositoryStore: (Int) -> any SecretStore
+    @ObservationIgnored var nativeFinishReports = 0
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
                                                           localStore: KeychainSecretStore.localKeys(hostRoot: installation.hostRoot))
@@ -670,6 +671,7 @@ final class HostSettingsModel {
     var vmSetupRequests: AsyncStream<VMSetupRequest>.Continuation?
 
     func prepareVM(_ setup: VMSetupRequest) throws {
+        guard try !isUpdatingHost() else { throw HostAvailability.busy }
         guard let status = vmSetup, !status.isRunning, let vmSetupRequests, !hasAcceptedRestart, hostState != .stopping else {
             throw HostSettingsError("VM setup is unavailable or already running. Refresh this Mac and try again.")
         }
@@ -1025,6 +1027,14 @@ final class HostSettingsModel {
         } catch {
             pauseError = error.localizedDescription
         }
+    }
+
+    /// Returns nil while this process still owns a window submission; otherwise reports whether it changed the pause.
+    func pauseForUpdate() throws -> Bool? {
+        guard management.outboundSubmissionsForUpdate == 0 else { return nil }
+        guard !isPaused else { return false }
+        try savePaused(true, requester: nil, source: "hostUpdate")
+        return true
     }
 
     /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops

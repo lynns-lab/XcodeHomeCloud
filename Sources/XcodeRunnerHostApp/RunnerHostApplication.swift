@@ -696,7 +696,11 @@ extension NativeReport {
     }
 
     func finish(_ job: GitHubRunnerJob, error: String?, usage: CompilationCacheUsage? = nil, on host: HostSettingsModel,
+                releasingSlot: @MainActor () -> Void = {},
                 send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
+        host.nativeFinishReports += 1
+        defer { host.nativeFinishReports -= 1 }
+        releasingSlot()
         guard coordinator != nil else {
             try await host.github.finishNative(.init(mac: host.management.hostID, number: offer.number),
                                                workload: offer.workload, id: job.id, error: error, usage: usage)
@@ -1430,11 +1434,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             record(.admissionEnded, failure == nil ? .cancelled : .failed)
         }
         slot.finishing = true
-        slot.release(on: settings)
-        endActivity()
-        audit.cleanedUp()
         do {
-            try await slot.finish(job, error: failure?.message, usage: measurements?.usage(), on: settings) { request in
+            try await slot.finish(job, error: failure?.message, usage: measurements?.usage(), on: settings, releasingSlot: {
+                slot.release(on: self.settings)
+                endActivity()
+                audit.cleanedUp()
+            }) { request in
                 guard let coordinator = slot.coordinator else { throw HostLinkError.unexpectedReply }
                 return try await coordinator.sendToCoordinator(request, timeout: PairedMacs.changeTimeout)
             }

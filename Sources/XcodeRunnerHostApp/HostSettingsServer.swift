@@ -129,6 +129,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     private func handle(_ request: HostSettingsBridgeRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
         switch request {
         case .mcp(let edit): return try await handle(edit)
+        case .pauseForUpdate: return (.updatePause(changed: try settings.pauseForUpdate()), nil)
         case .getUpdateStatus: return (.updateStatus(try await settings.updateStatus()), nil)
         case .updateRunnerLabels(let labels):
             return try await change(.saveRunnerLabels(labels))

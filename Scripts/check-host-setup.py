@@ -85,7 +85,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -114,6 +114,13 @@ def check_host_update():
             events = []
 
             def read(command):
+                if command[-1] == "--pause-for-update":
+                    if scenario == "outbound" and "outbound waited" not in events:
+                        events.append("outbound waited")
+                        return None
+                    if not paused:
+                        events.append(("pause", True))
+                    return not paused
                 if command[2:4] == ["storage", "status"]:
                     return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
                 if command[-1] == "--identity":
@@ -122,8 +129,11 @@ def check_host_update():
                 return {"identity": old_identity, "paused": paused}
 
             def stage_app(command, **kwargs):
+                nonlocal paused
                 assert command[2] == "--stage-only", command
                 events.append("stage")
+                if scenario == "concurrentPause":
+                    paused = True
                 if scenario == "stage":
                     raise subprocess.CalledProcessError(1, command)
                 shutil.copytree(source, stage)
@@ -136,6 +146,10 @@ def check_host_update():
                 assert stage.exists()
                 assert paused or events[-1] == ("pause", True)
                 events.append("handoff")
+                if scenario == "outboundDuringDrain" and events.count("handoff") == 1:
+                    raise receiver["OutboundSubmission"]()
+                if scenario == "cleanup":
+                    raise ValueError("Cleanup requires a restart")
                 return object()
 
             def run(command, **kwargs):
@@ -154,13 +168,16 @@ def check_host_update():
                     events.append("stop")
                 else:
                     assert command[:2] == ["/bin/launchctl", "bootstrap"], command
+                    if scenario == "bootstrapRetry" and "bootstrap" not in events:
+                        events.append("bootstrap")
+                        return subprocess.CompletedProcess(command, 5)
                     events.append("bootstrap")
                     if scenario == "rollback":
                         raise subprocess.CalledProcessError(1, command)
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected):
-                if expected == identity and scenario in ("health", "rollback"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
                 events.append("healthy")
@@ -169,19 +186,22 @@ def check_host_update():
             with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
                 "signature": lambda *args: "TEAM", "read_json": read, "set_paused": pause,
                 "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
-            }), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
+            }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
                 failure = None
                 try:
                     update(source)
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
-            assert (failure is None) == (scenario in ("success", "current", "paused")), (scenario, failure)
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if failure is None and scenario != "current" else "old")
             assert not stage.parent.exists(), (scenario, events)
             if scenario == "stage":
                 assert events == ["stage"]
             elif scenario == "current":
                 assert events == []
+            elif scenario == "cleanup":
+                assert "install" not in events
+                assert events[-2:] == [("pause", False), "released"]
             else:
                 assert events.index("stage") < events.index("handoff") < events.index("install")
                 if paused:
@@ -200,29 +220,39 @@ def check_host_update():
     waiting = receiver["wait_for_handoff"]
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        samples = iter((False, True))
+        samples = iter(((False, False), (True, False), (False, True), (True, False), (True, True)))
         sampled = []
-
         def readiness(_):
-            with (root / "host-update-handoff.lock").open("rb") as other:
+            ready, locked = next(samples)
+            path = root / "host-update-handoff.lock"
+            with path.open("a+b") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    pass
+                    assert locked
                 else:
-                    raise AssertionError("Readiness was sampled without the handoff lock")
-            ready = next(samples)
-            sampled.append(ready)
-            return {"ready": ready, "pending": {"vmWorkers": int(not ready)}}
-
+                    assert not locked
+            sampled.append((ready, locked))
+            return {"ready": ready, "paused": True, "pending": {"vmWorkers": int(not ready)}}
         def after_busy(_):
-            with (root / "host-update-handoff.lock").open("rb") as other:
+            with (root / "host-update-handoff.lock").open("a+b") as other:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
         with patch.dict(waiting.__globals__, read_json=readiness), patch.object(time, "sleep", after_busy):
             hold = waiting("unused", root)
-            assert sampled == [False, True]
+            assert len(sampled) == 5
             hold.close()
+
+    health = receiver["wait_for_host"]
+    states = iter(("Starting", "Preparing storage", "Running"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": next(states)}), patch.object(time, "sleep"):
+        assert health("unused", {})["hostState"] == "Running"
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": "Needs attention"}):
+        try:
+            health("unused", {}, timeout=0)
+        except (ValueError, RuntimeError) as error:
+            assert "storage" in str(error)
+        else:
+            raise AssertionError("The updater accepted an unprepared host")
 
     verify = receiver["signature"]
     with tempfile.TemporaryDirectory() as temporary:

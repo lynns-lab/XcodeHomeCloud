@@ -244,6 +244,8 @@ final class GitHubJobDispatch {
     }
 
     private var waiting: [Waiting] = []
+    var activeAssignmentCount: Int { active.count }
+
     private var active: [Slot: Reservation] = [:]
     private var intakes: [Int: Intake] = [:]
     // GitHub can renew an assignment with a different job ID. Keep one entry per
@@ -572,6 +574,11 @@ final class GitHubJobDispatch {
     }
 
     func schedule() {
+        do { if try host?.isUpdatingHost() == true { return } }
+        catch {
+            for intake in intakes.values { intake.failure = error }
+            return
+        }
         defer { for intake in intakes.values { recordWait(intake) } }
         lazy var running = jobsPerMac
         lazy var measurements = durations?.estimates(route: workload == nil ? .publicVM : .runner)

@@ -637,8 +637,8 @@ final class RemoteOperations {
         }
     }
 
-    func pendingCleanupForUpdate() async throws -> Int {
-        try await operationStorage.pendingCleanupForUpdate()
+    func pendingCleanupForUpdate(allowDeferred: Bool) async throws -> Int {
+        try await operationStorage.pendingCleanupForUpdate(allowDeferred: allowDeferred)
     }
 
     func recoverLeftovers(macOSStorage: HostInstallation.Storage? = nil) async {
@@ -1072,16 +1072,27 @@ private actor RemoteOperationStorage {
         imageUUID.map { records.appending(path: "Images").appending(component: $0) } ?? records
     }
 
-    func pendingCleanupForUpdate() throws -> Int {
+    func pendingCleanupForUpdate(allowDeferred: Bool) throws -> Int {
         func entries(_ directory: URL) throws -> [URL] {
             do { return try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
             catch CocoaError.fileReadNoSuchFile { return [] }
         }
-        var count = try entries(records).count { UUID(uuidString: $0.lastPathComponent) != nil }
+        var receipts = try entries(records).filter { UUID(uuidString: $0.lastPathComponent) != nil }
         for image in try entries(records.appending(path: "Images")) {
-            count += try entries(image).count { UUID(uuidString: $0.lastPathComponent) != nil }
+            receipts += try entries(image).filter { UUID(uuidString: $0.lastPathComponent) != nil }
         }
-        return count
+        if !allowDeferred {
+            for record in receipts {
+                let lease: FileHandle?
+                do { lease = try lock(record) }
+                catch let error as POSIXError where error.code == .ENOENT { continue }
+                guard let lease else { continue }
+                defer { withExtendedLifetime(lease) {} }
+                // An unlocked receipt cannot finish itself; some workflow holds require a reboot.
+                throw HostSettingsError("Remote operation cleanup remains at \(record.path). Retry cleanup, or restart this Mac if a workflow deferred cleanup, before updating the host.")
+            }
+        }
+        return receipts.count
     }
 
     func hasImageReceipts(for uuid: String? = nil) throws -> Bool {

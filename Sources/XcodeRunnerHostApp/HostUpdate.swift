@@ -34,7 +34,7 @@ extension HostSettingsModel {
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus() async throws -> HostUpdateStatus {
         let pools = try await pool.workloadStatuses()
-        let cleanup = try await operations.pendingCleanupForUpdate()
+        let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         var work = InterruptedWork()
         let report = activeRuns
         for run in report.runs { work.include(run) }
@@ -42,7 +42,10 @@ extension HostSettingsModel {
         let pending: [String: Int] = [
             "nativeJobs": pools.values.reduce(0) { $0 + $1.activeJobCount },
             "githubReservations": github.reservations.count,
+            "githubAssignments": github.jobQueues.reduce(0) { $0 + $1.activeAssignmentCount },
+            "nativeFinishReports": nativeFinishReports,
             "clientOperations": operations.activeOperations,
+            "outboundSubmissions": management.outboundSubmissionsForUpdate,
             "clientCleanup": operations.activeCleanup,
             "cleanupRecords": cleanup,
             "dispatches": operations.activeDispatches,
@@ -54,7 +57,7 @@ extension HostSettingsModel {
             "vmFinishReports": vmControls?.pendingFinishReports ?? 0,
             "vmSetup": vmSetup?.isRunning == true ? 1 : 0,
         ]
-        return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending)
+        return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending, hostState: hostState.rawValue)
     }
 
     /// Both the old and replacement service observe the receiver's kernel-held handoff.

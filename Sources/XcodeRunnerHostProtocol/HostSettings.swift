@@ -51,6 +51,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case updateRunnerLabels([String])
     case setPaused(Bool)
     case getUpdateStatus
+    case pauseForUpdate
 }
 
 package enum HostSettingsBridgeResponse: Codable, Sendable {
@@ -60,6 +61,7 @@ package enum HostSettingsBridgeResponse: Codable, Sendable {
     case cleanupFailed(String)
     case vmCapacity(Int)
     case updateStatus(HostUpdateStatus)
+    case updatePause(changed: Bool?)
 }
 
 /// The local updater compares this with the candidate app before stopping the service.
@@ -86,26 +88,30 @@ package struct HostUpdateStatus: Codable, Sendable {
     package let identity: HostUpdateIdentity
     package let paused: Bool
     package let pending: [String: Int]
+    package let hostState: String
     package var ready: Bool { paused && pending.values.allSatisfy { $0 == 0 } }
 
-    package init(identity: HostUpdateIdentity, paused: Bool, pending: [String: Int]) {
+    package init(identity: HostUpdateIdentity, paused: Bool, pending: [String: Int], hostState: String) {
         self.identity = identity
         self.paused = paused
         self.pending = pending
+        self.hostState = hostState
     }
 
-    private enum CodingKeys: String, CodingKey { case identity, paused, pending, ready }
+    private enum CodingKeys: String, CodingKey { case identity, paused, pending, ready, hostState }
     package init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         identity = try container.decode(HostUpdateIdentity.self, forKey: .identity)
         paused = try container.decode(Bool.self, forKey: .paused)
         pending = try container.decode([String: Int].self, forKey: .pending)
+        hostState = try container.decode(String.self, forKey: .hostState)
     }
     package func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(identity, forKey: .identity)
         try container.encode(paused, forKey: .paused)
         try container.encode(pending, forKey: .pending)
+        try container.encode(hostState, forKey: .hostState)
         try container.encode(ready, forKey: .ready)
     }
 }

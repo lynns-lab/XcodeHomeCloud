@@ -813,6 +813,8 @@ final class HostManagement {
         decide(request.id, .failure(PairingRefusal("\(name) did not allow the pairing.")))
     }
 
+    var outboundSubmissionsForUpdate: Int { clientPairing?.clientJobs.activeJobs.count ?? 0 }
+
     var stopManagementConsequence: String {
         let pairing = "This Mac will become a coordinator. Its current coordinator won’t be able to reconnect until you pair the Macs again."
         let submitted = clientPairing?.clientJobs.activeJobs.filter { $0.id.client == clientGrant?.id } ?? []
