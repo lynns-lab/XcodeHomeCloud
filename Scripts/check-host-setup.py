@@ -346,6 +346,8 @@ def check_host_update():
                         signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
                 else:
                     assert command[:2] == ["/bin/launchctl", "bootstrap"], command
+                    if scenario == "activationAfterStop":
+                        assert "stop" in events, "Bootstrap must wait for the original process ownership"
                     if scenario == "bootstrapRetry" and "bootstrap" not in events:
                         events.append("bootstrap")
                         return subprocess.CompletedProcess(command, 5)
@@ -401,6 +403,8 @@ def check_host_update():
                     update(source, types.SimpleNamespace(check=disconnect, cancel=lambda: None) if scenario in ("disconnected", "prepareDisconnected") else None)
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
+            if scenario == "activationAfterStop":
+                assert "stop" in events, events
             assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults", "appPreviousDirectory")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup") or failure is None and scenario not in ("current", "recover") else "old")
             if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup"):

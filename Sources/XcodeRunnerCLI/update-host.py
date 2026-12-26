@@ -622,6 +622,10 @@ def update(source, connection=None):
                                 if result.returncode != 0 and agent_loaded(awake_service):
                                     result.check_returncode()
                             if not agent_loaded(f"{domain}/{IDENTIFIER}"):
+                                if exchanged == "prepared":
+                                    # bootout can remove the registration before the old process releases ownership.
+                                    run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
+                                                        "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
                                 bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
                                 result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
                                 if result.returncode == 5:
