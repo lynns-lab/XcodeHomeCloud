@@ -133,6 +133,20 @@ extension HostPairingTests {
         let disposable = destination.appending(path: ".xhr-transient-vm")
         try files.createDirectory(at: disposable, withIntermediateDirectories: false)
         let recovery = try VMStorage(initial: source, record: interrupted)
+        let failedRecord = root.appending(path: "failed-cleanup.json")
+        try files.copyItem(at: interrupted, to: failedRecord)
+        let failedCleanup = try VMStorage(initial: source, record: failedRecord)
+        let cleanup = VMGuestCleanup()
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: destination.path)
+        await failedCleanup.moveIfNeeded(discardInterruptedGuest: { root, slot in
+            try cleanup.discardGuest(inOwnedImage: root, slot: slot)
+        }) { _, _ in Issue.record("Verification must not start before interrupted guest cleanup.") }
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destination.path)
+        #expect(failedCleanup.pending == nil)
+        #expect(cleanup.failures.count == 1)
+        cleanup.recoverFailures()
+        #expect(cleanup.failures.isEmpty)
+        try files.createDirectory(at: disposable, withIntermediateDirectories: false)
         try Data("partial".utf8).write(to: destination.appending(path: "System.asif"), options: .atomic)
         await recovery.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
             #expect(try Data(contentsOf: copy.appending(path: "System.asif")) == Data("System.asif".utf8))

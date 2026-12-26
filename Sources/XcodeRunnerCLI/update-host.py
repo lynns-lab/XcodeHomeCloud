@@ -287,6 +287,7 @@ def wait_for_handoff(tool, root, update_id):
 
 def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False, report_progress=True):
     deadline = time.monotonic() + timeout
+    preparing_instance = None
     failure = None
     previous = None
     while True:
@@ -305,7 +306,9 @@ def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False, report
             if state == "Running":
                 return status
             failure = ValueError("The selected host has not finished startup: " + state)
-            if wait_while_preparing:
+            if preparing_instance is None:
+                preparing_instance = status["serviceInstance"]
+            if wait_while_preparing and status["serviceInstance"] == preparing_instance:
                 # A responding replacement can still be mounting or preparing valid storage.
                 deadline = time.monotonic() + timeout
             if report_progress and previous != state:

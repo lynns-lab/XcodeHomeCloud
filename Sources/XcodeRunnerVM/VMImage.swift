@@ -213,12 +213,18 @@ extension VZMacOSRestoreImage {
         case building(URL), validating(URL), published
     }
 
-    package func discardInterruptedGuest(slot: Int) throws {
-        let current = root.appending(path: VMGuestInfo.directoryName(slot))
-        // Clean up an interrupted run only inside an initialized, locked image directory.
+    private func checkTemplate() throws {
         guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
               files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
-        try VMFiles.discardGuest(at: current)
+    }
+
+    package func discardInterruptedGuest(slot: Int, cleanedUp: (Result<Void, any Error>) -> Void = { _ in }) throws {
+        let current = root.appending(path: VMGuestInfo.directoryName(slot))
+        // Clean up an interrupted run only inside an initialized, locked image directory.
+        try checkTemplate()
+        do { try VMFiles.discardGuest(at: current) }
+        catch { cleanedUp(.failure(error)); throw error }
+        cleanedUp(.success(()))
     }
 
     func withGuest(
@@ -227,9 +233,7 @@ extension VZMacOSRestoreImage {
         perform: @MainActor (VMWire, VMListener) async throws -> Void
     ) async throws {
         let current = root.appending(path: VMGuestInfo.directoryName(slot))
-        do { try discardInterruptedGuest(slot: slot) }
-        catch { cleanedUp(.failure(error)); throw error }
-        cleanedUp(.success(()))
+        try discardInterruptedGuest(slot: slot, cleanedUp: cleanedUp)
         try files.createDirectory(at: current, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var stopFailure: (any Error)?
         do {

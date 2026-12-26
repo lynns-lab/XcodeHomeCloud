@@ -31,13 +31,15 @@ extension HostUpdateIdentity {
 }
 
 extension HostSettingsModel {
+    private static let updateServiceInstance = UUID()
     private enum UpdateStorageSelection {
         case busy
         case selected(URL?)
     }
 
     func updateHealth() throws -> HostUpdateHealth {
-        .init(identity: try HostUpdateIdentity.current(), hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
+        .init(identity: try HostUpdateIdentity.current(), serviceInstance: Self.updateServiceInstance,
+              hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
     }
 
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.

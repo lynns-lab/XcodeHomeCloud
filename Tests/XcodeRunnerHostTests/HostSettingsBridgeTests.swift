@@ -279,12 +279,12 @@ struct HostSettingsBridgeTests {
         let guest = directory.appending(path: VMGuestInfo.directoryName(1))
         try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
         for name in ["HardwareModel", "System.asif"] { try Data(name.utf8).write(to: directory.appending(path: name)) }
-        let image = try VMImage(root: directory)
+        var image: VMImage? = try VMImage(root: directory)
         let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
         await #expect(throws: (any Error).self) {
-            try await VMWorker.verify(image, cleanedUp: { recordCleanup($0.map { _ in () }) })
+            try await VMWorker.verify(try #require(image), cleanedUp: { recordCleanup($0.map { _ in () }) })
         }
         #expect(FileManager.default.fileExists(atPath: guest.path))
         #expect(settings.vmGuestCleanup.failures.count == 1)
@@ -293,6 +293,10 @@ struct HostSettingsBridgeTests {
             Issue.record("A verification cleanup failure disappeared before VM service attachment")
         } catch { #expect(error.localizedDescription.contains("cleanup needs recovery")) }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        settings.recoverVMGuestCleanupForUpdate()
+        #expect(settings.vmGuestCleanup.failures.count == 1)
+        #expect(FileManager.default.fileExists(atPath: guest.path))
+        image = nil
         if manuallyRemoved {
             try FileManager.default.removeItem(at: directory)
         } else {
@@ -305,6 +309,25 @@ struct HostSettingsBridgeTests {
         _ = try settings.pauseForUpdate(UUID())
         #expect(settings.vmGuestCleanup.failures.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: guest.path))
+    }
+
+    @available(macOS 27, *)
+    @Test func invalidTemplateDoesNotBecomeADeferredCleanupRequest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let guest = root.appending(path: VMGuestInfo.directoryName(1))
+        try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
+        let image = try VMImage(root: root)
+        #expect(throws: HostSettingsError.self) { try settings.vmGuestCleanup.discardInterruptedGuest(in: image, slot: 1) }
+        let cleanup = try settings.vmGuestCleanup.observer(imageRoot: root, slot: 1)
+        await #expect(throws: HostSettingsError.self) {
+            try await VMWorker.verify(image, cleanedUp: { cleanup($0.map { _ in () }) })
+        }
+        #expect(settings.vmGuestCleanup.failures.isEmpty)
+        _ = try settings.pauseForUpdate(UUID())
+        #expect(FileManager.default.fileExists(atPath: guest.path))
     }
 
     @available(macOS 27, *)

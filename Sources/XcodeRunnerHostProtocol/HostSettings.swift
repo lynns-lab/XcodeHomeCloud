@@ -90,11 +90,13 @@ package struct HostUpdateIdentity: Codable, Sendable, Equatable {
 /// Startup verification is independent of whether jobs or recovery receipts still need draining.
 package struct HostUpdateHealth: Codable, Sendable {
     package let identity: HostUpdateIdentity
+    package let serviceInstance: UUID
     package let hostState: String
     package let updatePauseID: UUID?
 
-    package init(identity: HostUpdateIdentity, hostState: String, updatePauseID: UUID?) {
+    package init(identity: HostUpdateIdentity, serviceInstance: UUID, hostState: String, updatePauseID: UUID?) {
         self.identity = identity
+        self.serviceInstance = serviceInstance
         self.hostState = hostState
         self.updatePauseID = updatePauseID
     }

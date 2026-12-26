@@ -30,10 +30,16 @@ final class VMGuestCleanup {
     func discardInterruptedGuest(in image: VMImage, slot: Int, checking storage: () throws -> Void = {}) throws {
         try storage()
         let record = try observer(imageRoot: image.root, slot: slot)
-        do { try VMFiles.discardGuest(at: image.root.appending(path: VMGuestInfo.directoryName(slot))); record(.success(())) }
-        catch { record(.failure(error)); throw error }
+        try image.discardInterruptedGuest(slot: slot, cleanedUp: record)
     }
     #endif
+
+    /// The caller holds the image lock and has established ownership of its directory.
+    func discardGuest(inOwnedImage root: URL, slot: Int) throws {
+        let record = try observer(imageRoot: root, slot: slot)
+        do { try VMFiles.discardGuest(at: root.appending(path: VMGuestInfo.directoryName(slot))); record(.success(())) }
+        catch { record(.failure(error)); throw error }
+    }
 
     func recoverFailures() {
         for (guest, failure) in failures {
@@ -53,6 +59,12 @@ final class VMGuestCleanup {
                       current == volume else { continue }
             }
             do {
+                let lock = try VMFiles.lock(root)
+                defer { withExtendedLifetime(lock) {} }
+                var locked = stat()
+                guard stat(root.path, &locked) == 0, locked.st_dev == guest.device, locked.st_ino == guest.inode else {
+                    throw HostSettingsError("The VM image changed before cleanup recovery.")
+                }
                 try VMFiles.discardGuest(at: failure.directory)
                 failures[guest] = nil
             } catch {
@@ -797,6 +809,8 @@ extension VMImage {
                         for slot in slots {
                             try slot.discardInterruptedGuest(in: image, storage: storage)
                         }
+                    }, discardInterruptedGuest: { root, slot in
+                        try controls.guestCleanup.discardGuest(inOwnedImage: root, slot: slot)
                     }) { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
                         let recordCleanup = try controls.guestCleanup.observer(imageRoot: copy.root, slot: 1)

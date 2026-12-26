@@ -318,8 +318,16 @@ def check_host_update():
 
     health = receiver["wait_for_host"]
     states = iter(("Starting", "Preparing storage", "Running"))
-    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": next(states)}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 100, 101, 200, 201]):
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": "same-process", "hostState": next(states)}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 100, 101, 200, 201]):
         assert health("unused", {}, wait_while_preparing=True)["hostState"] == "Running"
+    instances = iter(("first", "restarted", "restarted-again"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": next(instances), "hostState": "Preparing storage"}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 10, 11, 50, 71]):
+        try:
+            health("unused", {}, wait_while_preparing=True)
+        except ValueError as error:
+            assert "did not start" in str(error)
+        else:
+            raise AssertionError("Repeated host crashes indefinitely extended startup verification")
     with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": "Needs attention"}):
         try:
             health("unused", {}, timeout=0)
@@ -329,7 +337,7 @@ def check_host_update():
             raise AssertionError("The updater accepted an unprepared host")
 
     recovery_states = iter(("Preparing storage", "Running"))
-    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": next(recovery_states)}), patch.object(time, "sleep"), patch("builtins.print", side_effect=BrokenPipeError("disconnected")):
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": "same-process", "hostState": next(recovery_states)}), patch.object(time, "sleep"), patch("builtins.print", side_effect=BrokenPipeError("disconnected")):
         assert health("unused", {}, report_progress=False)["hostState"] == "Running"
 
     with patch.dict(health.__globals__, read_json=lambda _: (_ for _ in ()).throw(InterruptedError("interrupted"))):

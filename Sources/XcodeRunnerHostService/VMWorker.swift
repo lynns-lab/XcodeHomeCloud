@@ -134,9 +134,7 @@ import XcodeRunnerVM
         perform: @MainActor (VMWire, VMWorker) async throws -> Void
     ) async throws {
         let folder = image.root.appending(path: VMGuestInfo.directoryName(slot), directoryHint: .isDirectory)
-        do { try image.discardInterruptedGuest(slot: slot) }
-        catch { cleanedUp(.failure(error)); throw error }
-        cleanedUp(.success(nil))
+        try image.discardInterruptedGuest(slot: slot, cleanedUp: { cleanedUp($0.map { nil }) })
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var retired: Bool? = false
         try await VMImage.withCleanup {
