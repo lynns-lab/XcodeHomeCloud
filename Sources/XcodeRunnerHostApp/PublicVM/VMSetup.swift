@@ -160,6 +160,7 @@ extension InstalledXcode {
 }
 
 #if arch(arm64)
+import Darwin
 import Subprocess
 import Virtualization
 import XcodeRunnerHostService
@@ -167,21 +168,60 @@ import XcodeRunnerVM
 
 @available(macOS 27, *)
 extension VMDeployment {
+    typealias GuestOperation = @MainActor () async throws -> Void
+    typealias UsingGuest = @MainActor (GuestOperation) async throws -> Void
+
     @MainActor struct PreparedImage {
         let deployment: VMDeployment
         let storage: VMStorage
         let image: VMImage
+        private let files: [String: FileState]
+
+        private struct FileState: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let size: off_t
+            let changedSeconds: Int
+            let changedNanoseconds: Int
+            let modifiedSeconds: Int
+            let modifiedNanoseconds: Int
+
+            init(_ path: String) throws {
+                var info = stat()
+                guard lstat(path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                device = info.st_dev
+                inode = info.st_ino
+                size = info.st_size
+                changedSeconds = info.st_ctimespec.tv_sec
+                changedNanoseconds = info.st_ctimespec.tv_nsec
+                modifiedSeconds = info.st_mtimespec.tv_sec
+                modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            }
+        }
+
+        init(deployment: VMDeployment, storage: VMStorage, image: VMImage) throws {
+            self.deployment = deployment
+            self.storage = storage
+            self.image = image
+            files = try Self.snapshot(in: image.root)
+        }
+
+        private static func snapshot(in directory: URL) throws -> [String: FileState] {
+            try Dictionary(uniqueKeysWithValues: VMFiles.guestSources(in: directory).map { ($0.lastPathComponent, try FileState($0.path)) })
+        }
 
         func checkStorageAndDiscardGuests() throws {
             try storage.checkActive()
-            _ = try VMFiles.guestSources(in: image.root)
+            guard files == (try Self.snapshot(in: image.root)) else {
+                throw HostSettingsError("The candidate template changed after verification. Verify the image again.")
+            }
             for slot in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: slot) }
         }
     }
 
     private static func prepareImage(_ request: VMSetupRequest, settings: HostSettingsModel, previous: Self? = nil,
                                      currentDirectory: URL? = nil,
-                                     reserveGuest: @MainActor () async throws -> Void) async throws -> PreparedImage? {
+                                     usingGuest: UsingGuest) async throws -> PreparedImage? {
         try Task.checkCancellation()
         try settings.management.restorePairingsIfNeeded()
         guard settings.management.coordinator?.needsPairing != true else { throw HostLinkError.rejected }
@@ -219,18 +259,20 @@ extension VMDeployment {
         }
         if case .create(_, let xcode, _, _, let macOSLicense, let builds) = request {
             try await createImage(storage, xcode: xcode, restore: localRestore, acceptGuestMacOSLicense: macOSLicense,
-                                  builds: builds, settings: settings, reserveGuest: reserveGuest)
+                                  builds: builds, settings: settings, usingGuest: usingGuest)
         }
         try storage.checkActive()
         _ = try VMFiles.guestSources(in: directory)
         let image = try VMImage(root: directory)
-        let prepared = PreparedImage(deployment: Self(initial: directory, repositoryID: previous?.repositoryID,
+        let prepared = try PreparedImage(deployment: Self(initial: directory, repositoryID: previous?.repositoryID,
                                                       coordinator: coordinator, pairing: pairing), storage: storage, image: image)
         settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
-        try await reserveGuest()
+        try await usingGuest {
+            try prepared.checkStorageAndDiscardGuests()
+            settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
+            try await VMWorker.verify(image)
+        }
         try prepared.checkStorageAndDiscardGuests()
-        settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
-        try await VMWorker.verify(image)
         try Task.checkCancellation()
         guard settings.management.coordinator?.id == coordinator else {
             throw HostSettingsError("The pairing changed. Check the settings and register the image again.")
@@ -246,12 +288,22 @@ extension VMDeployment {
         try JSONEncoder().encode(prepared.deployment).write(to: file, options: .atomic)
     }
 
-    /// Only actual VM work holds the borrowed slot; downloading an IPSW does not stop public admission.
-    private static func reserveGuest(in settings: HostSettingsModel, number: Int) async throws -> HostExecutionPool.VMReservation {
-        var sampler = RunnerMetricSampler()
+    /// Host-only preparation runs outside this scope, so native work can use shared capacity between guest boots.
+    static func withGuestCapacity(in settings: HostSettingsModel, number: Int,
+                                  memoryPressure: @MainActor () -> Int32? = {
+                                      var sampler = RunnerMetricSampler()
+                                      return sampler.sample().memory?.pressure
+                                  }, operation: GuestOperation) async throws {
         while true {
             try Task.checkCancellation()
-            if let reservation = try await settings.pool.reserveVMForMaintenance(number), sampler.sample().memory?.pressure != 4 { return reservation }
+            if let reservation = try await settings.pool.reserveVMForMaintenance(number) {
+                defer { withExtendedLifetime(reservation) {} }
+                try Task.checkCancellation()
+                if memoryPressure() != 4 {
+                    try await operation()
+                    return
+                }
+            }
             try await Task.sleep(for: .seconds(1))
         }
     }
@@ -268,19 +320,14 @@ extension VMDeployment {
                 guard activeStorage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
                 controls.replacement.begin()
                 defer { controls.replacement.end() }
-                var reservation: HostExecutionPool.VMReservation?
-                defer { withExtendedLifetime(reservation) {} }
-                let prepared = try await prepareImage(request, settings: settings, previous: deployment, currentDirectory: activeStorage.directory) {
-                    guard reservation == nil else { return }
+                let prepared = try await prepareImage(request, settings: settings, previous: deployment, currentDirectory: activeStorage.directory) { operation in
                     guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
-                    let number = controls.slotForImageReplacement
+                    let number = controls.replacement.reservedSlot ?? controls.slotForImageReplacement
                     controls.replacement.reserve(number)
                     try await controls.replacement.waitForParkedSlot()
-                    reservation = try await reserveGuest(in: settings, number: number)
+                    try await withGuestCapacity(in: settings, number: number, operation: operation)
                 }
                 if prepared == nil { try activeStorage.checkActive() }
-                // Verification's guests have stopped. Native work can use the borrowed capacity while other public jobs finish.
-                reservation = nil
                 if let prepared {
                     settings.vmSetup?.step = "Waiting for public jobs and VM cleanup before switching images"
                     try await controls.replacement.switchWhenDrained {
@@ -316,10 +363,8 @@ extension VMDeployment {
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("Turn off public VMs before registering an image.")
                 }
-                var reservation: HostExecutionPool.VMReservation?
-                defer { withExtendedLifetime(reservation) {} }
-                guard let prepared = try await prepareImage(request, settings: settings, reserveGuest: {
-                    if reservation == nil { reservation = try await reserveGuest(in: settings, number: 1) }
+                guard let prepared = try await prepareImage(request, settings: settings, usingGuest: { operation in
+                    try await withGuestCapacity(in: settings, number: 1, operation: operation)
                 }) else { continue }
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("The VM limit changed. Check the settings and register the image again.")
@@ -363,9 +408,10 @@ extension VMDeployment {
 
     private static func createImage(_ storage: VMStorage, xcode: String, restore: VZMacOSRestoreImage?, acceptGuestMacOSLicense: Bool,
                                     builds: [String], settings: HostSettingsModel,
-                                    reserveGuest: @MainActor () async throws -> Void) async throws {
+                                    usingGuest: UsingGuest) async throws {
         let directory = storage.directory
         let tools = directory.appending(path: "Tools.asif")
+        let runner = directory.appending(path: "ActionsRunner.tar.gz")
         let app = Bundle.main.bundleURL
         let scripts = app.appending(path: "Contents/Resources/HostSetup")
         func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
@@ -390,9 +436,10 @@ extension VMDeployment {
         func install(_ image: VZMacOSRestoreImage, runtimeBytes: Int) async throws {
             try storage.checkActive()
             settings.vmSetup?.step = "Installing macOS"
-            try await reserveGuest()
-            try storage.checkActive()
-            try await VMImage(root: directory).install(from: image, runtimeBytes: runtimeBytes)
+            try await usingGuest {
+                try storage.checkActive()
+                try await VMImage(root: directory).install(from: image, runtimeBytes: runtimeBytes)
+            }
         }
         try await run(.path("/usr/bin/codesign"), ["--verify", "--strict", "-R=anchor apple and identifier \"com.apple.dt.Xcode\"", xcode])
         try await run(.path("/usr/bin/env"), [
@@ -427,28 +474,37 @@ extension VMDeployment {
         }
         try Task.checkCancellation()
         settings.vmSetup?.step = "Copying and verifying Xcode"
-        try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
         try await VMImage.withCleanup {
-            try await reserveGuest()
-            try storage.checkActive()
-            settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
-                : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
-            try await run(.path("/usr/bin/env"), [
-                "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
-                scripts.appending(path: "provision-public-vm.sh").path,
-                directory.path, tools.path, app.path, "--download-runner", "--accept-guest-xcode-license"
-            ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
+            try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
+            settings.vmSetup?.step = "Downloading and verifying the Actions runner"
+            try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
+            try await usingGuest {
+                try storage.checkActive()
+                settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
+                    : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
+                try await run(.path("/usr/bin/env"), [
+                    "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
+                    scripts.appending(path: "provision-public-vm.sh").path,
+                    directory.path, tools.path, app.path, runner.path, "--accept-guest-xcode-license"
+                ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
+            }
         } cleanup: {
             try storage.checkActive()
-            do { try FileManager.default.removeItem(at: tools) }
-            catch CocoaError.fileNoSuchFile {}
+            var errors = [String]()
+            for file in [tools, runner] {
+                do { try FileManager.default.removeItem(at: file) }
+                catch CocoaError.fileNoSuchFile {}
+                catch { errors.append("\(file.lastPathComponent): \(error.localizedDescription)") }
+            }
+            if !errors.isEmpty { throw HostSettingsError(errors.joined(separator: "\n")) }
         }
         try Task.checkCancellation()
         try storage.checkActive()
         settings.vmSetup?.step = "Building the compiler cache"
-        try await reserveGuest()
-        try storage.checkActive()
-        try await VMImage(root: directory).publishCache()
+        try await usingGuest {
+            try storage.checkActive()
+            try await VMImage(root: directory).publishCache()
+        }
     }
 }
 #endif

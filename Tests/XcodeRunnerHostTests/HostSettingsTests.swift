@@ -1,6 +1,7 @@
 import AppKit
 import ComputeKit
 import CoreGraphics
+import Darwin
 import Foundation
 import Network
 import Synchronization
@@ -268,6 +269,7 @@ struct HostSettingsTests {
         #expect(!activated)
         let report = HostSettingsReport(settings)
         #expect(report.vmSetup == nil)
+        #expect(report.vmSetupWarning == nil)
         #expect(report.vmReplacement?.notice == settings.vmSetup?.notice)
         struct LegacyVMReport: Decodable {
             let vmSetup: VMSetupStatus?
@@ -305,7 +307,7 @@ struct HostSettingsTests {
         for name in inputs { try Data([1]).write(to: directory.appending(path: name)) }
         let storage = try VMStorage(initial: directory, record: root.appending(path: "selection.json"))
         let deployment = VMDeployment(initial: directory, repositoryID: 7, coordinator: nil, pairing: UUID())
-        let candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory))
+        var candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory))
         let guests = PublicRunnerStatus.supportedVMCounts.map { directory.appending(path: VMGuestInfo.directoryName($0)) }
         for guest in guests {
             try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: false)
@@ -313,6 +315,11 @@ struct HostSettingsTests {
         }
         try candidate.checkStorageAndDiscardGuests()
         #expect(guests.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        try FileManager.default.createDirectory(at: guests[0], withIntermediateDirectories: false)
+        for file in try VMFiles.guestSources(in: directory) {
+            #expect(clonefile(file.path, guests[0].appending(path: file.lastPathComponent).path, UInt32(CLONE_NOFOLLOW)) == 0)
+        }
+        try candidate.checkStorageAndDiscardGuests()
         try FileManager.default.createDirectory(at: guests[1], withIntermediateDirectories: false)
         let interrupted = guests[1].appending(path: "keep-until-inputs-are-valid")
         try Data([1]).write(to: interrupted)
@@ -320,6 +327,8 @@ struct HostSettingsTests {
         #expect(throws: HostSettingsError.self) { try candidate.checkStorageAndDiscardGuests() }
         #expect(try Data(contentsOf: interrupted) == Data([1]))
         try Data([1]).write(to: directory.appending(path: "Cache.asif"))
+        #expect(throws: HostSettingsError.self) { try candidate.checkStorageAndDiscardGuests() }
+        candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: candidate.image)
         try candidate.checkStorageAndDiscardGuests()
         try FileManager.default.moveItem(at: directory, to: root.appending(path: "Original"))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -509,6 +518,7 @@ struct HostSettingsTests {
         let acquired = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()
         defer { idle.continuation.finish(); cleaned.continuation.finish(); release.continuation.finish() }
+        var cleanupFinished = false
         let old = Task {
             try await slot.runIfAvailable {
                 try await VMImage.withCleanup {
@@ -518,23 +528,30 @@ struct HostSettingsTests {
                 } cleanup: {
                     cleaning.continuation.yield()
                     for await _ in cleaned.stream { break }
+                    cleanupFinished = true
                 }
             }
         }
         defer { old.cancel() }
         for await _ in started.stream { break }
         var admitted = false
+        var pressureChecked = false
         let waiting = Task {
             defer { acquired.continuation.finish() }
-            let reservation = try #require(try await host.pool.reserveVMForMaintenance(2))
-            defer { withExtendedLifetime(reservation) {} }
-            admitted = true
-            acquired.continuation.yield()
-            for await _ in release.stream { break }
+            try await VMDeployment.withGuestCapacity(in: host, number: 2, memoryPressure: {
+                pressureChecked = true
+                #expect(cleanupFinished)
+                return 0
+            }) {
+                admitted = true
+                acquired.continuation.yield()
+                for await _ in release.stream { break }
+            }
         }
         defer { waiting.cancel() }
         for await _ in cleaning.stream { break }
         #expect(!admitted)
+        #expect(!pressureChecked)
         if cancel { waiting.cancel() }
         cleaned.continuation.yield()
         try await old.value
@@ -548,6 +565,36 @@ struct HostSettingsTests {
         }
         try await host.pool.withSlot {}
         #expect(try host.pool.configuration()?.vmCount == 2)
+    }
+
+    @available(macOS 27, *)
+    @Test func guestCapacityReturnsSharedSlotsBetweenOperationsAndAfterFailure() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 0, shareSimulatorSlots: true))
+        let configuration = try host.pool.configuration()
+        var pressureChecks = 0
+        for fails in [false, true] {
+            let operation: VMDeployment.GuestOperation = {
+                let native = try await host.pool.reserveAvailableSlot()
+                #expect(native == nil)
+                if fails { throw HostSettingsError("The guest operation failed.") }
+            }
+            let pressure: @MainActor () -> Int32? = { pressureChecks += 1; return 0 }
+            if fails {
+                await #expect(throws: HostSettingsError.self) {
+                    try await VMDeployment.withGuestCapacity(in: host, number: 1, memoryPressure: pressure, operation: operation)
+                }
+            } else {
+                try await VMDeployment.withGuestCapacity(in: host, number: 1, memoryPressure: pressure, operation: operation)
+            }
+            // This represents Xcode copying, signature checks and downloading between physical guest operations.
+            try await host.pool.withSlot {}
+        }
+        #expect(pressureChecks == 2)
+        #expect(try host.pool.configuration() == configuration)
     }
 
     @available(macOS 27, *)
@@ -1471,10 +1518,12 @@ struct HostSettingsTests {
         #expect(report.runnerUnavailableReason == host.storageError)
 
         host.vmSetup = VMSetupStatus(error: "Could not verify the image.")
+        #expect(HostSettingsReport(host).vmSetupWarning == nil)
         #expect(HostSettingsReport(host).vmSetup?.error == "Could not verify the image.")
         try await base.configureHosted(.init(vmCount: 1))
         await host.refreshPoolStatus()
         let vmOnly = HostSettingsReport(host)
+        #expect(vmOnly.vmSetupWarning == "Set Concurrent VMs to Off and save before setting up a new image.")
         #expect(vmOnly.vmSetup?.error == "Could not verify the image.")
         #expect(vmOnly.poolStatus?.configuration.vmCount == 1)
     }

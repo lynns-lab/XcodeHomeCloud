@@ -74,8 +74,13 @@ extension HostSettingsReport {
         return count == 1 ? "1 GitHub runner needs attention." : "\(count) GitHub runners need attention."
     }
 
+    var vmSetupWarning: String? {
+        guard vmSetup != nil, (poolStatus?.configuration.vmCount ?? 0) > 0 else { return nil }
+        return "Set Concurrent VMs to Off and save before setting up a new image."
+    }
+
     fileprivate var jobWarnings: [String] {
-        var warnings = [runnerServiceWarning, vmError].compactMap { $0 }
+        var warnings = [runnerServiceWarning, vmError, vmSetupWarning].compactMap { $0 }
         if let xcodeError { warnings.append(xcodeError) }
         else if savedXcodeIsMissing { warnings.append("The saved Xcode is no longer installed.") }
         if let xcodeStorageWarning { warnings.append(xcodeStorageWarning) }

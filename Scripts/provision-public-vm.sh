@@ -2,6 +2,34 @@
 # Provision a fresh macOS installation. No account, source checkout or credential from the physical Mac is copied.
 set -euo pipefail
 umask 077
+
+# The checksum is from the actions/runner v2.339.0 release for macOS arm64.
+matches_release() {
+    [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
+}
+download_runner() {
+    local runner=$1 archive=actions-runner-osx-arm64-2.339.0.tar.gz
+    local cached="$HOME/Library/Application Support/XcodeRunnerKit.noindex/Downloads/$archive"
+    if [[ ! -f "$cached" ]] || ! cp "$cached" "$runner" || ! matches_release "$runner"; then
+        curl -q --connect-timeout 30 --max-time 900 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$runner" "https://github.com/actions/runner/releases/download/v2.339.0/$archive"
+    fi
+}
+require_runner() {
+    matches_release "$1" || {
+        echo "The Actions runner archive does not match the pinned release." >&2
+        return 1
+    }
+}
+# The host can download and verify this input before borrowing a shared VM slot.
+if [[ ${1:-} == --prepare-runner ]]; then
+    if [[ $# -ne 2 ]]; then echo "Usage: $0 --prepare-runner NEW_ARCHIVE" >&2; exit 2; fi
+    if [[ -e $2 || -L $2 ]]; then echo "Choose a new runner archive file." >&2; exit 2; fi
+    download_runner "$2"
+    require_runner "$2"
+    exit
+fi
+
 # Resolve only CoreSimulator's installed images on this Mac. The paired Mac supplies build IDs, never file paths.
 runtime_images() {
     python3 - "$@" <<'PYTHON'
@@ -75,23 +103,12 @@ if [[ ${1:-} == --accept-guest-macos-license ]]; then
     shift
 fi
 if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
-# The checksum is from the actions/runner v2.339.0 release for macOS arm64.
-matches_release() {
-    [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
-}
 if [[ $runner == --download-runner ]]; then
     archive=actions-runner-osx-arm64-2.339.0.tar.gz
     runner="$temporary/$archive"
-    cached="$HOME/Library/Application Support/XcodeRunnerKit.noindex/Downloads/$archive"
-    if [[ ! -f "$cached" ]] || ! cp "$cached" "$runner" || ! matches_release "$runner"; then
-        curl -q --connect-timeout 30 --max-time 900 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --output "$runner" "https://github.com/actions/runner/releases/download/v2.339.0/$archive"
-    fi
+    download_runner "$runner"
 fi
-matches_release "$runner" || {
-    echo "The Actions runner archive does not match the pinned release." >&2
-    exit 1
-}
+require_runner "$runner"
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
 ditto "$app" "$temporary/XcodeHomeRunner.app"

@@ -138,6 +138,7 @@ private struct PublicVMSection: View {
         Section {
             if let setup = report.vmReplacement ?? report.vmSetup {
                 VMSetupRow(model: model, status: setup)
+                    .disabled(report.vmSetupWarning != nil)
             }
             if let maximum = report.maximumVMCount,
                maximum > 0 || report.vmSetup == nil || (report.poolStatus?.configuration.vmCount ?? 0) > 0 ||
@@ -163,7 +164,9 @@ private struct PublicVMSection: View {
             Text("Public VMs")
         } footer: {
             if report.vmError == nil {
-                if report.vmSetup == nil && report.vmReplacement == nil && report.maximumVMCount == 0 {
+                if let warning = report.vmSetupWarning {
+                    Text(warning)
+                } else if report.vmSetup == nil && report.vmReplacement == nil && report.maximumVMCount == 0 {
                     Text("VM setup requires Apple silicon, macOS 27 or later and an updated runner app.")
                 }
             }
