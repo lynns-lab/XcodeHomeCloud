@@ -1,4 +1,6 @@
 import Foundation
+import Darwin
+import Synchronization
 import RunnerBuildKit
 import Testing
 import XcodeHomeCloudKit
@@ -9,6 +11,67 @@ import XcodeRunnerKit
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func updateHandoffIgnoresQueuedWorkAndEndsWithItsLock() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try await settings.pool.configure(maximumConcurrentJobs: 1)
+        let (server, bridge) = serve(settings)
+        defer { server.stop() }
+        _ = try await bridge.request(.setPaused(true))
+        let waiter = try await settings.pool.enqueue(requestedAt: .now)
+        defer { try? waiter.withdraw() }
+        guard case .updateStatus(let waiting) = try await bridge.request(.getUpdateStatus) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(waiting.ready)
+        let descriptor = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(descriptor >= 0)
+        defer { close(descriptor) }
+        #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
+        #expect(try settings.isUpdatingHost())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let busy = Mutex(false)
+        try await settings.dispatch(operation, from: UUID(), includingManagedMacs: true, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { reply in
+            if case .operation(.busy) = reply { busy.withLock { $0 = true } }
+        })
+        #expect(busy.withLock { $0 })
+        #expect(flock(descriptor, LOCK_UN) == 0)
+        #expect(try !settings.isUpdatingHost())
+        #expect(settings.isPaused)
+    }
+
+    @Test func updateReadinessProtectsManagedRunnerTransfersAndExecutionLeases() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try await settings.pool.configure(maximumConcurrentJobs: 1)
+        let (server, bridge) = serve(settings)
+        defer { server.stop() }
+        _ = try await bridge.request(.setPaused(true))
+        let reservation = try #require(try await settings.pool.reserveAvailableSlot())
+        try await reservation.withDescriptor { _ in
+            let status = try await settings.updateStatus()
+            #expect(status.pending["nativeJobs"] == 1)
+            #expect(!status.ready)
+        }
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, client: .init(id: UUID(), name: "Client", key: Data()))
+        settings.operations.history.begin(run)
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 0)
+        settings.operations.history.record(.operation(.accepted(checkoutDirectory: "/checkout", outputDirectory: "/output", runner: "Other Mac")), for: run.id, runnerID: UUID())
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 1)
+        settings.operations.history.record(.operation(.exited(0)), for: run.id)
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 1)
+        settings.operations.history.record(.operation(.finished(cleanupWarning: nil)), for: run.id)
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 0)
+    }
+
     @Test func auditPreservesTheSettingsClientAcrossXPC() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

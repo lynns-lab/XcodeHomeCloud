@@ -1,0 +1,70 @@
+import ArgumentParser
+import Foundation
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+
+extension Host {
+    struct Update: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Install a signed XcodeHomeRunner app locally or on SSH destinations, one Mac at a time.",
+            discussion: "Connect as the runner account. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
+        )
+        @Argument(help: "The administrator-selected, signed XcodeHomeRunner.app.") var application: String?
+        @Argument(help: "SSH destinations. Omit to update this Mac.") var destinations: [String] = []
+        @Flag(help: "Update this Mac. Omit SSH destinations.") var local = false
+        @Flag(help: .hidden) var status = false
+        @Flag(help: .hidden) var identity = false
+
+        func validate() throws {
+            let reads = [status, identity].filter { $0 }.count
+            guard !(local && !destinations.isEmpty), reads <= 1, (reads == 0) == (application != nil), reads == 0 || destinations.isEmpty else {
+                throw ValidationError("Choose an app and optional SSH destinations.")
+            }
+        }
+
+        func run() async throws {
+            if identity { try HostApp.run(["update-identity"]) }
+            if status {
+                guard case .updateStatus(let report) = try await HostSettingsBridge().request(.getUpdateStatus) else {
+                    throw HostSettingsError("The installed host does not support update readiness.")
+                }
+                try write(report)
+                return
+            }
+            guard let application else { throw ValidationError("Choose an app.") }
+            let app = URL(filePath: application, relativeTo: .currentDirectory()).standardizedFileURL
+            guard Bundle(url: app)?.bundleIdentifier == "lynnpd.xcodehomerunner" else {
+                throw ValidationError("Choose an XcodeHomeRunner app bundle.")
+            }
+            let receiver = Data(PackageResources.update_host_py).base64EncodedString()
+            if destinations.isEmpty {
+                let options = try JSONEncoder().encode(["local", app.path]).base64EncodedString()
+                let code = try await HostTransfer.run("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, options])
+                guard code == 0 else { throw HostSettingsError("Host update exited with status \(code).") }
+                return
+            }
+            let verification = try JSONEncoder().encode(["verify", app.path]).base64EncodedString()
+            let checked = try await HostTransfer.run("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, verification])
+            guard checked == 0 else { throw HostSettingsError("Candidate verification exited with status \(checked).") }
+            // The complete archive is ready before any destination stops executing jobs.
+            let archive = try await HostTransfer.archive(of: app)
+            var failures: [String] = []
+            for destination in destinations {
+                do {
+                    print("Updating \(destination)…")
+                    fflush(nil)
+                    try archive.seek(toOffset: 0)
+                    let options = try JSONEncoder().encode(["receive", "XcodeHomeRunner.app"]).base64EncodedString()
+                    let command = "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' \(receiver) \(options)"
+                    let code = try await HostTransfer.run("/usr/bin/ssh", ["-T", "--", destination, command], input: archive)
+                    guard code == 0 else { throw HostSettingsError("Host update exited with status \(code).") }
+                } catch { failures.append("\(destination): \(error.localizedDescription)") }
+            }
+            if !failures.isEmpty { throw HostSettingsError(failures.joined(separator: "\n")) }
+        }
+
+        private func write(_ value: some Encodable) throws {
+            try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(value) + Data("\n".utf8))
+        }
+    }
+}

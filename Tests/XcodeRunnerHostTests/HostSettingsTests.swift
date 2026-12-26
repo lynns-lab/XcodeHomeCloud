@@ -366,9 +366,14 @@ struct HostSettingsTests {
             try await RunnerWorkload.checks.pool(in: pool).withSlot {}
             try slot.consume(7)
             slot.release()
+            #expect(controls.activeSlots.isEmpty)
+            let updating = try await host.updateStatus()
+            #expect(updating.pending["vmWorkers"] == 1)
+            #expect(!updating.ready)
             #expect(try await pool.reserveAvailableSlot() == nil)
             #expect(try await pool.excessVMs().isEmpty)
         }
+        #expect(controls.activeGuestWorkers == 0)
         // As above: a starting process can hold a copy of the job lock that the guest's cleanup released.
         try await waitUntil { try await pool.reserveAvailableSlot() != nil }
     }

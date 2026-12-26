@@ -4,7 +4,15 @@ umask 077
 
 usage="Usage: install-runner-host.sh APP [STORAGE_DIRECTORY]; drain jobs before updating"
 verify_only=0
-if [[ $# -gt 0 && "$1" == --verify-app ]]; then verify_only=1; shift; fi
+stage_only=0
+prepared=0
+if [[ $# -gt 0 ]]; then
+    case "$1" in
+        --verify-app) verify_only=1; shift ;;
+        --stage-only) stage_only=1; shift ;;
+        --install-staged) prepared=1; shift ;;
+    esac
+fi
 source_app=${1:?$usage}
 if [[ $# -gt 2 ]]; then echo "$usage" >&2; exit 2; fi
 identifier=lynnpd.xcodehomerunner
@@ -67,10 +75,23 @@ bootstrap_host() {
 }
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
-staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
+if [[ "$prepared" -eq 1 ]]; then
+    staging="$(cd "$(dirname "$source_app")" && pwd -P)"
+    if [[ "$(dirname "$staging")" != "$applications" || "$(basename "$staging")" != .runner-host.* || "$(basename "$source_app")" != XcodeHomeRunner.app ]]; then
+        echo "Install a staged bundle created by --stage-only in $applications." >&2
+        exit 1
+    fi
+else
+    staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
+fi
 trap 'rm -rf "$staging"' EXIT
-ditto "$source_app" "$staging/XcodeHomeRunner.app"
+if [[ "$prepared" -ne 1 ]]; then ditto "$source_app" "$staging/XcodeHomeRunner.app"; fi
 codesign --verify --strict "$staging/XcodeHomeRunner.app"
+if [[ "$stage_only" -eq 1 ]]; then
+    trap - EXIT
+    printf '%s\n' "$staging/XcodeHomeRunner.app"
+    exit 0
+fi
 if launchctl print "$domain/$identifier" >/dev/null 2>&1; then
     python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" "${ownership_locks[@]}"
     reloaded=1

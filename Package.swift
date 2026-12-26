@@ -94,7 +94,7 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "MCP", package: "swift-sdk"),
             ],
-            resources: [.embedInCode("install-xcode.py")],
+            resources: [.embedInCode("install-xcode.py"), .embedInCode("update-host.py")],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .executableTarget(

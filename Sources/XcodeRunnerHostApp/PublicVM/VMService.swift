@@ -41,6 +41,8 @@ final class PublicRunnerControls {
 
     let storage: VMStorage?
     var activeSlots: Set<Int> = []
+    var activeGuestWorkers = 0
+    var pendingFinishReports = 0
     var memoryPressure: Int32?
     var hostedCount: Int?
     weak var host: HostSettingsModel?
@@ -188,8 +190,12 @@ final class PublicRunnerControls {
         catch let refusal as HostSettingsError { throw refusal }
         catch {
             // The slot can be paused or disabled before it ever offers another guest.
-            finishRetry = Task { [weak self] in
-                defer { self?.finishRetry = nil }
+            controls.pendingFinishReports += 1
+            finishRetry = Task { [weak self, controls] in
+                defer {
+                    self?.finishRetry = nil
+                    controls.pendingFinishReports -= 1
+                }
                 while !Task.isCancelled {
                     do { try await HostLink.clock.sleep(for: PairedMacs.settingsInterval) } catch { return }
                     do { try await notify(); return }
@@ -317,6 +323,8 @@ final class PublicRunnerControls {
     }
 
     func withFreshGuest(_ operation: () async throws -> Void) async rethrows {
+        controls.activeGuestWorkers += 1
+        defer { controls.activeGuestWorkers -= 1 }
         release()
         state = .preparingVM
         // A job consumes the guest until the worker has stopped and discarded its files.

@@ -16,9 +16,14 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Configure the paired coordinator, its runners, and the local XcodeHomeRunner service.",
         subcommands: [
-            Status.self, Audit.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
+            Status.self, UpdateIdentity.self, Audit.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
         ]
     )
+
+    struct UpdateIdentity: ParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "update-identity", shouldDisplay: false)
+        func run() throws { try HostControl.write(try HostUpdateIdentity.current()) }
+    }
 
     /// Changes the same settings as the selected Mac's pane.
     /// `xcode-runner host settings` changes the same settings on this Mac, with a catalog of their types.

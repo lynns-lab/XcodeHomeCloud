@@ -26,6 +26,7 @@ package struct HostInstallation: Sendable {
 
     /// The limit a service's pool starts with until its settings change it.
     package static let defaultMaximumConcurrentJobs = 4
+    package static let workflowEngineVersion = "act-0.2.98-xrk9"
 
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit.noindex") }
     /// Runner installations of storage folders whose path contains whitespace.
@@ -58,6 +59,20 @@ package struct HostInstallation: Sendable {
     /// The running service and its runner service helpers hold this lock. It stays outside storage,
     /// so that the service can own its runners while it waits for a storage volume.
     package var ownershipLock: URL { hostRoot.appending(path: "runner-host.lock") }
+    package var updateHandoffLock: URL { hostRoot.appending(path: "host-update-handoff.lock") }
+
+    package func isUpdatingHost() throws -> Bool {
+        let descriptor = open(updateHandoffLock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return false }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { close(descriptor) }
+        var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        return query.l_type != F_UNLCK
+    }
+
     /// The storage that the service uses when none was chosen.
     package var defaultStorageDirectory: URL { hostRoot.appending(path: "Storage") }
 

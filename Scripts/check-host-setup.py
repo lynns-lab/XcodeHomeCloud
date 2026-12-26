@@ -81,6 +81,175 @@ def check_xcode_platform_setup():
             receiver["install_platform"]("iOS", {})
 
 
+
+def check_host_update():
+    receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
+    update = receiver["update"]
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback"):
+        with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            host = home / "Library/Application Support/XcodeRunnerKit.noindex"
+            installed = home / "Applications/XcodeHomeRunner.app"
+            source = root / "input/XcodeHomeRunner.app"
+            for app, text in ((source, "old" if scenario == "current" else "new"), (installed, "old")):
+                (app / "Contents/Helpers").mkdir(parents=True)
+                (app / "Contents/Helpers/xcode-runner").write_text(text)
+                setup = app / "Contents/Resources/HostSetup"
+                setup.mkdir(parents=True)
+                (setup / "install-runner-host.sh").write_text("installer")
+                (setup / "stop-runner-service.py").write_text("stop")
+            (host / "bin").mkdir(parents=True)
+            link = host / "bin/xcode-runner"
+            link.symlink_to(installed / "Contents/Helpers/xcode-runner")
+            plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
+            plist.parent.mkdir(parents=True)
+            plist.write_bytes(b"old plist")
+            stage = installed.parent / ".runner-host.fixture/XcodeHomeRunner.app"
+            identity = {"protocolVersion": 76, "executableIdentity": "new", "workflowEngine": "engine"}
+            old_identity = {**identity, "executableIdentity": "old"}
+            if scenario == "current":
+                identity = old_identity
+            paused = scenario == "paused"
+            events = []
+
+            def read(command):
+                if command[2:4] == ["storage", "status"]:
+                    return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
+                if command[-1] == "--identity":
+                    return identity
+                assert command[-1] == "--status", command
+                return {"identity": old_identity, "paused": paused}
+
+            def stage_app(command, **kwargs):
+                assert command[2] == "--stage-only", command
+                events.append("stage")
+                if scenario == "stage":
+                    raise subprocess.CalledProcessError(1, command)
+                shutil.copytree(source, stage)
+                return str(stage) + "\n"
+
+            def pause(tool, value):
+                events.append(("pause", value))
+
+            def handoff(tool, root):
+                assert stage.exists()
+                assert paused or events[-1] == ("pause", True)
+                events.append("handoff")
+                return object()
+
+            def run(command, **kwargs):
+                if command[0] == "/bin/bash":
+                    assert events[-1] == "handoff"
+                    events.append("install")
+                    previous = installed.with_name("XcodeHomeRunner.previous.app")
+                    os.replace(installed, previous)
+                    os.replace(stage, installed)
+                    plist.write_bytes(b"new plist")
+                    if scenario == "install":
+                        raise subprocess.CalledProcessError(1, command)
+                    if scenario == "interrupted":
+                        raise InterruptedError("interrupted")
+                elif command[0] == "/usr/bin/python3":
+                    events.append("stop")
+                else:
+                    assert command[:2] == ["/bin/launchctl", "bootstrap"], command
+                    events.append("bootstrap")
+                    if scenario == "rollback":
+                        raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 0)
+
+            def healthy(tool, expected):
+                if expected == identity and scenario in ("health", "rollback"):
+                    raise ValueError("startup failed")
+                assert Path(tool).read_text() == expected["executableIdentity"]
+                events.append("healthy")
+                return {}
+
+            with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
+                "signature": lambda *args: "TEAM", "read_json": read, "set_paused": pause,
+                "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
+            }), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
+                failure = None
+                try:
+                    update(source)
+                except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+                    failure = error
+            assert (failure is None) == (scenario in ("success", "current", "paused")), (scenario, failure)
+            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if failure is None and scenario != "current" else "old")
+            assert not stage.parent.exists(), (scenario, events)
+            if scenario == "stage":
+                assert events == ["stage"]
+            elif scenario == "current":
+                assert events == []
+            else:
+                assert events.index("stage") < events.index("handoff") < events.index("install")
+                if paused:
+                    assert not any(isinstance(event, tuple) and event[0] == "pause" for event in events)
+                elif scenario == "rollback":
+                    assert ("pause", False) not in events
+                    assert "Restoring the previous host also failed" in str(failure)
+                else:
+                    assert events[-2:] == [("pause", False), "released"], (scenario, events)
+                if failure:
+                    assert plist.read_bytes() == b"old plist"
+                    assert "bootstrap" in events
+                    if scenario != "rollback":
+                        assert "previous host was restored" in str(failure)
+
+    waiting = receiver["wait_for_handoff"]
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        samples = iter((False, True))
+        sampled = []
+
+        def readiness(_):
+            with (root / "host-update-handoff.lock").open("rb") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("Readiness was sampled without the handoff lock")
+            ready = next(samples)
+            sampled.append(ready)
+            return {"ready": ready, "pending": {"vmWorkers": int(not ready)}}
+
+        def after_busy(_):
+            with (root / "host-update-handoff.lock").open("rb") as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with patch.dict(waiting.__globals__, read_json=readiness), patch.object(time, "sleep", after_busy):
+            hold = waiting("unused", root)
+            assert sampled == [False, True]
+            hold.close()
+
+    verify = receiver["signature"]
+    with tempfile.TemporaryDirectory() as temporary:
+        app = Path(temporary)
+        (app / "Contents").mkdir()
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "lynnpd.xcodehomerunner", "CFBundleExecutable": "XcodeHomeRunner",
+        }))
+        with patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value="TeamIdentifier=TEAM\n"):
+            assert verify(app, "TEAM") == "TEAM"
+            try:
+                verify(app, "OTHER")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("A different signing team was accepted")
+        with patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value="Signature=adhoc\n"):
+            try:
+                verify(app)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("An ad hoc candidate was accepted")
+
+
+check_host_update()
+
 check_xcode_platform_setup()
 computer_name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True)
 if computer_name.returncode == 0:
@@ -1222,9 +1391,16 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert awake["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "-s"]
     (app / "Contents/MacOS/XcodeHomeRunner").write_text("updated executable")
     (setup / "install-github-runner.sh").write_text("updated setup script")
+    before_stage = launchctl_log.read_bytes()
+    staged = subprocess.check_output(["bash", str(scripts / "install-runner-host.sh"), "--stage-only", str(app)],
+                                     env=env, text=True).removesuffix("\n")
+    assert launchctl_log.read_bytes() == before_stage, "Preparing an update changed the live service"
+    assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     with (host / "storage.lock").open("rb") as coordinator:
         fcntl.flock(coordinator, fcntl.LOCK_EX)
-        subprocess.run(command, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+        subprocess.run(["bash", str(scripts / "install-runner-host.sh"), "--install-staged", staged],
+                       env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert not Path(staged).parent.exists()
     assert (applications / "XcodeHomeRunner.previous.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
     assert (applications / "XcodeHomeRunner.previous.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"

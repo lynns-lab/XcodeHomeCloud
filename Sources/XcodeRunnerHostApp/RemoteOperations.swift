@@ -88,6 +88,9 @@ final class RemoteOperations {
     }
     // A superseded connection can still reference the request after its last valid hold ends.
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
+    private(set) var activeOperations = 0
+    private(set) var activeCleanup = 0
+    var activeDispatches = 0
     private var nextRunnerIndex = 0
     private var nextGitHubRunnerIndex = 0
 
@@ -315,8 +318,12 @@ final class RemoteOperations {
     ) -> AsyncStream<[String]> {
         let (finished, result) = AsyncStream<[String]>.makeStream(bufferingPolicy: .bufferingNewest(1))
         // The operation can release its reservation even if the deletion is still in progress.
+        activeCleanup += 1
         Task { [operationStorage] in
-            defer { withExtendedLifetime(activity) {} }
+            defer {
+                activeCleanup -= 1
+                withExtendedLifetime(activity) {}
+            }
             let warnings = await operationStorage.finish(folders, workflowMayHaveStarted: workflowMayHaveStarted)
             for warning in warnings { print(warning) }
             result.yield(warnings)
@@ -349,6 +356,9 @@ final class RemoteOperations {
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
+        guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let cacheStorage = storage, let storage = jobStorage else {
             throw HostAvailability.unavailable("\(HostPane.macName) has not prepared its storage.")
         }
@@ -581,6 +591,9 @@ final class RemoteOperations {
     }
 
     func withArchiveWorkspace<Value>(_ operation: (URL, Int32) async throws -> Value) async throws -> Value {
+        guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let storage else { throw HostSettingsError("No build storage available.") }
         try await Self.requireStorage(storage)
         let allocation = try await operationStorage.prepare(in: storage, repository: "Distribution", workflow: false)
@@ -622,6 +635,10 @@ final class RemoteOperations {
         if pending {
             throw HostSettingsError("A macOS job still needs cleanup. Close tools using its files and restart the Mac before moving storage.")
         }
+    }
+
+    func pendingCleanupForUpdate() async throws -> Int {
+        try await operationStorage.pendingCleanupForUpdate()
     }
 
     func recoverLeftovers(macOSStorage: HostInstallation.Storage? = nil) async {
@@ -721,7 +738,7 @@ final class RemoteOperations {
         return name
     }
 
-    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act") }
+    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/\(HostInstallation.workflowEngineVersion)/xrk-act") }
 
     func route(for workflow: WorkflowInvocation, jobXcode: String? = nil) async throws -> (labels: [String], workload: RunnerWorkload) {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
@@ -1053,6 +1070,18 @@ private actor RemoteOperationStorage {
     // identity when copied, even if its path changes during migration.
     private func records(for imageUUID: String?) -> URL {
         imageUUID.map { records.appending(path: "Images").appending(component: $0) } ?? records
+    }
+
+    func pendingCleanupForUpdate() throws -> Int {
+        func entries(_ directory: URL) throws -> [URL] {
+            do { return try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+            catch CocoaError.fileReadNoSuchFile { return [] }
+        }
+        var count = try entries(records).count { UUID(uuidString: $0.lastPathComponent) != nil }
+        for image in try entries(records.appending(path: "Images")) {
+            count += try entries(image).count { UUID(uuidString: $0.lastPathComponent) != nil }
+        }
+        return count
     }
 
     func hasImageReceipts(for uuid: String? = nil) throws -> Bool {
@@ -1456,6 +1485,12 @@ extension HostSettingsModel {
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
+        guard try !isUpdatingHost() else {
+            try await reply(.operation(.busy))
+            return
+        }
+        operations.activeDispatches += 1
+        defer { operations.activeDispatches -= 1 }
         do {
             if includingManagedMacs, management.client(client) == nil {
                 throw HostSettingsError("The paired Mac pairing changed.")

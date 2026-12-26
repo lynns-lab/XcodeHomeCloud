@@ -50,6 +50,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])
     case setPaused(Bool)
+    case getUpdateStatus
 }
 
 package enum HostSettingsBridgeResponse: Codable, Sendable {
@@ -58,4 +59,53 @@ package enum HostSettingsBridgeResponse: Codable, Sendable {
     case saved
     case cleanupFailed(String)
     case vmCapacity(Int)
+    case updateStatus(HostUpdateStatus)
+}
+
+/// The local updater compares this with the candidate app before stopping the service.
+package struct HostUpdateIdentity: Codable, Sendable, Equatable {
+    package let protocolVersion: Int
+    package let executableIdentity: String
+    package let workflowEngine: String
+    package let sourceCommit: String?
+    package let builtAt: String?
+    package let hasUncommittedChanges: Bool?
+
+    package init(protocolVersion: Int, executableIdentity: String, workflowEngine: String, sourceCommit: String?, builtAt: String?, hasUncommittedChanges: Bool?) {
+        self.protocolVersion = protocolVersion
+        self.executableIdentity = executableIdentity
+        self.workflowEngine = workflowEngine
+        self.sourceCommit = sourceCommit
+        self.builtAt = builtAt
+        self.hasUncommittedChanges = hasUncommittedChanges
+    }
+}
+
+/// A fresh local sample. Queued submissions do not prevent an update.
+package struct HostUpdateStatus: Codable, Sendable {
+    package let identity: HostUpdateIdentity
+    package let paused: Bool
+    package let pending: [String: Int]
+    package var ready: Bool { paused && pending.values.allSatisfy { $0 == 0 } }
+
+    package init(identity: HostUpdateIdentity, paused: Bool, pending: [String: Int]) {
+        self.identity = identity
+        self.paused = paused
+        self.pending = pending
+    }
+
+    private enum CodingKeys: String, CodingKey { case identity, paused, pending, ready }
+    package init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try container.decode(HostUpdateIdentity.self, forKey: .identity)
+        paused = try container.decode(Bool.self, forKey: .paused)
+        pending = try container.decode([String: Int].self, forKey: .pending)
+    }
+    package func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(identity, forKey: .identity)
+        try container.encode(paused, forKey: .paused)
+        try container.encode(pending, forKey: .pending)
+        try container.encode(ready, forKey: .ready)
+    }
 }

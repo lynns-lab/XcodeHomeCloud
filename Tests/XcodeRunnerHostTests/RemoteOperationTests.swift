@@ -414,6 +414,9 @@ extension HostPairingTests {
         }
         try await waitUntil { received.text.contains("started\n") }
         #expect(activities.active == 1)
+        let updating = try await host.updateStatus()
+        #expect(updating.pending["clientOperations"] == 1)
+        #expect(updating.pending["cleanupRecords"] == 1)
         #expect(received.text.contains("folder: 0\n"))
         let runningFolders = remoteFolders(in: storage)
         let recovering = managedMac(at: root)
@@ -440,6 +443,10 @@ extension HostPairingTests {
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
         try await waitForObservation { activities.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)
+        let drained = try await host.updateStatus()
+        #expect(drained.pending["clientOperations"] == 0)
+        #expect(drained.pending["clientCleanup"] == 0)
+        #expect(drained.pending["cleanupRecords"] == 0)
 
         await host.management.shutDown()
     }

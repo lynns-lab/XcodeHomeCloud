@@ -13,6 +13,27 @@ Before installing, rename the `XcodeRunnerKit` folders under `~/Library/Applicat
 
 If the XcodeHomeRunner service fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Service logs are under `~/Library/Application Support/XcodeRunnerKit.noindex/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
 
+## Replace the host app from the CLI
+
+Use the new signed app's bundled CLI. Supply a local app chosen by the administrator and SSH destinations for the runner accounts:
+
+```sh
+runner=/path/to/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
+"$runner" host update /path/to/XcodeHomeRunner.app runner@mac-a.local runner@mac-b.local
+```
+
+To replace the service on this Mac, omit the destinations or use `--local`:
+
+```sh
+"$runner" host update --local /path/to/XcodeHomeRunner.app
+```
+
+The command updates one destination at a time. If the selected signature is already running, it leaves execution alone. It receives and verifies the complete candidate before pausing that Mac's execution. It then waits for its execution leases, GitHub reservations, checkout and result transfers, and worker cleanup. On a coordinator this includes accepted runs on other Macs; queued build and test submissions do not block the update. Other runner Macs keep working.
+
+The command verifies an Apple certificate signature from the installed app's team. It keeps the existing storage and pairings and preserves a pause that was already set. A local handoff lock prevents new coordinator transfers between the final readiness check and verification of the replacement service. The lock is released when the updater exits. After startup, the service must report the selected app's signature identifier. If installation or startup fails, the command restores the previous app, LaunchAgent and CLI link, verifies the old service and reports failure. If restoration also fails, it reports both failures and leaves execution paused for recovery. Check the service logs and the retained `XcodeHomeRunner.previous.app` before resuming.
+
+Both the running and candidate app must support this update API, use the same pairing protocol and read the same saved settings format. For the first rollout of this API, or a protocol change, use the installation procedure above. Keep the workflow engine matching the app installed on runners that execute submitted workflows. This command replaces the physical Mac's host app; it does not change Xcode or the trusted public VM template. Update and verify those components through their own setup procedures before enabling incompatible workloads. An SSH disconnect or a normal interrupt attempts to restore the host's prior state; after a forced process kill or power loss, inspect the service and pause state before continuing the rollout.
+
 ## Service status JSON
 
 `host status` and `host status --mac NAME` report the target’s fields at the top level, including `.runners`, `.runnerSlots` and `.activeStorageDirectory`. Check `.status` and `.readAt` on a managed runner because an offline Mac may have a cached report. Missing `.runners` means the count is unknown. An empty array means the Mac reported no services. Scripts that support older clients can read `(.settings // .)` in jq.
