@@ -77,6 +77,7 @@ final class GitHubJobDispatch {
     let workload: RunnerWorkload?
     @ObservationIgnored weak var host: HostSettingsModel?
     @ObservationIgnored weak var audit: AuditLog?
+    @ObservationIgnored private var handoffResume: Task<Void, Never>?
     var runnerOrder: (() -> [UUID])?
 
     private let now: () -> Date
@@ -578,7 +579,24 @@ final class GitHubJobDispatch {
     }
 
     func schedule() {
-        do { if try host?.isUpdatingHost() == true { return } }
+        do {
+            if let host, try host.isUpdatingHost() {
+                if handoffResume == nil {
+                    let installation = host.installation
+                    handoffResume = Task { [weak self] in
+                        do {
+                            try await installation.waitForUpdateHandoffRelease()
+                            self?.handoffResume = nil
+                            self?.schedule()
+                        } catch {
+                            self?.handoffResume = nil
+                            if let self { for intake in self.intakes.values { intake.failure = error } }
+                        }
+                    }
+                }
+                return
+            }
+        }
         catch {
             for intake in intakes.values { intake.failure = error }
             return

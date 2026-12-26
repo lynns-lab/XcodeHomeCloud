@@ -40,6 +40,7 @@ final class PublicRunnerControls {
     }
 
     let storage: VMStorage?
+    let pairingID: UUID?
     var activeSlots: Set<Int> = []
     var activeGuestWorkers = 0
     var pendingFinishReports = 0
@@ -60,8 +61,9 @@ final class PublicRunnerControls {
         host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleCoordinator || coordinatorChanged
     }
 
-    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
+    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil, pairingID: UUID? = nil) {
         self.pinnedRepositoryID = pinnedRepositoryID
+        self.pairingID = pairingID
         self.storage = storage
         self.installation = installation
         isPaused = installation.isPaused()
@@ -350,6 +352,7 @@ final class PublicRunnerControls {
             return
         }
         defer { withExtendedLifetime(guest) {} }
+        try controls.checkAdmission(slot: number)
         try await withFreshGuest {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { try await operation() }
@@ -448,7 +451,7 @@ extension VMImage {
                 SharedCompilerCache.log.notice("Runner storage unavailable. Serving public jobs from the coordinator cache.")
             }
         }
-        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
+        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID, pairingID: pairing)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }

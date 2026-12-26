@@ -22,7 +22,10 @@ extension HostSettingsModel {
     }
 
     func configureReleaseCloud(_ action: ReleaseCloudAction) async throws -> ReleaseKeyReport {
-        try await AuditOperation.$current.withValue(.init()) {
+        guard try !isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+        signingRequests += 1
+        defer { signingRequests -= 1 }
+        return try await AuditOperation.$current.withValue(.init()) {
             let steps = Mutex<[ReleaseKeychain.RecoveryStep]>([])
             var outcome = "refused"
             defer {

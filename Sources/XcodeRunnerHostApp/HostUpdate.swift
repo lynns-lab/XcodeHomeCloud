@@ -52,17 +52,17 @@ extension HostSettingsModel {
         let updatePauseID = try installation.updatePauseID()
         if pools.values.allSatisfy({ $0.activeJobCount == 0 }),
            (vmControls?.activeGuestWorkers ?? 0) == 0, (vmControls?.pendingFinishReports ?? 0) == 0 {
-            let publicSlots = github.dispatch.restoredSlots(on: management.hostID)
-            if !publicSlots.isEmpty {
+            let publicSlots = github.dispatch.restoredSlots(on: try publicVMPairingForUpdate())
+            if !publicSlots.isEmpty, vmControls != nil || vmError != nil {
                 let configuration = try pool.configuration()
                 let sharedSlotsUnavailable = configuration?.shareSimulatorSlots == true && configuration?.maximumConcurrentJobs == 0
                 let limit = sharedSlotsUnavailable ? 0 : min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0)
-                if vmControls?.isPaused != false || publicSlots.contains(where: { $0 > limit }) {
-                    throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs and enable their previous slots before updating.")
+                if vmControls?.isPaused != false || vmControls?.repositories.isEmpty != false || publicSlots.contains(where: { $0 > limit }) {
+                    throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs, select their repositories, and enable their previous slots before updating.")
                 }
             }
         }
-        let restoredLocalAssignments = github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
+        let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()
         if isPaused, updatePauseID == nil, restoredLocalAssignments,
            pools.values.allSatisfy({ $0.activeJobCount == 0 }), (vmControls?.activeGuestWorkers ?? 0) == 0,
            (vmControls?.pendingFinishReports ?? 0) == 0, nativeFinishReports == 0 {
@@ -96,7 +96,7 @@ extension HostSettingsModel {
             "runtimeInstallations": simulatorRuntimes.activeCount,
             "nativeStorage": nativeStorageWorkForUpdate,
         ]
-        let readiness: HostUpdateReadiness = updateNeedsExecution ? .waitingForExecution
+        let readiness: HostUpdateReadiness = try updateNeedsExecution() ? .waitingForExecution
             : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining
         if let id, readiness == .ready { try commitIdleHandoff(id) }
         return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending, hostState: hostState.rawValue, updatePauseID: updatePauseID, readiness: readiness)
@@ -113,10 +113,26 @@ extension HostSettingsModel {
         }
     }
 
-    var updateNeedsExecution: Bool {
-        management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
+    func updateNeedsExecution() throws -> Bool {
+        try management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
             distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
-            github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
+            hasRestoredLocalAssignmentsForUpdate()
+    }
+
+    private func publicVMPairingForUpdate() throws -> UUID {
+        if let id = vmControls?.pairingID { return id }
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            return try VMDeployment.load(in: installation)?.pairing ?? management.hostID
+        }
+        #endif
+        return management.hostID
+    }
+
+    private func hasRestoredLocalAssignmentsForUpdate() throws -> Bool {
+        let publicID = try publicVMPairingForUpdate()
+        return github.native.values.contains { $0.hasRestoredAssignments(on: management.hostID) } ||
+            github.dispatch.hasRestoredAssignments(on: publicID)
     }
 
     func executionPauseAvailability() throws -> HostAvailability {

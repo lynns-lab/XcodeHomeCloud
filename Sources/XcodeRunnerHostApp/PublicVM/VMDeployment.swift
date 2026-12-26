@@ -21,6 +21,12 @@ import XcodeRunnerVM
     let coordinator: UUID?
     let pairing: UUID
 
+    static func load(in installation: HostInstallation) throws -> Self? {
+        do {
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: installation.hostRoot.appending(path: "public-vm.json")))
+        } catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
     static func capacity(memory: UInt64) -> Int {
         guard memory > 0 else { return 0 }
         return Int(min(2, ProcessInfo.processInfo.physicalMemory / memory))
@@ -53,9 +59,7 @@ import XcodeRunnerVM
         guard record?.coordinator?.needsPairing != true else { throw HostLinkError.rejected }
         let coordinator = record?.coordinator?.id
         let pool = HostExecutionPool(directory: installation.poolDirectory)
-        let previous: Self?
-        do { previous = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
-        catch CocoaError.fileReadNoSuchFile { previous = nil }
+        let previous = try load(in: installation)
         let deployment = Self(initial: initial, repositoryID: repositoryID, coordinator: coordinator,
                               pairing: identity(for: coordinator, localID: record?.hostID, previous: previous))
         let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, installation: installation)
@@ -81,13 +85,10 @@ import XcodeRunnerVM
         let file = installation.hostRoot.appending(path: "public-vm.json")
         while !Task.isCancelled {
             do {
-                let data: Data
-                do { data = try Data(contentsOf: file) }
-                catch CocoaError.fileReadNoSuchFile {
+                guard let saved = try load(in: installation) else {
                     await waitForSetup(settings, file: file)
                     continue
                 }
-                let saved = try JSONDecoder().decode(Self.self, from: data)
                 try settings.management.restorePairingsIfNeeded()
                 let coordinator = settings.management.coordinator
                 guard coordinator?.id == saved.coordinator else {

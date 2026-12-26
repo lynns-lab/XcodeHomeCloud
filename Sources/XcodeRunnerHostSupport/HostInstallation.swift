@@ -86,7 +86,7 @@ package struct HostInstallation: Sendable {
     private static func updateHandoffState(_ descriptor: Int32) throws -> UpdateHandoffState {
         var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
         guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        guard query.l_type != F_UNLCK else { return .idle }
+        guard query.l_type == F_WRLCK else { return .idle }
         let contents = try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).readToEnd() ?? Data()
         guard let id = UUID(uuidString: String(decoding: contents.dropFirst(), as: UTF8.self)) else {
             throw HostSettingsError("The host update handoff record is invalid.")
@@ -95,6 +95,28 @@ package struct HostInstallation: Sendable {
         case 0x50: return .preparing(id)
         case 0x41: return .committed(id)
         default: throw HostSettingsError("The host update handoff phase is invalid.")
+        }
+    }
+
+    /// Wait on the receiver's lease without polling or blocking the actor's executor.
+    package func waitForUpdateHandoffRelease() async throws {
+        let path = updateHandoffLock.path
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            DispatchQueue.global(qos: .utility).async {
+                let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+                guard descriptor >= 0 else {
+                    if errno == ENOENT { continuation.resume(); return }
+                    continuation.resume(throwing: POSIXError(.init(rawValue: errno) ?? .EIO))
+                    return
+                }
+                defer { close(descriptor) }
+                while flock(descriptor, LOCK_SH) != 0 {
+                    if errno == EINTR { continue }
+                    continuation.resume(throwing: POSIXError(.init(rawValue: errno) ?? .EIO))
+                    return
+                }
+                continuation.resume()
+            }
         }
     }
 

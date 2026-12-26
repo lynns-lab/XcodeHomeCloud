@@ -111,7 +111,7 @@ def wait_for_handoff(tool, root, update_id):
         time.sleep(0.25)
 
 
-def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False):
+def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False, report_progress=True):
     deadline = time.monotonic() + timeout
     failure = None
     previous = None
@@ -134,7 +134,7 @@ def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False):
             if wait_while_preparing:
                 # A responding replacement can still be mounting or preparing valid storage.
                 deadline = time.monotonic() + timeout
-            if previous != state:
+            if report_progress and previous != state:
                 print("Waiting for host startup: " + state, flush=True)
                 previous = state
         if time.monotonic() >= deadline:
@@ -277,7 +277,7 @@ def update(source):
                             time.sleep(1)  # launchd can briefly retain a booted-out service.
                             result = subprocess.run(bootstrap)
                         result.check_returncode()
-                        wait_for_host(cli(installed), current["identity"])
+                        wait_for_host(cli(installed), current["identity"], report_progress=False)
                         phase = UpdatePhase.RESTORED
                     except BaseException as rollback:
                         phase = UpdatePhase.RECOVERY_REQUIRED

@@ -84,8 +84,7 @@ extension Host {
             guard checked == 0 else { throw HostSettingsError("Candidate verification exited with status \(checked).") }
             // The complete archive is ready before any destination stops executing jobs.
             let archive = try await HostTransfer.archive(of: app)
-            var failures: [String] = []
-            for destination in destinations {
+            for (index, destination) in destinations.enumerated() {
                 do {
                     print("Updating \(destination)…")
                     fflush(nil)
@@ -94,9 +93,12 @@ extension Host {
                     let command = "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' \(receiver) \(options)"
                     let code = try await HostTransfer.run("/usr/bin/ssh", ["-T", "--", destination, command], input: archive)
                     guard code == 0 else { throw HostSettingsError("Host update exited with status \(code).") }
-                } catch { failures.append("\(destination): \(error.localizedDescription)") }
+                } catch {
+                    let remaining = destinations.dropFirst(index + 1)
+                    let suffix = remaining.isEmpty ? "" : " Not attempted: " + remaining.joined(separator: ", ") + "."
+                    throw HostSettingsError("Stopped at \(destination): \(error.localizedDescription). Verify that host before continuing the rollout." + suffix)
+                }
             }
-            if !failures.isEmpty { throw HostSettingsError(failures.joined(separator: "\n")) }
         }
 
         private func write(_ value: some Encodable) throws {

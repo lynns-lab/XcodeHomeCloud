@@ -80,6 +80,10 @@ struct HostSettingsBridgeTests {
             Issue.record("A local upload was admitted during handoff")
         } catch { #expect(error.localizedDescription.contains("updated")) }
         do {
+            _ = try await settings.configureReleaseCloud(.enable)
+            Issue.record("Cloud key recovery was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
             _ = try await settings.manageReleaseKeys(.list)
             Issue.record("Local key management was admitted during handoff")
         } catch { #expect(error.localizedDescription.contains("updated")) }
@@ -110,7 +114,9 @@ struct HostSettingsBridgeTests {
         #expect(submitted.task == nil)
         #expect(submitted.issue != nil)
         #expect(flock(descriptor, LOCK_UN) == 0)
+        #expect(flock(descriptor, LOCK_SH | LOCK_NB) == 0)
         #expect(try !settings.isUpdatingHost())
+        #expect(flock(descriptor, LOCK_UN) == 0)
         #expect(settings.isPaused)
         _ = try await bridge.request(.setPaused(true))
         _ = try await bridge.request(.finishUpdate(updateID))
@@ -187,6 +193,8 @@ struct HostSettingsBridgeTests {
         #expect(storage.pending == nil)
     }
 
+    #if arch(arm64)
+    @available(macOS 27, *)
     @Test func updateReportsRestoredVMsWhoseSlotsCannotReconcile() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -195,17 +203,25 @@ struct HostSettingsBridgeTests {
         settings.hostState = .running
         settings.maximumVMCount = 2
         try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
-        let controls = PublicRunnerControls(installation: settings.installation)
+        let deploymentID = UUID()
+        let savedDeployment = VMDeployment(initial: root.appending(path: "Image"), repositoryID: nil, coordinator: nil, pairing: deploymentID)
+        try JSONEncoder().encode(savedDeployment).write(to: settings.installation.hostRoot.appending(path: "public-vm.json"))
+        let controls = PublicRunnerControls(installation: settings.installation, pairingID: deploymentID)
         controls.attach(to: settings, count: 2)
         settings.vmControls = controls
-        for (slot, paused, sharedZero) in [(1, true, false), (2, false, false), (1, false, true)] {
+        for (slot, paused, sharedZero, emptyRepositories) in [(1, true, false, false), (2, false, false, false), (1, false, true, false), (1, false, false, true)] {
+            try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+            controls.updateRepositories(emptyRepositories ? [] : [.init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public")])
             if sharedZero { try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 1, shareSimulatorSlots: true)) }
             let saved = """
-            {"running":[{"mac":"\(settings.management.hostID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
+            {"running":[{"mac":"\(deploymentID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
              "removals":{},"scaleSets":{"1":"coordinator"}}
             """
             try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
             try settings.github.dispatch.restore(in: root)
+            settings.vmControls = nil
+            #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+            settings.vmControls = controls
             await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
             do {
                 _ = try await settings.updateStatus()
@@ -214,6 +230,8 @@ struct HostSettingsBridgeTests {
             #expect(try settings.updateHealth().hostState == "Running")
         }
     }
+
+    #endif
 
     @Test func updateReportsCleanupThatCannotFinishWithoutIntervention() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

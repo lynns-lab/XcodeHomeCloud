@@ -549,7 +549,6 @@ extension HostPairingTests {
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         #expect(dispatch.activeAssignmentCount == 0)
         #expect(flock(handoff, LOCK_UN) == 0)
-        dispatch.schedule()
         let job = try await waiting
         #expect(dispatch.activeAssignmentCount == 1)
         #expect(try await host.updateStatus().pending["githubAssignments"] == 1)

@@ -1038,7 +1038,7 @@ final class HostSettingsModel {
     /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
     func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
         guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
-        guard !updateNeedsExecution else { return .waiting }
+        guard try !updateNeedsExecution() else { return .waiting }
         try installation.pauseForUpdate(id)
         refreshPause()
         return .acquired

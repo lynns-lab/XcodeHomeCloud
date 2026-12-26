@@ -299,6 +299,10 @@ def check_host_update():
         else:
             raise AssertionError("The updater accepted an unprepared host")
 
+    recovery_states = iter(("Preparing storage", "Running"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": next(recovery_states)}), patch.object(time, "sleep"), patch("builtins.print", side_effect=BrokenPipeError("disconnected")):
+        assert health("unused", {}, report_progress=False)["hostState"] == "Running"
+
     with patch.dict(health.__globals__, read_json=lambda _: (_ for _ in ()).throw(InterruptedError("interrupted"))):
         try:
             health("unused", {}, timeout=0)
