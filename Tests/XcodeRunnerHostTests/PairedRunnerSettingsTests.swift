@@ -16,13 +16,17 @@ import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
-    enum CompilerHandoff: CaseIterable { case recover, refusal, acknowledgedDisconnect, cancel, timeout }
+    enum CompilerHandoff: CaseIterable { case recover, repositoryRestoration, refusal, acknowledgedDisconnect, cancel, timeout }
 
     @Test(arguments: CompilerHandoff.allCases)
     func compilerContributionRetriesOnlyBeforeAcknowledgment(handoff scenario: CompilerHandoff) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"), github: { installation in
+            let client = GitHubClient { _ in throw URLError(.badURL) }
+            return GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()))
+        })
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
         defer { await closeAuditLogs(host, runner) }
         defer { await host.managedMacs.shutDown(); await runner.management.shutDown() }
@@ -44,6 +48,9 @@ extension HostPairingTests {
         let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) { request, reply, next in
             requests.withLock { $0 += 1 }
             if try await host.isUpdatingHost() {
+                return try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+            }
+            if scenario == .repositoryRestoration, await !host.github.hasRestored {
                 return try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
             }
             if scenario == .refusal { return try await reply(.refused("Contribution rejected")) }
@@ -72,13 +79,19 @@ extension HostPairingTests {
         } else {
             #expect(flock(lock.fileDescriptor, LOCK_UN) == 0)
             clock.advance(by: .milliseconds(250))
+            if scenario == .repositoryRestoration {
+                try await clock.waitForTimer(after: .milliseconds(250))
+                #expect(requests.withLock { $0 } == 2)
+                await host.github.restore()
+                clock.advance(by: .milliseconds(250))
+            }
             switch scenario {
-            case .recover: try await transfer.value
+            case .recover, .repositoryRestoration: try await transfer.value
             case .refusal: await #expect(throws: HostSettingsError.self) { try await transfer.value }
             case .acknowledgedDisconnect: await #expect(throws: HostLinkError.self) { try await transfer.value }
             case .cancel, .timeout: break
             }
-            #expect(requests.withLock { $0 } == 2)
+            #expect(requests.withLock { $0 } == (scenario == .repositoryRestoration ? 3 : 2))
             #expect(uploads.withLock { $0 } == (scenario == .refusal ? 0 : 1))
         }
     }

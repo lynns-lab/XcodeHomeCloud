@@ -15,6 +15,62 @@ private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, remove
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func anUnreadablePairingStoreCannotLeaveAssignmentsWaiting() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let peers = MemorySecretStore()
+        try peers.write(Data("unreadable".utf8))
+        let settings = host(HostInstallation(homeDirectory: root), managedStore: peers)
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try FileManager.default.createDirectory(at: settings.installation.hostRoot, withIntermediateDirectories: true)
+        let saved = """
+        {"running":[{"mac":"\(UUID())","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: "PublicVMRunners.json"))
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An unreadable pairing store left an assignment waiting indefinitely")
+        } catch { #expect(error.localizedDescription.contains("Could not read the paired Macs")) }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func aChangedCoordinatorRoleReportsItsOldRegistrations(publicVM: Bool, local: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let ownerID = local ? hostID : UUID()
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID,
+            coordinator: .init(id: UUID(), name: "New coordinator", key: Data(repeating: 1, count: 32)))))
+        let peers = MemorySecretStore()
+        if !local {
+            try peers.write(JSONEncoder().encode([PairedMac(pairing: .init(id: ownerID, name: "Previous worker", key: Data(repeating: 2, count: 32)), hostID: UUID())]))
+        }
+        let settings = host(HostInstallation(homeDirectory: root), managedStore: peers, managementStore: store)
+        defer { await settings.management.shutDown(); await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try FileManager.default.createDirectory(at: settings.installation.hostRoot, withIntermediateDirectories: true)
+        let saved = """
+        {"running":[{"mac":"\(ownerID)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        let name = publicVM ? "PublicVMRunners.json" : RunnerWorkload.checks.rawValue + "-runners.json"
+        try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: name))
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A former coordinator waited for a native report now sent to its new coordinator")
+        } catch { #expect(error.localizedDescription.contains("former coordinator role")) }
+        await #expect(throws: HostLinkError.rejected) {
+            try await settings.sharedCompilerCache.respond(to: .offer(.init(repository: 1, owner: 2, isPublic: true), []),
+                paired: { true }, ownsRunner: { _, _ in true },
+                reply: { _ in Issue.record("A managed worker accepted a coordinator cache contribution") }, next: { .packageEnd })
+        }
+        #expect(throws: HostSettingsError.self) { _ = try settings.pauseForUpdate(UUID()) }
+        #expect(try settings.installation.updatePauseID() == nil)
+    }
+
     @Test func aRegistryReadFailureCannotAuthorizeAnEmptyHandoff() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1415,11 +1471,12 @@ struct HostSettingsBridgeTests {
     }
 
     private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Coordinator",
-                      beginActivity: @escaping RunActivity.Begin = RunActivity.begin) -> HostSettingsModel {
+                      beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
+                      managedStore: MemorySecretStore = MemorySecretStore(), managementStore: MemorySecretStore = MemorySecretStore()) -> HostSettingsModel {
         HostSettingsModel(
             installation: installation, github: github,
-            management: HostManagement(store: MemorySecretStore(), name: name, advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .coordinator, browses: false), beginActivity: beginActivity
+            management: HostManagement(store: managementStore, name: name, advertises: false),
+            managedMacs: PairedMacs(store: managedStore, name: name, role: .coordinator, browses: false), beginActivity: beginActivity
         )
     }
 

@@ -915,6 +915,9 @@ final class SharedCompilerCache {
             return
         }
         if try settings?.isUpdatingHost() == true { throw HostAvailability.busy }
+        if currentCoordinator == nil, let settings, !settings.github.hasRestored || settings.github.isLoadingRepositories {
+            throw HostAvailability.busy
+        }
         incomingContributions += 1
         defer { incomingContributions -= 1 }
         try await receive(scope, manifests: manifests, paired: paired, ownsRunner: { ownsRunner($0, scope) }) { missing in

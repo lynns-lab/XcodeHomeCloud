@@ -1862,6 +1862,9 @@ extension GitHubHostSettings {
                 throw HostSettingsError("Could not restore GitHub assignments for \(jobs.workload?.rawValue ?? "public VMs"): \(error.localizedDescription) Resolve the saved runner registry before updating.")
             }
         }
+        if let coordinator = management?.coordinator, jobQueues.contains(where: { !$0.assignedMacs.isEmpty }) {
+            throw HostSettingsError("This Mac is now managed by \(coordinator.name), but still owns GitHub registrations from its former coordinator role. Reconcile those registrations on this Mac before updating.")
+        }
     }
 
     func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {

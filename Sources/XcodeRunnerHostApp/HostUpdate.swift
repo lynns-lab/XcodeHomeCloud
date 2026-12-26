@@ -59,6 +59,7 @@ extension HostSettingsModel {
 
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
+        try management.restorePairingsIfNeeded()
         try github.restoreJobQueuesForUpdate()
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
@@ -121,12 +122,13 @@ extension HostSettingsModel {
                 throw HostSettingsError("Public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating the coordinator.")
             }
         }
-        if managedMacs.pairingMessage == nil, management.errorMessage == nil {
-            let members = Set(managedMacs.macs.map(\.id)).union(localIDs)
-            let currentAssignments = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
-            if !currentAssignments.subtracting(members).isEmpty {
-                throw HostSettingsError("GitHub assignments belong to removed pairings. Reconcile their runner registrations before updating.")
+        let members = Set(managedMacs.macs.map(\.id)).union(localIDs)
+        let currentAssignments = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
+        if !currentAssignments.subtracting(members).isEmpty {
+            if let error = managedMacs.pairingMessage ?? management.errorMessage {
+                throw HostSettingsError("Could not match outstanding GitHub assignments to paired Macs: \(error) Restore the pairings and reconcile their runner registrations before updating.")
             }
+            throw HostSettingsError("GitHub assignments belong to removed pairings. Reconcile their runner registrations before updating.")
         }
         let publicSlots = github.dispatch.assignedSlots(on: publicID)
         let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
@@ -200,6 +202,7 @@ extension HostSettingsModel {
     }
 
     func updateNeedsExecution() throws -> Bool {
+        try management.restorePairingsIfNeeded()
         try github.restoreJobQueuesForUpdate()
         return try management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
             distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
