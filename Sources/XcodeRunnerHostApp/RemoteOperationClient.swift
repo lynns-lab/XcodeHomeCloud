@@ -529,8 +529,9 @@ enum RemoteOperationClient {
 
         private func suspendRetry() {
             if case .waiting(let deadline, let expiry) = retry {
-                expiry.cancel()
+                // Cancellation handlers can run synchronously and consume the remaining retry window.
                 retry = .suspended(until: deadline, since: HostLink.clock.now)
+                expiry.cancel()
             }
         }
 

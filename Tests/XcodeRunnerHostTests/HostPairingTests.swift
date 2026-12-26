@@ -22,15 +22,19 @@ final class ManualClock: HostDeadlineClock {
         var timers: [UUID: (deadline: Instant, completion: AsyncStream<Void>.Continuation)] = [:]
     }
     private let state = Mutex(State())
-    let minimumResolution = Duration.nanoseconds(1)
+    let minimumResolution: Duration = .nanoseconds(1)
     private let readings = AsyncStream<Instant>.makeStream()
     var now: Instant {
         let value = state.withLock { $0.now }
         readings.continuation.yield(value)
         return value
     }
-    let cancellations = AsyncStream<Instant>.makeStream()
+    private let cancelled: @Sendable (ManualClock, Instant) -> Void
     private let schedules = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    init(cancelled: @escaping @Sendable (ManualClock, Instant) -> Void = { _, _ in }) {
+        self.cancelled = cancelled
+    }
 
     func waitForCurrentTimeRead() async throws {
         let current = state.withLock { $0.now }
@@ -65,7 +69,7 @@ final class ManualClock: HostDeadlineClock {
         } onCancel: {
             let timer = self.state.withLock { $0.timers.removeValue(forKey: id) }
             timer?.completion.finish()
-            self.cancellations.continuation.yield(deadline)
+            self.cancelled(self, deadline)
         }
     }
 
