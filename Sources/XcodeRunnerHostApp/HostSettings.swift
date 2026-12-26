@@ -883,7 +883,7 @@ final class HostSettingsModel {
     private(set) var defaultPoolError: String?
     private(set) var simulatorPoolError: String?
     private(set) var configurationCleanupError: String?
-    var hasLoadedPoolStatus: Bool { poolAppliedGeneration != nil }
+    var hasLoadedPoolStatus: Bool { poolAppliedSample != nil }
     let hostDraft = HostSettingsDraft()
     private(set) var activeStorageDirectory: URL?
     var jobStorage: RunnerStorageSample?
@@ -1540,20 +1540,20 @@ final class HostSettingsModel {
         if poolError == nil { runnerDraft.pool.update(from: poolStatus?.configuration) }
     }
 
-    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status], generation: UInt64) {
+    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status], generation: UInt64, sample: UInt64) {
         var statuses = statuses
         let status = statuses.removeValue(forKey: .simulator)
         additionalPoolStatus = Dictionary(uniqueKeysWithValues: statuses.map { ($0.key.rawValue, $0.value) })
         poolStatus = status
         poolError = nil
-        poolAppliedGeneration = generation
+        poolAppliedSample = (generation, sample)
     }
 
-    private func admissionSnapshotFailed(_ error: any Error, generation: UInt64? = nil) {
+    private func admissionSnapshotFailed(_ error: any Error, generation: UInt64, sample: UInt64) {
         additionalPoolStatus = [:]
         poolStatus = nil
         poolError = "Could not read the execution pool: \(error.localizedDescription)"
-        poolAppliedGeneration = generation ?? poolSampleGeneration
+        poolAppliedSample = (generation, sample)
     }
 
     func admissionQueueDidChange() {
@@ -1563,7 +1563,7 @@ final class HostSettingsModel {
 
     private var sampledSlots: RunnerSlots {
         guard capacityObservation.minimum == nil, runnerStorageStatus != .unchecked,
-              poolAppliedGeneration == poolSampleGeneration else {
+              poolAppliedSample?.generation == poolSampleGeneration else {
             if let error = runnerStorageStatus.error ?? storageError {
                 return RunnerSlots(state: .unavailable, available: 0, reason: error)
             }
@@ -1577,17 +1577,19 @@ final class HostSettingsModel {
                            storageError: runnerStorageStatus.error ?? storageError)
     }
     private var poolSampleGeneration: UInt64 = 0
-    private var poolAppliedGeneration: UInt64?
+    private var poolAppliedSample: (generation: UInt64, sample: UInt64)?
     @ObservationIgnored private var poolReadSequence: UInt64 = 0
     @ObservationIgnored private let poolStatusReader: @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status]
     @ObservationIgnored private var poolRead: Task<Void, Never>?
     @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, sample: UInt64, continuation: AsyncStream<UInt64>.Continuation)] = [:]
 
     @discardableResult
-    private func readPoolSnapshot() async -> UInt64? {
+    private func readPoolSnapshot(minimum: UInt64? = nil) async -> UInt64? {
+        if let minimum, let applied = poolAppliedSample,
+           applied.generation == poolSampleGeneration, applied.sample >= minimum { return applied.sample }
         let id = UUID()
         let (events, continuation) = AsyncStream<UInt64>.makeStream()
-        poolReaders[id] = (poolSampleGeneration, poolReadSequence &+ 1, continuation)
+        poolReaders[id] = (poolSampleGeneration, minimum ?? (poolReadSequence &+ 1), continuation)
         defer { poolReaders[id] = nil }
         startPoolSample()
         var iterator = events.makeAsyncIterator()
@@ -1605,8 +1607,8 @@ final class HostSettingsModel {
                 do { result = .success(try await poolStatusReader(pool)) }
                 catch { result = .failure(error) }
                 switch result {
-                case .success(let statuses): applyAdmissionSnapshot(statuses, generation: generation)
-                case .failure(let error): admissionSnapshotFailed(error, generation: generation)
+                case .success(let statuses): applyAdmissionSnapshot(statuses, generation: generation, sample: sample)
+                case .failure(let error): admissionSnapshotFailed(error, generation: generation, sample: sample)
                 }
                 // Each reader needs a sample begun after its request, not a quiet queue. Newer
                 // changes keep capacity refreshing while the same background sampler continues.
@@ -1622,10 +1624,16 @@ final class HostSettingsModel {
         }
     }
     private enum RunnerStorageStatus: Equatable {
-        case unchecked, available, unavailable(String)
+        case unchecked, available(UInt64), unavailable(UInt64, String)
 
+        var sample: UInt64? {
+            switch self {
+            case .unchecked: nil
+            case .available(let sample), .unavailable(let sample, _): sample
+            }
+        }
         var error: String? {
-            if case .unavailable(let error) = self { return error }
+            if case .unavailable(_, let error) = self { return error }
             return nil
         }
     }
@@ -1645,6 +1653,7 @@ final class HostSettingsModel {
 
         func hasReached(_ minimum: Self) -> Bool { pool >= minimum.pool && storage >= minimum.storage }
         func merging(_ other: Self) -> Self { .init(pool: max(pool, other.pool), storage: max(storage, other.storage)) }
+        func earliest(_ other: Self) -> Self { .init(pool: min(pool, other.pool), storage: min(storage, other.storage)) }
     }
     // A reader deadline makes the display stale without declaring shared IO unsuccessful.
     private enum CapacityObservation {
@@ -1674,12 +1683,12 @@ final class HostSettingsModel {
     /// A reader's cancellation or deadline does not change the outcome of shared IO that remains in progress.
     func readRunnerSlots() async -> RunnerSlots {
         let deadline = HostLink.clock.now + HostLink.requestTimeout + HostLink.requestTimeout / 2
+        let id = UUID()
+        let minimum = RunnerSlotMinimum(pool: poolReadSequence &+ 1, storage: storageReadSequence &+ 1)
+        defer { slotReaders[id] = nil }
         while true {
-            let id = UUID()
             let (events, continuation) = AsyncStream<RunnerSlotSample>.makeStream()
-            let minimum = RunnerSlotMinimum(pool: poolReadSequence &+ 1, storage: storageReadSequence &+ 1)
             slotReaders[id] = (minimum, continuation)
-            defer { slotReaders[id] = nil }
             startRunnerSlotSample()
             do {
                 let sample = try await HostLink.before(deadline) {
@@ -1702,27 +1711,37 @@ final class HostSettingsModel {
         }
     }
 
+    private var minimumPendingSlotRead: RunnerSlotMinimum? {
+        var minimum = capacityObservation.minimum
+        for reader in slotReaders.values { minimum = minimum.map { $0.earliest(reader.minimum) } ?? reader.minimum }
+        return minimum
+    }
+
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
         slotRead = Task {
-            while true {
-                let storage = startRunnerStorageSample()
-                async let pool = readPoolSnapshot()
-                let storageSample = await storage.value
+            while let minimum = minimumPendingSlotRead {
+                async let storage = readRunnerStorageSample(minimum: minimum.storage)
+                async let pool = readPoolSnapshot(minimum: minimum.pool)
+                let storageSample = await storage
                 guard let poolSample = await pool else { break }
                 let sample = RunnerSlotMinimum(pool: poolSample, storage: storageSample)
-                if let minimum = capacityObservation.minimum, sample.hasReached(minimum) { capacityObservation = .current }
-                // Each independent IO must have begun after this reader's request.
+                if let minimum = capacityObservation.minimum, sample.hasReached(minimum),
+                   poolAppliedSample?.generation == poolSampleGeneration { capacityObservation = .current }
                 let ready = slotReaders.filter { sample.hasReached($0.value.minimum) }
                 for (id, reader) in ready {
-                    reader.continuation.yield(.init(generation: poolAppliedGeneration, slots: sampledSlots))
+                    reader.continuation.yield(.init(generation: poolAppliedSample?.generation, slots: sampledSlots))
                     reader.continuation.finish()
                     slotReaders[id] = nil
                 }
-                if slotReaders.isEmpty, capacityObservation.minimum == nil { break }
             }
             slotRead = nil
         }
+    }
+
+    private func readRunnerStorageSample(minimum: UInt64) async -> UInt64 {
+        if let sample = runnerStorageStatus.sample, sample >= minimum { return sample }
+        return await startRunnerStorageSample().value
     }
 
     private func startRunnerStorageSample() -> Task<UInt64, Never> {
@@ -1731,7 +1750,7 @@ final class HostSettingsModel {
             storageReadSequence &+= 1
             let sample = storageReadSequence
             let error = await readRunnerStorageError()
-            runnerStorageStatus = error.map(RunnerStorageStatus.unavailable) ?? .available
+            runnerStorageStatus = error.map { .unavailable(sample, $0) } ?? .available(sample)
             storageRead = nil
             return sample
         }

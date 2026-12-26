@@ -2724,7 +2724,22 @@ struct HostSettingsTests {
     @Test func capacityDeliveryRechecksAQueueResumedAfterSampling() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = model(at: root)
+        let resumed = Mutex(false), resumedReads = Mutex(0)
+        let (resampleStarted, capture) = AsyncStream<Void>.makeStream()
+        let (releaseResample, finish) = AsyncStream<Void>.makeStream()
+        defer { capture.finish(); finish.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                if resumed.withLock({ $0 }) {
+                    let sample = resumedReads.withLock { count in defer { count += 1 }; return count }
+                    if sample == 0 {
+                        capture.yield(())
+                        for await _ in releaseResample { break }
+                    }
+                }
+                return result
+            })
         defer { await closeAuditLogs(host) }
         host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
         host.hostState = .running
@@ -2740,10 +2755,15 @@ struct HostSettingsTests {
         defer { reading.cancel() }
         var delivered = clock.delivery.stream.makeAsyncIterator()
         await delivered.next()
+        resumed.withLock { $0 = true }
         host.setWorkloadPaused(false, workload: .simulator)
+        var resampling = resampleStarted.makeAsyncIterator()
+        await resampling.next()
         clock.release.continuation.finish()
+        finish.finish()
         let current = await reading.value
         #expect(current.available == 0 && current.waiting == 1)
+        #expect(resumedReads.withLock { $0 } == 1)
         #expect(try await host.pool.reserveAvailableSlot() == nil)
     }
 
