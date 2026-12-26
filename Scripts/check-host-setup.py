@@ -22,6 +22,7 @@ import threading
 import time
 import types
 import uuid
+import unicodedata
 from unittest.mock import patch
 from execution_pool_probe import build_execution_pool_probe
 
@@ -88,10 +89,10 @@ def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
     app_exchange = runpy.run_path(str(scripts / "host-app-exchange.py"))
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure", "cliLinkMissing", "cliLinkMissingRollback", "hostPlistControl", "hostPlistTerminator", "hostPlistAppKitDefaults", "appAliasRollback", "appRelativeAliasRollback", "appPreviousAliasRollback", "appPreviousDirectoryRollback", "appPreviousDirectory", "previousExecutableRollback", "previousCLIRollback", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "activationBeforeExchange", "stageCleanup", "stageCleanupAfterFailure", "activationAfterStop"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure", "cliLinkMissing", "cliLinkMissingRollback", "hostPlistControl", "hostPlistTerminator", "hostPlistAppKitDefaults", "appAliasRollback", "appRelativeAliasRollback", "appPreviousAliasRollback", "appPreviousDirectoryRollback", "appPreviousDirectory", "previousExecutableRollback", "previousCLIRollback", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "activationBeforeExchange", "stageCleanup", "stageCleanupAfterFailure", "activationAfterStop", "appPreviousDirectoryUnicode"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
-            home = root / "home"
+            home = root / ("homeガ" if scenario == "appPreviousDirectoryUnicode" else "home")
             host = home / "Library/Application Support/XcodeRunnerKit.noindex"
             installed = home / "Applications/XcodeHomeRunner.app"
             source = root / "input/XcodeHomeRunner.app"
@@ -114,7 +115,7 @@ def check_host_update():
             if scenario.startswith("app"):
                 if scenario.startswith("appPreviousDirectory"):
                     installed.rename(previous_app)
-                    installed.symlink_to(previous_app, target_is_directory=True)
+                    installed.symlink_to(unicodedata.normalize("NFD", str(previous_app)) if scenario == "appPreviousDirectoryUnicode" else previous_app, target_is_directory=True)
                 else:
                     versioned_app = root / "versioned app"
                     installed.rename(versioned_app)
@@ -405,7 +406,7 @@ def check_host_update():
                     failure = error
             if scenario == "activationAfterStop":
                 assert "stop" in events, events
-            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults", "appPreviousDirectory")), (scenario, failure)
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults", "appPreviousDirectory", "appPreviousDirectoryUnicode")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup") or failure is None and scenario not in ("current", "recover") else "old")
             if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup"):
                 assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
@@ -474,6 +475,9 @@ def check_host_update():
                     assert "bootstrap" in events
                     if scenario != "rollback":
                         assert "previous host was restored" in str(failure)
+            if scenario == "appPreviousDirectoryUnicode":
+                assert previous_app.lstat().st_ino == previous_entry[0] and not previous_app.is_symlink()
+                assert (previous_app / "Contents/Helpers/xcode-runner").read_text() == "old"
             if scenario.endswith("Rollback") and previous_entry is not None:
                 assert previous_app.lstat().st_ino == previous_entry[0]
                 if previous_entry[1] is not None:

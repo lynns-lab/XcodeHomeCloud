@@ -44,7 +44,9 @@ def retain_previous(stage, previous, original_target):
     if stage.is_symlink() and original_target is not None:
         # The opaque original link was moved with RENAME_SWAP; resolve its target from before that move.
         original_target.stat()
-        if previous.is_dir() and not previous.is_symlink() and original_target.is_relative_to(previous.resolve()):
+        if previous.is_dir() and not previous.is_symlink() and any(
+            ancestor.samefile(previous) for ancestor in (original_target, *original_target.parents)
+        ):
             stage.unlink()
             return original_target
         pending = stage.with_name(".previous-app-" + str(uuid.uuid4()))
