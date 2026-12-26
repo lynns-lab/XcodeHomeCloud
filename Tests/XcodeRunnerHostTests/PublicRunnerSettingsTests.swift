@@ -17,6 +17,9 @@ extension HostPairingTests {
         defer { try? files.removeItem(at: root) }
         let guest = root.appending(path: ".xhr-transient-vm", directoryHint: .isDirectory)
         try files.createDirectory(at: guest, withIntermediateDirectories: true)
+        let pending = guest.appending(path: "Pending.asif")
+        try Data([7]).write(to: pending)
+        let staged = try VMFiles.InputFileState(pending.path)
         let data = try JSONEncoder().encode(VMFiles.GuestFolder(guest))
         let folder = try JSONDecoder().decode(VMFiles.GuestFolder.self, from: data)
         let opened = try folder.resolve()
@@ -25,7 +28,11 @@ extension HostPairingTests {
 
         let old = root.appending(path: "Old")
         try files.moveItem(at: guest, to: old)
-        try files.createDirectory(at: guest, withIntermediateDirectories: false)
+        try files.copyItem(at: old, to: guest)
+        #expect(throws: HostSettingsError.self) { try folder.check(guest) }
+        #expect(throws: HostSettingsError.self) { try staged.remove() }
+        #expect(try Data(contentsOf: pending) == Data([7]))
+        #expect(try Data(contentsOf: old.appending(path: "Pending.asif")) == Data([7]))
         try files.removeItem(at: old)
         #expect(throws: (any Error).self) { try folder.resolve() }
     }

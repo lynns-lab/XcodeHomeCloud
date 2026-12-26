@@ -398,6 +398,15 @@ struct HostSettingsTests {
         #expect(try VMStorage.checkImageLocation(active, against: active) == .same)
         let other = try VMStorage.createImageDirectory(root.appending(path: "Other"), excluding: active)
         #expect(try VMStorage.checkImageLocation(other, against: active) == .other)
+        let link = root.appending(path: "Selected")
+        try files.createSymbolicLink(at: link, withDestinationURL: other)
+        let selected = try #require(try VMStorage.existingImageDirectory(at: link.path, replacing: active))
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: nested)
+        #expect(selected == other.resolvingSymlinksInPath())
+        #expect(try VMStorage.checkImageLocation(selected, against: active) == .other)
+        #expect(throws: HostSettingsError.self) { try VMStorage.existingImageDirectory(at: link.path, replacing: active) }
+        #expect(try VMStorage.existingImageDirectory(at: active.path, replacing: active) == nil)
     }
 
     @available(macOS 27, *)
@@ -407,7 +416,7 @@ struct HostSettingsTests {
         defer { try? owned.removeDirectory() }
         let url = owned.directory.appending(path: "Restore.ipsw")
         try Data([1]).write(to: url)
-        let inspected = try VMDeployment.InputFileState(url.path)
+        let inspected = try VMFiles.InputFileState(url.path)
         try inspected.check()
         let original = owned.directory.appending(path: "Original.ipsw")
         try files.moveItem(at: url, to: original)
@@ -416,7 +425,7 @@ struct HostSettingsTests {
         #expect(throws: HostSettingsError.self) { try inspected.remove() }
         #expect(try Data(contentsOf: url) == Data([2]))
         #expect(try Data(contentsOf: original) == Data([1]))
-        let replacement = try VMDeployment.InputFileState(url.path)
+        let replacement = try VMFiles.InputFileState(url.path)
         try Data([2, 3]).write(to: url)
         #expect(throws: HostSettingsError.self) { try replacement.check() }
         try replacement.remove()

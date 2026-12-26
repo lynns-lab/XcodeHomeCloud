@@ -111,6 +111,12 @@ final class VMStorage {
     }
 
     // Images own their trees, including disposable guests and eventual removal after retirement.
+    static func existingImageDirectory(at path: String, replacing active: URL?) throws -> URL? {
+        let directory = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
+        if let active, try checkImageLocation(directory, against: active) == .same { return nil }
+        return directory
+    }
+
     static func checkImageLocation(_ directory: URL, against active: URL) throws -> FileManager.URLRelationship {
         var relationship: FileManager.URLRelationship = .other
         try FileManager.default.getRelationship(&relationship, ofDirectoryAt: active, toItemAt: directory)

@@ -171,9 +171,17 @@ extension VZMacOSRestoreImage {
     package func publishCache(usingGuest: UsingGuest = { operation in try await operation() }) async throws {
         let staged = root.appending(path: "Pending-\(UUID()).asif")
         let mount = root.appending(path: "Empty-\(UUID())")
+        let owner = try VMFiles.GuestFolder(root)
+        var stagedFile: VMFiles.InputFileState?
+        @MainActor func checkStaging() throws {
+            try owner.check(root)
+            try stagedFile?.checkIdentity()
+        }
         do {
             // Only the blank volume is mounted by the physical Mac. Jobs can never modify it.
             try await Self.diskutil(["image", "create", "blank", "--format", "ASIF", "--size", "16G", "--volumeName", "XHRBuildSeed", staged.path])
+            try owner.check(root)
+            stagedFile = try VMFiles.InputFileState(staged.path)
             try await Task { try await Self.diskutil(["image", "attach", "--nobrowse", "--mountPoint", mount.path, staged.path]) }.value
             let cas = mount.appending(path: "CAS")
             try await Self.withCleanup {
@@ -186,24 +194,36 @@ extension VZMacOSRestoreImage {
             }
             try Task.checkCancellation()
             try await usingGuest {
+                try checkStaging()
                 try await self.withGuest(cacheSource: .building(staged)) { wire, _ in
                     try await wire.send(VMTask.sealCache)
                     _ = try await wire.result()
                 }
             }
+            try checkStaging()
             try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: staged.path)
             // Verify reuse through a new overlay before replacing a known working cache.
             try await usingGuest {
+                try checkStaging()
                 try await self.withGuest(cacheSource: .validating(staged)) { _, _ in }
             }
             try Task.checkCancellation()
+            try checkStaging()
             guard rename(staged.path, cache.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         } catch {
             guard !files.fileExists(atPath: mount.path) else {
                 throw HostSettingsError("\(error.localizedDescription) Eject \(mount.path) before removing \(staged.path).")
             }
-            guard files.fileExists(atPath: staged.path) else { throw error }
-            try cleanup(staged, after: error)
+            do {
+                try owner.check(root)
+                if let stagedFile { try stagedFile.remove() }
+                else if files.fileExists(atPath: staged.path) {
+                    throw HostSettingsError("The partial cache disk has been preserved: \(staged.path)")
+                }
+            } catch let cleanup {
+                throw HostSettingsError("\(error.localizedDescription) Cleanup failed: \(cleanup.localizedDescription)")
+            }
+            throw error
         }
     }
 
