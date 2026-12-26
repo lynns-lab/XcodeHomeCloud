@@ -1701,7 +1701,7 @@ struct HostSettingsTests {
         host.storageDidBecomeAvailable(.init(directory: root))
         host.hostState = .running
         let report = HostSettingsReport(host)
-        #expect(report.runnerSlots.state == "unknown")
+        #expect(report.runnerSlots.status == .refreshing && report.runnerSlots.active == nil && report.runnerSlots.available == nil)
         #expect(report.runnerUnavailableReason == nil)
         #expect(report.overviewStatus.warning == nil)
         let initial = RunnerActivity(sample: nil, report: report)
@@ -2492,6 +2492,48 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.waitingJobCount == 0)
         try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
+    }
+
+    @Test func anExplicitRefreshDoesNotJoinAnOlderPoolSnapshot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (captured, capture) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        defer { capture.finish(); finish.finish() }
+        let reads = Mutex(0)
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let snapshot = try await pool.workloadStatuses()
+                let first = reads.withLock { count in defer { count += 1 }; return count == 0 }
+                if first {
+                    capture.yield(())
+                    for await _ in release { break }
+                }
+                return snapshot
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let earlier = Task { await host.refreshPoolStatus() }
+        defer { earlier.cancel() }
+        var capturedRead = captured.makeAsyncIterator()
+        await capturedRead.next()
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        defer { occupied = nil }
+        try #require(occupied != nil)
+        let fresh = Task {
+            // This MainActor turn registers the new refresh before the released result can be applied.
+            finish.yield(())
+            await host.refreshPoolStatus()
+        }
+        defer { fresh.cancel() }
+        await earlier.value
+        await fresh.value
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 3)
+        #expect(host.poolStatus?.activeJobCount == 1)
+        #expect(host.runnerDraft.pool.capacityInput == "3")
     }
 
     @Test func poolRefreshPreservesTheLastStorageFailureUntilANewProbeSucceeds() async throws {

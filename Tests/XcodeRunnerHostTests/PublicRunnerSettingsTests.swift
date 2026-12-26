@@ -11,8 +11,10 @@ import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
-    @Test(arguments: [false, true])
-    func coordinatorUpdateReportsConfirmedNativeWorkerFailures(storageFailure: Bool) async throws {
+    enum NativeWorkerFailure: CaseIterable { case storage, scan, pool }
+
+    @Test(arguments: NativeWorkerFailure.allCases)
+    func coordinatorUpdateReportsConfirmedNativeWorkerFailures(failure: NativeWorkerFailure) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
@@ -34,22 +36,40 @@ extension HostPairingTests {
         try Data(saved.utf8).write(to: host.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
         worker.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
         #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
-        if storageFailure { worker.storagePreparationFailed(CocoaError(.fileReadCorruptFile)) }
-        else {
+        switch failure {
+        case .storage: worker.storagePreparationFailed(CocoaError(.fileReadCorruptFile))
+        case .scan:
             worker.storageDidBecomeAvailable(storage)
             worker.hostState = .running
             worker.runnerScanError = "Could not scan native runner folders."
+        case .pool:
+            worker.storageDidBecomeAvailable(storage)
+            worker.hostState = .running
+            try FileManager.default.removeItem(at: worker.pool.directory)
+            try Data().write(to: worker.pool.directory)
+            await worker.refreshPoolStatus()
         }
         do {
             _ = try await host.updateStatus()
             Issue.record("A confirmed native worker failure left its assignments waiting indefinitely")
         } catch {
             #expect(error.localizedDescription.contains("Native GitHub assignments on Worker"))
-            #expect(error.localizedDescription.contains(storageFailure ? "Could not prepare storage" : "Could not scan native runner folders"))
+            let reason = switch failure {
+            case .storage: "Could not prepare storage"
+            case .scan: "Could not scan native runner folders"
+            case .pool: "Could not read the execution pool"
+            }
+            #expect(error.localizedDescription.contains(reason))
+            if failure == .pool { #expect(error.localizedDescription.contains("could not be counted")) }
+        }
+        if failure == .pool {
+            try FileManager.default.removeItem(at: worker.pool.directory)
+            try await worker.pool.configureHosted(.init(maximumConcurrentJobs: 0))
         }
         worker.storageDidBecomeAvailable(storage)
         worker.hostState = .running
         worker.runnerScanError = nil
+        await worker.refreshPoolStatus()
         #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
     }
 

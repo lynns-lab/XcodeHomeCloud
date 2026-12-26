@@ -336,8 +336,9 @@ extension HostSettingsReport {
 
     /// VM reservations and native execution leases are separate, but restarting ends both.
     var activeJobsForRestart: Int? {
-        guard let jobCounts else { return nil }
-        return jobCounts.active + (activeVMJobs ?? 0)
+        guard runnerSlots.active != nil, let poolStatus else { return nil }
+        let native = workloadStatuses.values.reduce(poolStatus.activeJobCount) { $0 + $1.activeJobCount }
+        return native + (activeVMJobs ?? 0)
     }
 
     var jobSummary: String {
@@ -1004,12 +1005,14 @@ final class HostSettingsModel {
 
     /// - Parameters:
     ///   - installedXcodes: Lists the Xcode apps on this Mac. Tests pass a list in place of Launch Services.
+    ///   - poolStatusReader: Reads execution leases and limits. Tests can suspend an actual IO result.
     ///   - operationTool: The command-line tool that runs a paired Mac's build or test. Tests pass a script in place
     ///     of the app's `xcode-runner`.
     init(
         installation: HostInstallation, github: GitHubHostSettings? = nil,
         management: HostManagement? = nil, managedMacs: PairedMacs? = nil,
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
+        poolStatusReader: @escaping @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status] = { try await $0.workloadStatuses() },
         operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
         beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
@@ -1023,6 +1026,7 @@ final class HostSettingsModel {
         self.pausedWorkloads = installation.pausedWorkloads()
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
+        self.poolStatusReader = poolStatusReader
         self.listInstalledXcodes = installedXcodes
         let hostManagement = management ?? HostManagement(
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
@@ -1495,7 +1499,7 @@ final class HostSettingsModel {
         refreshStorageSelection()
         refreshXcodes()
         refreshBuildService()
-        startRunnerSlotSample()
+        _ = startRunnerStorageSample()
         await readPoolSnapshot()
         if poolError == nil { runnerDraft.pool.update(from: poolStatus?.configuration) }
     }
@@ -1537,13 +1541,15 @@ final class HostSettingsModel {
     }
     private var poolSampleGeneration: UInt64 = 0
     private var poolAppliedGeneration: UInt64?
+    @ObservationIgnored private var poolReadSequence: UInt64 = 0
+    @ObservationIgnored private let poolStatusReader: @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status]
     @ObservationIgnored private var poolRead: Task<Void, Never>?
-    @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, continuation: AsyncStream<Void>.Continuation)] = [:]
+    @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, sample: UInt64, continuation: AsyncStream<Void>.Continuation)] = [:]
 
     private func readPoolSnapshot() async {
         let id = UUID()
         let (events, continuation) = AsyncStream<Void>.makeStream()
-        poolReaders[id] = (poolSampleGeneration, continuation)
+        poolReaders[id] = (poolSampleGeneration, poolReadSequence &+ 1, continuation)
         defer { poolReaders[id] = nil }
         startPoolSample()
         var iterator = events.makeAsyncIterator()
@@ -1554,9 +1560,11 @@ final class HostSettingsModel {
         guard poolRead == nil else { return }
         poolRead = Task {
             while true {
+                poolReadSequence &+= 1
+                let sample = poolReadSequence
                 let generation = poolSampleGeneration
                 let result: Result<[RunnerWorkload: HostExecutionPool.Status], any Error>
-                do { result = .success(try await pool.workloadStatuses()) }
+                do { result = .success(try await poolStatusReader(pool)) }
                 catch { result = .failure(error) }
                 switch result {
                 case .success(let statuses): applyAdmissionSnapshot(statuses, generation: generation)
@@ -1564,13 +1572,13 @@ final class HostSettingsModel {
                 }
                 // Each reader needs a sample begun after its request, not a quiet queue. Newer
                 // changes keep capacity refreshing while the same background sampler continues.
-                let completed = poolReaders.filter { $0.value.generation <= generation }
+                let completed = poolReaders.filter { $0.value.generation <= generation && $0.value.sample <= sample }
                 for (id, reader) in completed {
                     reader.continuation.yield(())
                     reader.continuation.finish()
                     poolReaders[id] = nil
                 }
-                if generation == poolSampleGeneration { break }
+                if generation == poolSampleGeneration, poolReaders.isEmpty { break }
             }
             poolRead = nil
         }
@@ -1585,6 +1593,7 @@ final class HostSettingsModel {
         }
     }
     private var runnerStorageStatus = RunnerStorageStatus.unchecked
+    @ObservationIgnored private var storageRead: Task<Void, Never>?
     @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
@@ -1627,11 +1636,10 @@ final class HostSettingsModel {
 
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
-        runnerStorageStatus = .checking(previousError: runnerStorageStatus.error)
+        let storage = startRunnerStorageSample()
         slotRead = Task {
             async let pool: Void = readPoolSnapshot()
-            let storageError = await readRunnerStorageError()
-            runnerStorageStatus = storageError.map(RunnerStorageStatus.unavailable) ?? .available
+            await storage.value
             await pool
             slotRead = nil
             for reader in slotReaders.values {
@@ -1639,6 +1647,18 @@ final class HostSettingsModel {
                 reader.finish()
             }
         }
+    }
+
+    private func startRunnerStorageSample() -> Task<Void, Never> {
+        if let storageRead { return storageRead }
+        runnerStorageStatus = .checking(previousError: runnerStorageStatus.error)
+        let read = Task {
+            let error = await readRunnerStorageError()
+            runnerStorageStatus = error.map(RunnerStorageStatus.unavailable) ?? .available
+            storageRead = nil
+        }
+        storageRead = read
+        return read
     }
 
     private func refreshStorageSelection() {
