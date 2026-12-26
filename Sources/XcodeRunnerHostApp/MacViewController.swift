@@ -353,7 +353,8 @@ private extension RunnerServiceState {
         case .individualService: count == 1 ? "1 individual service" : "\(count) individual services"
         case .paused: "\(count) paused"
         case .finishing: count == 1 ? "1 finishing a job" : "\(count) finishing jobs"
-        default: "\(count) \(rawValue)"
+        case .preparingVM, .waitingForSlot, .waitingForMemory, .waitingForJob, .startingJob, .offline,
+             .movingStorage, .off, .waitingForRepositories, .unknown: "\(count) \(rawValue)"
         }
     }
 }
