@@ -299,6 +299,58 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
+    @Test func imageGenerationsKeepLegacyRecordsAndCanReuseRetiredPaths() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try files.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let original = try VMStorage.createImageDirectory(root.appending(path: "Image"))
+        // This is the released deployment schema, before storage generation IDs were saved.
+        struct LegacyDeployment: Encodable {
+            let initial: URL
+            let pairing: UUID
+            let repositoryID: Int?
+        }
+        let oldData = try JSONEncoder().encode(LegacyDeployment(initial: original, pairing: UUID(), repositoryID: 7))
+        let legacy = try JSONDecoder().decode(VMDeployment.self, from: oldData)
+        #expect(legacy.storageID == nil)
+        let oldRecord = VMDeployment.storageRecord(original, repositoryID: legacy.repositoryID, pairing: legacy.pairing, installation: installation)
+        let oldStorage = try VMStorage(initial: original, record: oldRecord)
+        try oldStorage.pin()
+        let oldSelection = try Data(contentsOf: oldRecord)
+        let other = try VMStorage.createImageDirectory(root.appending(path: "Other"))
+        let active = VMDeployment(initial: other, repositoryID: legacy.repositoryID, coordinator: nil, pairing: legacy.pairing, storageID: UUID())
+        let activeRecord = VMDeployment.storageRecord(other, repositoryID: active.repositoryID, pairing: active.pairing,
+                                                     storageID: active.storageID, installation: installation)
+        let activeStorage = try VMStorage(initial: other, record: activeRecord)
+        try activeStorage.pin()
+        let activeSelection = try Data(contentsOf: activeRecord)
+        let selectedFile = installation.hostRoot.appending(path: "public-vm.json")
+        let selected = try JSONEncoder().encode(active)
+        try selected.write(to: selectedFile)
+        try files.moveItem(at: original, to: root.appending(path: "Retired"))
+        let reused = try VMStorage.createImageDirectory(original)
+        #expect(throws: HostSettingsError.self) { try oldStorage.checkActive() }
+        let candidate = VMDeployment(initial: reused, repositoryID: legacy.repositoryID, coordinator: nil,
+                                     pairing: legacy.pairing, storageID: UUID())
+        let candidateRecord = VMDeployment.storageRecord(reused, repositoryID: candidate.repositoryID, pairing: candidate.pairing,
+                                                        storageID: candidate.storageID, installation: installation)
+        #expect(candidateRecord != oldRecord && candidateRecord != activeRecord)
+        let candidateStorage = try VMStorage(initial: reused, record: candidateRecord)
+        try candidateStorage.pin()
+        try activeStorage.checkActive()
+        #expect(try Data(contentsOf: oldRecord) == oldSelection)
+        #expect(try Data(contentsOf: activeRecord) == activeSelection)
+        #expect(try Data(contentsOf: selectedFile) == selected)
+        let restored = try JSONDecoder().decode(VMDeployment.self, from: JSONEncoder().encode(candidate))
+        #expect(restored.storageID == candidate.storageID)
+        let restoredRecord = VMDeployment.storageRecord(restored.initial, repositoryID: restored.repositoryID, pairing: restored.pairing,
+                                                       storageID: restored.storageID, installation: installation)
+        try VMStorage(record: restoredRecord).checkActive()
+    }
+
+    @available(macOS 27, *)
     @Test func candidateValidationCleansBothGuestSlotsAndPreservesAReplacedFolder() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

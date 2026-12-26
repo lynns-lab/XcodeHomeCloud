@@ -100,7 +100,7 @@ fi
 app=
 if [[ ${1:-} == --use-prepared ]]; then
     if [[ $# -lt 6 || $6 != --accept-guest-xcode-license ]]; then
-        echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif RUNNER.tar.gz --accept-guest-xcode-license [--accept-guest-macos-license]" >&2
+        echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif RUNNER.tar.gz --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
         exit 2
     fi
     inputs=$2
@@ -143,6 +143,9 @@ fi
 if [[ -n ${app:-} ]]; then
     prepare_inputs "$app" "$runner" "$@"
     runner=$(cat "$inputs/runner")
+elif (( $# )); then
+    cp "$inputs/runtimes" "$temporary/runtimes"
+    if [[ ! -s "$temporary/runtimes" ]]; then echo "The requested iOS Simulator inputs are missing." >&2; exit 1; fi
 fi
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
@@ -206,12 +209,12 @@ COPYFILE_DISABLE=1 tar -cf - -C "$temporary" agent.plist clock.plist \
     -C "$fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
     -C "$inputs" XcodeHomeRunner.app | guest 'tar -xf -'
 guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
-if [[ -s "$inputs/runtimes" ]]; then
+if [[ -s "$temporary/runtimes" ]]; then
     while IFS=$'\t' read -r build dmg; do
         echo "Installing iOS Simulator build $build"
         guest 'set -e; cat > runtime.dmg; xcrun simctl runtime add /Users/builder/runtime.dmg --move' <"$dmg"
-    done <"$inputs/runtimes"
-    cut -f1 "$inputs/runtimes" | guest 'cat > ios-runtime-builds'
+    done <"$temporary/runtimes"
+    cut -f1 "$temporary/runtimes" | guest 'cat > ios-runtime-builds'
 fi
 guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh' </dev/null
 guest 'sudo -k -S -p "" /sbin/shutdown -h now' <"$temporary/password" || { code=$?; [[ $code == 255 ]] || exit "$code"; }

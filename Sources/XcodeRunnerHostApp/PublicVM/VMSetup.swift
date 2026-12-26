@@ -172,34 +172,35 @@ extension VMDeployment {
     typealias UsingGuest = VMImage.UsingGuest
     enum GuestCapacityOutcome: Equatable, Sendable { case performed, slotChanged }
 
+    private struct InputFileState: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init(_ path: String) throws {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            guard info.st_mode & S_IFMT == S_IFREG else { throw HostSettingsError("The verified VM input is no longer a regular file: \(path)") }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
     @MainActor struct PreparedImage {
         let deployment: VMDeployment
         let storage: VMStorage
         let image: VMImage
-        private let files: [String: FileState]
+        private let files: [String: InputFileState]
 
-        fileprivate struct FileState: Equatable {
-            let device: dev_t
-            let inode: ino_t
-            let size: off_t
-            let changedSeconds: Int
-            let changedNanoseconds: Int
-            let modifiedSeconds: Int
-            let modifiedNanoseconds: Int
-
-            init(_ path: String) throws {
-                var info = stat()
-                guard lstat(path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                guard info.st_mode & S_IFMT == S_IFREG else { throw HostSettingsError("The verified VM input is no longer a regular file: \(path)") }
-                device = info.st_dev
-                inode = info.st_ino
-                size = info.st_size
-                changedSeconds = info.st_ctimespec.tv_sec
-                changedNanoseconds = info.st_ctimespec.tv_nsec
-                modifiedSeconds = info.st_mtimespec.tv_sec
-                modifiedNanoseconds = info.st_mtimespec.tv_nsec
-            }
-        }
 
         init(deployment: VMDeployment, storage: VMStorage, image: VMImage) throws {
             self.deployment = deployment
@@ -208,8 +209,8 @@ extension VMDeployment {
             files = try Self.snapshot(in: image.root)
         }
 
-        private static func snapshot(in directory: URL) throws -> [String: FileState] {
-            try Dictionary(uniqueKeysWithValues: VMFiles.guestSources(in: directory).map { ($0.lastPathComponent, try FileState($0.path)) })
+        private static func snapshot(in directory: URL) throws -> [String: InputFileState] {
+            try Dictionary(uniqueKeysWithValues: VMFiles.guestSources(in: directory).map { ($0.lastPathComponent, try InputFileState($0.path)) })
         }
 
         func checkStorageAndDiscardGuests() throws {
@@ -254,7 +255,8 @@ extension VMDeployment {
             directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory)
         }
         settings.vmSetup?.directory = directory.path
-        let record = storageRecord(directory, repositoryID: previous?.repositoryID, pairing: pairing, installation: settings.installation)
+        let deployment = Self(initial: directory, repositoryID: previous?.repositoryID, coordinator: coordinator, pairing: pairing, storageID: UUID())
+        let record = storageRecord(directory, repositoryID: deployment.repositoryID, pairing: pairing, storageID: deployment.storageID, installation: settings.installation)
         let storage = try VMStorage(initial: directory, record: record)
         try storage.checkActive()
         guard storage.directory.path == directory.path, storage.pending == nil else {
@@ -267,8 +269,7 @@ extension VMDeployment {
         try storage.checkActive()
         _ = try VMFiles.guestSources(in: directory)
         let image = try VMImage(root: directory)
-        let prepared = try PreparedImage(deployment: Self(initial: directory, repositoryID: previous?.repositoryID,
-                                                      coordinator: coordinator, pairing: pairing), storage: storage, image: image)
+        let prepared = try PreparedImage(deployment: deployment, storage: storage, image: image)
         try await VMWorker.verify(image, usingGuest: { operation in
             settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
             try await usingGuest {
@@ -446,9 +447,10 @@ extension VMDeployment {
                                     builds: [String], settings: HostSettingsModel,
                                     usingGuest: UsingGuest) async throws {
         let directory = storage.directory
-        let tools = directory.appending(path: "Tools.asif")
-        let runner = directory.appending(path: "ActionsRunner.tar.gz")
-        let provisioning = directory.appending(path: "Provision-\(UUID())")
+        let preparation = directory.appending(path: "Preparation-\(UUID())")
+        let tools = preparation.appending(path: "Tools.asif")
+        let runner = preparation.appending(path: "ActionsRunner.tar.gz")
+        let provisioning = preparation.appending(path: "Inputs")
         let app = Bundle.main.bundleURL
         let scripts = app.appending(path: "Contents/Resources/HostSetup")
         func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
@@ -489,18 +491,31 @@ extension VMDeployment {
         let bytes = try await runtimeBytes(for: builds, developerDirectory: "\(xcode)/Contents/Developer")
         // Prepare the large host inputs before parking any public worker.
         settings.vmSetup?.step = "Copying and verifying Xcode"
+        try storage.checkActive()
+        try VMStorage.createImageDirectory(preparation)
         // The script preserves the tools disk if it cannot eject it; only own deletion after success.
         try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
         try await VMImage.withCleanup {
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
-            let verifiedRunner = try PreparedImage.FileState(runner.path)
+            let verifiedRunner = try InputFileState(runner.path)
             settings.vmSetup?.step = "Preparing the app and iOS Simulator inputs for provisioning"
             try await run(.path("/usr/bin/env"), [
                 "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                 scripts.appending(path: "provision-public-vm.sh").path,
                 "--prepare-provision", provisioning.path, app.path, runner.path
             ] + builds)
+            let runtimes = provisioning.appending(path: "runtimes")
+            let verifiedRuntimes: InputFileState?
+            if builds.isEmpty { verifiedRuntimes = nil }
+            else {
+                verifiedRuntimes = try InputFileState(runtimes.path)
+                let listed = try String(contentsOf: runtimes, encoding: .utf8).split(whereSeparator: \.isNewline)
+                    .map { String($0.split(separator: "\t", maxSplits: 1).first ?? "") }
+                guard listed.count == Set(builds).count, Set(listed) == Set(builds) else {
+                    throw HostSettingsError("The prepared iOS Simulator builds do not match the requested builds.")
+                }
+            }
             if let restore {
                 try await install(restore, runtimeBytes: bytes)
             } else {
@@ -527,8 +542,11 @@ extension VMDeployment {
             settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
             try await usingGuest {
                 try storage.checkActive()
-                guard verifiedRunner == (try PreparedImage.FileState(runner.path)) else {
+                guard verifiedRunner == (try InputFileState(runner.path)) else {
                     throw HostSettingsError("The Actions runner archive changed after verification. Prepare the image again.")
+                }
+                if let verifiedRuntimes, verifiedRuntimes != (try InputFileState(runtimes.path)) {
+                    throw HostSettingsError("The iOS Simulator inputs changed after preparation. Prepare the image again.")
                 }
                 settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
                     : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
@@ -536,17 +554,11 @@ extension VMDeployment {
                     "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                     scripts.appending(path: "provision-public-vm.sh").path,
                     "--use-prepared", provisioning.path, directory.path, tools.path, runner.path, "--accept-guest-xcode-license"
-                ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []))
+                ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
             }
         } cleanup: {
             try storage.checkActive()
-            var errors = [String]()
-            for file in [tools, runner, provisioning] {
-                do { try FileManager.default.removeItem(at: file) }
-                catch CocoaError.fileNoSuchFile {}
-                catch { errors.append("\(file.lastPathComponent): \(error.localizedDescription)") }
-            }
-            if !errors.isEmpty { throw HostSettingsError(errors.joined(separator: "\n")) }
+            try FileManager.default.removeItem(at: preparation)
         }
         try Task.checkCancellation()
         try storage.checkActive()
