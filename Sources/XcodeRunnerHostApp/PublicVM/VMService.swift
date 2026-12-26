@@ -160,6 +160,17 @@ final class PublicRunnerControls {
     }
 
     private var finishRetry: Task<Void, Never>?
+    private var nextOffer: ContinuousClock.Instant?
+
+    func backOff(discardedJob: Bool) async throws {
+        let deadline = HostLink.clock.now + .seconds(15)
+        if discardedJob {
+            // A fresh VM can boot during backoff. Do not offer it to GitHub any earlier.
+            nextOffer = deadline
+        } else {
+            try await HostLink.clock.sleep(until: deadline, tolerance: nil)
+        }
+    }
 
     func stopFinishRetry() async {
         finishRetry?.cancel()
@@ -216,6 +227,10 @@ final class PublicRunnerControls {
     }
 
     private func requestJob(at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob {
+        if let nextOffer {
+            try await HostLink.clock.sleep(until: nextOffer, tolerance: nil)
+            self.nextOffer = nil
+        }
         let pinned = controls.pinnedRepositoryID
         let supportsSwiftBuild = worker?.supportsSwiftBuild == true
         while true {
@@ -568,6 +583,7 @@ extension VMImage {
 
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
             while !Task.isCancelled && !controls.incompatibleCoordinator && storage.pending == nil {
+                var discardedJob = false
                 do {
                     if slot.draining || controls.repositoryIDs.isEmpty {
                         if slot.failure != nil {
@@ -587,6 +603,7 @@ extension VMImage {
                     try await slot.runIfAvailable {
                         var admission: RunnerAudit?
                         try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { success in
+                            discardedJob = success == true && slot.consumed
                             if success == false { admission?.cleanupFailed = true }
                             admission?.cleanedUp(confirmed: success != nil)
                         }) { wire, listener in
@@ -670,7 +687,7 @@ extension VMImage {
                     slot.failure = error.localizedDescription
                     guard !Task.isCancelled else { return }
                     FileHandle.standardError.write(Data("VM \(slot.number): \(error.localizedDescription)\n".utf8))
-                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    do { try await slot.backOff(discardedJob: discardedJob) } catch { return }
                 }
             }
         }
