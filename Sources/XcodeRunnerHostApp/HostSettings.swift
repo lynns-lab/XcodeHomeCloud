@@ -1567,7 +1567,7 @@ final class HostSettingsModel {
             if let error = runnerStorageStatus.error ?? storageError {
                 return RunnerSlots(state: .unavailable, available: 0, reason: error)
             }
-            return RunnerSlots(state: .refreshing, available: nil,
+            return RunnerSlots(state: capacityObservation.minimum == nil ? .refreshing : .stale, available: nil,
                                reason: capacityObservation.reason ?? "Refreshing execution capacity. Read status for current counts.")
         }
         let additional = Dictionary(uniqueKeysWithValues: additionalPoolStatus.compactMap { key, value in
@@ -1634,7 +1634,11 @@ final class HostSettingsModel {
     @ObservationIgnored private var storageReadSequence: UInt64 = 0
     @ObservationIgnored private var storageRead: Task<UInt64, Never>?
     @ObservationIgnored private var slotRead: Task<Void, Never>?
-    @ObservationIgnored private var slotReaders: [UUID: (minimum: RunnerSlotMinimum, continuation: AsyncStream<RunnerSlots>.Continuation)] = [:]
+    @ObservationIgnored private var slotReaders: [UUID: (minimum: RunnerSlotMinimum, continuation: AsyncStream<RunnerSlotSample>.Continuation)] = [:]
+    private struct RunnerSlotSample: Sendable {
+        let generation: UInt64?
+        let slots: RunnerSlots
+    }
     private struct RunnerSlotMinimum {
         let pool: UInt64
         let storage: UInt64
@@ -1669,27 +1673,32 @@ final class HostSettingsModel {
 
     /// A reader's cancellation or deadline does not change the outcome of shared IO that remains in progress.
     func readRunnerSlots() async -> RunnerSlots {
-        let id = UUID()
-        let (events, continuation) = AsyncStream<RunnerSlots>.makeStream()
-        let minimum = RunnerSlotMinimum(pool: poolReadSequence &+ 1, storage: storageReadSequence &+ 1)
-        slotReaders[id] = (minimum, continuation)
-        defer { slotReaders[id] = nil }
-        startRunnerSlotSample()
-        do {
-            let sample = try await HostLink.within(HostLink.requestTimeout + HostLink.requestTimeout / 2) {
-                var iterator = events.makeAsyncIterator()
-                guard let sample = await iterator.next() else { throw CancellationError() }
-                return sample
+        let deadline = HostLink.clock.now + HostLink.requestTimeout + HostLink.requestTimeout / 2
+        while true {
+            let id = UUID()
+            let (events, continuation) = AsyncStream<RunnerSlotSample>.makeStream()
+            let minimum = RunnerSlotMinimum(pool: poolReadSequence &+ 1, storage: storageReadSequence &+ 1)
+            slotReaders[id] = (minimum, continuation)
+            defer { slotReaders[id] = nil }
+            startRunnerSlotSample()
+            do {
+                let sample = try await HostLink.before(deadline) {
+                    var iterator = events.makeAsyncIterator()
+                    guard let sample = await iterator.next() else { throw CancellationError() }
+                    return sample
+                }
+                // Policy and waiter publication may change after yield, before this actor resumes.
+                guard sample.generation == poolSampleGeneration else { continue }
+                return sample.slots.forHost(self)
+            } catch {
+                if !Task.isCancelled {
+                    let required = capacityObservation.minimum.map { $0.merging(minimum) } ?? minimum
+                    capacityObservation = .refreshing(required, error.localizedDescription)
+                    startRunnerSlotSample()
+                }
+                let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
+                return unavailable.forHost(self)
             }
-            return sample.forHost(self)
-        } catch {
-            if !Task.isCancelled {
-                let required = capacityObservation.minimum.map { $0.merging(minimum) } ?? minimum
-                capacityObservation = .refreshing(required, error.localizedDescription)
-                startRunnerSlotSample()
-            }
-            let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
-            return unavailable.forHost(self)
         }
     }
 
@@ -1706,7 +1715,7 @@ final class HostSettingsModel {
                 // Each independent IO must have begun after this reader's request.
                 let ready = slotReaders.filter { sample.hasReached($0.value.minimum) }
                 for (id, reader) in ready {
-                    reader.continuation.yield(sampledSlots)
+                    reader.continuation.yield(.init(generation: poolAppliedGeneration, slots: sampledSlots))
                     reader.continuation.finish()
                     slotReaders[id] = nil
                 }

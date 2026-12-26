@@ -92,7 +92,7 @@ extension HostSettingsReport {
 }
 
 private extension RunnerSlots {
-    // The wire format uses "unknown" for a pending read, an unconfigured pool and a failed read.
+    // Earlier hosts use "unknown" for pending reads, unconfigured pools and failed reads.
     func isChecking(in report: HostSettingsReport?) -> Bool {
         status == .unknown && report?.hasLoadedPoolStatus == false && reason == "No runner slot report."
     }
@@ -106,7 +106,7 @@ private extension RunnerSlots {
     }
 
     func capacityWarning(in report: HostSettingsReport?) -> String? {
-        guard status == .unknown, !isChecking(in: report) else { return nil }
+        guard status == .unknown || status == .stale, !isChecking(in: report) else { return nil }
         return poolNeedsSetup ? HostSettingsReport.poolSetupMessage : "Could not check runner capacity."
     }
 }

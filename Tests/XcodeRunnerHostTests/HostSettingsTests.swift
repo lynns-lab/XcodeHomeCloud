@@ -18,6 +18,25 @@ enum ImageActivationFailure: CaseIterable, Equatable {
 }
 enum GuestCapacityChange: CaseIterable, Equatable { case none, cancel, limitReduced }
 
+private final class CapacityDeliveryClock: HostDeadlineClock {
+    typealias Instant = ContinuousClock.Instant
+    private let clock = ManualClock()
+    let delivery = AsyncStream<Void>.makeStream()
+    let release = AsyncStream<Void>.makeStream()
+    var now: Instant { clock.now }
+    var minimumResolution: Duration { clock.minimumResolution }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        do { try await clock.sleep(until: deadline, tolerance: tolerance) }
+        catch {
+            delivery.continuation.yield(())
+            let cleanup = Task { for await _ in release.stream {} }
+            await cleanup.value
+            throw error
+        }
+    }
+}
+
 @MainActor
 func closeAuditLogs(_ hosts: HostSettingsModel...) async {
     for host in hosts {
@@ -1396,7 +1415,7 @@ struct HostSettingsTests {
         }
     }
 
-    @Test(arguments: ["available", "busy", "paused", "unavailable", "unknown", "refreshing", "waitingForMaintenance", ""])
+    @Test(arguments: ["available", "busy", "paused", "unavailable", "unknown", "refreshing", "stale", "waitingForMaintenance", ""])
     func runnerCapacityKeepsKnownAndFutureStateStrings(_ value: String) throws {
         let data = try JSONSerialization.data(withJSONObject: ["state": value, "available": 0])
         let decoded = try JSONDecoder().decode(RunnerSlots.self, from: data)
@@ -2702,6 +2721,32 @@ struct HostSettingsTests {
         #expect(host.poolError == nil && host.poolStatus?.configuration.maximumConcurrentJobs == 2)
     }
 
+    @Test func capacityDeliveryRechecksAQueueResumedAfterSampling() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(.init(maximumConcurrentJobs: 1, vmCount: 0, shareSimulatorSlots: true))
+        host.setWorkloadPaused(true, workload: .simulator)
+        let waiting = try await host.pool.enqueue(requestedAt: .now, work: .paired(.simulator, intake: host.installation.intake))
+        defer { try? waiting.withdraw() }
+        let paused = await host.readRunnerSlots()
+        #expect(paused.available == 1 && paused.waiting == 1)
+        let clock = CapacityDeliveryClock()
+        defer { clock.delivery.continuation.finish(); clock.release.continuation.finish() }
+        let reading = Task { await HostLink.$clock.withValue(clock) { await host.readRunnerSlots() } }
+        defer { reading.cancel() }
+        var delivered = clock.delivery.stream.makeAsyncIterator()
+        await delivered.next()
+        host.setWorkloadPaused(false, workload: .simulator)
+        clock.release.continuation.finish()
+        let current = await reading.value
+        #expect(current.available == 0 && current.waiting == 1)
+        #expect(try await host.pool.reserveAvailableSlot() == nil)
+    }
+
     @Test func capacityWaitsForItsFirstStorageVerdict() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2776,10 +2821,15 @@ struct HostSettingsTests {
             #expect((await second.value).status == .unknown)
             #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
             #expect(host.poolStatus?.activeJobCount == 0 && host.poolError == nil)
-            #expect(host.runnerSlots.status == .refreshing && host.runnerSlots.available == nil && host.runnerSlots.active == nil)
-            #expect(HostSettingsReport(host).jobCounts == nil)
+            #expect(host.runnerSlots.status == .stale && host.runnerSlots.available == nil && host.runnerSlots.active == nil)
+            let timedOut = HostSettingsReport(host)
+            #expect(timedOut.jobCounts == nil)
+            #expect(timedOut.overviewStatus.warning == "Could not check runner capacity.")
+            #expect(timedOut.runnerUnavailableReason == nil)
             let shown = CoordinatorSource.local(host).inventory(samples: [], session: nil, failed: false)
-            #expect(shown?.first?.slots.status == .refreshing && shown?.first?.slots.available == nil)
+            #expect(shown?.first?.slots.status == .stale && shown?.first?.slots.available == nil)
+            let activity = RunnerActivity(sample: shown?.first, report: timedOut)
+            #expect(activity.sidebarStatus?.warning?.contains("Could not check runner capacity.") == true)
             finishStorage.finish()
             finishPool.finish()
             #expect((await host.readRunnerSlots()).available == 2)
