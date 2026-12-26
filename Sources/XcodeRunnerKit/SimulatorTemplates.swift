@@ -69,6 +69,7 @@ extension SimulatorTool {
                             && $0.isAvailable && $0.state == "Shutdown"
                     }) == true {
                         let destination = home.appending(path: "Library/Developer/CoreSimulator/Devices")
+                        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                         let output = try await call(["--set", source.deviceSet.path, "clone", template.udid, name, destination.path])
                         return .cloned(try Self.createdIdentifier(output, operation: "clone"), template: template.udid)
                     }

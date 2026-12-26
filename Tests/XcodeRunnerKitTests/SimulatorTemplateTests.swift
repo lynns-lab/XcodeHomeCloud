@@ -16,6 +16,7 @@ struct SimulatorTemplateTests {
         #expect(identifier == Fixture.created)
         #expect(template == Fixture.source)
         #expect(identifier != template)
+        #expect(FileManager.default.fileExists(atPath: fixture.home.appending(path: "Library/Developer/CoreSimulator/Devices").path))
         #expect(try fixture.calls().last == ["--set", fixture.templates.deviceSet.path, "clone", Fixture.source,
                                            "CI 日本語", fixture.home.appending(path: "Library/Developer/CoreSimulator/Devices").path])
     }
