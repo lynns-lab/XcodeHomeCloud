@@ -138,7 +138,8 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
-        case .setWorkloadPaused(let isPaused, let workload):
+        case .setWorkloadPaused(let isPaused, let workload, let root):
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
             return try await change(.setWorkloadPaused(isPaused, workload: workload))
         case .getVMCapacity(let root):
             guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }

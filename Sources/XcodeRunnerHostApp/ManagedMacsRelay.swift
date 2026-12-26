@@ -45,13 +45,16 @@ enum ManagedMacsRequest: Codable, Sendable {
 extension RunnerSlots {
     @MainActor func forHost(_ host: HostSettingsModel) -> Self {
         var slots = self
-        if slots.workloads == nil, host.pausedWorkloads.contains(.simulator), let limit, let active, let waiting {
-            slots.workloads = [.init(id: RunnerWorkload.simulator.rawValue, limit: limit, active: active, waiting: waiting)]
-        }
         if let workloads = slots.workloads {
             for (index, workload) in workloads.enumerated() {
-                let paused = host.isPaused || RunnerWorkload(rawValue: workload.id).map(host.pausedWorkloads.contains) == true
+                let members = workload.sharedWorkloads ?? [workload.id]
+                let pausedMembers = members.filter { RunnerWorkload(rawValue: $0).map(host.pausedWorkloads.contains) == true }
+                let paused = host.isPaused || pausedMembers.count == members.count
                 slots.workloads?[index].admission = paused ? .paused : .accepting
+                if workload.sharedWorkloads != nil, !pausedMembers.isEmpty, !paused {
+                    let names = pausedMembers.map { Workload.name(for: $0) }.joined(separator: ", ")
+                    slots.workloads?[index].reason = "Paused queues: \(names)."
+                }
             }
         }
         // Direct builds can still use the macOS slots, so keep the counts.

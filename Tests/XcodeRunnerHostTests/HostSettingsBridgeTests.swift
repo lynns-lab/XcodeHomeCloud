@@ -875,6 +875,13 @@ struct HostSettingsBridgeTests {
         await #expect(throws: HostSettingsError.self) {
             try await bridge.request(.updateRunnerLimits(.init(macOSJobs: 1, vmCount: 0), root: differentRoot))
         }
+        await #expect(throws: HostSettingsError.self) {
+            try await bridge.request(.setWorkloadPaused(true, workload: .simulator, root: differentRoot))
+        }
+        #expect(installation.pausedWorkloads().isEmpty)
+        _ = try await bridge.request(.setWorkloadPaused(true, workload: .simulator, root: installation.hostRoot))
+        #expect(installation.pausedWorkloads() == [.simulator] && !installation.isPaused())
+        _ = try await bridge.request(.setWorkloadPaused(false, workload: .simulator, root: installation.hostRoot))
         let capacity = try await bridge.request(.getVMCapacity(root: installation.hostRoot))
         guard case .vmCapacity(0) = capacity else {
             Issue.record("A service without a template must allow disabling VMs.")

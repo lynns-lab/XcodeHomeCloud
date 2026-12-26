@@ -50,7 +50,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])
     case setPaused(Bool)
-    case setWorkloadPaused(Bool, workload: RunnerWorkload)
+    case setWorkloadPaused(Bool, workload: RunnerWorkload, root: URL)
     case getUpdateStatus
     case getUpdateHealth
     case confirmUpdateHandoff(UUID)

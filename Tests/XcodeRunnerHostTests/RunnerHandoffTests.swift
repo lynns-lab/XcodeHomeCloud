@@ -112,6 +112,52 @@ extension HostPairingTests {
         #expect(NativeRunnerSlot.choices([a, b], status: busy, failures: [:]).isEmpty)
     }
 
+    @Test func sharedPoolPausedWaitersLeaveNativeOffersAndVMSlotsAvailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        host.hostState = .running
+        let pool = host.pool
+        let configuration = try await pool.configure(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
+        #expect(configuration.macOSJobs == nil && configuration.checkJobs == nil)
+        let folder = try nativeFolder(at: root, repository: 1)
+        host.setWorkloadPaused(true, workload: .macOS)
+        let mac = try await pool.enqueue(requestedAt: .now, work: .paired(.macOS, intake: host.installation.intake))
+        defer { try? mac.withdraw() }
+        let status = try #require(try await pool.status())
+        #expect(status.waitingJobCount == 1 && status.readyWaitingJobCount == 0 && status.availableSlots == 1)
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: [:]) == [[1: folder]])
+        let report = await host.readRunnerSlots()
+        #expect(report.available == 1 && report.waiting == 1 && report.limit == 1)
+        #expect(report.workloads?.count == 1)
+        let shared = try #require(report.workloads?.first)
+        #expect(shared.name == "Shared native jobs" && shared.reason?.contains("macOS") == true)
+        #expect(shared.sharedWorkloads == RunnerWorkload.allCases.map(\.rawValue))
+        #expect(shared.available == 1)
+        #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(report)) == report)
+        var guest = try await pool.reserveVM(1, forJob: true)
+        #expect(guest != nil)
+        #expect((try await pool.status())?.sharedVMJobs == 1)
+        guest = nil
+        let checks = try await pool.enqueue(requestedAt: .now, work: .paired(.checks, intake: host.installation.intake))
+        defer { try? checks.withdraw() }
+        let checkSlot = try #require(try await pool.reserve(checks))
+        try await checkSlot.withDescriptor { _ in }
+        host.setWorkloadPaused(true, workload: .simulator)
+        #expect((await host.readRunnerSlots()).available == 1)
+        host.setWorkloadPaused(true, workload: .checks)
+        let paused = await host.readRunnerSlots()
+        #expect(paused.status == .nativePaused && paused.available == 0 && paused.waiting == 1)
+        host.setWorkloadPaused(false, workload: .macOS)
+        let resumed = try #require(try await pool.status())
+        #expect(resumed.waitingJobCount == 1 && resumed.readyWaitingJobCount == 1 && resumed.availableSlots == 0)
+        let macSlot = try #require(try await pool.reserve(mac))
+        try await macSlot.withDescriptor { _ in }
+        #expect(try pool.configuration() == configuration)
+    }
+
     @Test func macOSJobsUseTheVerifiedDiskImageAcrossRestarts() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let host = managedMac(at: root)

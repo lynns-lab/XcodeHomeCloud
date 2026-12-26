@@ -101,7 +101,8 @@ struct HostSettingsServiceTests {
         let installation = HostInstallation(homeDirectory: root)
         let service = HostSettingsService(installation: installation, hostRequest: { request in
             switch request {
-            case .setWorkloadPaused(let paused, let selected):
+            case .setWorkloadPaused(let paused, let selected, let root):
+                #expect(root == installation.hostRoot)
                 try installation.saveWorkloadPaused(paused, workload: selected)
                 return .saved
             case .setPaused(let paused):
@@ -169,8 +170,14 @@ struct HostSettingsServiceTests {
             #expect(failure?.message.contains("Update") == true)
         }
         #expect(installation.pausedWorkloads().isEmpty && !installation.isPaused())
+        try installation.saveWorkloadPaused(true, workload: .simulator)
+        let downgraded = await service.getSettings(scope: .paused)
+        let savedQueue = try #require(downgraded.settings.first { $0.key == "simulatorPaused" })
+        #expect(savedQueue.value == .bool(true) && savedQueue.activeValue == .bool(false))
         _ = try await service.update(.paused(true))
         #expect(installation.isPaused())
+        let paused = await service.getSettings(scope: .paused)
+        #expect(paused.settings.allSatisfy { $0.activeValue == .bool(true) })
     }
 
     @Test func synchronizationFailureReportsSavedRepositorySelection() async throws {

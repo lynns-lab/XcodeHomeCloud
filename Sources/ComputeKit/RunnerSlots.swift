@@ -86,9 +86,13 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         /// Missing in reports from older hosts. Pausing does not change the saved limit or running-job counts.
         public package(set) var admission: Admission?
         package var sharedVMJobs: Int?
+        /// Queues using this same capacity when separate workload limits are not configured.
+        public package(set) var sharedWorkloads: [String]?
+        package var readyWaiting: Int?
 
         package init(id: String, limit: Int, active: Int, waiting: Int, reason: String? = nil,
-                     admission: Admission? = nil, sharedVMJobs: Int? = nil) {
+                     admission: Admission? = nil, sharedVMJobs: Int? = nil,
+                     sharedWorkloads: [String]? = nil, readyWaiting: Int? = nil) {
             self.id = id
             self.limit = limit
             self.active = active
@@ -96,13 +100,19 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.reason = reason
             self.admission = admission
             self.sharedVMJobs = sharedVMJobs
+            self.sharedWorkloads = sharedWorkloads
+            self.readyWaiting = readyWaiting
         }
 
         package var available: Int {
-            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - waiting)
+            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - (readyWaiting ?? waiting))
         }
 
         public var name: String {
+            sharedWorkloads == nil ? Self.name(for: id) : "Shared native jobs"
+        }
+
+        package static func name(for id: String) -> String {
             switch RunnerWorkload(rawValue: id) {
             case .simulator: "Simulator"
             case .macOS: "macOS"
@@ -194,17 +204,19 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.init(state: .unavailable, limit: limit, active: active, waiting: waiting, reason: storageError)
         } else if let workloads {
             let free = workloads.reduce(0) { count, status in
-                count + max(0, status.freeSlots - status.waitingJobCount)
+                count + status.availableSlots
             }
             self.init(state: free > 0 ? .available : .busy, available: free, limit: limit, active: active, waiting: waiting)
         } else {
             self.init(state: .unknown, available: nil, reason: poolError ?? "No pool status.")
         }
-        if let pool, !additional.isEmpty {
+        if let pool {
             self.workloads = RunnerWorkload.allCases.compactMap { kind in
                 guard let status = kind == .simulator ? pool : additional[kind] else { return nil }
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
-                                active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs)
+                                active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs,
+                                sharedWorkloads: additional.isEmpty ? RunnerWorkload.allCases.map(\.rawValue) : nil,
+                                readyWaiting: status.readyWaitingJobCount)
             }
         }
         if let pool, pool.configuration.shareSimulatorSlots == true {

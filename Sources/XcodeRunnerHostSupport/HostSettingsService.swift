@@ -319,7 +319,7 @@ package struct HostSettingsService: Sendable {
             if let workload {
                 let service = try await savedRepositories().get()
                 guard service.supportsWorkloadPauses else { throw HostSettingsError(Self.workloadPauseUnavailable) }
-                _ = try await send(.setWorkloadPaused(isPaused, workload: workload))
+                _ = try await send(.setWorkloadPaused(isPaused, workload: workload, root: installation.hostRoot))
             } else { _ = try await send(.setPaused(isPaused)) }
         }
         let snapshot = await getSettings(scope: update.scope)
@@ -453,7 +453,7 @@ package struct HostSettingsService: Sendable {
             item.unavailableReason = reason
             if let workload {
                 item.value = .bool(workloads.contains(workload))
-                item.activeValue = .bool(allPaused || workloads.contains(workload))
+                item.activeValue = .bool(allPaused || (supportsWorkloadPauses && workloads.contains(workload)))
             } else {
                 item.value = .bool(savedPaused)
                 item.activeValue = .bool(allPaused)

@@ -5,6 +5,32 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostExecutionPoolTests {
+    @Test func statusSamplesIncompleteWaiterMetadataWithoutChangingAdmission() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root.appending(path: "Pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let intake = RunnerIntake(hostRoot: root)
+        try Data().write(to: intake.pausedRecord(for: .simulator))
+        let waiter = try await pool.enqueue(requestedAt: .now, work: .paired(.simulator, intake: intake))
+        defer { try? waiter.withdraw() }
+        let record = try #require(try FileManager.default.contentsOfDirectory(at: pool.directory, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("waiter-") })
+        let complete = try Data(contentsOf: record)
+        // Released writers held the ownership lock while publishing these bytes.
+        try Data(complete.prefix(complete.count / 2)).write(to: record)
+        let sampled = try #require(try await pool.status())
+        #expect(sampled.waitingJobCount == 1 && sampled.readyWaitingJobCount == 1 && sampled.availableSlots == 0)
+        await #expect(throws: DecodingError.self) { try await pool.reserveAvailableSlot() }
+        try complete.write(to: record)
+        let published = try #require(try await pool.status())
+        #expect(published.waitingJobCount == 1 && published.readyWaitingJobCount == 0 && published.availableSlots == 1)
+        #expect(try await pool.reserve(waiter) == nil)
+        try FileManager.default.removeItem(at: intake.pausedRecord(for: .simulator))
+        let slot = try #require(try await pool.reserve(waiter))
+        try await slot.withDescriptor { _ in }
+    }
+
     @Test(arguments: RunnerWorkload.allCases, [false, true])
     func hostUpdateKeepsStandaloneWaitersAndLetsExistingJobsContinue(_ workload: RunnerWorkload, symlinkedPool: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
