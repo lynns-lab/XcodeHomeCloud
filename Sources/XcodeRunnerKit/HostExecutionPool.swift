@@ -471,9 +471,24 @@ public struct HostExecutionPool: Sendable {
     ///
     /// The value is a failure only when the operation did not start.
     func slotOutcome<Value: Sendable>(
-        requestedAt: Date, operation: @Sendable () async -> Value
+        requestedAt: Date, operation: @Sendable (String) async -> Value
     ) async -> CleanupOutcome<Value> {
-        await slotOutcomeWithDescriptor(requestedAt: requestedAt) { _ in await operation() }
+        let slot = await slotOutcomeWithDescriptor(requestedAt: requestedAt) { descriptor in
+            let marker: FileHandle
+            let token: String
+            do { (marker, token) = try await Self.openExecutionContext(slot: descriptor, kind: .localBuild) }
+            catch { return CleanupOutcome<Value>(value: .failure(error)) }
+            var outcome = CleanupOutcome(value: .success(await operation(token)))
+            do { try marker.close() } catch { outcome.cleanupErrors.append(error) }
+            return outcome
+        }
+        switch slot.value {
+        case .success(var operation):
+            operation.cleanupErrors.append(contentsOf: slot.cleanupErrors)
+            return operation
+        case .failure(let error):
+            return CleanupOutcome(value: .failure(error), cleanupErrors: slot.cleanupErrors)
+        }
     }
 
     private func slotOutcomeWithDescriptor<Value: Sendable>(
@@ -576,31 +591,82 @@ public struct HostExecutionPool: Sendable {
     package static func withGitHubJob<Result: Sendable>(
         slot: Int32, operation: @Sendable (String) async throws -> Result
     ) async throws -> Result {
+        let (marker, token) = try await openExecutionContext(slot: slot, kind: .gitHub)
+        return try await withHandle(marker) { try await operation(token) }
+    }
+
+    package static let localBuildEnvironmentKey = "XCODE_RUNNER_LOCAL_BUILD"
+
+    private enum ExecutionContext {
+        case gitHub, localBuild
+
+        func accepts(_ token: String) -> Bool {
+            switch self {
+            case .gitHub: UUID(uuidString: token) != nil
+            case .localBuild: token.hasPrefix("local:") && UUID(uuidString: String(token.dropFirst(6))) != nil
+            }
+        }
+    }
+
+    private static func openExecutionContext(slot: Int32, kind: ExecutionContext) async throws -> (FileHandle, String) {
         let file = try slotFile(slot)
         let name = file.deletingPathExtension().lastPathComponent
+        // Keep the existing file and GitHub token format: installed job supervisors also read these records.
         let marker = try open(file.deletingLastPathComponent().appending(path: "github-" + name))
-        let token = UUID().uuidString
-        return try await withHandle(marker) {
+        let token = (kind == .localBuild ? "local:" : "") + UUID().uuidString
+        do {
             // The caller already holds the unique slot lock. Publish its new token before marking it active.
             try marker.truncate(atOffset: 0)
             try marker.write(contentsOf: Data(token.utf8))
             try await lock(marker)
-            return try await operation(name + ":" + token)
+            return (marker, name + ":" + token)
+        } catch {
+            return try withHandle(marker) { throw error }
         }
     }
 
     package func hasGitHubJob(_ value: String) throws -> Bool {
+        try hasExecutionContext(value, kind: .gitHub)
+    }
+
+    private func hasExecutionContext(_ value: String, kind: ExecutionContext) throws -> Bool {
         let parts = value.split(separator: ":", maxSplits: 1)
-        guard parts.count == 2, let index = Int(parts[0].dropFirst(5)), index >= 0,
-              parts[0] == "slot-\(index)", UUID(uuidString: String(parts[1])) != nil else { return false }
-        let marker: FileHandle
-        do { marker = try Self.open(directory.appending(path: "github-" + parts[0]), create: false) }
-        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return false }
+        guard parts.count == 2, Self.isSlotName(String(parts[0])), kind.accepts(String(parts[1])),
+              try Self.isLocked(directory.appending(path: String(parts[0]) + ".lock")),
+              let marker = try Self.openIfPresent(directory.appending(path: "github-" + parts[0])) else { return false }
         return try Self.withHandle(marker) {
             if flock(marker.fileDescriptor, LOCK_SH | LOCK_NB) == 0 { return false }
             guard errno == EWOULDBLOCK else { throw Self.posixError() }
             return try marker.readToEnd() == Data(parts[1].utf8)
         }
+    }
+
+    private static func isSlotName(_ name: String) -> Bool {
+        guard let index = Int(name.dropFirst(5)), index >= 0 else { return false }
+        return name == "slot-\(index)"
+    }
+
+    /// An executing local build can still submit nested work. Let it finish before stopping intake.
+    package func hasLocalBuildsForUpdate() throws -> Bool {
+        for workload in RunnerWorkload.allCases {
+            let pool = workload.pool(in: self)
+            let entries: [String]
+            do { entries = try pool.entryNames() }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileReadNoSuchFile.rawValue { continue }
+            for entry in entries where entry.hasPrefix("github-slot-") {
+                let name = String(entry.dropFirst(7))
+                guard Self.isSlotName(name), let marker = try Self.openIfPresent(pool.directory.appending(path: entry)) else { continue }
+                let token = try Self.withHandle(marker) {
+                    String(decoding: try marker.readToEnd() ?? Data(), as: UTF8.self)
+                }
+                if try pool.hasExecutionContext(name + ":" + token, kind: .localBuild) { return true }
+            }
+        }
+        return false
+    }
+
+    package func workloadForLocalBuild(_ token: String) throws -> RunnerWorkload? {
+        try RunnerWorkload.allCases.first { try $0.pool(in: self).hasExecutionContext(token, kind: .localBuild) }
     }
 
     private static func slotFile(_ descriptor: Int32) throws -> URL {

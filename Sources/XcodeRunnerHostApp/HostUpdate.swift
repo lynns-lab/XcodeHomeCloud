@@ -238,7 +238,7 @@ extension HostSettingsModel {
         try github.restoreJobQueuesForUpdate()
         return try management.outboundSubmissionsForUpdate != 0 || archivesFromCoordinator != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
             distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
-            hasRestoredLocalAssignmentsForUpdate()
+            hasRestoredLocalAssignmentsForUpdate() || pool.hasLocalBuildsForUpdate()
     }
 
     private func publicVMPairingForUpdate() throws -> UUID {

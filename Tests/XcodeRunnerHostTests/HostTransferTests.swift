@@ -10,6 +10,66 @@ struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
 
     @Test(arguments: RunnerWorkload.allCases)
+    func hostUpdateMustNotWaitForItsOwnLocalBuild(_ workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let base = HostExecutionPool(directory: installation.poolDirectory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let executable = root.appending(path: "xcodebuild")
+        let release = root.appending(path: "release")
+        try #require(mkfifo(release.path, S_IRUSR | S_IWUSR) == 0)
+        try """
+        #!/bin/sh
+        printf '%s\\n' "$XCODE_RUNNER_LOCAL_BUILD"
+        IFS= read -r released < "$RELEASE_FILE"
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        var configured = XcodeRunner(executableURL: executable)
+        configured.executionPool = workload.pool(in: base)
+        let runner = configured
+        var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", outputDirectory: root.appending(path: "output"))
+        request.environment = ["RELEASE_FILE": release.path]
+        let configuredRequest = request
+        let (output, continuation) = AsyncStream<Data>.makeStream()
+        let build = Task {
+            defer { continuation.finish() }
+            return try await runner.run(.build, request: configuredRequest, onOutput: { continuation.yield($0) })
+        }
+        defer { build.cancel() }
+        var line = Data()
+        for await chunk in output {
+            line.append(chunk)
+            if line.contains(10) { break }
+        }
+        try #require(line.last == 10)
+        let token = String(decoding: line.dropLast(), as: UTF8.self)
+        let environment = [HostExecutionPool.localBuildEnvironmentKey: token]
+        #expect(try base.workloadForLocalBuild(token) == workload)
+        #expect(try base.workloadForGitHubJob(token) == nil)
+        #expect(try base.hasLocalBuildsForUpdate())
+        #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+        try Host.Update.requireIndependentCaller(environment: [HostExecutionPool.localBuildEnvironmentKey: "slot-0:local:" + UUID().uuidString], installation: installation)
+        try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_HOST_ROOT": installation.hostRoot.path], installation: installation)
+        try Host.Update.requireIndependentCaller(environment: environment, installation: HostInstallation(homeDirectory: root.appending(path: "Other")))
+        let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"])
+        var nested = XcodeRunner(executableURL: executable)
+        try options.configureExecutionPools(of: &nested,
+            host: (installation.poolDirectory, installation.hostRoot, true), environment: environment, installation: installation)
+        let nestedPool = try #require(nested.executionPool)
+        // A local context does not impersonate a GitHub reservation or a submitted workflow lease.
+        if workload == .macOS { #expect(try await nestedPool.reserveAvailableSlot() == nil) }
+        let writer = try FileHandle(forWritingTo: release)
+        try writer.write(contentsOf: Data("release\n".utf8))
+        try writer.close()
+        _ = try await build.value
+        #expect(try !base.hasLocalBuildsForUpdate())
+        #expect(try base.workloadForLocalBuild(token) == nil)
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test(arguments: RunnerWorkload.allCases)
     func hostUpdateMustNotWaitForItsOwnGitHubReservation(_ workload: RunnerWorkload) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

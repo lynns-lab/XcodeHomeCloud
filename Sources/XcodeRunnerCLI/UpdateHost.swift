@@ -8,7 +8,7 @@ extension Host {
     struct Update: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Install a signed XcodeHomeRunner app locally or on SSH destinations, one Mac at a time.",
-            discussion: "Connect as the runner account from an independent management terminal, outside a running hosted job or submitted workflow. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
+            discussion: "Connect as the runner account from an independent management terminal, outside a running hosted job, local build or submitted workflow. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
         )
         @Argument(help: "The administrator-selected, signed XcodeHomeRunner.app.") var application: String?
         @Argument(help: "SSH destinations. Omit to update this Mac.") var destinations: [String] = []
@@ -118,11 +118,13 @@ extension Host {
 
         static func requireIndependentCaller(environment: [String: String] = ProcessInfo.processInfo.environment,
                                              installation: HostInstallation = .init()) throws {
-            let message = "Run the host update from an independent management terminal, outside a hosted job or submitted workflow. The updated runner or coordinator may need this execution to finish first."
-            if let job = environment["XCODE_RUNNER_GITHUB_JOB"],
-               try HostExecutionPool(directory: HostInstallation.hostedPoolDirectory(environment: environment) ?? installation.poolDirectory)
-                .workloadForGitHubJob(job) != nil {
-                throw ValidationError(message)
+            let message = "Run the host update from an independent management terminal, outside a hosted job, local build or submitted workflow. The updated runner or coordinator may need this execution to finish first."
+            if environment["XCODE_RUNNER_GITHUB_JOB"] != nil || environment[HostExecutionPool.localBuildEnvironmentKey] != nil {
+                let pool = try HostExecutionPool(directory: HostInstallation.hostedPoolDirectory(environment: environment) ?? installation.poolDirectory)
+                if let job = environment["XCODE_RUNNER_GITHUB_JOB"],
+                   try pool.workloadForGitHubJob(job) != nil { throw ValidationError(message) }
+                if let build = environment[HostExecutionPool.localBuildEnvironmentKey],
+                   try pool.workloadForLocalBuild(build) != nil { throw ValidationError(message) }
             }
             if try HostInstallation.hostedOperationLease(environment: environment) != nil { throw ValidationError(message) }
         }

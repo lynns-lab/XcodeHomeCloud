@@ -8,13 +8,41 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerHostService
 import XcodeRunnerVM
-import XcodeRunnerKit
+@testable import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
 private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, removed, attached }
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func localBuildsKeepExecutionAvailableUntilTheirSlotContextEnds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let updateID = UUID()
+        let result = await RunnerWorkload.macOS.pool(in: settings.pool).slotOutcome(requestedAt: Date()) { _ in
+            await MainActor.run {
+                Result<Void, any Error> {
+                    #expect(try settings.pauseForUpdate(updateID) == .waiting)
+                    #expect(try settings.installation.updatePauseID() == nil)
+                    // Even if a slot starts between the pause and the next status scan, the updater releases
+                    // that pause through its existing waitingForExecution path before trying again.
+                    try settings.installation.pauseForUpdate(updateID)
+                    #expect(try settings.updateNeedsExecution())
+                    try settings.finishUpdate(updateID)
+                }
+            }
+        }
+        try result.value.get().get()
+        #expect(result.cleanupErrors.isEmpty)
+        let nextUpdate = UUID()
+        #expect(try settings.pauseForUpdate(nextUpdate) == .acquired)
+        try settings.finishUpdate(nextUpdate)
+    }
+
     @Test func anUnreadablePairingStoreCannotLeaveAssignmentsWaiting() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
