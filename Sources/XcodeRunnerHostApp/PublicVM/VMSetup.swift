@@ -46,6 +46,15 @@ enum VMSetupRequest: Codable, Sendable {
     }
 }
 
+struct VMSetupSubmission: Sendable {
+    let request: VMSetupRequest
+    let coordinator: HostPairing?
+
+    @MainActor func checkCoordinator(in settings: HostSettingsModel) throws {
+        guard settings.management.coordinator == coordinator else { throw HostLinkError.rejected }
+    }
+}
+
 extension InstalledXcode {
     var applicationPath: String { developerDirectory.deletingLastPathComponent().deletingLastPathComponent().path }
 }
@@ -165,6 +174,16 @@ import Subprocess
 import Virtualization
 import XcodeRunnerHostService
 import XcodeRunnerVM
+
+@available(macOS 27, *)
+extension VMSetupSubmission {
+    @MainActor func withInitialGuest(in settings: HostSettingsModel, operation: VMImage.GuestOperation) async throws {
+        _ = try await VMDeployment.withGuestCapacity(in: settings, number: 1, acceptsSlot: {
+            try checkCoordinator(in: settings)
+            return true
+        }, operation: operation)
+    }
+}
 
 @available(macOS 27, *)
 extension VMDeployment {
@@ -301,7 +320,8 @@ extension VMDeployment {
             directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory, excluding: currentDirectory)
         }
         settings.vmSetup?.directory = directory.path
-        let deployment = Self(initial: directory, repositoryID: previous?.repositoryID, coordinator: coordinator, pairing: pairing, storageID: UUID())
+        let deployment = Self(initial: directory, repositoryID: previous?.repositoryID, coordinator: coordinator,
+                              pairing: pairing, storageID: previous == nil ? nil : UUID(), retiring: previous)
         let record = storageRecord(directory, repositoryID: deployment.repositoryID, pairing: pairing, storageID: deployment.storageID, installation: settings.installation)
         let storage = try VMStorage(initial: directory, record: record)
         try storage.checkActive()
@@ -397,17 +417,20 @@ extension VMDeployment {
 
     static func watchForReplacement(_ settings: HostSettingsModel, deployment: Self, coordinator: HostPairing?, controls: PublicRunnerControls,
                                     activate: @escaping @MainActor (PreparedImage) -> Void) async {
-        let (requests, continuation) = AsyncStream<VMSetupRequest>.makeStream()
+        let (requests, continuation) = AsyncStream<VMSetupSubmission>.makeStream()
+        var selected = deployment
         settings.vmSetupRequests = continuation
         settings.vmSetup = VMSetupStatus()
         defer { continuation.finish(); settings.vmSetupRequests = nil; settings.vmSetup = nil }
-        for await request in requests {
+        for await submission in requests {
             do {
+                try submission.checkCoordinator(in: settings)
+                guard submission.coordinator == coordinator else { throw HostLinkError.rejected }
                 guard let activeStorage = controls.storage else { throw HostSettingsError("VM storage is unavailable.") }
                 guard activeStorage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
                 controls.replacement.begin()
                 defer { controls.replacement.end() }
-                let prepared = try await prepareImage(request, settings: settings, previous: deployment, currentDirectory: activeStorage.directory) { operation in
+                let prepared = try await prepareImage(submission.request, settings: settings, previous: selected, currentDirectory: activeStorage.directory) { operation in
                     try await withReplacementGuest(in: settings, controls: controls, coordinator: coordinator, operation: operation)
                 }
                 if prepared == nil { try activeStorage.checkActive() }
@@ -417,6 +440,7 @@ extension VMDeployment {
                         guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
                         try save(prepared, settings: settings, file: settings.installation.hostRoot.appending(path: "public-vm.json"))
                         activate(prepared)
+                        selected = prepared.deployment
                     }
                 }
                 settings.vmSetup = VMSetupStatus(directory: prepared?.storage.directory.path ?? activeStorage.directory.path,
@@ -431,7 +455,7 @@ extension VMDeployment {
 
     /// The service already owns the installation lock. Keep one consumer until it has a verified deployment to serve.
     static func waitForSetup(_ settings: HostSettingsModel, file: URL) async {
-        let (requests, continuation) = AsyncStream<VMSetupRequest>.makeStream()
+        let (requests, continuation) = AsyncStream<VMSetupSubmission>.makeStream()
         settings.vmSetupRequests = continuation
         settings.vmSetup = VMSetupStatus()
         defer {
@@ -439,16 +463,18 @@ extension VMDeployment {
             settings.vmSetupRequests = nil
             settings.vmSetup = nil
         }
-        for await request in requests {
+        for await submission in requests {
             do {
                 try Task.checkCancellation()
                 try settings.management.restorePairingsIfNeeded()
+                try submission.checkCoordinator(in: settings)
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("Turn off public VMs before registering an image.")
                 }
-                guard let prepared = try await prepareImage(request, settings: settings, usingGuest: { operation in
-                    _ = try await withGuestCapacity(in: settings, number: 1, operation: operation)
+                guard let prepared = try await prepareImage(submission.request, settings: settings, usingGuest: { operation in
+                    try await submission.withInitialGuest(in: settings, operation: operation)
                 }) else { continue }
+                try submission.checkCoordinator(in: settings)
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("The VM limit changed. Check the settings and register the image again.")
                 }

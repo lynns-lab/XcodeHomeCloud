@@ -13,7 +13,7 @@ import XcodeRunnerVM
 @available(macOS 27, *)
 @MainActor struct VMDeployment: Codable {
     private enum CodingKeys: String, CodingKey {
-        case initial, repositoryID, pairing, storageID
+        case initial, repositoryID, pairing, storageID, otherImages
         case coordinator = "manager"
     }
     let initial: URL
@@ -21,13 +21,51 @@ import XcodeRunnerVM
     let coordinator: UUID?
     let pairing: UUID
     let storageID: UUID?
+    private let otherImages: [ImageReference]?
 
-    init(initial: URL, repositoryID: Int?, coordinator: UUID?, pairing: UUID, storageID: UUID? = nil) {
+    struct ImageReference: Codable, Sendable {
+        let initial: URL
+        let repositoryID: Int?
+        let pairing: UUID
+        let storageID: UUID?
+
+        func matches(_ initial: URL, repositoryID: Int?, pairing: UUID) -> Bool {
+            self.initial.path == initial.path && self.repositoryID == repositoryID && self.pairing == pairing
+        }
+
+        @MainActor func storage(in installation: HostInstallation) throws -> VMStorage {
+            let file = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: pairing,
+                                                  storageID: storageID, installation: installation)
+            return try VMStorage(record: file)
+        }
+    }
+
+    private var imageReference: ImageReference {
+        .init(initial: initial, repositoryID: repositoryID, pairing: pairing, storageID: storageID)
+    }
+
+    init(initial: URL, repositoryID: Int?, coordinator: UUID?, pairing: UUID, storageID: UUID? = nil, retiring previous: Self? = nil) {
         self.initial = initial
         self.repositoryID = repositoryID
         self.coordinator = coordinator
         self.pairing = pairing
         self.storageID = storageID
+        if let previous {
+            var references = previous.otherImages ?? []
+            references.removeAll {
+                $0.matches(initial, repositoryID: repositoryID, pairing: pairing) ||
+                    $0.matches(previous.initial, repositoryID: previous.repositoryID, pairing: previous.pairing)
+            }
+            if !previous.imageReference.matches(initial, repositoryID: repositoryID, pairing: pairing) {
+                references.append(previous.imageReference)
+            }
+            otherImages = references.isEmpty ? nil : references
+        } else { otherImages = nil }
+    }
+
+    func storageReference(for initial: URL, repositoryID: Int?, pairing: UUID) -> ImageReference? {
+        if imageReference.matches(initial, repositoryID: repositoryID, pairing: pairing) { return imageReference }
+        return otherImages?.last { $0.matches(initial, repositoryID: repositoryID, pairing: pairing) }
     }
 
     static func load(in installation: HostInstallation) throws -> Self? {
@@ -70,12 +108,11 @@ import XcodeRunnerVM
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         let previous = try load(in: installation)
         let pairing = identity(for: coordinator, localID: record?.hostID, previous: previous)
-        let reattaching = previous?.initial.path == initial.path && previous?.repositoryID == repositoryID &&
-            previous?.pairing == pairing
+        let reference = previous?.storageReference(for: initial, repositoryID: repositoryID, pairing: pairing)
         let deployment = Self(initial: initial, repositoryID: repositoryID, coordinator: coordinator,
-                              pairing: pairing, storageID: reattaching ? previous?.storageID : nil)
+                              pairing: pairing, storageID: reference?.storageID, retiring: previous)
         let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, storageID: deployment.storageID, installation: installation)
-        let storage = try VMStorage(initial: reattaching ? nil : initial, record: path)
+        let storage = try reference?.storage(in: installation) ?? VMStorage(initial: initial, record: path)
         try storage.checkActive()
         guard storage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
         let image = try VMImage(root: storage.directory)
@@ -104,8 +141,7 @@ import XcodeRunnerVM
                 guard coordinator?.id == saved.coordinator else {
                     throw HostSettingsError("The coordinator changed. Reattach the VM image to confirm the new pairing.")
                 }
-                let path = storageRecord(saved.initial, repositoryID: saved.repositoryID, pairing: saved.pairing, storageID: saved.storageID, installation: installation)
-                let storage = try VMStorage(record: path)
+                let storage = try saved.imageReference.storage(in: installation)
                 try await VMImage.serve(storage: storage, repositoryID: saved.repositoryID, coordinator: coordinator,
                                         pairing: saved.pairing, settings: settings, deployment: saved)
             } catch {

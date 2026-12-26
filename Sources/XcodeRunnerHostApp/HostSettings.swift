@@ -669,14 +669,14 @@ final class HostSettingsModel {
     let runnerDraft = RunnerSettingsDraft()
     var publicVM: PublicRunnerStatus?
     var vmSetup: VMSetupStatus?
-    var vmSetupRequests: AsyncStream<VMSetupRequest>.Continuation?
+    var vmSetupRequests: AsyncStream<VMSetupSubmission>.Continuation?
 
     func prepareVM(_ setup: VMSetupRequest) throws {
         guard let status = vmSetup, !status.isRunning, let vmSetupRequests, !hasAcceptedRestart, hostState != .stopping else {
             throw HostSettingsError("VM setup is unavailable or already running. Refresh this Mac and try again.")
         }
         let setup = try setup.validated(xcodes: installedXcodes)
-        guard case .enqueued = vmSetupRequests.yield(setup) else {
+        guard case .enqueued = vmSetupRequests.yield(.init(request: setup, coordinator: management.coordinator)) else {
             throw HostSettingsError("VM setup stopped. Refresh this Mac and try again.")
         }
         vmSetup = VMSetupStatus(step: "Starting setup")

@@ -548,7 +548,7 @@ extension HostPairingTests {
         // The settings report carries only the latest sample. Opening Activity also retrieves the runner's history.
         let pane = MacPaneModel(macs: macs, id: managed.id, relay: (client, shown.id), removed: {})
         #expect(pane.report?.externalVolumes == mountedVolumes)
-        let (requests, queue) = AsyncStream<VMSetupRequest>.makeStream()
+        let (requests, queue) = AsyncStream<VMSetupSubmission>.makeStream()
         runner.vmSetup = VMSetupStatus()
         runner.vmSetupRequests = queue
         try await pane.prepareVM(.existing(directory: "/Volumes/VM/Runner"))
@@ -556,7 +556,7 @@ extension HostPairingTests {
         #expect(host.vmSetup == nil)
         queue.finish()
         var iterator = requests.makeAsyncIterator()
-        guard case .existing(let folder) = await iterator.next() else {
+        guard case .existing(let folder) = await iterator.next()?.request else {
             Issue.record("Setup did not reach the selected Mac.")
             return
         }

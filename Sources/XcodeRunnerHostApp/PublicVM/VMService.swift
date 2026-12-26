@@ -432,11 +432,9 @@ extension VMImage {
             await delivery.value
         }
         let selected = try VMDeployment.load(in: installation)
-        let generation = selected.flatMap {
-            $0.initial.path == initial.path && $0.repositoryID == repositoryID && $0.pairing == coordinator.id ? $0.storageID : nil
-        }
-        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: coordinator.id, storageID: generation, installation: installation)
-        let storage = try VMStorage(initial: initial, record: path)
+        let reference = selected?.storageReference(for: initial, repositoryID: repositoryID, pairing: coordinator.id)
+        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: coordinator.id, storageID: reference?.storageID, installation: installation)
+        let storage = try reference?.storage(in: installation) ?? VMStorage(initial: initial, record: path)
         try await serve(storage: storage, repositoryID: repositoryID, coordinator: coordinator, pairing: coordinator.id, settings: nil)
     }
 

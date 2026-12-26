@@ -88,7 +88,7 @@ struct HostSettingsTests {
         await settings.configureDefaultPool()
         await settings.refreshPoolStatus()
         let before = try settings.pool.configuration()
-        let (stream, continuation) = AsyncStream<VMSetupRequest>.makeStream()
+        let (stream, continuation) = AsyncStream<VMSetupSubmission>.makeStream()
         defer { continuation.finish() }
         settings.vmSetupRequests = continuation
         settings.vmSetup = VMSetupStatus()
@@ -127,7 +127,7 @@ struct HostSettingsTests {
         #expect(reason.contains("Prepare and verify a public VM image"))
         continuation.finish()
         var iterator = stream.makeAsyncIterator()
-        guard case .create(_, let selected, "/Volumes/Tahoe.ipsw", true, true, let builds) = await iterator.next() else {
+        guard case .create(_, let selected, "/Volumes/Tahoe.ipsw", true, true, let builds) = await iterator.next()?.request else {
             Issue.record("The VM installer never received the request.")
             return
         }
@@ -296,6 +296,86 @@ struct HostSettingsTests {
         watcher.cancel()
         await watcher.value
         #expect(settings.vmSetup == nil)
+    }
+
+    @available(macOS 27, *)
+    @Test func retiredImageReferencesKeepSavedMovesAcrossLaterAttachments() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try files.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let original = root.appending(path: "Original")
+        let moved = try VMStorage.createImageDirectory(root.appending(path: "Moved"))
+        let pairing = UUID()
+        let image = VMDeployment(initial: original, repositoryID: 7, coordinator: nil, pairing: pairing, storageID: UUID())
+        let record = VMDeployment.storageRecord(original, repositoryID: 7, pairing: pairing,
+                                               storageID: image.storageID, installation: installation)
+        // A completed move stores the current directory in this record; the original folder can be absent.
+        try VMStorage(initial: moved, record: record).pin()
+        let next = VMDeployment(initial: root.appending(path: "Next"), repositoryID: 7, coordinator: nil,
+                                pairing: pairing, storageID: UUID(), retiring: image)
+        let last = VMDeployment(initial: root.appending(path: "Last"), repositoryID: 7, coordinator: nil,
+                                pairing: pairing, storageID: UUID(), retiring: next)
+        let file = installation.hostRoot.appending(path: "public-vm.json")
+        try JSONEncoder().encode(last).write(to: file)
+        let restored = try #require(try VMDeployment.load(in: installation))
+        let reference = try #require(restored.storageReference(for: original, repositoryID: 7, pairing: pairing))
+        #expect(reference.storageID == image.storageID)
+        let storage = try reference.storage(in: installation)
+        #expect(storage.directory == moved)
+        try storage.checkActive()
+        #expect(restored.storageReference(for: original, repositoryID: 8, pairing: pairing) == nil)
+        let rebound = VMDeployment(initial: original, repositoryID: 7, coordinator: nil, pairing: pairing,
+                                   storageID: UUID(), retiring: restored)
+        let later = VMDeployment(initial: root.appending(path: "Later"), repositoryID: 7, coordinator: nil,
+                                  pairing: pairing, storageID: UUID(), retiring: rebound)
+        #expect(later.storageReference(for: original, repositoryID: 7, pairing: pairing)?.storageID == rebound.storageID)
+        try files.removeItem(at: record)
+        #expect(throws: CocoaError.self) { try reference.storage(in: installation) }
+    }
+
+    @available(macOS 27, *)
+    @Test(arguments: [false, true])
+    func initialSetupBindsCoordinatorWhileQueuedAndWaiting(_ waiting: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), coordinator: coordinator)))
+        let management = HostManagement(store: store, name: "Runner", advertises: false)
+        let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), management: management)
+        defer { await closeAuditLogs(settings) }
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 0, shareSimulatorSlots: true))
+        let (requests, continuation) = AsyncStream<VMSetupSubmission>.makeStream()
+        defer { continuation.finish() }
+        settings.vmSetupRequests = continuation
+        settings.vmSetup = VMSetupStatus()
+        try settings.prepareVM(.existing(directory: root.path))
+        if !waiting { await management.stopManagement() }
+        var iterator = requests.makeAsyncIterator()
+        let submission = try #require(await iterator.next())
+        #expect(submission.coordinator == coordinator)
+        if waiting {
+            let native = try #require(try await settings.pool.reserveAvailableSlot())
+            defer { withExtendedLifetime(native) {} }
+            let check = Task {
+                try await submission.withInitialGuest(in: settings) {
+                    Issue.record("An initial setup started a guest while the native slot was occupied.")
+                }
+            }
+            defer { check.cancel() }
+            // Keep capacity occupied until setup rejects the old coordinator, without starting a guest.
+            // A second request still cannot enter; the original queued submission owns setup.
+            #expect(throws: HostSettingsError.self) { try settings.prepareVM(.existing(directory: root.path)) }
+            await management.stopManagement()
+            await withTaskCancellationHandler {
+                await #expect(throws: HostLinkError.self) { try await check.value }
+            } onCancel: { check.cancel() }
+        } else {
+            #expect(throws: HostLinkError.self) { try submission.checkCoordinator(in: settings) }
+        }
+        #expect(try settings.pool.configuration()?.vmCount == 0)
     }
 
     @available(macOS 27, *)
