@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -171,7 +171,7 @@ def check_host_update():
                     raise receiver["ExecutionDependency"]()
                 if scenario == "cleanup":
                     raise ValueError("Cleanup requires a restart")
-                return object()
+                return types.SimpleNamespace(fileno=lambda: 101)
 
             def run(command, **kwargs):
                 if command[0] == "/bin/bash":
@@ -187,6 +187,8 @@ def check_host_update():
                         raise subprocess.CalledProcessError(1, command)
                     if scenario == "interrupted":
                         raise InterruptedError("interrupted")
+                    if scenario == "unconfirmed":
+                        raise receiver["UpdateProcessStillRunning"]("Installer children could not be confirmed stopped")
                 elif command[0] == "/usr/bin/python3":
                     events.append("stop")
                 else:
@@ -213,7 +215,7 @@ def check_host_update():
 
             with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
                 "signature": lambda *args: "TEAM", "read_json": read, "finish_update": finish, "print": output,
-                "run_update_process": lambda command, capture_output=False, check=True: subprocess.CompletedProcess(command, 0, stage_app(command)) if capture_output else run(command),
+                "run_update_process": lambda command, capture_output=False, check=True, **kwargs: subprocess.CompletedProcess(command, 0, stage_app(command)) if capture_output else run(command),
                 "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
             }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
                 failure = None
@@ -224,8 +226,8 @@ def check_host_update():
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
             assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
-            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease") or failure is None and scenario not in ("current", "recover") else "old")
-            assert not stage.parent.exists(), (scenario, events)
+            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed") or failure is None and scenario not in ("current", "recover") else "old")
+            assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed")), (scenario, events)
             if scenario == "stage":
                 assert events == ["stage"]
             elif scenario == "current":
@@ -234,6 +236,11 @@ def check_host_update():
                 assert events == []
             elif scenario == "recover":
                 assert events == ["healthy", ("pause", False), "healthy"]
+            elif scenario == "unconfirmed":
+                assert "bootstrap" not in events
+                assert ("pause", False) not in events
+                assert "Local execution remains paused" in str(failure)
+                assert "retained" in str(failure)
             elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
                 assert "bootstrap" not in events
                 if scenario == "outputAndPauseRelease":
@@ -338,11 +345,9 @@ def check_host_update():
     def interrupting_popen(*args, **kwargs):
         process = real_popen(*args, **kwargs)
         processes.append(process)
-        def interrupted_communication():
-            nonlocal child_pid
-            child_pid = int(process.stdout.readline())
-            raise InterruptedError("installer interrupted")
-        process.communicate = interrupted_communication
+        nonlocal child_pid
+        child_pid = int(process.stdout.readline())
+        os.kill(os.getpid(), signal.SIGINT)
         return process
     child = "import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print(os.getpid(),flush=True); time.sleep(60)"
     installer = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1]]).wait()"
@@ -364,6 +369,45 @@ def check_host_update():
             except ProcessLookupError:
                 pass
             process.wait()
+
+    # A mutating command keeps both ownership locks after its receiver cannot confirm shutdown.
+    with tempfile.TemporaryDirectory() as temporary:
+        paths = [Path(temporary) / name for name in ("installation.lock", "handoff.lock")]
+        locks = [path.open("a+b") for path in paths]
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        processes.clear()
+        try:
+            boundary = types.SimpleNamespace(Popen=interrupting_popen, PIPE=subprocess.PIPE, CompletedProcess=subprocess.CompletedProcess, check_output=subprocess.check_output)
+            def unconfirmed(_):
+                raise OSError("process status unavailable")
+            with patch.dict(receiver["run_update_process"].__globals__, subprocess=boundary, stop_update_process=unconfirmed):
+                try:
+                    receiver["run_update_process"](["/bin/sh", "-c", "echo $$; sleep 60"], capture_output=True,
+                                                   pass_fds=tuple(lock.fileno() for lock in locks))
+                except receiver["UpdateProcessStillRunning"]:
+                    pass
+                else:
+                    raise AssertionError("Unconfirmed shutdown was accepted")
+            for lock in locks:
+                lock.close()
+            for path in paths:
+                with path.open("a+b") as competing:
+                    try:
+                        fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError("A surviving installer lost update ownership")
+        finally:
+            for lock in locks:
+                lock.close()
+            for process in processes:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
 
     verify = receiver["signature"]
     with tempfile.TemporaryDirectory() as temporary:

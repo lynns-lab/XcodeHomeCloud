@@ -53,6 +53,13 @@ extension HostSettingsModel {
            let selected, selected != activeStorageDirectory {
             throw HostSettingsError("Apply the saved native storage selection by restarting this Mac’s host before updating its app.")
         }
+        if let controls = vmControls {
+            let failed = controls.guestCleanupFailures.filter { !controls.activeGuestSlots.contains($0.key) }
+            if !failed.isEmpty {
+                let details = failed.sorted { $0.key < $1.key }.map { "VM \($0.key): \($0.value)" }.joined(separator: "\n")
+                throw HostSettingsError("Public VM cleanup needs recovery before updating. Retry the guest cleanup or inspect its files. " + details)
+            }
+        }
         let vmStorage = vmControls?.storage
         if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
@@ -98,6 +105,7 @@ extension HostSettingsModel {
             "authorizations": keyJobs.activeCount + keyJobs.pendingRequestCount,
             "vmWorkers": vmControls?.activeGuestWorkers ?? 0,
             "vmFinishReports": vmControls?.pendingFinishReports ?? 0,
+            "vmCleanup": vmControls?.guestCleanupFailures.count ?? 0,
             "vmSetup": vmSetup?.isRunning == true ? 1 : 0,
             "vmStorageMove": vmStorage?.pending != nil || vmStorage?.isCopying == true ? 1 : 0,
             "runtimeInstallations": simulatorRuntimes.activeCount,

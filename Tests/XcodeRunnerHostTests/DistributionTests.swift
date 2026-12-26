@@ -44,7 +44,9 @@ struct DistributionTests {
         var visible = true
         var commit = "commit"
         var holdCommit = false
-        func requireDistributionAdmission() throws {}
+        var admission: (() throws -> Void)?
+        var observeCommit: (() -> Void)?
+        func requireDistributionAdmission() throws { try admission?() }
         func requireAdmin(_ client: UUID) throws {}
         func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
         func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool { paired.contains(client) && client != excluded }
@@ -52,6 +54,7 @@ struct DistributionTests {
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
         func releaseCommit(_ environment: SigningEnvironment) async throws -> String {
+            observeCommit?()
             try await waitUntil { !holdCommit }
             return commit
         }
@@ -1271,11 +1274,23 @@ struct DistributionTests {
         let host = Host()
         host.paired = [admin]
         entry.allowedMacs = [paired: Data(repeating: 7, count: 32)]
+        host.admission = { throw HostSettingsError("The coordinator is being updated.") }
+        await #expect(throws: HostSettingsError.self) {
+            try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
+        }
+        #expect(app.activeRequestCount == 0)
+        host.admission = nil
+        host.observeCommit = { #expect(app.activeRequestCount == 1) }
         try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
         await #expect(throws: HostSettingsError.self) {
             try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
         }
-        try app.remove(#require(app.ledger.environments.first), client: admin)
+        host.admission = { throw HostSettingsError("The coordinator is being updated.") }
+        #expect(throws: HostSettingsError.self) {
+            try app.remove(#require(app.ledger.environments.first), settings: host, client: admin)
+        }
+        host.admission = nil
+        try app.remove(#require(app.ledger.environments.first), settings: host, client: admin)
         let access = events.filter(\.restricted)
         #expect(access.map(\.action) == ["grantTestFlight", "revokeTestFlight"])
         let saved = try #require(events.first { $0.action == "saveEnvironment" && $0.outcome == "succeeded" }?.operationID)

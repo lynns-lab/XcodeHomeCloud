@@ -152,11 +152,32 @@ def stop_update_process(process):
             signal.signal(number, handler)
 
 
-def run_update_process(command, capture_output=False, check=True):
-    process = subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE if capture_output else None, text=capture_output)
+@contextmanager
+def defer_update_signals():
+    pending = []
+    def postpone(number, _):
+        if not pending:
+            pending.append(number)
+    saved = {number: signal.signal(number, postpone) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
+        yield
+    finally:
+        for number, handler in saved.items():
+            signal.signal(number, handler)
+    if pending:
+        raise InterruptedError(f"Host update interrupted by signal {pending[0]}.")
+
+
+def run_update_process(command, capture_output=False, check=True, pass_fds=()):
+    process = None
+    try:
+        # A signal must not escape between fork and obtaining the process handle.
+        with defer_update_signals():
+            process = subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE if capture_output else None, text=capture_output, pass_fds=pass_fds)
         output, _ = process.communicate()
     except BaseException as error:
+        if process is None:
+            raise
         try:
             stop_update_process(process)
         except BaseException as termination:
@@ -293,13 +314,13 @@ def restore_file(path, contents):
 
 
 @contextmanager
-def staged_app(installer, source):
+def staged_app(installer, source, may_remove=lambda: True):
     path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
     try:
         yield path
     finally:
         try:
-            if path.parent.exists():
+            if may_remove() and path.parent.exists():
                 shutil.rmtree(path.parent)
         except OSError as error:
             print(f"Could not remove the update staging folder {path.parent}: {error}", file=sys.stderr)
@@ -335,7 +356,8 @@ def update(source, connection=None):
             raise ValueError("Install the workflow engine matching the candidate before updating the host.")
         setup = source / "Contents/Resources/HostSetup"
         installer = setup / "install-runner-host.sh"
-        with staged_app(installer, source) as stage:
+        phase = UpdatePhase.PREPARED
+        with staged_app(installer, source, may_remove=lambda: phase != UpdatePhase.RECOVERY_REQUIRED) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
@@ -382,8 +404,10 @@ def update(source, connection=None):
                         # Local submissions need execution available in order to finish.
                         time.sleep(0.25)
                 # The handoff lock prevents transfers in both the old and replacement service.
+                protected_fds = (install_lock.fileno(), hold.fileno())
                 phase = UpdatePhase.INSTALLING
-                run_update_process(["/bin/bash", installer, "--install-staged", stage])
+                # The mutating installer and its commands retain ownership if this receiver exits.
+                run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds)
                 phase = UpdatePhase.VERIFYING
                 wait_for_host(cli(installed), identity, wait_while_preparing=True)
                 if connection is not None:
@@ -396,12 +420,12 @@ def update(source, connection=None):
                 failure = error
                 if isinstance(error, UpdateProcessStillRunning):
                     phase = UpdatePhase.RECOVERY_REQUIRED
-                    raise RuntimeError(f"{error} Local execution remains paused; inspect the host installation before retrying.") from error
+                    raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. Candidate retained at {stage}.") from error
                 if phase.requires_rollback:
                     phase = UpdatePhase.RESTORING
                     try:
                         run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
-                                            "--ownership-lock", str(root / "runner-host.lock")])
+                                            "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
                         if previous.exists() and previous.stat().st_ino == old_inode:
                             failed = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
                             if installed.exists():
@@ -414,17 +438,17 @@ def update(source, connection=None):
                         link.unlink(missing_ok=True)
                         link.symlink_to(old_link)
                         bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
-                        result = run_update_process(bootstrap, check=False)
+                        result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
                         if result.returncode == 5:
                             time.sleep(1)  # launchd can briefly retain a booted-out service.
-                            result = run_update_process(bootstrap, check=False)
+                            result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
                         result.check_returncode()
                         wait_for_host(cli(installed), current["identity"], report_progress=False)
                         phase = UpdatePhase.RESTORED
                     except BaseException as rollback:
                         phase = UpdatePhase.RECOVERY_REQUIRED
                         raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
-                                           f"Local execution remains paused; a responsive coordinator can continue forwarding. Inspect {installed} and {previous}.") from error
+                                           f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed}, {previous}, and the retained candidate at {stage}.") from error
                     raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
                 raise
             finally:

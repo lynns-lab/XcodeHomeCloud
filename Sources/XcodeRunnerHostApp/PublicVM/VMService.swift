@@ -44,6 +44,7 @@ final class PublicRunnerControls {
     var activeSlots: Set<Int> = []
     var activeGuestSlots: Set<Int> = []
     var finishingSlots: Set<Int> = []
+    var guestCleanupFailures: [Int: String] = [:]
     var activeGuestWorkers: Int { activeGuestSlots.count }
     var pendingFinishReports: Int { finishingSlots.count }
     var memoryPressure: Int32?
@@ -604,7 +605,13 @@ extension VMImage {
                     if slot.draining || controls.repositoryIDs.isEmpty {
                         if slot.failure != nil {
                             try storage.checkActive()
-                            try image.discardInterruptedGuest(slot: slot.number)
+                            do {
+                                try image.discardInterruptedGuest(slot: slot.number)
+                                controls.guestCleanupFailures[slot.number] = nil
+                            } catch {
+                                controls.guestCleanupFailures[slot.number] = error.localizedDescription
+                                throw error
+                            }
                         }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))
@@ -618,10 +625,18 @@ extension VMImage {
                     }
                     try await slot.runIfAvailable {
                         var admission: RunnerAudit?
-                        try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { success in
-                            discardedJob = success == true && slot.consumed
-                            if success == false { admission?.cleanupFailed = true }
-                            admission?.cleanedUp(confirmed: success != nil)
+                        try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { result in
+                            switch result {
+                            case .success(let success):
+                                controls.guestCleanupFailures[slot.number] = nil
+                                discardedJob = success == true && slot.consumed
+                                if success == false { admission?.cleanupFailed = true }
+                                admission?.cleanedUp(confirmed: success != nil)
+                            case .failure(let error):
+                                controls.guestCleanupFailures[slot.number] = error.localizedDescription
+                                admission?.cleanupFailed = true
+                                admission?.cleanedUp(confirmed: true)
+                            }
                         }) { wire, listener in
                             slot.worker = listener
                             slot.failure = nil
@@ -715,7 +730,10 @@ extension VMImage {
                 }
                 if storage.pending != nil {
                     let verified = await storage.moveIfNeeded(prepare: {
-                        for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
+                        for slot in slots {
+                            try image.discardInterruptedGuest(slot: slot.number)
+                            controls.guestCleanupFailures[slot.number] = nil
+                        }
                     }) { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
                         try await VMWorker.verify(copy)

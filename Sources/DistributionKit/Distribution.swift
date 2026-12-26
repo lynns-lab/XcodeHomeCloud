@@ -386,6 +386,9 @@ package final class DistributionManager {
     }
 
     package func apply(_ proposed: SigningEnvironment, update: SigningUpdate, settings: any DistributionHost, client: UUID? = nil) async throws {
+        try settings.requireDistributionAdmission()
+        activeRequestCount += 1
+        defer { activeRequestCount -= 1 }
         let operationID = UUID()
         var outcome = "failed"
         defer {
@@ -423,7 +426,8 @@ package final class DistributionManager {
         outcome = "succeeded"
     }
 
-    package func remove(_ entry: SigningEnvironment, client: UUID? = nil) throws {
+    package func remove(_ entry: SigningEnvironment, settings: any DistributionHost, client: UUID? = nil) throws {
+        try settings.requireDistributionAdmission()
         let operationID = UUID()
         var outcome = "failed"
         defer { audit(.init("removeEnvironment", outcome, client: client, repository: entry.id, operationID: operationID)) }
@@ -536,7 +540,7 @@ package final class DistributionManager {
             try settings.requireAdmin(id)
             let env = try ledger.environment(repository)
             guard env.revision == revision else { throw HostSettingsError("Refresh the environment before removing it.") }
-            try remove(env, client: id)
+            try remove(env, settings: settings, client: id)
         case .prepare(let repository):
             defer { audit(.init("plan", offer == nil ? "failed" : "succeeded", client: id, plan: offer, repository: repository)) }
             let env = try ledger.environment(repository)

@@ -185,6 +185,18 @@ struct HostSettingsBridgeTests {
         let storage = try VMStorage(initial: image, record: root.appending(path: "vm-storage.json"))
         let controls = PublicRunnerControls(installation: settings.installation, storage: storage)
         settings.vmControls = controls
+        controls.guestCleanupFailures[1] = "The disposable guest disk is still busy."
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A failed guest cleanup was treated as an idle VM")
+        } catch { #expect(error.localizedDescription.contains("guest disk")) }
+        controls.activeGuestSlots.insert(1)
+        let recovering = try await settings.updateStatus()
+        #expect(recovering.pending["vmWorkers"] == 1)
+        #expect(recovering.pending["vmCleanup"] == 1)
+        controls.activeGuestSlots.remove(1)
+        controls.guestCleanupFailures[1] = nil
+        #expect(try await settings.updateStatus().pending["vmCleanup"] == 0)
         try storage.request(root.appending(path: "Moved image").path)
         #expect(try await settings.updateStatus().pending["vmStorageMove"] == 1)
         await storage.moveIfNeeded { _, _ in
