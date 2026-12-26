@@ -55,8 +55,10 @@ extension HostSettingsModel {
            let selected, selected != activeStorageDirectory {
             throw HostSettingsError("Apply the saved native storage selection by restarting this Mac’s host before updating its app.")
         }
+        let updatePauseID = try installation.updatePauseID()
+        if updatePauseID != nil { recoverVMGuestCleanupForUpdate() }
         let failedCleanup = vmGuestCleanup.failures
-        if !failedCleanup.isEmpty {
+        if !failedCleanup.isEmpty, canRecoverVMGuestCleanupForUpdate {
             let details = failedCleanup.values.sorted { $0.directory.path < $1.directory.path }.map { "\($0.directory.path): \($0.message)" }.joined(separator: "\n")
             throw HostSettingsError("Public VM cleanup needs recovery before updating. Retry the guest cleanup or inspect its files. " + details)
         }
@@ -67,7 +69,6 @@ extension HostSettingsModel {
         if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
-        let updatePauseID = try installation.updatePauseID()
         let publicID = try publicVMPairingForUpdate()
         if managedMacs.pairingMessage == nil, management.errorMessage == nil {
             let members = Set(managedMacs.macs.map(\.id) + [publicID])
@@ -171,6 +172,15 @@ extension HostSettingsModel {
         let publicID = try publicVMPairingForUpdate()
         return github.native.values.contains { $0.hasRestoredAssignments(on: management.hostID) } ||
             github.dispatch.hasRestoredAssignments(on: publicID)
+    }
+
+    private var canRecoverVMGuestCleanupForUpdate: Bool {
+        vmSetup?.isRunning != true && vmControls?.storage?.isCopying != true && (vmControls?.activeGuestWorkers ?? 0) == 0
+    }
+
+    func recoverVMGuestCleanupForUpdate() {
+        guard canRecoverVMGuestCleanupForUpdate else { return }
+        vmGuestCleanup.recoverFailures()
     }
 
     func requireConfigurationAdmission() throws {

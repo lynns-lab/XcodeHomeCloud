@@ -4,18 +4,25 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostExecutionPoolTests {
-    @Test(arguments: RunnerWorkload.allCases)
-    func hostUpdateKeepsStandaloneWaitersAndLetsExistingJobsContinue(_ workload: RunnerWorkload) async throws {
+    @Test(arguments: RunnerWorkload.allCases, [false, true])
+    func hostUpdateKeepsStandaloneWaitersAndLetsExistingJobsContinue(_ workload: RunnerWorkload, symlinkedPool: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let base = HostExecutionPool(directory: root.appending(path: "ExecutionPool"))
+        let directory = root.appending(path: "ExecutionPool")
+        if symlinkedPool {
+            let physical = root.appending(path: "Moved/ExecutionPool")
+            try FileManager.default.createDirectory(at: physical, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: physical)
+        }
+        let base = HostExecutionPool(directory: directory)
         try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
         let pool = workload.pool(in: base)
         let standalone = pool.respectingHostUpdates(in: root)
         let existing = try #require(try await pool.reserveAvailableSlot())
         let local = try await standalone.enqueue(requestedAt: .now.addingTimeInterval(-10))
-        let paired = try await pool.enqueue(requestedAt: .now.addingTimeInterval(-5), pairedWorkload: workload)
-        let continuation = try await pool.enqueue(requestedAt: .now)
+        let paired = try await pool.enqueue(requestedAt: .now.addingTimeInterval(-5), work: .paired(workload, intake: RunnerIntake(hostRoot: root)))
+        let continuingPool = workload.pool(in: HostExecutionPool(directory: base.directory))
+        let continuation = try await continuingPool.enqueue(requestedAt: .now)
         defer { try? local.withdraw(); try? paired.withdraw(); try? continuation.withdraw() }
         let intake = RunnerIntake(hostRoot: root)
         try Data().write(to: intake.pausedRecord)
@@ -25,7 +32,7 @@ struct HostExecutionPoolTests {
         try await existing.withDescriptor { _ in }
         #expect(try await standalone.reserveAvailableSlot() == nil)
         #expect(try await standalone.reserve(local) == nil)
-        let finishing = try #require(try await pool.reserve(continuation))
+        let finishing = try #require(try await continuingPool.reserve(continuation))
         try await finishing.withDescriptor { _ in }
         #expect(try await pool.status()?.waitingJobCount == 2)
         try FileManager.default.removeItem(at: intake.updatePauseRecord)

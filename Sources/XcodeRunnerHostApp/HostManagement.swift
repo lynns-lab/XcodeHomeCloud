@@ -209,6 +209,8 @@ final class HostManagement {
     @ObservationIgnored weak var settings: HostSettingsModel?
     /// Outlives a window that closed when the Macs paired, until the asking Mac gets the reply.
     private var pairingTask: (window: UUID, task: Task<Void, Never>)?
+    private var incomingPairingRequests: Set<UUID> = []
+    var pairingWorkForUpdate: Int { incomingPairingRequests.count + (clientPairing?.pairingWorkForUpdate ?? 0) + (isStoppingManagement ? 1 : 0) }
     private var decision: (request: UUID, continuation: CheckedContinuation<Void, any Error>)?
     private var listeners: [HostPairing.ID: Task<Void, Never>] = [:]
 
@@ -738,6 +740,8 @@ final class HostManagement {
     }
 
     func waitToPair(as role: PairingRole) throws(HostSettingsError) {
+        do { try settings?.requireConfigurationAdmission() }
+        catch { throw HostSettingsError(error.localizedDescription) }
         guard pairingWindow == nil else {
             throw HostSettingsError("\(HostPane.macName) already waits for a Mac to pair. Cancel that wait first.")
         }
@@ -848,6 +852,8 @@ final class HostManagement {
     /// Forgets the coordinator. It can no longer connect until the Macs pair again.
     func stopManagement() async {
         guard let coordinator, !isStoppingManagement else { return }
+        do { try settings?.requireConfigurationAdmission() }
+        catch { pairingError = (.coordinator, error.localizedDescription); return }
         isStoppingManagement = true
         defer { isStoppingManagement = false }
         var notice: String?
@@ -870,11 +876,14 @@ final class HostManagement {
 
     /// Takes one request at a time, because each request lets the asking Mac try for a matching code.
     private func takeRequest(_ request: UUID, from requesterName: String, access: MacAccess, window: UUID) throws {
+        do { try settings?.requireConfigurationAdmission() }
+        catch { throw PairingRefusal(error.localizedDescription) }
         if access == .admin && (pairingWindow?.role != .client || coordinator != nil) {
             throw PairingRefusal("Only the coordinator can approve Admin access.")
         }
         guard pairingWindow?.id == window else { throw PairingRefusal("\(name) is no longer waiting to pair.") }
         guard pairingWindow?.request == nil else { throw PairingRefusal("\(name) is confirming another pairing.") }
+        incomingPairingRequests.insert(request)
         pairingWindow?.request = PairingPrompt(id: request, requesterName: requesterName, access: access)
         settings?.recordChange("pairing.requested", "requested", operation: request)
     }
@@ -954,6 +963,7 @@ final class HostManagement {
     }
 
     private func pairingRequestEnded(_ request: UUID, window: UUID) {
+        incomingPairingRequests.remove(request)
         decide(request, .failure(CancellationError()))
         if let prompt = pairingWindow?.request, prompt.id == request {
             // Another request could try for a matching code again, so pairing stops instead.

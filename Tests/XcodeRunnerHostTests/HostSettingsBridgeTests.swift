@@ -109,6 +109,8 @@ struct HostSettingsBridgeTests {
             try await settings.github.servePackage(.init(repository: "owner/Package", operation: .refs, protocolV2: false, gzip: false),
                                                   reply: { _ in Issue.record("A package transfer started during handoff") }, next: { .packageEnd })
         }
+        #expect(throws: HostSettingsError.self) { try settings.management.waitToPair(as: .client) }
+        await #expect(throws: HostSettingsError.self) { try await settings.managedMacs.pair(at: .hostPort(host: "127.0.0.1", port: 1)) }
         settings.github.signIn(opensBrowser: false)
         #expect(!settings.github.isConnecting)
         #expect(settings.github.errorMessage?.contains("updated") == true)
@@ -267,7 +269,8 @@ struct HostSettingsBridgeTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
-    @Test func verificationCleanupFailureStaysWithTheImage() async throws {
+    @Test(arguments: [false, true])
+    func verificationCleanupFailureStaysWithTheImage(manuallyRemoved: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
@@ -276,7 +279,6 @@ struct HostSettingsBridgeTests {
         let guest = directory.appending(path: VMGuestInfo.directoryName(1))
         try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
         for name in ["HardwareModel", "System.asif"] { try Data(name.utf8).write(to: directory.appending(path: name)) }
-        let storage = try VMStorage(initial: directory, record: root.appending(path: "image.json"))
         let image = try VMImage(root: directory)
         let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
@@ -291,8 +293,16 @@ struct HostSettingsBridgeTests {
             Issue.record("A verification cleanup failure disappeared before VM service attachment")
         } catch { #expect(error.localizedDescription.contains("cleanup needs recovery")) }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let controls = PublicRunnerControls(installation: settings.installation, storage: storage, guestCleanup: settings.vmGuestCleanup)
-        try PublicVMSlot(1, controls: controls).discardInterruptedGuest(in: image, storage: storage)
+        if manuallyRemoved {
+            try FileManager.default.removeItem(at: directory)
+        } else {
+            // A failed storage move has already removed the trusted template files.
+            for name in ["HardwareModel", "System.asif", "VM.lock"] {
+                let file = directory.appending(path: name)
+                if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            }
+        }
+        _ = try settings.pauseForUpdate(UUID())
         #expect(settings.vmGuestCleanup.failures.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: guest.path))
     }

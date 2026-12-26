@@ -123,7 +123,7 @@ struct PackageFetch: Codable, Sendable {
             try Task.checkCancellation()
             guard HostLink.clock.now < deadline else { throw HostLinkError.timedOut }
             do {
-                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { connection in
+                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString, authenticationDeadline: deadline) { connection in
                     let exchange = HostLink.Exchange(
                         send: { message in try await HostLink.within(.seconds(Self.idleTimeout)) { try await connection.send(message) } },
                         receive: { try await HostLink.within(.seconds(Self.idleTimeout), connection.receive) }

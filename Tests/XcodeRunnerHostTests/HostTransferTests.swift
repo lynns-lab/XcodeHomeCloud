@@ -104,4 +104,50 @@ struct HostTransferTests {
         }
     }
 
+    @Test(arguments: [0, 7])
+    func sshAuthenticationKeepsTheTerminalSessionBeforeIsolatedTransfer(_ updateStatus: Int) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let script = root.appending(path: "ssh")
+        let log = root.appending(path: "calls.jsonl")
+        let code = #"""
+        #!/usr/bin/python3
+        import json,os,pathlib,sys
+        args=sys.argv[1:]
+        root=pathlib.Path(__file__).parent
+        control=pathlib.Path(args[args.index('-S')+1])
+        with (root/'calls.jsonl').open('a') as log:
+            log.write(json.dumps({'args':args,'session':os.getsid(0)})+'\n')
+        if '-M' in args:
+            control.touch()
+        elif '-O' in args:
+            control.unlink()
+        else:
+            assert sys.stdin.buffer.read(4) == b'data'
+            os.write(1,b'\x00XHR_ARCHIVE_RECEIVED\x00')
+            assert sys.stdin.buffer.readline() == b'start\n'
+            sys.exit(int(args[-1]))
+        """#
+        try Data(code.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let payload = root.appending(path: "candidate.zip")
+        try Data("data".utf8).write(to: payload)
+        let archive = try FileHandle(forReadingFrom: payload)
+        defer { try? archive.close() }
+        let result = try await HostTransfer.runSSHUpdate(to: "runner-alias", command: String(updateStatus), archive: archive, executable: script.path,
+                                                       interrupts: { AsyncStream { _ in } })
+        #expect(result == Int32(updateStatus))
+        struct Call: Decodable { let args: [String]; let session: Int32 }
+        let calls = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map {
+            try JSONDecoder().decode(Call.self, from: Data($0.utf8))
+        }
+        try #require(calls.count == 3)
+        #expect(calls[0].session == getsid(0))
+        #expect(calls[1].session != getsid(0))
+        let arguments = calls[0].args
+        let control = arguments[try #require(arguments.firstIndex(of: "-S")) + 1]
+        #expect(!FileManager.default.fileExists(atPath: URL(filePath: control).deletingLastPathComponent().path))
+    }
+
 }

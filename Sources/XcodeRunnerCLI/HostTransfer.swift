@@ -188,6 +188,62 @@ enum HostTransfer {
         }
     }
 
+    private enum SSHAuthenticationEvent: Sendable {
+        case exited(Int32)
+        case signalsEnded
+    }
+
+    /// Authenticate with the caller's terminal before isolating the update channel from terminal signals.
+    static func runSSHUpdate(
+        to destination: String, command: String, archive: FileHandle,
+        executable: String = "/usr/bin/ssh", interrupts: @escaping @Sendable () -> AsyncStream<Int32>
+    ) async throws -> Int32 {
+        let directory = URL(filePath: "/tmp/xhr-host-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let control = directory.appending(path: "c")
+        let outcome: Result<Int32, any Error>
+        do {
+            let status = try await withThrowingTaskGroup(of: SSHAuthenticationEvent.self, returning: Int32.self) { group in
+                group.addTask {
+                    .exited(try await run(executable, ["-T", "-M", "-S", control.path, "-o", "ControlPersist=30", "-f", "-N", "--", destination]))
+                }
+                group.addTask {
+                    for await number in interrupts() { throw HostSettingsError("SSH authentication cancelled by signal \(number).") }
+                    try Task.checkCancellation()
+                    return .signalsEnded
+                }
+                defer { group.cancelAll() }
+                while let event = try await group.next() {
+                    if case .exited(let status) = event { return status }
+                }
+                return 1
+            }
+            guard status == 0 else { throw HostSettingsError("SSH authentication exited with status \(status).") }
+            outcome = .success(try await runUpdate(executable, ["-T", "-S", control.path, "-o", "ControlMaster=no", "--", destination, command],
+                                                   archive: archive, interrupts: interrupts()))
+        } catch { outcome = .failure(error) }
+        var cleanup: [String] = []
+        if FileManager.default.fileExists(atPath: control.path) {
+            do {
+                let status = try await run(executable, ["-q", "-S", control.path, "-O", "exit", "--", destination])
+                if status != 0 { cleanup.append("SSH control close exited with status \(status).") }
+            } catch { cleanup.append(error.localizedDescription) }
+        }
+        if cleanup.isEmpty {
+            do { try FileManager.default.removeItem(at: directory) }
+            catch { cleanup.append(error.localizedDescription) }
+        }
+        if !cleanup.isEmpty {
+            let original: String
+            switch outcome {
+            case .success(let status): original = "The update channel exited with status \(status)."
+            case .failure(let error): original = error.localizedDescription
+            }
+            throw HostSettingsError(original + " SSH cleanup failed: " + cleanup.joined(separator: " ") + " Inspect \(control.path).")
+        }
+        return try outcome.get()
+    }
+
     static func run(
         _ executable: String, _ arguments: [String], input: FileHandle? = nil, output: FileHandle? = nil
     ) async throws -> Int32 {

@@ -781,6 +781,43 @@ extension HostPairingTests {
         #expect(connections.withLock { $0 } == 1)
     }
 
+    @Test func packageAuthenticationUsesTheRemainingRecoveryWindow() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "request")
+        try Data().write(to: source)
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 9, count: 32))
+        let connections = Mutex(0)
+        let authenticating = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { authenticating.continuation.finish(); release.continuation.finish() }
+        let (server, endpoint) = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString, connected: { _ in
+            if connections.withLock({ $0 += 1; return $0 }) == 2 {
+                authenticating.continuation.finish()
+                for await _ in release.stream {}
+            }
+        }) { _, _, _ in throw CancellationError() }
+        defer { server.cancel() }
+        let clock = ManualClock()
+        let transfer = Task {
+            try await HostLink.$clock.withValue(clock) {
+                try await PackageFetch(repository: "owner/Package", operation: .refs, protocolV2: true, gzip: false)
+                    .transfer(to: endpoint, coordinator: pairing, input: input, output: .standardOutput)
+            }
+        }
+        defer { transfer.cancel() }
+        try await clock.waitForTimer(after: PackageFetch.connectionRetryDelay)
+        clock.advance(by: .seconds(PackageFetch.idleTimeout - 1))
+        for await _ in authenticating.stream {}
+        try await clock.waitForTimer(after: .seconds(1))
+        clock.advance(by: .seconds(1))
+        await #expect(throws: HostLinkError.timedOut) { try await transfer.value }
+        #expect(connections.withLock { $0 } == 2)
+    }
+
     @Test func damagedJobDefaultsDoNotPreventEndingManagement() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -20,6 +20,7 @@ final class VMGuestCleanup {
     }
     struct Failure {
         let directory: URL
+        let volume: String?
         let message: String
     }
     private(set) var failures: [Guest: Failure] = [:]
@@ -29,21 +30,48 @@ final class VMGuestCleanup {
     func discardInterruptedGuest(in image: VMImage, slot: Int, checking storage: () throws -> Void = {}) throws {
         try storage()
         let record = try observer(imageRoot: image.root, slot: slot)
-        do { try image.discardInterruptedGuest(slot: slot); record(.success(())) }
+        do { try VMFiles.discardGuest(at: image.root.appending(path: VMGuestInfo.directoryName(slot))); record(.success(())) }
         catch { record(.failure(error)); throw error }
     }
     #endif
+
+    func recoverFailures() {
+        for (guest, failure) in failures {
+            let root = failure.directory.deletingLastPathComponent()
+            var attributes = stat()
+            if stat(root.path, &attributes) != 0 {
+                guard errno == ENOENT, let volume = failure.volume,
+                      let current = try? URL(filePath: root.deletingLastPathComponent().path)
+                        .resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+                      current == volume else { continue }
+                failures[guest] = nil
+                continue
+            }
+            guard attributes.st_dev == guest.device, attributes.st_ino == guest.inode else { continue }
+            if let volume = failure.volume {
+                guard let current = try? URL(filePath: root.path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+                      current == volume else { continue }
+            }
+            do {
+                try VMFiles.discardGuest(at: failure.directory)
+                failures[guest] = nil
+            } catch {
+                failures[guest] = Failure(directory: failure.directory, volume: failure.volume, message: error.localizedDescription)
+            }
+        }
+    }
 
     func observer(imageRoot: URL, slot: Int) throws -> @MainActor (Result<Void, any Error>) -> Void {
         var attributes = stat()
         guard stat(imageRoot.path, &attributes) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         let guest = Guest(device: attributes.st_dev, inode: attributes.st_ino, slot: slot)
         let directory = imageRoot.appending(path: VMGuestInfo.directoryName(slot))
+        let volume = try URL(filePath: imageRoot.path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
         // Capture identity before starting a guest; cleanup can fail after a directory is moved.
         return { [self] result in
             switch result {
             case .success: failures[guest] = nil
-            case .failure(let error): failures[guest] = Failure(directory: directory, message: error.localizedDescription)
+            case .failure(let error): failures[guest] = Failure(directory: directory, volume: volume, message: error.localizedDescription)
             }
         }
     }

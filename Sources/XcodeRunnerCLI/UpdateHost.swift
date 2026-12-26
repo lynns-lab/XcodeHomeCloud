@@ -99,7 +99,7 @@ extension Host {
                     try archive.seek(toOffset: 0)
                     let options = try JSONEncoder().encode(["receive", "XcodeHomeRunner.app", String(archiveBytes)]).base64EncodedString()
                     let command = "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' \(receiver) \(options)"
-                    let code = try await HostTransfer.runUpdate("/usr/bin/ssh", ["-T", "--", destination, command], archive: archive, interrupts: cancellation.subscribe())
+                    let code = try await HostTransfer.runSSHUpdate(to: destination, command: command, archive: archive, interrupts: { cancellation.subscribe() })
                     try cancellation.check()
                     guard code == 0 else { throw HostSettingsError("Host update exited with status \(code).") }
                 } catch {

@@ -551,6 +551,8 @@ final class PairedMacs: MacList {
     private var confirmation: (id: UUID, continuation: CheckedContinuation<Void, any Error>)?
     /// Whether this Mac is pairing with a Mac. One pairing shows its code at a time.
     private(set) var isPairing = false
+    private var activePairingRemovals = 0
+    var pairingWorkForUpdate: Int { (isPairing ? 1 : 0) + activePairingRemovals }
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
@@ -1043,6 +1045,7 @@ final class PairedMacs: MacList {
     /// pairing on the Mac.
     @discardableResult
     func pair(at endpoint: NWEndpoint, access: MacAccess = .developer) async throws -> PairedMac {
+        try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission()
         guard !isPairing else { throw Self.alreadyPairing }
         try checkClientHasNoHost()
         let request = UUID()
@@ -1308,6 +1311,10 @@ final class PairedMacs: MacList {
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
         guard let mac = macs.first(where: { $0.id == id }) else { return }
+        do { try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission() }
+        catch { settings[id]?.removalError = error.localizedDescription; return }
+        activePairingRemovals += 1
+        defer { activePairingRemovals -= 1 }
         if role == .client { disconnectingHost = id }
         defer { disconnectingHost = nil }
         var notice: String?

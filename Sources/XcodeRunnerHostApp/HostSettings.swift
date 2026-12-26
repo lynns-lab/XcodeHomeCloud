@@ -818,7 +818,9 @@ final class HostSettingsModel {
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
     var configurationOperations = 0
-    var configurationWorkForUpdate: Int { configurationOperations + writes.count }
+    var configurationWorkForUpdate: Int {
+        configurationOperations + writes.count + management.pairingWorkForUpdate + managedMacs.pairingWorkForUpdate
+    }
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []
     var runnerScanError: String?
@@ -1144,6 +1146,7 @@ final class HostSettingsModel {
     /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
     func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
         guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
+        recoverVMGuestCleanupForUpdate()
         guard try !updateNeedsExecution() else { return .waiting }
         try installation.pauseForUpdate(id)
         refreshPause()
