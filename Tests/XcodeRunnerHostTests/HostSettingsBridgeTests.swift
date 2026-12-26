@@ -20,6 +20,7 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
         defer { await closeAuditLogs(settings) }
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
         settings.hostState = .running
         try settings.management.prepareLocalSubmission()
         try await settings.pool.configure(maximumConcurrentJobs: 1)
@@ -43,9 +44,11 @@ struct HostSettingsBridgeTests {
         let (received, receipt) = AsyncStream<Void>.makeStream()
         let (release, finished) = AsyncStream<Void>.makeStream()
         let dispatching = Task {
+            defer { receipt.finish() }
             try await settings.dispatch(preparing, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
                                         next: { throw HostLinkError.unexpectedReply }, reply: { reply in
-                if case .operation(.busy) = reply { temporaryPause.withLock { $0 = true } }
+                guard case .operation(.busy) = reply else { return }
+                temporaryPause.withLock { $0 = true }
                 receipt.yield()
                 for await _ in release { break }
             })

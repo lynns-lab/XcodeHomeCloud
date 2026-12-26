@@ -180,7 +180,9 @@ struct InterruptedWork {
         }
     }
 
-    func message(on mac: String? = nil, uncertain: Bool = false) -> String? {
+    enum Action { case quit, removePairing }
+
+    func message(for action: Action = .removePairing, on mac: String? = nil, uncertain: Bool = false) -> String? {
         var sentences: [String] = []
         let verb = uncertain ? "may" : "will"
         func stop(_ count: Int, _ name: String, location: String? = nil) {
@@ -189,7 +191,15 @@ struct InterruptedWork {
             sentences.append("\(count) \(name)\(count == 1 ? "" : "s")\(suffix) \(verb) stop.")
         }
         stop(runs, "run", location: includesOtherRunners ? nil : mac)
-        if queued > 0 { sentences.append("\(queued) queued \(queued == 1 ? "run" : "runs") \(verb) be cancelled.") }
+        if queued > 0 {
+            let jobs = "\(queued) queued \(queued == 1 ? "run" : "runs")"
+            switch action {
+            case .quit:
+                sentences.append("\(jobs) may resume if this Mac reconnects within a minute.")
+                sentences.append("To cancel a run, stop it on the Mac that submitted it.")
+            case .removePairing: sentences.append("\(jobs) \(verb) be cancelled.")
+            }
+        }
         stop(transfers, "result transfer", location: includesOtherRunners ? nil : mac)
         stop(archives, "archive", location: mac)
         stop(uploads, "TestFlight upload")

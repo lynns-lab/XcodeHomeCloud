@@ -126,6 +126,14 @@ struct GitHubReport: Codable, Equatable, Sendable {
         return repositories(in: scope).filter { savedRepositoryIDs.contains($0.id) && !changedVisibility.contains($0.id) }
     }
 
+    func privateEnvironmentRepository(named name: String) throws -> GitHubRepository {
+        let matches = environmentRepositories(in: .privateRunners).filter { $0.fullName.caseInsensitiveCompare(name) == .orderedSame }
+        guard matches.count == 1, let repository = matches.first else {
+            throw HostSettingsError("Select this private repository on the coordinator first.")
+        }
+        return repository
+    }
+
     // Drop confirmed edits and never carry an unsaved choice across an account or visibility change.
     func updating(_ draft: Set<Int>, from previous: GitHubReport?) -> Set<Int> {
         guard let previous, accountLogin == previous.accountLogin,

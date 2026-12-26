@@ -266,10 +266,10 @@ extension HostSettingsModel {
     }
 
     private func environmentRepository(for operation: RemoteOperation) throws -> GitHubRepository {
-        guard let selection = operation.repositoryEnvironment, selection.name.lowercased() == operation.githubRepository?.lowercased(),
-              let repository = github.report.environmentRepositories(in: .privateRunners).first(where: { $0.fullName.lowercased() == selection.name.lowercased() }) else {
+        guard let selection = operation.repositoryEnvironment, selection.name.lowercased() == operation.githubRepository?.lowercased() else {
             throw HostSettingsError("Choose the private repository that matches this checkout’s GitHub remote.")
         }
+        let repository = try github.report.privateEnvironmentRepository(named: selection.name)
         guard selection.id == nil || selection.id == repository.id, github.selectedPrivateRepository(repository.id) == repository,
               operation.workflow.map({ $0.repository.lowercased() == selection.name.lowercased() }) ?? true else {
             throw HostSettingsError("The repository selection changed. Review this private repository before starting a new run.")

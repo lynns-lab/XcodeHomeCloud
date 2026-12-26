@@ -205,10 +205,6 @@ extension HostSettingsModel {
         guard try !isUpdatingHost() else { throw HostSettingsError("Host configuration is being updated. Retry when it returns.") }
     }
 
-    func executionPauseAvailability() throws -> HostAvailability {
-        try installation.updatePauseID() == nil ? .unavailable("Paused.") : .busy
-    }
-
     /// Both the old and replacement service observe the receiver's kernel-held handoff.
     func isUpdatingHost() throws -> Bool {
         try installation.isUpdatingHost()

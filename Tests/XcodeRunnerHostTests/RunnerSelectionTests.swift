@@ -77,7 +77,9 @@ extension HostPairingTests {
         let dispatch: @Sendable (RemoteOperation) async throws -> HostLinkReply = { operation in
             try await HostLink.exchange(with: endpoint, key: key, identity: identity) { link in
                 try await link.send(.operation(.dispatch(operation, allowRuntimeDownload: false)))
-                guard case .operation(.dispatching) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                let first = try await link.receive()
+                if case .refused = first { return first }
+                guard case .operation(.dispatching) = first else { throw HostLinkError.unexpectedReply }
                 return try await link.receive()
             }
         }
@@ -478,6 +480,7 @@ extension HostPairingTests {
             try await host.pool.withSlot {
                 try await host.dispatch(operation, from: shown.id, includingManagedMacs: true, allowRuntimeDownload: false,
                     next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                        if case .operation(.dispatching) = answer { return }
                         guard case .operation(.busy) = answer else { throw HostLinkError.unexpectedReply }
                     })
                 let directory = await host.pool.directory
@@ -490,6 +493,7 @@ extension HostPairingTests {
                     await #expect(throws: failedSend) {
                         try await host.dispatch(operation, from: shown.id, includingManagedMacs: true, allowRuntimeDownload: false,
                         next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                            if case .operation(.dispatching) = answer { return }
                             guard case .operation(.accepted) = answer else { throw HostLinkError.unexpectedReply }
                             if attempt == 0 {
                                 try await host.dispatch(operation, from: shown.id, includingManagedMacs: false, allowRuntimeDownload: false,
@@ -513,6 +517,266 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
+    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator }
+
+    @Test(arguments: QueuedAction.allCases)
+    func aPausedRunnerKeepsTheSubmissionQueuedWithoutTakingASlot(action: QueuedAction) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        if action == .resume {
+            // Moving Pool leaves the host's pause record next to the link.
+            let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+            let directory = root.appending(path: "SharedPool")
+            try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: installation.poolDirectory, withDestinationURL: directory)
+        }
+        let activities = RunActivityCounter()
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: activities)
+        var worker: HostSettingsModel?
+        defer {
+            await host.managedMacs.shutDown()
+            await host.management.shutDown()
+            if let worker {
+                await worker.management.shutDown()
+                await closeAuditLogs(worker)
+            }
+            await closeAuditLogs(host)
+        }
+        if action == .restartWorker {
+            // Only this managed runner can take the job. Its reply must keep the client queued.
+            try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+            let mac = managedMac(named: "Worker", at: root.appending(path: "Worker"), operationTool: try operationTool(at: root))
+            worker = mac
+            mac.storageDidBecomeAvailable(try mac.installation.initializeStorage())
+            let paired = try await pair(host.managedMacs, with: mac.management)
+            try await waitForObservation { mac.management.managementPort != nil }
+            await host.managedMacs.checkStatus(of: paired.id, at: try local(mac.management.managementPort))
+        }
+        let runner = worker ?? host
+        try await runner.pool.configure(maximumConcurrentJobs: 1)
+        runner.setPaused(true)
+        let checkout = try await Checkout.containing(directory)
+        let id = UUID()
+        let clock = ManualClock()
+        let address = Mutex(endpoint)
+        let launching = Mutex(action == .restartCoordinator)
+        let waiting = AsyncStream<Void>.makeStream()
+        let task = Task {
+            defer { waiting.continuation.finish() }
+            return try await HostLink.$clock.withValue(clock) {
+                try await RemoteOperationClient.run(
+                    ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
+                    endpoint: { _ in
+                        let first = launching.withLock { value in
+                            defer { value = false }
+                            return value
+                        }
+                        if first {
+                            throw HostLinkError.unreachable("The coordinator is starting.")
+                        }
+                        return address.withLock { $0 }
+                    }, submissionID: id, progress: { progress in
+                        if progress == RemoteOperationProgress.Stage.waitingForSlot.message { waiting.continuation.yield() }
+                    }
+                ) { _ in }
+            }
+        }
+        defer { task.cancel() }
+        if action == .restartCoordinator {
+            try await clock.waitForTimer(after: .seconds(1))
+            clock.advance(by: .seconds(1))
+        }
+        var events = waiting.stream.makeAsyncIterator()
+        guard await events.next() != nil else {
+            Issue.record("The paused runner finished the submission instead of queuing it: \(await task.result)")
+            return
+        }
+        try await clock.waitForTimer(after: .seconds(1))
+        let queued = await host.operations.history.report().runs
+        #expect(queued.map(\.state) == [.queued])
+        #expect(queued.first?.id.submission == id)
+        let status = try #require(try await runner.pool.status())
+        #expect(status.activeJobCount == 0 && status.waitingJobCount == 1)
+        let first = try #require(queued.first)
+        if action == .resume {
+            // A command using --pool-directory can open the same pool by its physical path.
+            let pool = HostExecutionPool(directory: runner.pool.directory)
+            let step = try await pool.enqueue(requestedAt: first.requestedAt.addingTimeInterval(1))
+            defer { try? step.withdraw() }
+            let local = try await pool.enqueue(requestedAt: first.requestedAt.addingTimeInterval(2))
+            defer { try? local.withdraw() }
+            #expect(try await pool.reserve(local) == nil)
+            let slot = try #require(try await pool.reserve(step))
+            #expect(try await pool.reserve(local) == nil)
+            try await slot.withDescriptor { _ in }
+            // The original submission is eligible immediately on resume, before its next retry.
+            runner.setPaused(false)
+            #expect(try await pool.reserve(local) == nil)
+        }
+        if action == .cancel {
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            try await waitForObservation { activities.active == 0 }
+            #expect(host.operations.history.unfinishedRuns.isEmpty)
+            #expect(try await runner.pool.status()?.waitingJobCount == 0)
+        } else {
+            if action == .restartCoordinator {
+                await host.management.shutDown()
+                try await waitForObservation { activities.active == 0 }
+                host.management.start()
+                try await waitForObservation { host.management.ports[shown.id] != nil }
+                let restarted = try local(host.management.ports[shown.id])
+                address.withLock { $0 = restarted }
+            }
+            if let worker {
+                let paired = try #require(host.managedMacs.nativeMacs.first)
+                await worker.management.shutDown()
+                worker.management.start()
+                try await waitForObservation { worker.management.managementPort != nil }
+                await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+            }
+            runner.setPaused(false)
+            // A restart can close the monitor either before or after the first retry.
+            let retries = Task {
+                while !Task.isCancelled {
+                    try await clock.waitForTimer(after: .seconds(1))
+                    clock.advance(by: .seconds(1))
+                }
+            }
+            defer { retries.cancel() }
+            #expect(try await task.value == 3)
+            let runs = await host.operations.history.report().runs
+            #expect(runs.map(\.id) == queued.map(\.id))
+            #expect(runs.first?.requestedAt == queued.first?.requestedAt)
+        }
+    }
+
+    @Test func aRestartedCoordinatorCanRenewAnUnrecognizedHoldWhilePreparingStorage() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, storage, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer {
+            await host.management.shutDown()
+            await closeAuditLogs(host)
+        }
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        host.setPaused(true)
+        // Discovery can reach the new listener before the old monitor observes a disconnect.
+        let (old, previous) = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            guard case .operation(.monitorSubmission) = request else { throw HostLinkError.unexpectedReply }
+            try await reply(.completed)
+            while case .operation(.keepalive) = try await next() {}
+        }
+        defer { old.cancel() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let token = try await hold.connect(submission.id, to: shown, at: previous)
+        var job = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                  submission: submission, submissionHold: token)
+        let failure = await #expect(throws: HostAvailability.self) {
+            try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: shown, at: endpoint, hold: hold) { _, _ in }
+        }
+        guard case .retryDispatch? = failure else {
+            Issue.record("A stale hold must reconnect before dispatch.")
+            return
+        }
+        try #require(hold.canRetryDispatch(for: RemoteOperation.keepaliveTimeout))
+        job.submissionHold = try await hold.connect(submission.id, to: shown, at: endpoint)
+        #expect(job.submissionHold != token)
+        host.operations.storage = nil
+        host.hostState = .waitingForStorage
+        let invalid = RemoteOperationClient.SubmissionHold()
+        defer { invalid.close() }
+        let probe = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let other = try await invalid.connect(probe.id, to: shown, at: endpoint)
+        let missing = root.appending(path: "Missing.app/Contents/Developer")
+        let build = XcodeInvocation(.test, arguments: ["--developer-directory=" + missing.path])
+        let incompatible = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(build),
+                                           submission: probe, submissionHold: other)
+        guard case .unavailable = try await admission(incompatible, on: shown, at: endpoint) else {
+            Issue.record("Waiting for storage cannot make the requested Xcode available.")
+            return
+        }
+        for state in [HostState.waitingForStorage, .preparingStorage, .stillPreparingStorage] {
+            host.hostState = state
+            guard case .dispatchInProgress = try await admission(job, on: shown, at: endpoint) else {
+                Issue.record("The coordinator rejected a queued job before its storage was ready: \(state).")
+                return
+            }
+        }
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        guard case .busy = try await admission(job, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(try await host.pool.status()?.waitingJobCount == 1)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        host.hostState = .waitingForStorage
+        guard case .unavailable(let reason) = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("A disabled queue cannot become eligible by waiting for storage.")
+            return
+        }
+        #expect(reason.contains("no slots enabled"))
+    }
+
+    @Test func aCoordinatorCanForwardWhileItsOwnStorageIsPreparing() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"), operationTool: try operationTool(at: root))
+        defer {
+            await worker.management.shutDown()
+            await host.managedMacs.shutDown()
+            await host.management.shutDown()
+            await closeAuditLogs(host, worker)
+        }
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let job = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                  submission: submission, submissionHold: token)
+        // The coordinator knows its pairing before Bonjour rediscovers the worker.
+        #expect(host.managedMacs.nativeStatus(of: paired.id) == .checking)
+        guard case .dispatchInProgress = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("The submission ended before discovery finished.")
+            return
+        }
+        // Discovery may find a service that stops before the first settings read.
+        let (transient, firstEndpoint) = try await listener(key: paired.pairing.symmetricKey, identity: paired.id.uuidString) { _, _, _ in
+            throw CancellationError()
+        }
+        defer { transient.cancel() }
+        await host.managedMacs.checkStatus(of: paired.id, at: firstEndpoint)
+        guard case .dispatchInProgress = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("The first failed settings read must not abandon a held submission.")
+            return
+        }
+        try await waitForObservation { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+        host.hostState = .stopping
+        guard case .dispatchInProgress = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("Shutdown must not accept a checkout.")
+            return
+        }
+        host.hostState = .preparingStorage
+        host.operations.storage = nil
+        worker.hostState = .waitingForStorage
+        guard case .dispatchInProgress = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("Waiting for the worker to start must not reset the reconnect deadline.")
+            return
+        }
+        worker.hostState = .running
+        guard case .accepted(_, _, "Worker") = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("Storage preparation on the coordinator blocked a healthy worker.")
+            return
+        }
+    }
+
     @Test func aClientReleasesItsWaiterWhenDiscoveryKeepsFailing() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -523,15 +787,31 @@ extension HostPairingTests {
         defer { await closeAuditLogs(host) }
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let checkout = try await Checkout.containing(directory)
+        let initial = ManualClock()
+        await HostLink.$clock.withValue(initial) {
+            let error = await #expect(throws: RemoteOperationFailure.self) {
+                try await RemoteOperationClient.run(
+                    ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
+                    endpoint: { _ in
+                        initial.advance(by: .seconds(2))
+                        return endpoint
+                    }, dispatchRetryTimeout: .milliseconds(1500)
+                ) { _ in }
+            }
+            #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
+        }
         let attempts = Mutex(0)
+        let lookups = Mutex(0)
         @Sendable func submit(failingWith failure: HostLinkError) async throws -> Int32 {
             try await RemoteOperationClient.run(
                 ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
                 endpoint: { _ in
                     #expect(clientActivity.active == 1)
+                    lookups.withLock { $0 += 1 }
                     if try await host.pool.status()?.waitingJobCount == 1 {
                         #expect(coordinatorActivity.active == 1)
-                        attempts.withLock { $0 += 1 }
+                        let lookup = attempts.withLock { $0 += 1; return $0 }
+                        if lookup == 2 { try await clock.sleep(for: .seconds(10)) }
                         throw failure
                     }
                     return endpoint
@@ -550,16 +830,15 @@ extension HostPairingTests {
                 try await advanceRetry()
                 try await clock.waitForTimer(after: .milliseconds(1500))
                 try await advanceRetry()
-                // Expire discovery while the client is waiting to retry. Wait for the
-                // coordinator to release the slot before waking the client again.
-                try await clock.waitForTimer(after: .seconds(1))
+                // The second discovery is still browsing when the original retry window closes.
+                try await clock.waitForTimer(after: .seconds(10))
                 clock.advance(by: .milliseconds(500))
-                try await waitForObservation { coordinatorActivity.active == 0 }
+                try await waitForObservation { coordinatorActivity.active == 0 && clientActivity.active == 0 }
                 #expect(try await host.pool.status()?.waitingJobCount == 0)
-                clock.advance(by: .milliseconds(500))
                 let error = await unreachable
                 #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
-                #expect(attempts.withLock { $0 } >= 2)
+                #expect(attempts.withLock { $0 } == 2)
+                #expect(lookups.withLock { $0 } == 3)
                 #expect(clientActivity.started == 1 && clientActivity.active == 0)
 
                 async let denied = #expect(throws: HostLinkError.localNetworkDenied) {
@@ -574,9 +853,40 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
-    enum SelectionResult: Equatable, Sendable { case busy, dispatchLost, holdLost, dispatchInProgress }
+    @Test func aRunnerCanFinishAfterItsAcceptanceOutlivesTheHold() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Worker", key: Data(repeating: 1, count: 32))
+        let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
+            switch request {
+            case .operation(.monitorSubmission):
+                try await reply(.completed)
+                while case .operation(.keepalive) = try await next() {}
+            case .operation(.startIfAvailable):
+                try await reply(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "Worker")))
+                guard case .operation(.filesEnd) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(.operation(.finished()))
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.cancel() }
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: mac, at: endpoint)
+        let job = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                  submission: submission, submissionHold: token)
+        try await RemoteOperationClient.exchange(.startIfAvailable(job, allowRuntimeDownload: false), with: mac, at: endpoint,
+                                                 hold: hold, admissionReply: { confirmed in
+            if confirmed { hold.close() }
+        }) { _, link in
+            try await link.send(.operation(.filesEnd))
+            guard case .operation(.finished) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+        }
+    }
 
-    @Test(arguments: [SelectionResult.busy, .dispatchLost, .holdLost, .dispatchInProgress])
+    enum SelectionResult: CaseIterable, Sendable { case busy, priorCoordinator, replyLost, replyStalled, dispatchLost, holdLost, dispatchInProgress }
+
+    @Test(arguments: SelectionResult.allCases)
     func dispatchAndHoldFailuresDuringRunnerSelection(result expected: SelectionResult) async throws {
         let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
@@ -605,11 +915,20 @@ extension HostPairingTests {
                     while case .operation(.keepalive) = try await next() {}
                 }
             case .operation(.dispatch):
-                try await reply(.operation(.dispatching))
-                selecting.continuation.yield()
                 switch expected {
-                case .holdLost: _ = try await next()
-                case .busy, .dispatchLost, .dispatchInProgress:
+                case .replyLost: throw CancellationError()
+                case .replyStalled:
+                    clock.advance(by: retryWindow)
+                    do { _ = try await HostLink.within(HostLink.requestTimeout, next) }
+                    catch HostLinkError.timedOut {
+                        Issue.record("The dispatch connection remained open past the retry deadline.")
+                    }
+                case .holdLost:
+                    try await reply(.operation(.dispatching(repositoryID: 101)))
+                    selecting.continuation.yield()
+                    _ = try await next()
+                case .busy, .priorCoordinator, .dispatchLost, .dispatchInProgress:
+                    try await reply(.operation(.dispatching(repositoryID: expected == .priorCoordinator ? nil : 101)))
                     // The client must process .dispatching before the retry window expires.
                     for await cancelled in clock.cancellations.stream where cancelled == deadline { break }
                     try Task.checkCancellation()
@@ -621,36 +940,71 @@ extension HostPairingTests {
             }
         }
         defer { server.cancel() }
-        let hold = RemoteOperationClient.SubmissionHold()
+        let selection = RepositoryEnvironmentSelection(commandLine: "owner/Project")
+        let hold = RemoteOperationClient.SubmissionHold(repositoryEnvironment: selection)
         defer { hold.close() }
-        let token = try #require(try await hold.connect(submission.id, to: mac, at: endpoint))
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
-                                  submission: submission, submissionHold: token)
         try await HostLink.$clock.withValue(clock) {
+            if expected == .busy {
+                let failure = await #expect(throws: HostLinkError.self) {
+                    try await hold.connect(submission.id, to: mac, at: endpoint, retryTimeout: retryWindow)
+                }
+                #expect(failure?.isConnectionFailure == true)
+            }
+            let token = try await hold.connect(submission.id, to: mac, at: endpoint, retryTimeout: retryWindow)
+            let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
+                                      submission: submission, submissionHold: token, githubRepository: selection.name,
+                                      repositoryEnvironment: selection)
             try #require(hold.canRetryDispatch(for: retryWindow))
             let result = await #expect(throws: HostAvailability.self) {
                 try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
             }
+            if ![.priorCoordinator, .replyLost, .replyStalled].contains(expected) { #expect(hold.repositoryEnvironment?.id == 101) }
             switch expected {
+            case .replyStalled:
+                #expect(throws: RemoteOperationFailure.self) { try hold.check() }
+            case .priorCoordinator, .replyLost:
+                if expected == .priorCoordinator {
+                    guard case .busy? = result else { throw HostLinkError.unexpectedReply }
+                } else {
+                    guard case .retryDispatch? = result else { throw HostLinkError.unexpectedReply }
+                }
+                try hold.prepareForConnection(retryTimeout: retryWindow)
+                await hold.disconnectMonitor()
+                #expect(throws: RemoteOperationFailure.self) {
+                    try hold.prepareForConnection(retryTimeout: retryWindow)
+                }
             case .holdLost:
                 guard case .unavailable("The hold expired.")? = result else { throw HostLinkError.unexpectedReply }
             case .dispatchLost, .dispatchInProgress:
                 try hold.check()
                 guard case .retryDispatch? = result else { throw HostLinkError.unexpectedReply }
-                #expect(!hold.canRetryDispatch(for: retryWindow))
+                // An acknowledged selection can take longer than the reconnect window.
+                // A deferral due to ongoing startup must still share the original deadline.
+                #expect(hold.canRetryDispatch(for: retryWindow) == (expected == .dispatchLost))
             case .busy:
                 try hold.check()
                 guard case .busy? = result else { throw HostLinkError.unexpectedReply }
                 #expect(handshakes.withLock { $0 } == 2)
-                #expect(hold.canRetryDispatch(for: retryWindow))
+                // A long pause ends with a new coordinator and a fresh reconnect window.
+                clock.advance(by: RemoteOperation.keepaliveTimeout)
+                await hold.disconnectMonitor()
+                try #require(hold.canRetryDispatch(for: retryWindow))
+                let renewed = try await hold.connect(submission.id, to: mac, at: endpoint, retryTimeout: retryWindow)
+                #expect(renewed != token && hold.canWaitForRepositoryContext)
+                #expect(hold.repositoryEnvironment?.id == 101)
             }
         }
     }
 
-    func admission(_ operation: RemoteOperation, on coordinator: PairedMac, at endpoint: NWEndpoint) async throws -> RemoteOperationEvent {
+    func admission(_ operation: RemoteOperation, on coordinator: PairedMac, at endpoint: NWEndpoint,
+                   allowRuntimeDownload: Bool = false) async throws -> RemoteOperationEvent {
         try await HostLink.exchange(with: endpoint, key: coordinator.pairing.symmetricKey, identity: coordinator.id.uuidString) { link in
-            try await link.send(.operation(.dispatch(operation, allowRuntimeDownload: false)))
-            guard case .operation(.dispatching) = try await link.receive(),
+            let request: RemoteOperationRequest = operation.workflow == nil
+                ? .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) : .workflow(operation, dispatch: true)
+            try await link.send(.operation(request))
+            let first = try await link.receive()
+            if case .operation(.dispatchInProgress) = first { return .dispatchInProgress }
+            guard case .operation(.dispatching) = first,
                   case .operation(let event) = try await link.receive() else { throw HostLinkError.unexpectedReply }
             return event
         }
@@ -669,7 +1023,7 @@ extension HostPairingTests {
     }
 
     private func pairedRunner(_ worker: HostSettingsModel, for host: HostSettingsModel, state: FastRunner,
-                              didRequest: @escaping @Sendable () -> Void = {}) async throws -> (PairedMac, Task<Void, any Error>) {
+                              didRequest: @escaping @MainActor @Sendable () -> Void = {}) async throws -> (PairedMac, Task<Void, any Error>) {
         worker.hostState = .running
         let mac = try await pair(host.managedMacs, with: worker.management)
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, next in
@@ -678,8 +1032,8 @@ extension HostPairingTests {
             case .operation(.monitorSubmission):
                 try await reply(.completed)
                 while case .operation(.keepalive) = try await next() {}
-            case .operation(.startIfAvailable):
-                didRequest()
+            case .operation(.startIfAvailable), .operation(.workflow(_, dispatch: false)):
+                await didRequest()
                 switch state {
                 case .disconnected: throw CancellationError()
                 case .missingRuntime: try await reply(.operation(.needsRuntimeDownload))
@@ -692,6 +1046,42 @@ extension HostPairingTests {
         }
         await host.managedMacs.checkStatus(of: mac.id, at: runner.endpoint)
         return (mac, runner.task)
+    }
+
+    @Test(arguments: [false, true])
+    func aShutdownDuringSelectionDefersTheHeldSubmission(workflow: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        defer {
+            await worker.management.shutDown()
+            await host.managedMacs.shutDown()
+            await host.management.shutDown()
+            await closeAuditLogs(host, worker)
+        }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let (_, runner) = try await pairedRunner(worker, for: host, state: .unavailable) { host.hostState = .stopping }
+        defer { runner.cancel() }
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        var command = RemoteOperation.Command.xcode(.init(.build))
+        if workflow {
+            // This workflow needs no repository environment, even while the coordinator is starting.
+            host.hostState = .waitingForStorage
+            host.operations.storage = nil
+            command = .workflow(.init(file: "ci.yml", event: "push", repository: "owner/app", sha: "a", ref: "main",
+                                      base: "main", definition: "", localWorkflows: [:], routingLabels: []))
+        }
+        let job = RemoteOperation(repository: "App", name: "App", directory: "", command: command,
+                                  submission: submission, submissionHold: token, githubRepository: "owner/app")
+        guard case .dispatchInProgress = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("The coordinator rejected a submission during shutdown.")
+            return
+        }
+        #expect(host.hostState == .stopping)
     }
 
     @Test(arguments: [FastRunner.disconnected, .missingRuntime, .unavailable, .dispatchInProgress])
@@ -718,6 +1108,65 @@ extension HostPairingTests {
         await worker.management.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
+    }
+
+    @Test func downloadProbesPreserveAPausedSimulatorWaiter() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let (host, _, shown, endpoint, _) = try await HostLink.$clock.withValue(clock) {
+            try await hostAndCheckout(at: root, operationKeepaliveTimeout: PairedMacs.statusInterval * 2)
+        }
+        defer {
+            await host.management.shutDown()
+            await closeAuditLogs(host)
+        }
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        host.setPaused(true)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        // An absent runtime can be considered for a download but a paused Mac must not start it.
+        let arguments = ["--simulator-runtime=com.apple.CoreSimulator.SimRuntime.iOS-99-0",
+                         "--simulator-device-type=com.apple.CoreSimulator.SimDeviceType.iPhone-17"]
+        let job = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test, arguments: arguments)),
+                                  submission: submission, submissionHold: token)
+        let storage = host.operations.storage
+        host.operations.storage = nil
+        guard case .unavailable = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("A Mac without job storage must not request a runtime download.")
+            return
+        }
+        host.operations.storage = storage
+        guard case .busy = try await admission(job, on: shown, at: endpoint, allowRuntimeDownload: true),
+              case .busy = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("A paused Mac should not probe again for a runtime it can't download yet.")
+            return
+        }
+        #expect(try await host.pool.status()?.waitingJobCount == 1)
+        clock.advance(by: PairedMacs.statusInterval)
+        guard case .needsRuntimeDownload = try await admission(job, on: shown, at: endpoint),
+              case .busy = try await admission(job, on: shown, at: endpoint, allowRuntimeDownload: true) else {
+            Issue.record("A device or runtime can disappear independently of saved runner settings.")
+            return
+        }
+        host.setPaused(false)
+        guard case .needsRuntimeDownload = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("The resumed Mac must check the destination again before admission.")
+            return
+        }
+        #expect(try await host.pool.status()?.waitingJobCount == 1)
+        host.setPaused(true)
+        let xcode = try #require(try await RunnerEnvironment.selectedXcode(selection: nil, includeRuntimes: false))
+        try await host.saveJobOptions(.init([.environment: [.init(name: "DEVELOPER_DIR", value: xcode.developerDirectory)]]))
+        // Even with this default, the hosted build CLI needs to read the saved configuration.
+        try Data("invalid".utf8).write(to: host.installation.hostRoot.appending(path: "developer-directory"))
+        guard case .unavailable = try await admission(job, on: shown, at: endpoint) else {
+            Issue.record("Changing the selected Xcode invalidates a paused runner's earlier destination check.")
+            return
+        }
+        #expect(try await host.pool.status()?.waitingJobCount == 0)
     }
 
     @Test func dispatchRequestsARuntimeDownloadEvenWhenAnotherRunnerIsBusy() async throws {

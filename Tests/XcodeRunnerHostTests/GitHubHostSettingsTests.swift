@@ -93,6 +93,130 @@ struct GitHubHostSettingsTests {
         #expect(try await host.updateStatus().pending["packageTransfers"] == 0)
     }
 
+    enum Recovery: CaseIterable { case automatic, reload, cancelledSignIn, failedSignIn }
+
+    @Test(arguments: Recovery.allCases)
+    func credentialReadFailureBeforeStorageIsReadyCanRecover(recovery: Recovery) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let transport = GitHubTestTransport([.init(path: "/user/installations", body: #"{"installations":[]}"#)])
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let client = GitHubClient { request in
+            if request.url?.path == "/login/device/code" {
+                signal.finish()
+                for await _ in pending {}
+                try Task.checkCancellation()
+                throw URLError(.notConnectedToInternet)
+            }
+            return try await transport.send(request)
+        }
+        let store = MemorySecretStore()
+        let auth = GitHubAuthentication(clientID: "app", client: client, store: store)
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                                        client: client, authentication: auth)
+        try store.write(Data())
+        github.startRestoring()
+        await github.restore()
+        #expect(github.account == nil && github.errorMessage != nil)
+        #expect(github.report.hasRestored && !github.report.isBusy && github.canReloadRepositories)
+        #expect(github.isRestoringRepositories)
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        switch recovery {
+        case .automatic: break
+        case .reload:
+            await github.reloadRepositories()
+            #expect(github.account?.id == 1 && !github.isRestoringRepositories)
+        case .cancelledSignIn, .failedSignIn:
+            github.signIn(opensBrowser: false)
+            for await _ in started {}
+            #expect(github.isRestoringRepositories)
+            if recovery == .cancelledSignIn {
+                github.storageIsReady = true
+                await github.restore()
+                #expect(github.account == nil)
+                github.cancelConnection()
+            } else {
+                release.finish()
+            }
+            try await waitForObservation { !github.isConnecting }
+        }
+        github.storageIsReady = true
+        await github.restore()
+        #expect(github.account?.id == 1)
+        #expect(await transport.requests.count == 1)
+        #expect(github.errorMessage == nil)
+        #expect(!github.isRestoringRepositories)
+        await github.shutDown()
+    }
+
+    enum ListingRecovery: CaseIterable { case signIn, pairedRead, mountAfterFailedRetry }
+
+    @Test(arguments: ListingRecovery.allCases)
+    func initialRepositoryListingCanRecoverWithoutRunnerRegistrations(recovery: ListingRecovery) async throws {
+        let signIn = recovery == .signIn
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let authorization: [GitHubTestTransport.Reply] = [
+            .init(path: "/login/device/code", body: #"{"device_code":"device","user_code":"USER-CODE","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#),
+            .init(path: "/login/oauth/access_token", body: #"{"access_token":"token"}"#),
+            .init(path: "/user", body: #"{"id":1,"login":"Owner"}"#)
+        ]
+        let offline = GitHubTestTransport.Reply(path: "/user/installations", body: #"{"message":"Offline"}"#, status: 503)
+        let failures = recovery == .mountAfterFailedRetry ? [offline, offline] : [offline]
+        let transport = GitHubTestTransport((signIn ? authorization : []) + failures + [
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories",
+                  body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"owner":{"id":2}}]}"#)
+        ])
+        let client = await transport.client
+        let store = MemorySecretStore()
+        if !signIn {
+            try store.write(JSONEncoder().encode(GitHubCredentials(
+                clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
+                refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+            )))
+        }
+        let auth = GitHubAuthentication(clientID: "app", client: client, store: store, sleep: { _ in })
+        let clock = ManualClock()
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                                        client: client, authentication: auth, queueNow: { clock.now })
+        await github.restore()
+        if signIn {
+            github.signIn(opensBrowser: false)
+            try await waitForObservation { !github.isConnecting }
+        }
+        #expect(github.errorMessage != nil && github.canReloadRepositories)
+        #expect(github.isRestoringRepositories)
+        if signIn {
+            github.storageIsReady = true
+            await github.restore()
+        } else {
+            // A paired Mac can resolve its repository while the job volume remains disconnected.
+            _ = await github.answer(.read)
+            _ = await github.answer(.read)
+            try await waitForObservation { !github.isBusy }
+            if recovery == .mountAfterFailedRetry {
+                // Jobs can proceed without IDs after one shared retry. Mounting still refreshes the listing.
+                #expect(!github.isRestoringRepositories && github.workflowRepository(for: "owner/Project") == nil)
+                clock.advance(by: RemoteOperation.keepaliveTimeout)
+                _ = await github.answer(.read)
+                #expect(!github.isBusy)
+                github.storageIsReady = true
+                await github.restore()
+            }
+        }
+        #expect(github.workflowRepository(for: "owner/Project")?.id == 1)
+        #expect(github.errorMessage == nil && !github.isRestoringRepositories)
+        await github.shutDown()
+    }
+
     @Test func packageRelayStartsWithoutRepositorySettings() async throws {
         struct RelaySettings: Decodable {
             let origin: URL

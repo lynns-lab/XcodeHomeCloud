@@ -843,6 +843,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStatusItem()
+        settings.github.startRestoring()
         settingsServer?.start()
         settings.management.start()
         settings.bindAuditDestination()

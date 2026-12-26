@@ -34,27 +34,75 @@ final class RemoteOperations {
     private(set) lazy var history = RunHistory(root: installation.hostRoot, audit: host.map {
         SubmissionAudit(host: $0)
     })
-    fileprivate struct SubmissionHoldEnded: LocalizedError {
+    struct SubmissionHoldEnded: LocalizedError {
         var errorDescription: String? { "Lost contact while waiting for an execution slot." }
+    }
+
+    /// Inputs to the expensive Xcode destination check and the workflow planner.
+    fileprivate struct Eligibility: Equatable {
+        let command: RemoteOperation.Command
+        let savedXcode: URL?
+        let jobXcode: String?
+        let runnerLabels: [String]
+        let environmentLabels: [String]?
+        let installedXcodes: [InstalledXcode]
+        let storageAccess: XcodeStorageAccess
     }
 
     @MainActor fileprivate final class Pending {
         let key: HostRun.ID
-        var local: (directory: URL, workload: RunnerWorkload, waiter: HostExecutionPool.WaitingJob, requestedAt: Date)?
+        struct LocalCandidate {
+            enum State {
+                case preparingStorage
+                case queued(HostExecutionPool.WaitingJob, requestedAt: Date)
+            }
+
+            let directory: URL
+            let workload: RunnerWorkload
+            let state: State
+            let eligibility: Eligibility
+            let recheckAt: ContinuousClock.Instant
+
+            var waiter: HostExecutionPool.WaitingJob? {
+                if case .queued(let waiter, _) = state { waiter } else { nil }
+            }
+        }
+
+        var local: LocalCandidate?
         var expires: Task<Void, Never>?
-        var hold: Hold?
+        enum Contact {
+            case unmonitored
+            case held(Hold)
+            case ended
+        }
+
+        // A new monitor may already be active while an earlier offer is unwinding.
+        enum Dispatch {
+            case waiting
+            case offering(authorizedBy: Hold?)
+        }
+
+        var contact = Contact.unmonitored
+        var dispatch = Dispatch.waiting
         var peers: [UUID: RemoteOperationClient.SubmissionHold] = [:]
-        var ended = false
-        var dispatching = false
         var firstRunnerIndex: Int?
         var environmentRepositoryID: Int?
         var valueRequest: UUID?
-        var authorizingHold: Hold?
 
         init(key: HostRun.ID) { self.key = key }
 
+        var hold: Hold? {
+            if case .held(let hold) = contact { hold } else { nil }
+        }
+
+        var dispatching: Bool {
+            if case .offering = dispatch { true } else { false }
+        }
+
         func checkWaiting() throws {
-            guard !ended, hold?.isExpired != true, authorizingHold.map({ hold === $0 }) ?? true else { throw SubmissionHoldEnded() }
+            if case .ended = contact { throw SubmissionHoldEnded() }
+            if hold?.isExpired == true { throw SubmissionHoldEnded() }
+            if case .offering(let original?) = dispatch, hold !== original { throw SubmissionHoldEnded() }
         }
 
         func renew(_ hold: Hold, timeout: Duration) throws {
@@ -134,25 +182,49 @@ final class RemoteOperations {
         self.operationStorage = RemoteOperationStorage(records: installation.hostRoot.appending(path: "RemoteOperationCleanup"))
     }
 
-    fileprivate func reserve(_ operation: RemoteOperation, pending request: Pending?, in pool: HostExecutionPool,
-                             workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
-        guard let request, let submission = operation.submission else { return try await pool.reserveAvailableSlot() }
+    fileprivate func enqueue(_ submission: RemoteOperation.Submission, eligibility: Eligibility, for request: Pending,
+                             in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.WaitingJob {
         try request.checkWaiting()
         let waiter: HostExecutionPool.WaitingJob
-        if let local = request.local, local.directory == pool.directory {
-            waiter = local.waiter
+        if let local = request.local, local.directory == pool.directory, local.workload == workload, let existing = local.waiter {
+            waiter = existing
         } else {
-            clearLocalWaiter(request, reason: "poolChanged")
+            clearLocalCandidate(request, reason: "poolChanged")
             waiter = try await pool.enqueue(requestedAt: submission.requestedAt, work: .paired(workload, intake: installation.intake))
             do { try request.checkWaiting() }
             catch {
                 withdraw(waiter)
                 throw error
             }
-            request.local = (pool.directory, workload, waiter, submission.requestedAt)
             timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
                                   prioritySource: "client", submissionID: submission.id, queueTime: submission.requestedAt))
         }
+        request.local = .init(directory: pool.directory, workload: workload, state: .queued(waiter, requestedAt: submission.requestedAt),
+                              eligibility: eligibility, recheckAt: clock.now + PairedMacs.statusInterval)
+        return waiter
+    }
+
+    fileprivate func waitForStorage(_ request: Pending, eligibility: Eligibility, in pool: HostExecutionPool, workload: RunnerWorkload) {
+        clearLocalCandidate(request, reason: "preparingStorage")
+        request.local = .init(directory: pool.directory, workload: workload, state: .preparingStorage,
+                              eligibility: eligibility, recheckAt: clock.now + PairedMacs.statusInterval)
+    }
+
+    /// A device can disconnect without a settings change. Recheck on the next status interval.
+    fileprivate func checkedCandidate(_ request: Pending?, matching eligibility: Eligibility) -> Pending.LocalCandidate? {
+        guard let local = request?.local, local.eligibility == eligibility, clock.now < local.recheckAt else { return nil }
+        return local
+    }
+
+    fileprivate func reserve(_ operation: RemoteOperation, eligibility: Eligibility, pending request: Pending?,
+                             in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
+        guard let request, let submission = operation.submission else {
+            guard host?.isPaused != true else { return nil }
+            return try await pool.reserveAvailableSlot()
+        }
+        // Preserve the waiter's place across a pause without taking a slot.
+        let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload)
+        guard host?.isPaused != true else { return nil }
         if let reserved = try await pool.reserve(waiter) {
             request.local = nil
             timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
@@ -185,12 +257,13 @@ final class RemoteOperations {
         catch { Self.logger.error("Could not remove a paired Mac waiter: \(error.localizedDescription, privacy: .private)") }
     }
 
-    fileprivate func clearLocalWaiter(_ request: Pending?, reason: String? = nil) {
+    fileprivate func clearLocalCandidate(_ request: Pending?, reason: String? = nil) {
         guard let request, let local = request.local else { return }
         request.local = nil
-        withdraw(local.waiter)
+        guard case .queued(let waiter, let requestedAt) = local.state else { return }
+        withdraw(waiter)
         if let reason {
-            timeline.record(.init(event: .admissionEnded, workload: local.workload.rawValue, requestedAt: local.requestedAt,
+            timeline.record(.init(event: .admissionEnded, workload: local.workload.rawValue, requestedAt: requestedAt,
                                   prioritySource: "client", submissionID: request.key.submission,
                                   outcome: .cancelled, reason: reason))
         }
@@ -199,8 +272,8 @@ final class RemoteOperations {
     fileprivate func endDispatch(_ request: Pending?, expectsRetry: Bool = false, reason: String? = nil) {
         guard let request, pending[request.key]?.request === request else { return }
         request.expires?.cancel()
-        if expectsRetry, !request.ended {
-            guard request.hold == nil else { return }
+        if expectsRetry, case .held = request.contact { return }
+        if expectsRetry, case .unmonitored = request.contact {
             // A client that did not establish a hold only has the busy response and the next retry.
             let deadline = clock.now + .seconds(5)
             request.expires = Task {
@@ -210,22 +283,33 @@ final class RemoteOperations {
         } else {
             // A separate connection may still be sending acceptance. Let that attempt finish first.
             if reason != nil, !request.dispatching { history.interrupt(request.key, queuedOnly: true, reason: reason ?? "connectionLost") }
-            if let reason, request.local == nil, !request.peers.isEmpty {
+            if let reason, request.local?.waiter == nil, !request.peers.isEmpty {
                 let accepted = reason == "dispatchedElsewhere"
                 timeline.record(.init(event: .admissionEnded, workload: "all", prioritySource: "client",
                                       submissionID: request.key.submission,
                                       outcome: accepted ? .finished : .cancelled,
                                       reason: accepted ? "runnerAccepted" : reason))
             }
-            clearLocalWaiter(request, reason: reason)
+            clearLocalCandidate(request, reason: reason)
             releasePeers(request)
-            if request.hold == nil { pending[request.key] = nil }
+            // Keep a disconnecting request visible until its last dispatch unwinds. A new
+            // monitor can then take over the hold without starting an overlapping dispatch.
+            switch request.contact {
+            case .held: break
+            case .ended where request.dispatching: break
+            case .ended, .unmonitored: pending[request.key] = nil
+            }
         }
     }
+
+    fileprivate struct HostStopping: Error {}
 
     fileprivate func sendAcceptance(_ answer: HostLinkReply, for request: Pending?,
                                     reply: @Sendable (HostLinkReply) async throws -> Void) async throws {
         try request?.checkWaiting()
+        // Storage preparation or a worker's offer may have suspended across beginShutdown().
+        guard host?.hostState != .stopping else { throw HostStopping() }
+        guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
         try await reply(answer)
         endDispatch(request, reason: "dispatchedElsewhere")
     }
@@ -245,12 +329,17 @@ final class RemoteOperations {
         for id in request.peers.keys where !current.contains(id) { releaseSubmission(request, on: id) }
     }
 
-    fileprivate func retainSubmission(_ request: Pending?, on mac: PairedMac, at endpoint: NWEndpoint) async throws -> UUID? {
+    fileprivate func prepareRunner(_ mac: PairedMac, at endpoint: NWEndpoint, managedBy macs: PairedMacs,
+                                   for command: RemoteOperation.Command, pending request: Pending?) async throws -> UUID? {
+        // The first settings exchange can lose its connection before the worker knows about the submission.
+        if let request, request.peers[mac.id] == nil {
+            request.peers[mac.id] = RemoteOperationClient.SubmissionHold(relayKeepalives: request.hold != nil)
+        }
+        _ = try await macs.synchronizedSettings(of: mac, at: endpoint, for: command)
         guard let request else { return nil }
         try request.checkWaiting()
-        let hold = request.peers[mac.id] ?? RemoteOperationClient.SubmissionHold(relayKeepalives: request.hold != nil)
-        request.peers[mac.id] = hold
-        return try await hold.connect(request.key.submission, to: mac, at: endpoint)
+        guard let hold = request.peers[mac.id] else { throw SubmissionHoldEnded() }
+        return try await hold.connect(request.key.submission, to: mac, at: endpoint, retryTimeout: keepaliveTimeout)
     }
 
     fileprivate func canRetryDispatch(_ request: Pending?, on mac: UUID) -> Bool {
@@ -263,7 +352,7 @@ final class RemoteOperations {
         let request = pendingSubmission(HostRun.ID(client: sender, submission: submission)).request
         let hold = Hold(token: token, timeout: keepaliveTimeout, clock: clock)
         request.expires?.cancel()
-        request.hold = hold
+        request.contact = .held(hold)
         let timeout = keepaliveTimeout
         do {
             try await HostLink.within(HostLink.requestTimeout) { try await reply(.completed) }
@@ -295,8 +384,7 @@ final class RemoteOperations {
 
     private func endHold(_ hold: Hold, for request: Pending, reason: String) {
         guard request.hold === hold else { return }
-        request.hold = nil
-        request.ended = true
+        request.contact = .ended
         endDispatch(request, reason: reason)
     }
 
@@ -745,11 +833,16 @@ final class RemoteOperations {
 
     private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/\(HostInstallation.workflowEngineVersion)/xrk-act") }
 
-    func route(for workflow: WorkflowInvocation, jobXcode: String? = nil) async throws -> (labels: [String], workload: RunnerWorkload) {
+    fileprivate func workflowLabels() throws -> [String] {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
             throw HostAvailability.unavailable("Install the workflow engine on this Mac with Scripts/install-workflow-engine.sh.")
         }
-        var labels = try installation.runnerLabels().filter { $0.lowercased() != PublicRunnerStatus.label } + RunnerWorkload.allCases.map(\.rawValue) + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
+        return try installation.runnerLabels().filter { $0.lowercased() != PublicRunnerStatus.label }
+    }
+
+    fileprivate func route(for workflow: WorkflowInvocation, labels runnerLabels: [String],
+                           jobXcode: String?) async throws -> (labels: [String], workload: RunnerWorkload) {
+        var labels = runnerLabels + RunnerWorkload.allCases.map(\.rawValue) + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
         #if arch(arm64)
         labels.append("arm64")
         #else
@@ -1502,25 +1595,24 @@ extension HostSettingsModel {
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         guard try !isUpdatingHost() else {
-            try await reply(.operation(.busy))
+            try await reply(.operation(operation.submissionHold != nil ? .dispatchInProgress : .busy))
             return
         }
         do {
             if includingManagedMacs, management.client(client) == nil {
                 throw HostSettingsError("The paired Mac pairing changed.")
             }
+            let deferred = HostLinkReply.operation(operation.submissionHold != nil ? .dispatchInProgress : .busy)
+            guard hostState != .stopping else { return try await reply(deferred) }
             let (request, activity) = try operations.resumeDispatch(operation, from: client)
             defer { withExtendedLifetime(activity) {} }
-            if request?.dispatching == true {
-                try await reply(.operation(operation.submissionHold != nil ? .dispatchInProgress : .busy))
-                return
+            if request?.dispatching == true { return try await reply(deferred) }
+            if let request {
+                request.dispatch = .offering(authorizedBy: operation.submissionHold == nil ? nil : request.hold)
             }
-            request?.dispatching = true
-            if operation.submissionHold != nil { request?.authorizingHold = request?.hold }
             defer {
-                request?.authorizingHold = nil
-                request?.dispatching = false
-                if let request, request.ended { operations.history.interrupt(request.key, queuedOnly: true) }
+                request?.dispatch = .waiting
+                if let request, case .ended = request.contact { operations.endDispatch(request, reason: "connectionLost") }
             }
             try request?.checkWaiting()
             let run = includingManagedMacs ? management.client(client).map {
@@ -1538,10 +1630,22 @@ extension HostSettingsModel {
                 estimates = .init()
                 send = { answer, _ in try await reply(answer) }
             }
+            // Wait for the account that supplies workflow IDs and repository environments.
+            // Local storage and discovery are evaluated per candidate below.
+            let needsRepositories = includingManagedMacs && (operation.repositoryEnvironment != nil
+                || (operation.workflow != nil && operation.githubRepository != nil))
+            if operation.submissionHold != nil, needsRepositories {
+                github.retryRepositoryRestoreIfNeeded()
+                if github.isRestoringRepositories, operation.repositoryEnvironment != nil || operation.waitForRepositoryContext == true {
+                    return try await send(deferred, nil)
+                }
+            }
             do {
                 try await dispatch(operation, from: client, pending: request, run: run, activity: activity, includingManagedMacs: includingManagedMacs,
                                    estimates: estimates, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
                 if request == nil, let run { operations.history.interrupt(run.id) }
+            } catch is RemoteOperations.HostStopping {
+                try await send(deferred, nil)
             } catch let error as HostSettingsError {
                 try await send(.refused(error.localizedDescription), nil)
             } catch {
@@ -1555,8 +1659,32 @@ extension HostSettingsModel {
         }
     }
 
+    private var preparingStorage: Bool {
+        switch hostState {
+        case .preparingStorage, .stillPreparingStorage, .waitingForStorage: true
+        default: false
+        }
+    }
+
     private func recordForwarded(_ answer: HostLinkReply, submission: UUID) {
         runsFromCoordinator[submission]?.record(answer)
+    }
+
+    /// A successful offer returns immediately. When every candidate declines, an available
+    /// runtime download takes priority over a queue, then a host that is still starting.
+    private enum Admission {
+        case unavailable([String])
+        case initializing
+        case busy
+        case needsRuntimeDownload
+
+        mutating func consider(_ candidate: Self) {
+            switch (self, candidate) {
+            case (.unavailable(let reasons), .unavailable(let more)): self = .unavailable(reasons + more)
+            case (.unavailable, _), (.initializing, .busy), (_, .needsRuntimeDownload): self = candidate
+            default: break
+            }
+        }
     }
 
     private func dispatch(
@@ -1568,9 +1696,7 @@ extension HostSettingsModel {
         let reply: @Sendable (HostLinkReply) async throws -> Void = { try await send($0, nil) }
         var expectsRetry = false
         defer { operations.endDispatch(request, expectsRetry: expectsRetry) }
-        var busy = false
-        var needsDownload = false
-        var reasons: [String] = []
+        var admission = Admission.unavailable([])
         let submission = run?.id.submission
         let valueID = request?.valueRequest ?? UUID()
         let requested = operation.repositoryEnvironment
@@ -1607,7 +1733,16 @@ extension HostSettingsModel {
             request?.valueRequest = valueID
             valuesEvent("requested", repositoryID, nil, nil, false)
         }
-        // Only a coordinator can supply an ID on the wire. A client supplies the checkout's name.
+        if includingManagedMacs {
+            do { try await reply(.operation(.dispatching(repositoryID: repositoryID))) }
+            catch {
+                expectsRetry = true
+                throw error
+            }
+            try request?.checkWaiting()
+            guard hostState != .stopping else { throw RemoteOperations.HostStopping() }
+        }
+        // Only a coordinator can supply a cache ID on the wire. A client supplies the checkout's name.
         let cacheRepositoryID: Int?
         if !includingManagedMacs, let forwardedID = operation.cacheRepositoryID {
             cacheRepositoryID = forwardedID
@@ -1623,6 +1758,7 @@ extension HostSettingsModel {
                 }
                 return values
             } catch {
+                guard self.hostState != .stopping else { throw RemoteOperations.HostStopping() }
                 valuesEvent("refused", repositoryID, mac, "accessNotVerified", false)
                 throw HostSettingsError(error.localizedDescription)
             }
@@ -1658,20 +1794,25 @@ extension HostSettingsModel {
                 )
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
                     decision("offline", nil, nil)
-                    if operations.canRetryDispatch(request, on: mac.id) { busy = true }
-                    else {
+                    if operations.canRetryDispatch(request, on: mac.id) || (request?.hold != nil && managedMacs.isFinding(mac)) {
+                        admission.consider(.initializing)
+                    } else {
                         operations.releaseSubmission(request, on: mac.id)
-                        reasons.append("\(mac.name) is offline.")
+                        admission.consider(.unavailable(["\(mac.name) is offline."]))
                     }
                     continue
                 }
                 do {
                     do {
-                        _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint, for: routed.command)
-                        routed.submissionHold = try await operations.retainSubmission(request, on: mac, at: endpoint)
+                        routed.submissionHold = try await operations.prepareRunner(mac, at: endpoint, managedBy: managedMacs,
+                                                                                    for: routed.command, pending: request)
                     } catch let error as HostLinkError where error.isConnectionFailure {
+                        try Task.checkCancellation()
                         throw HostAvailability.retryDispatch(error.localizedDescription)
-                    } catch { throw HostAvailability.unavailable(error.localizedDescription) }
+                    } catch {
+                        try Task.checkCancellation()
+                        throw HostAvailability.unavailable(error.localizedDescription)
+                    }
                     try request?.checkWaiting()
                     guard try !isUpdatingHost() else { throw HostAvailability.busy }
                     operations.activeForwardings += 1
@@ -1702,87 +1843,121 @@ extension HostSettingsModel {
                     return
                 } catch HostAvailability.needsRuntimeDownload {
                     decision("needsRuntimeDownload", nil, nil)
-                    operations.releaseSubmission(request, on: mac.id)
-                    needsDownload = true
+                    admission.consider(.needsRuntimeDownload)
                 } catch HostAvailability.busy {
                     decision("busy", nil, nil)
-                    busy = true
+                    admission.consider(.busy)
                 } catch HostAvailability.retryDispatch(let reason) {
                     decision("retryableConnection", nil, nil)
-                    if operations.canRetryDispatch(request, on: mac.id) { busy = true }
+                    if operations.canRetryDispatch(request, on: mac.id) { admission.consider(.initializing) }
                     else {
                         operations.releaseSubmission(request, on: mac.id)
-                        reasons.append("\(mac.name): \(reason)")
+                        admission.consider(.unavailable(["\(mac.name): \(reason)"]))
                     }
                 } catch HostAvailability.unavailable(let reason) {
                     decision("unavailable", nil, nil)
                     operations.releaseSubmission(request, on: mac.id)
-                    reasons.append("\(mac.name): \(reason)")
+                    admission.consider(.unavailable(["\(mac.name): \(reason)"]))
                 }
                 expectsRetry = false
                 continue
             }
 
+            func admissionPool(_ workload: RunnerWorkload) throws -> (HostExecutionPool, Int?) {
+                let candidate = workload.pool(in: pool)
+                if let configuration = try candidate.configuration() { return (candidate, configuration.maximumConcurrentJobs) }
+                return (pool, try pool.configuration()?.maximumConcurrentJobs)
+            }
             var localWithdrawalReason = "runnerUnavailable"
-            let selected: (reservation: HostExecutionPool.Reservation, workload: RunnerWorkload, labels: [String], xcode: String?, limit: Int?)?
+            let selected: (reservation: HostExecutionPool.Reservation, workload: RunnerWorkload, labels: [String],
+                           xcode: String?, limit: Int, eligibility: RemoteOperations.Eligibility)?
             do {
-                guard !isPaused else {
-                    localWithdrawalReason = "runnerPaused"
-                    throw try executionPauseAvailability()
+                let waitingForStorage = request?.hold != nil && preparingStorage
+                if !waitingForStorage {
+                    guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
+                    try await RemoteOperations.requireStorage(storage)
                 }
-                guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
-                try await RemoteOperations.requireStorage(storage)
                 let jobXcode = try optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+                // The hosted build CLI always reads the saved directory. A workflow uses it only as a fallback.
+                let savedXcode = try operation.workflow == nil || jobXcode == nil ? installation.developerDirectory() : nil
+                let eligibility = try RemoteOperations.Eligibility(
+                    command: operation.command, savedXcode: savedXcode, jobXcode: jobXcode,
+                    runnerLabels: operation.workflow == nil ? [] : operations.workflowLabels(),
+                    environmentLabels: runnerEnvironment?.labels, installedXcodes: installedXcodes,
+                    storageAccess: xcodeStorageAccess
+                )
+                // Recheck before starting work, but avoid running the workflow planner on every deferred offer.
+                if let local = operations.checkedCandidate(request, matching: eligibility) {
+                    let (current, limit) = try admissionPool(local.workload)
+                    if current.directory == local.directory, limit != 0 {
+                        switch local.state {
+                        case .preparingStorage where waitingForStorage:
+                            decision("preparingStorage", local.workload, limit)
+                            admission.consider(.initializing)
+                            continue
+                        case .queued where !waitingForStorage && isPaused && limit != nil:
+                            decision("runnerPaused", local.workload, limit)
+                            admission.consider(.busy)
+                            continue
+                        default: break
+                        }
+                    }
+                }
                 let labels: [String]
                 let workload: RunnerWorkload
                 let workflowXcode: String?
                 switch operation.command {
                 case .workflow(let workflow):
-                    workflowXcode = try jobXcode ?? installation.developerDirectory()?.path
+                    workflowXcode = eligibility.jobXcode ?? eligibility.savedXcode?.path
                     if includingManagedMacs, !workflow.planningVariables.isEmpty {
                         valuesEvent("delivered", repositoryID, nil, nil, true)
                     }
-                    (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
+                    (labels, workload) = try await operations.route(for: workflow, labels: eligibility.runnerLabels, jobXcode: workflowXcode)
                 case .xcode(let build):
                     labels = []
                     workload = build.workload
                     workflowXcode = nil
-                    try await build.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode,
-                                                     allowRuntimeDownload: allowRuntimeDownload)
                 }
-                let workloadPool = workload.pool(in: pool)
-                let configuration = try workloadPool.configuration()
-                if configuration?.maximumConcurrentJobs == 0 {
+                let (selectedPool, limit) = try admissionPool(workload)
+                if limit == 0 {
                     localWithdrawalReason = "disabled"
                     throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
                 }
-                if case .xcode(let build) = operation.command, let reason = macOSTestUnavailableReason(for: build) {
-                    throw HostAvailability.unavailable(reason)
+                if case .xcode(let build) = operation.command {
+                    if let reason = macOSTestUnavailableReason(for: build) { throw HostAvailability.unavailable(reason) }
+                    // Reject incompatible destinations during setup. Only offer a download once storage is ready.
+                    try await build.checkDestination(savedXcode: eligibility.savedXcode, jobXcode: eligibility.jobXcode,
+                                                     allowRuntimeDownload: waitingForStorage || allowRuntimeDownload)
                 }
-                let admission = configuration == nil ? pool : workloadPool
-                guard let reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload) else {
-                    decision("busy", workload, configuration?.maximumConcurrentJobs)
-                    busy = true
+                if waitingForStorage, let request {
+                    operations.waitForStorage(request, eligibility: eligibility, in: selectedPool, workload: workload)
+                    decision("preparingStorage", workload, limit)
+                    admission.consider(.initializing)
                     continue
                 }
-                selected = (reservation, workload, labels, workflowXcode, configuration?.maximumConcurrentJobs)
-            } catch HostAvailability.busy {
-                busy = true
-                selected = nil
+                guard let limit else { throw HostExecutionPool.ConfigurationError.notConfigured(directory: selectedPool.directory) }
+                guard let reservation = try await operations.reserve(operation, eligibility: eligibility, pending: request,
+                                                                      in: selectedPool, workload: workload) else {
+                    decision(isPaused ? "runnerPaused" : "busy", workload, limit)
+                    admission.consider(.busy)
+                    continue
+                }
+                selected = (reservation, workload, labels, workflowXcode, limit, eligibility)
             } catch HostAvailability.needsRuntimeDownload {
-                needsDownload = true
-                localWithdrawalReason = "needsRuntimeDownload"
-                selected = nil
+                // The next probe can allow the download. Keep any waiter it already owns.
+                decision("needsRuntimeDownload", nil, nil)
+                admission.consider(.needsRuntimeDownload)
+                continue
             } catch HostAvailability.unavailable(let reason) {
-                reasons.append(reason)
+                admission.consider(.unavailable([reason]))
                 selected = nil
             } catch {
                 try Task.checkCancellation()
-                reasons.append(error.localizedDescription)
+                admission.consider(.unavailable([error.localizedDescription]))
                 selected = nil
             }
             if selected == nil { decision(localWithdrawalReason, nil, nil) }
-            operations.clearLocalWaiter(request, reason: localWithdrawalReason)
+            operations.clearLocalCandidate(request, reason: localWithdrawalReason)
             if let selected {
                 let reservation = selected.reservation
                 expectsRetry = true
@@ -1795,7 +1970,7 @@ extension HostSettingsModel {
                     try await reservation.withDescriptor { descriptor in
                         let values = try await loadValues(on: nil)
                         try await request?.checkWaiting()
-                        guard await !self.isPaused else { throw try await self.executionPauseAvailability() }
+                        guard await !self.isPaused else { throw HostAvailability.busy }
                         try await self.operations.run(operation, for: client, workload: selected.workload,
                                                        jobStorage: self.jobStorage(for: selected.workload, command: operation.command),
                                                        slot: (descriptor, reservation),
@@ -1810,6 +1985,7 @@ extension HostSettingsModel {
                                 }
                             }
                             if case .operation(.accepted) = answer {
+                                guard await !self.isPaused else { throw HostAvailability.busy }
                                 await decision("selected", selected.workload, selected.limit)
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
                             } else {
@@ -1819,23 +1995,33 @@ extension HostSettingsModel {
                     }
                     return
                 } catch HostAvailability.busy {
-                    decision("busy", selected.workload, selected.limit)
-                    busy = true
+                    // A pause arrived after reservation but before acceptance.
+                    if let request, let submission = operation.submission {
+                        _ = try await operations.enqueue(submission, eligibility: selected.eligibility, for: request,
+                                                         in: reservation.workload.pool(in: pool), workload: selected.workload)
+                    }
+                    decision("runnerPaused", selected.workload, selected.limit)
+                    admission.consider(.busy)
                 } catch HostAvailability.unavailable(let reason) {
                     decision("unavailable", selected.workload, selected.limit)
                     expectsRetry = false
-                    reasons.append(reason)
+                    admission.consider(.unavailable([reason]))
                 }
             }
         }
         try request?.checkWaiting()
-        if needsDownload || busy {
-            // A lost reply on this attempt can be retried while its submission hold is alive.
-            expectsRetry = true
-            try await reply(.operation(needsDownload ? .needsRuntimeDownload : .busy))
-        } else {
-            try await reply(.operation(.unavailable(reasons.joined(separator: " "))))
+        // A shutdown can cancel the last worker probe while selection is suspended.
+        guard hostState != .stopping else { throw RemoteOperations.HostStopping() }
+        let event: RemoteOperationEvent
+        switch admission {
+        case .unavailable(let reasons):
+            return try await reply(.operation(.unavailable(reasons.joined(separator: " "))))
+        case .initializing: event = .dispatchInProgress
+        case .busy: event = .busy
+        case .needsRuntimeDownload: event = .needsRuntimeDownload
         }
+        expectsRetry = true
+        try await reply(.operation(event))
     }
 }
 

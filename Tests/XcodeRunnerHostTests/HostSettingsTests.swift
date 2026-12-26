@@ -1442,7 +1442,8 @@ struct HostSettingsTests {
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == "1 signing request will stop." + services)
         settings.signingRequests = 0
         let queued = history.begin(HostRun(operation: operation, client: client))
-        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == "1 queued run will be cancelled." + services)
+        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) ==
+            "1 queued run may resume if this Mac reconnects within a minute. To cancel a run, stop it on the Mac that submitted it." + services)
         var forwarded = HostRun(operation: operation, client: client)
         forwarded.state = .running
         forwarded.runnerID = UUID()

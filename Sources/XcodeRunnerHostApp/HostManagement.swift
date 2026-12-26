@@ -656,7 +656,6 @@ final class HostManagement {
                             try await reply(.refused("This pairing cannot start that workflow."))
                             return
                         }
-                        if dispatch { try await reply(.operation(.dispatching)) }
                         try await settings.dispatch(operation, from: pairing.id, includingManagedMacs: dispatch,
                                                     allowRuntimeDownload: false, next: next, reply: reply)
                     case .operation(.dispatch(let operation, let allowDownload)), .operation(.startIfAvailable(let operation, let allowDownload)):
@@ -667,7 +666,6 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) cannot accept this operation from this pairing."))
                             return
                         }
-                        if dispatch { try await reply(.operation(.dispatching)) }
                         try await settings.dispatch(
                             operation, from: pairing.id, includingManagedMacs: dispatch, allowRuntimeDownload: allowDownload,
                             next: next, reply: reply

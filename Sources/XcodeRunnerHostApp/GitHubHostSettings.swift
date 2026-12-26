@@ -164,7 +164,15 @@ final class GitHubHostSettings {
     }
     private var configurationReadError: String?
     private var configuration: GitHubHostConfiguration { savedConfiguration ?? GitHubHostConfiguration() }
-    private var connectionTask: Task<Void, Never>?
+    private enum AccountChange {
+        case signingIn(Task<Void, Never>)
+        case signingOut
+    }
+
+    private var accountChange: AccountChange?
+    private var connectionTask: Task<Void, Never>? {
+        if case .signingIn(let task) = accountChange { task } else { nil }
+    }
     private var synchronizationTask: Task<Void, Never>?
     var selectedRepositoryIDs: Set<Int> = []
     private var accountGeneration = 0
@@ -206,11 +214,48 @@ final class GitHubHostSettings {
         registrationError = nil
     }
 
-    private(set) var isConnecting = false
+    var isConnecting: Bool { connectionTask != nil }
     private(set) var isSynchronizing = false
     private(set) var isLoadingRepositories = false
-    private(set) var hasRestored = false
-    private var isReadingCredentials = false
+    private enum Restoration {
+        enum Attempt {
+            case launch, pairedRetry, storageReady
+
+            var onFailure: Restoration {
+                switch self {
+                case .launch: .retryOnDemand
+                case .pairedRetry: .awaitingStorage
+                case .storageReady: .finished
+                }
+            }
+        }
+
+        case idle
+        case restoring(Task<Void, Never>)
+        case retryOnDemand
+        case awaitingStorage
+        case finished
+    }
+
+    private var restoration = Restoration.idle
+    var hasRestored: Bool {
+        if case .idle = restoration { return false }
+        return !isRestoring
+    }
+
+    private var isRestoring: Bool {
+        if case .restoring = restoration { true } else { false }
+    }
+
+    /// The next coordinator must resolve repository names once shutdown starts.
+    var isRestoringRepositories: Bool {
+        if isShuttingDown || management?.settings?.hostState == .stopping { return true }
+        switch restoration {
+        case .restoring, .retryOnDemand: return true
+        // A workflow can run with empty IDs if the shared retry failed.
+        case .idle, .awaitingStorage, .finished: return false
+        }
+    }
     private(set) var isSavingSelection = false
     let reservations = GitHubJobReservations()
     private var isShuttingDown = false
@@ -226,7 +271,7 @@ final class GitHubHostSettings {
     }
 
     /// Connection, selection, and registration updates serialize changes to the saved GitHub settings.
-    var isBusy: Bool { isReadingCredentials || isConnecting || isSynchronizing || isSavingSelection }
+    var isBusy: Bool { isRestoring || accountChange != nil || isSynchronizing || isSavingSelection }
     var canReloadRepositories: Bool { !isBusy && !isLoadingRepositories }
     var canDisconnect: Bool { !isBusy && !isLoadingRepositories }
 
@@ -356,7 +401,7 @@ final class GitHubHostSettings {
                 if actionError == previousError { actionError = nil }
                 return
             }
-            let signedIn = if hasRestored { account != nil } else { try await authentication.account() != nil }
+            let signedIn = if hasRestored || account != nil { account != nil } else { try await authentication.account() != nil }
             guard management?.coordinator == nil, !isShuttingDown else { return }
             if signedIn {
                 try await packageAccess.start()
@@ -372,22 +417,56 @@ final class GitHubHostSettings {
         }
     }
 
-    func restore() async {
-        guard !hasRestored else { return }
-        await restoreAccount()
+    /// The repository list provides workflow context even when this Mac's job storage is offline.
+    func startRestoring(onDemand: Bool = false) {
+        guard !isShuttingDown, accountChange == nil else { return }
+        let attempt: Restoration.Attempt
+        switch restoration {
+        case .idle:
+            attempt = storageIsReady ? .storageReady : .launch
+        case .retryOnDemand, .awaitingStorage:
+            if storageIsReady { attempt = .storageReady }
+            else if case .retryOnDemand = restoration, onDemand { attempt = .pairedRetry }
+            else { return }
+            if account == nil { clearSignedOutErrors() }
+        case .restoring, .finished: return
+        }
+        restoration = .restoring(Task { await restoreAccount(attempt) })
     }
 
-    private func restoreAccount() async {
-        hasRestored = true
-        isReadingCredentials = true
-        do {
-            defer { isReadingCredentials = false }
-            account = try await authentication.account()
-        } catch {
-            actionError = "Could not access GitHub credentials: \(error.localizedDescription)"
-            return
+    /// The first paired read or submission after a failed launch starts one shared retry.
+    func retryRepositoryRestoreIfNeeded() {
+        switch restoration {
+        case .retryOnDemand, .awaitingStorage: startRestoring(onDemand: true)
+        default: break
         }
+    }
+
+    func restore() async {
+        // Launch may still be reading Keychain or listing repositories when the job volume mounts.
+        if case .restoring(let task) = restoration { await task.value }
+        startRestoring()
+        if case .restoring(let task) = restoration { await task.value }
+    }
+
+    private func restoreAccount(_ attempt: Restoration.Attempt) async {
+        if account == nil {
+            do {
+                account = try await authentication.account()
+            } catch {
+                actionError = "Could not access GitHub credentials: \(error.localizedDescription)"
+                restoration = attempt.onFailure
+                return
+            }
+        }
+        await restoreRepositories(attempt)
+    }
+
+    private func restoreRepositories(_ attempt: Restoration.Attempt) async {
         if account != nil { await loadRepositories() }
+        // Synchronization skips accounts without registered runners. Workflows still need the IDs.
+        let missingListing = account != nil && listingGeneration != accountGeneration
+        restoration = missingListing ? attempt.onFailure : .finished
     }
 
     /// The page where the person chooses the app's repositories.
@@ -414,11 +493,10 @@ final class GitHubHostSettings {
         guard !isBusy else { return }
         let operation = AuditOperation.current ?? .init()
         management?.settings?.recordChange("github.signIn", "requested", operation: operation.id)
-        isConnecting = true
         if account == nil { clearSignedOutErrors() }
         else { actionError = nil }
-        connectionTask = Task {
-            defer { finishConnecting() }
+        accountChange = .signingIn(Task {
+            defer { finishAccountChange() }
             do {
                 let authorization = try await authentication.begin()
                 deviceAuthorization = authorization
@@ -426,24 +504,24 @@ final class GitHubHostSettings {
                 account = try await authentication.finish(authorization)
                 management?.settings?.recordChange("github.signIn", details: ["login": account?.login ?? ""],
                                                     operation: operation.id)
-                await loadRepositories()
+                await restoreRepositories(storageIsReady ? .storageReady : .launch)
             } catch is CancellationError {
                 management?.settings?.recordChange("github.signIn", "cancelled", operation: operation.id)
             } catch {
                 management?.settings?.recordChange("github.signIn", "failed", operation: operation.id)
                 actionError = "Could not sign in to GitHub: \(error.localizedDescription)"
             }
-        }
+        })
     }
 
     func cancelConnection() {
         connectionTask?.cancel()
     }
 
-    private func finishConnecting() {
+    private func finishAccountChange() {
         deviceAuthorization = nil
-        connectionTask = nil
-        isConnecting = false
+        accountChange = nil
+        if storageIsReady { retryRepositoryRestoreIfNeeded() }
     }
 
     /// What this Mac's window shows, and what this Mac sends a paired Mac.
@@ -477,8 +555,11 @@ final class GitHubHostSettings {
             actionError = Self.busy.localizedDescription
             return
         }
+        accountChange = .signingOut
+        defer { finishAccountChange() }
         do {
             try await authentication.signOut(confirmedLogin: confirmedLogin)
+            restoration = .finished
             management?.settings?.recordChange("github.disconnected", details: ["login": account?.login ?? ""])
             account = nil
             await stopLocalPackageAccess()
@@ -498,11 +579,17 @@ final class GitHubHostSettings {
         if account == nil {
             readConfiguration()
             clearSignedOutErrors()
-            await restoreAccount()
+            restoration = .idle
+            await restore()
             return
         }
         if configurationReadError != nil { readConfiguration() }
-        await loadRepositories()
+        switch restoration {
+        case .retryOnDemand, .awaitingStorage:
+            restoration = .idle
+            await restore()
+        default: await loadRepositories()
+        }
     }
 
     func loadRepositories() async {
@@ -640,7 +727,7 @@ final class GitHubHostSettings {
     func answer(_ request: GitHubRequest) async -> HostLinkReply {
         do {
             switch request {
-            case .read: break
+            case .read: retryRepositoryRestoreIfNeeded()
             case .signIn:
                 guard !isBusy else { throw Self.busy }
                 // The reply does not wait for GitHub to issue the code, so the paired Mac can cancel meanwhile.
@@ -738,7 +825,7 @@ final class GitHubHostSettings {
             try Task.checkCancellation()
         } catch is CancellationError { return }
         catch { registrationError = error.localizedDescription; return }
-        guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isReadingCredentials, !isConnecting else { return }
+        guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isRestoring, accountChange == nil else { return }
         guard management?.coordinator == nil else {
             runnerStatuses = []
             return
@@ -1599,6 +1686,10 @@ final class GitHubHostSettings {
 
     func shutDown() async {
         isShuttingDown = true
+        if case .restoring(let task) = restoration {
+            task.cancel()
+            await task.value
+        }
         clearActionReads()
         await packageUpdate?.value
         await packageAccess?.stop()

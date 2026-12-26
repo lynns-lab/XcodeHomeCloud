@@ -292,7 +292,6 @@ final class ClientJob: Identifiable {
                 default:
                     return try await reply(.refused("This connection accepts only the local run."))
                 }
-                try await reply(.operation(.dispatching))
                 try await settings.dispatch(operation, from: id.client, includingManagedMacs: true,
                                             allowRuntimeDownload: download, next: next, reply: reply)
             }
