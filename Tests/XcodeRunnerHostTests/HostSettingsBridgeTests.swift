@@ -15,6 +15,28 @@ private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, remove
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func aRegistryReadFailureCannotAuthorizeAnEmptyHandoff() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        let record = settings.installation.hostRoot.appending(path: "PublicVMRunners.json")
+        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
+        await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+        #expect(throws: HostSettingsError.self) { _ = try settings.pauseForUpdate(UUID()) }
+        #expect(try settings.installation.updatePauseID() == nil)
+        try FileManager.default.removeItem(at: record)
+        let saved = """
+        {"running":[{"mac":"\(settings.management.hostID)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: record)
+        settings.vmSetup = .init(step: "Attaching image")
+        #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+    }
+
     @Test func aPausedHostWaitsForNativeRegistrationRetirement() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -479,7 +501,7 @@ struct HostSettingsBridgeTests {
         let controls = PublicRunnerControls(installation: settings.installation, pairingID: deploymentID)
         controls.attach(to: settings, count: 2)
         settings.vmControls = controls
-        for (slot, paused, sharedLimit, count, emptyRepositories) in [(1, true, nil as Int?, 1, false), (2, false, nil, 1, false), (1, false, 0, 1, false), (1, false, nil, 1, true), (2, false, 1, 2, false)] {
+        for (slot, paused, sharedLimit, count, emptyRepositories, hostPaused) in [(1, true, nil as Int?, 1, false, false), (2, false, nil, 1, false, false), (1, false, 0, 1, false, false), (1, false, nil, 1, true, false), (2, false, 1, 2, false, false), (1, false, nil, 1, false, true)] {
             try await settings.pool.configureHosted(.init(maximumConcurrentJobs: sharedLimit ?? 1, vmCount: count, shareSimulatorSlots: sharedLimit != nil))
             controls.update(.init(repositories: emptyRepositories ? [] : [.init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public")],
                                   listening: [], readySlots: [], errors: [:], completed: [], withdrawn: []))
@@ -489,6 +511,7 @@ struct HostSettingsBridgeTests {
             """
             try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
             try settings.github.dispatch.restore(in: root)
+            settings.setPaused(hostPaused)
             settings.vmControls = nil
             #expect(try settings.pauseForUpdate(UUID()) == .waiting)
             settings.vmSetup = .init()

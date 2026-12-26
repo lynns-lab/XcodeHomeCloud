@@ -59,6 +59,7 @@ extension HostSettingsModel {
 
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
+        try github.restoreJobQueuesForUpdate()
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         let publicID = try publicVMPairingForUpdate()
@@ -126,7 +127,7 @@ extension HostSettingsModel {
             let configuration = try pool.configuration()
             let idleGuests = (vmControls?.activeGuestSlots ?? []).subtracting(vmControls?.activeSlots ?? [])
             let capacity = VMReconciliation(count: min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0),
-                                            paused: vmControls?.isPaused != false,
+                                            paused: installation.savedPaused || vmControls?.isPaused != false,
                                             hasRepositories: vmControls?.hasLoadedRepositories == false || vmControls?.repositories.isEmpty == false,
                                             sharedSimulatorLimit: configuration?.shareSimulatorSlots == true ? configuration?.maximumConcurrentJobs : nil,
                                             idleGuests: idleGuests.count)
@@ -191,7 +192,8 @@ extension HostSettingsModel {
     }
 
     func updateNeedsExecution() throws -> Bool {
-        try management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
+        try github.restoreJobQueuesForUpdate()
+        return try management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
             distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
             hasRestoredLocalAssignmentsForUpdate()
     }

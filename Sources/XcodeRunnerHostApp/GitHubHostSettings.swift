@@ -1855,6 +1855,15 @@ extension GitHubHostSettings {
         return plan
     }
 
+    func restoreJobQueuesForUpdate() throws {
+        for jobs in jobQueues {
+            do { try jobs.restoreIfNeeded(in: installation.hostRoot) }
+            catch {
+                throw HostSettingsError("Could not restore GitHub assignments for \(jobs.workload?.rawValue ?? "public VMs"): \(error.localizedDescription) Resolve the saved runner registry before updating.")
+            }
+        }
+    }
+
     func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {
         let jobs = native[workload]!
         try jobs.restoreIfNeeded(in: installation.hostRoot)
