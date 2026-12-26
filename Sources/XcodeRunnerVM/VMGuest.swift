@@ -306,13 +306,16 @@ package enum VMGuest {
                 }
                 verified += 1
                 if !testedCLI {
-                    let identifier = try await createVerificationSimulator(type: type, runtime: runtime, templates: templates.directory)
-                    try withDevice(identifier) {
-                        try requireDevice(identifier, type: type, runtime: runtime)
+                    let cli = try await createVerificationSimulator(type: type, runtime: runtime, templates: templates.directory)
+                    try withDevice(cli.identifier) {
+                        guard cli.diagnostics.split(whereSeparator: \.isNewline).filter({ $0 == "Cloned a clean Simulator template." }).count == 1 else {
+                            throw HostSettingsError("pool create-simulator did not report cloning the prepared Simulator.")
+                        }
+                        try requireDevice(cli.identifier, type: type, runtime: runtime)
                         try execute(runner, [
                             "test", "--local", "--package", home.appending(path: "BuildProbe").path, "--scheme", "BuildProbe",
                             "--pool-directory", home.appending(path: "pool").path,
-                            "--destination", "platform=iOS Simulator,id=\(identifier),arch=arm64",
+                            "--destination", "platform=iOS Simulator,id=\(cli.identifier),arch=arm64",
                             "--output-directory", home.appending(path: "SimulatorTemplateResults").path,
                             "--", "-parallel-testing-enabled", "NO", "-jobs", "3", "ARCHS=arm64"
                         ])
@@ -324,7 +327,9 @@ package enum VMGuest {
         print("Verified \(verified) exact Simulator templates, separate device sets and the create-simulator CLI test.")
     }
 
-    private static func createVerificationSimulator(type: String, runtime: Runtime, templates: URL) async throws -> String {
+    private static func createVerificationSimulator(
+        type: String, runtime: Runtime, templates: URL
+    ) async throws -> (identifier: String, diagnostics: String) {
         var environment = executionEnvironment
         environment[SimulatorTemplates.variable] = templates.path
         var options = Subprocess.PlatformOptions()
@@ -343,7 +348,7 @@ package enum VMGuest {
         guard let identifier = UUID(uuidString: value)?.uuidString else {
             throw HostSettingsError("pool create-simulator did not return a device identifier: \(value)")
         }
-        return identifier
+        return (identifier, result.standardError)
     }
 
     private static func verifyNetwork() throws {
