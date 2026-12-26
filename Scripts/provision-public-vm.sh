@@ -162,6 +162,56 @@ if [[ -s "$temporary/runtimes" ]]; then
         guest 'set -e; cat > runtime.dmg; xcrun simctl runtime add /Users/builder/runtime.dmg --move' <"$dmg"
     done <"$temporary/runtimes"
     cut -f1 "$temporary/runtimes" | guest 'cat > ios-runtime-builds'
+    # These devices have never received a workflow. Keep them outside the job's default device set.
+    guest 'umask 077; python3 -' <<'PYTHON'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+home = Path.home()
+directory = home / "Library/XcodeRunnerKit.noindex/SimulatorTemplates.noindex"
+devices = directory / "Devices"
+devices.mkdir(parents=True)
+
+def simctl(*args):
+    return subprocess.check_output(["/usr/bin/xcrun", "simctl", "--set", str(devices), *args],
+                                   text=True, timeout=300)
+
+runtimes = json.loads(simctl("list", "runtimes", "--json"))["runtimes"]
+templates = []
+for build in (home / "ios-runtime-builds").read_text().splitlines():
+    runtime = next(item for item in runtimes if item["buildversion"] == build and item["isAvailable"])
+    supported = [item["identifier"] for item in runtime["supportedDeviceTypes"] if item["productFamily"] == "iPhone"]
+    if not supported:
+        sys.exit(f"No iPhone is available for iOS build {build}.")
+    # The first model follows Xcode's metadata. The CI model follows device support, including future runtimes.
+    preferred = next(("com.apple.CoreSimulator.SimDeviceType." + model for model in ("iPhone-17", "iPhone-16")
+                      if "com.apple.CoreSimulator.SimDeviceType." + model in supported), None)
+    for device_type in dict.fromkeys([supported[0]] + ([preferred] if preferred else [])):
+        print(f"Preparing clean Simulator: iOS {runtime['version']} ({build}), {device_type}", flush=True)
+        identifier = str(uuid.UUID(simctl("create", f"XcodeHomeRunner {build} {device_type.rsplit('.', 1)[-1]}",
+                                         device_type, runtime["bundlePath"]).strip())).upper()
+        try:
+            simctl("bootstatus", identifier, "-b")
+            actual = simctl("getenv", identifier, "SIMULATOR_RUNTIME_BUILD_VERSION").strip()
+            if actual != build:
+                raise RuntimeError(f"Simulator {identifier} booted iOS build {actual}, expected {build}.")
+            simctl("shutdown", identifier)
+        except BaseException:
+            try:
+                simctl("delete", identifier)
+            except Exception as cleanup_error:
+                print(f"Could not delete failed Simulator {identifier}: {cleanup_error}", file=sys.stderr)
+            raise
+        templates.append(dict(runtimeIdentifier=runtime["identifier"], runtimeBuild=build,
+                              deviceTypeIdentifier=device_type, udid=identifier))
+manifest = directory / "templates.pending"
+manifest.write_text(json.dumps(templates, indent=2) + "\n")
+manifest.replace(directory / "templates.json")
+print(f"Prepared {len(templates)} clean Simulator templates.", flush=True)
+PYTHON
 fi
 guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh' </dev/null
 guest 'sudo -k -S -p "" /sbin/shutdown -h now' <"$temporary/password" || { code=$?; [[ $code == 255 ]] || exit "$code"; }
