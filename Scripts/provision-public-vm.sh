@@ -103,7 +103,7 @@ if [[ ${1:-} == --use-prepared ]]; then
         echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif --accept-guest-xcode-license [--accept-guest-macos-license]" >&2
         exit 2
     fi
-    temporary=$2
+    inputs=$2
     image=$(cd "$3" && pwd)
     tools=$4
     shift 5
@@ -116,11 +116,12 @@ else
     tools=$2
     app=$(cd "$3" && pwd)
     runner=$4
-    temporary=$(mktemp -d)
     shift 5
     # The positional interface prepares inputs and launches the guest in the same invocation.
     # Hosted setup invokes these phases separately so only the latter holds shared guest capacity.
 fi
+temporary=$(mktemp -d)
+if [[ -n "$app" ]]; then inputs=$temporary; fi
 scripts=$(cd "$(dirname "$0")" && pwd)
 guest_pid=
 cleanup() {
@@ -139,10 +140,10 @@ if [[ ${1:-} == --accept-guest-macos-license ]]; then
     shift
 fi
 if [[ -n ${app:-} ]]; then prepare_inputs "$app" "$runner" "$@"; fi
-runner=$(cat "$temporary/runner")
+runner=$(cat "$inputs/runner")
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
-cli="$temporary/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
+cli="$inputs/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
 openssl rand -hex 24 >"$temporary/password"
 cat >"$temporary/ask" <<'ASK'
 #!/bin/bash
@@ -165,7 +166,7 @@ address=$(python3 "$scripts/public-guest-address.py" "$image/BootstrapMAC")
 guest() {
     SSH_ASKPASS="$temporary/ask" SSH_ASKPASS_REQUIRE=force DISPLAY=local \
         ssh -F /dev/null -T -o IdentityAgent=none -o PubkeyAuthentication=no -o ForwardAgent=no \
-        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$temporary/known_hosts" \
+        -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=\"$temporary/known_hosts\"" \
         -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 -o ServerAliveInterval=30 -o LogLevel=ERROR "builder@$address" "$@"
 }
 guest 'test "$(id -un)" = builder && test "$(sysctl -n kern.hv_vmm_present)" = 1 && test -d /Volumes/XHRTrustedTools/Xcode.app' </dev/null
@@ -200,14 +201,14 @@ guest 'mkdir actions-runner && tar -xzf - -C actions-runner' <"$runner"
 COPYFILE_DISABLE=1 tar -cf - -C "$temporary" agent.plist clock.plist \
     -C "$scripts" setup-public-guest.sh \
     -C "$fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
-    -C "$temporary" XcodeHomeRunner.app | guest 'tar -xf -'
+    -C "$inputs" XcodeHomeRunner.app | guest 'tar -xf -'
 guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
-if [[ -s "$temporary/runtimes" ]]; then
+if [[ -s "$inputs/runtimes" ]]; then
     while IFS=$'\t' read -r build dmg; do
         echo "Installing iOS Simulator build $build"
         guest 'set -e; cat > runtime.dmg; xcrun simctl runtime add /Users/builder/runtime.dmg --move' <"$dmg"
-    done <"$temporary/runtimes"
-    cut -f1 "$temporary/runtimes" | guest 'cat > ios-runtime-builds'
+    done <"$inputs/runtimes"
+    cut -f1 "$inputs/runtimes" | guest 'cat > ios-runtime-builds'
 fi
 guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh' </dev/null
 guest 'sudo -k -S -p "" /sbin/shutdown -h now' <"$temporary/password" || { code=$?; [[ $code == 255 ]] || exit "$code"; }
