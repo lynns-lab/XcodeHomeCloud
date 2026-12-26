@@ -103,9 +103,9 @@ extension InstalledXcode {
         try await wait { self.reservedSlot == number && !self.isSwitching }
     }
 
-    func waitForParkedSlot() async throws {
+    func waitForParkedSlot(whileRequested: @escaping @MainActor () -> Bool = { true }) async throws {
         try await wait {
-            if case .waitingForSlot(let number) = self.phase { !self.parkedSlots.contains(number) }
+            if case .waitingForSlot(let number) = self.phase { whileRequested() && !self.parkedSlots.contains(number) }
             else { false }
         }
         if case .slotFailed(_, let error) = phase { throw error }
@@ -168,8 +168,9 @@ import XcodeRunnerVM
 
 @available(macOS 27, *)
 extension VMDeployment {
-    typealias GuestOperation = @MainActor () async throws -> Void
-    typealias UsingGuest = @MainActor (GuestOperation) async throws -> Void
+    typealias GuestOperation = VMImage.GuestOperation
+    typealias UsingGuest = VMImage.UsingGuest
+    enum GuestCapacityOutcome: Equatable, Sendable { case performed, slotChanged }
 
     @MainActor struct PreparedImage {
         let deployment: VMDeployment
@@ -266,12 +267,14 @@ extension VMDeployment {
         let image = try VMImage(root: directory)
         let prepared = try PreparedImage(deployment: Self(initial: directory, repositoryID: previous?.repositoryID,
                                                       coordinator: coordinator, pairing: pairing), storage: storage, image: image)
-        settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
-        try await usingGuest {
-            try prepared.checkStorageAndDiscardGuests()
-            settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
-            try await VMWorker.verify(image)
-        }
+        try await VMWorker.verify(image, usingGuest: { operation in
+            settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
+            try await usingGuest {
+                try prepared.checkStorageAndDiscardGuests()
+                settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
+                try await operation()
+            }
+        })
         try prepared.checkStorageAndDiscardGuests()
         try Task.checkCancellation()
         guard settings.management.coordinator?.id == coordinator else {
@@ -289,22 +292,52 @@ extension VMDeployment {
     }
 
     /// Host-only preparation runs outside this scope, so native work can use shared capacity between guest boots.
+    @discardableResult
     static func withGuestCapacity(in settings: HostSettingsModel, number: Int,
-                                  memoryPressure: @MainActor () -> Int32? = {
-                                      var sampler = RunnerMetricSampler()
-                                      return sampler.sample().memory?.pressure
-                                  }, operation: GuestOperation) async throws {
+                                  acceptsSlot: @MainActor () throws -> Bool = { true },
+                                  memoryPressure: @MainActor () -> Int32? = VMDeployment.sampleMemoryPressure,
+                                  operation: GuestOperation) async throws -> GuestCapacityOutcome {
         while true {
             try Task.checkCancellation()
+            guard try acceptsSlot() else { return .slotChanged }
             if let reservation = try await settings.pool.reserveVMForMaintenance(number) {
                 defer { withExtendedLifetime(reservation) {} }
                 try Task.checkCancellation()
+                guard try acceptsSlot() else { return .slotChanged }
                 if memoryPressure() != 4 {
                     try await operation()
-                    return
+                    return .performed
                 }
             }
             try await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    static func sampleMemoryPressure() -> Int32? {
+        var sampler = RunnerMetricSampler()
+        return sampler.sample().memory?.pressure
+    }
+
+    static func replacementSlotCapacity(in settings: HostSettingsModel, controls: PublicRunnerControls) throws -> Int {
+        // Saving limits can finish Simulator cleanup after the pool's new count is already in force.
+        max(1, min(controls.vmCount, try settings.pool.configuration()?.vmCount ?? 0))
+    }
+
+    static func withReplacementGuest(in settings: HostSettingsModel, controls: PublicRunnerControls, coordinator: HostPairing?,
+                                     memoryPressure: @MainActor () -> Int32? = VMDeployment.sampleMemoryPressure,
+                                     operation: GuestOperation) async throws {
+        while true {
+            try Task.checkCancellation()
+            guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
+            let capacity = try replacementSlotCapacity(in: settings, controls: controls)
+            let retained = controls.replacement.reservedSlot.flatMap { $0 <= capacity ? $0 : nil }
+            let number = retained ?? controls.slotForImageReplacement(upTo: capacity)
+            controls.replacement.reserve(number)
+            try await controls.replacement.waitForParkedSlot { number <= controls.replacementSlotCapacity }
+            let outcome = try await withGuestCapacity(in: settings, number: number,
+                                                      acceptsSlot: { number <= (try replacementSlotCapacity(in: settings, controls: controls)) },
+                                                      memoryPressure: memoryPressure, operation: operation)
+            if outcome == .performed { return }
         }
     }
 
@@ -321,11 +354,7 @@ extension VMDeployment {
                 controls.replacement.begin()
                 defer { controls.replacement.end() }
                 let prepared = try await prepareImage(request, settings: settings, previous: deployment, currentDirectory: activeStorage.directory) { operation in
-                    guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
-                    let number = controls.replacement.reservedSlot ?? controls.slotForImageReplacement
-                    controls.replacement.reserve(number)
-                    try await controls.replacement.waitForParkedSlot()
-                    try await withGuestCapacity(in: settings, number: number, operation: operation)
+                    try await withReplacementGuest(in: settings, controls: controls, coordinator: coordinator, operation: operation)
                 }
                 if prepared == nil { try activeStorage.checkActive() }
                 if let prepared {
@@ -364,7 +393,7 @@ extension VMDeployment {
                     throw HostSettingsError("Turn off public VMs before registering an image.")
                 }
                 guard let prepared = try await prepareImage(request, settings: settings, usingGuest: { operation in
-                    try await withGuestCapacity(in: settings, number: 1, operation: operation)
+                    _ = try await withGuestCapacity(in: settings, number: 1, operation: operation)
                 }) else { continue }
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("The VM limit changed. Check the settings and register the image again.")
@@ -501,10 +530,12 @@ extension VMDeployment {
         try Task.checkCancellation()
         try storage.checkActive()
         settings.vmSetup?.step = "Building the compiler cache"
-        try await usingGuest {
-            try storage.checkActive()
-            try await VMImage(root: directory).publishCache()
-        }
+        try await VMImage(root: directory).publishCache(usingGuest: { operation in
+            try await usingGuest {
+                try storage.checkActive()
+                try await operation()
+            }
+        })
     }
 }
 #endif

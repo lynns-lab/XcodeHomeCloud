@@ -13,6 +13,8 @@ extension VZMacOSRestoreImage {
 /// A trusted template has one writer. A VM job can write only its own overlay and auxiliary storage.
 @available(macOS 27, *)
 @MainActor package final class VMImage {
+    package typealias GuestOperation = @MainActor () async throws -> Void
+    package typealias UsingGuest = @MainActor (@escaping GuestOperation) async throws -> Void
     package let root: URL
     package let cpuCount = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
     package let memoryBytes = min(12 * 1024 * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
@@ -166,7 +168,7 @@ extension VZMacOSRestoreImage {
         }
     }
 
-    package func publishCache() async throws {
+    package func publishCache(usingGuest: UsingGuest = { operation in try await operation() }) async throws {
         let staged = root.appending(path: "Pending-\(UUID()).asif")
         let mount = root.appending(path: "Empty-\(UUID())")
         do {
@@ -183,13 +185,17 @@ extension VZMacOSRestoreImage {
                 try await Self.diskutil(["eject", mount.path])
             }
             try Task.checkCancellation()
-            try await withGuest(cacheSource: .building(staged)) { wire, _ in
-                try await wire.send(VMTask.sealCache)
-                _ = try await wire.result()
+            try await usingGuest {
+                try await self.withGuest(cacheSource: .building(staged)) { wire, _ in
+                    try await wire.send(VMTask.sealCache)
+                    _ = try await wire.result()
+                }
             }
             try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: staged.path)
             // Verify reuse through a new overlay before replacing a known working cache.
-            try await withGuest(cacheSource: .validating(staged)) { _, _ in }
+            try await usingGuest {
+                try await self.withGuest(cacheSource: .validating(staged)) { _, _ in }
+            }
             try Task.checkCancellation()
             guard rename(staged.path, cache.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         } catch {

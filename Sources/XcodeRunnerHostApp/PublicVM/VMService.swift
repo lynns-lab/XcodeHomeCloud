@@ -49,8 +49,13 @@ final class PublicRunnerControls {
         if let hostedCount, let host { return min(hostedCount, host.maximumVMCount) }
         return hostedCount ?? storage?.vmCount ?? 1
     }
+    // Off disables public admission, while an explicit setup still needs one verification guest.
+    var replacementSlotCapacity: Int { max(1, vmCount) }
     var slotForImageReplacement: Int {
-        let count = max(1, vmCount)
+        slotForImageReplacement(upTo: replacementSlotCapacity)
+    }
+    func slotForImageReplacement(upTo capacity: Int) -> Int {
+        let count = max(1, min(replacementSlotCapacity, capacity))
         return (1...count).first { !activeSlots.contains($0) } ?? count
     }
     var vmPauseFile: URL { installation.hostRoot.appending(path: "public-vm-paused") }
@@ -723,34 +728,36 @@ extension VMImage {
         }
 
         try await Self.withCleanup {
-            while !Task.isCancelled {
-                if controls.incompatibleCoordinator {
-                    throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
-                }
-                controls.replacement.activateIfReady {
-                    try storage.checkActive()
-                    for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
-                }
-                if storage.pending != nil {
-                    let verified = await storage.moveIfNeeded(prepare: {
+            try await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    if controls.incompatibleCoordinator {
+                        throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
+                    }
+                    controls.replacement.activateIfReady {
+                        try storage.checkActive()
                         for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
-                    }) { url, lock in
-                        let copy = try VMImage(root: url, holding: lock)
-                        try await VMWorker.verify(copy)
-                        return copy
                     }
-                    if let verified { image = verified }
-                    continue
-                }
-                // Both workers return after their last acquisition. Moving never cancels a guest.
-                let active = image
-                let activeStorage = storage
-                await withTaskGroup(of: Void.self) { group in
-                    for slot in slots {
-                        group.addTask { await run(slot, on: active, storage: activeStorage) }
+                    if storage.pending != nil {
+                        let verified = await storage.moveIfNeeded(prepare: {
+                            for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
+                        }) { url, lock in
+                            let copy = try VMImage(root: url, holding: lock)
+                            try await VMWorker.verify(copy)
+                            return copy
+                        }
+                        if let verified { image = verified }
+                        continue
+                    }
+                    // Both workers return after their last acquisition. Moving never cancels a guest.
+                    let active = image
+                    let activeStorage = storage
+                    await withTaskGroup(of: Void.self) { group in
+                        for slot in slots {
+                            group.addTask { await run(slot, on: active, storage: activeStorage) }
+                        }
                     }
                 }
-            }
+            } onCancel: { replacement.cancel() }
         } cleanup: {
             replacement.cancel()
             await replacement.value

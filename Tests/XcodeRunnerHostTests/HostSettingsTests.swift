@@ -4,6 +4,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import Network
+import Observation
 import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
@@ -15,6 +16,7 @@ import XcodeRunnerVM
 enum ImageActivationFailure: CaseIterable, Equatable {
     case save, cancelBeforeActivation, cancelBeforeDrainCompletes
 }
+enum GuestCapacityChange: CaseIterable, Equatable { case none, cancel, limitReduced }
 
 @MainActor
 func closeAuditLogs(_ hosts: HostSettingsModel...) async {
@@ -500,8 +502,8 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
-    @Test(arguments: [false, true])
-    func imageVerificationReclaimsTheOnlyIdleSharedGuestAndCanCancelDuringCleanup(_ cancel: Bool) async throws {
+    @Test(arguments: GuestCapacityChange.allCases)
+    func imageVerificationReclaimsTheOnlyIdleSharedGuestAndHandlesLiveChanges(_ change: GuestCapacityChange) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
@@ -538,7 +540,8 @@ struct HostSettingsTests {
         var pressureChecked = false
         let waiting = Task {
             defer { acquired.continuation.finish() }
-            try await VMDeployment.withGuestCapacity(in: host, number: 2, memoryPressure: {
+            return try await VMDeployment.withGuestCapacity(in: host, number: 2,
+                                                            acceptsSlot: { 2 <= (try VMDeployment.replacementSlotCapacity(in: host, controls: controls)) }, memoryPressure: {
                 pressureChecked = true
                 #expect(cleanupFinished)
                 return 0
@@ -552,19 +555,31 @@ struct HostSettingsTests {
         for await _ in cleaning.stream { break }
         #expect(!admitted)
         #expect(!pressureChecked)
-        if cancel { waiting.cancel() }
+        switch change {
+        case .cancel: waiting.cancel()
+        case .limitReduced:
+            try await host.pool.configureHosted(.init(vmCount: 1))
+            // The saved count takes effect before a controller waiting for Simulator cleanup has refreshed.
+        case .none: break
+        }
         cleaned.continuation.yield()
         try await old.value
-        if cancel {
+        switch change {
+        case .cancel:
             await #expect(throws: CancellationError.self) { try await waiting.value }
-        } else {
+        case .limitReduced:
+            let outcome = try await waiting.value
+            #expect(outcome == .slotChanged)
+            #expect(!admitted)
+            #expect(!pressureChecked)
+        case .none:
             for await _ in acquired.stream { break }
             #expect(admitted)
             release.continuation.yield()
-            try await waiting.value
+            #expect(try await waiting.value == .performed)
         }
         try await host.pool.withSlot {}
-        #expect(try host.pool.configuration()?.vmCount == 2)
+        #expect(try host.pool.configuration()?.vmCount == (change == .limitReduced ? 1 : 2))
     }
 
     @available(macOS 27, *)
@@ -618,6 +633,88 @@ struct HostSettingsTests {
         #expect(controls.slotForImageReplacement == 2)
         first.release()
         #expect(controls.slotForImageReplacement == 1)
+    }
+
+    @available(macOS 27, *)
+    @Test func replacementGuestScopesReselectAfterTheOperatorReducesTheVMCount() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 2
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 2)
+        controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+        let busy = PublicVMSlot(1, controls: controls)
+        try await busy.claim(7, name: "owner/App")
+        defer { busy.release() }
+        controls.replacement.begin()
+        defer { controls.replacement.end() }
+        var holdSecond = false
+        let finishSecondCleanup = AsyncStream<Void>.makeStream()
+        let leftParking = AsyncStream<Int>.makeStream()
+        defer { finishSecondCleanup.continuation.finish(); leftParking.continuation.finish() }
+        @MainActor func parkWorker(_ number: Int) async {
+            for await selected in Observations({ controls.replacement.reservedSlot }) where selected == number {
+                if number == 2, holdSecond {
+                    for await _ in finishSecondCleanup.stream { break }
+                }
+                do { try await controls.replacement.park(number) }
+                catch { return }
+                leftParking.continuation.yield(number)
+            }
+        }
+        let firstWorker = Task { await parkWorker(1) }
+        let secondWorker = Task { await parkWorker(2) }
+        defer { firstWorker.cancel(); secondWorker.cancel() }
+        var scopes = [Int]()
+        try await VMDeployment.withReplacementGuest(in: host, controls: controls, coordinator: nil, memoryPressure: { 0 }) {
+            scopes.append(try #require(controls.replacement.reservedSlot))
+        }
+        busy.release()
+        for count in [1, 0] {
+            try await host.pool.configureHosted(.init(vmCount: count))
+            try await VMDeployment.withReplacementGuest(in: host, controls: controls, coordinator: nil, memoryPressure: { 0 }) {
+                scopes.append(try #require(controls.replacement.reservedSlot))
+                let disallowedPublic = try await host.pool.reserveVM(count + 1, forJob: false)
+                #expect(disallowedPublic == nil)
+            }
+            controls.hostedCount = count
+        }
+        #expect(scopes == [2, 1, 1])
+        #expect(try host.pool.configuration()?.vmCount == 0)
+        for await number in leftParking.stream where number == 2 { break }
+        controls.replacement.end()
+        for await number in leftParking.stream where number == 1 { break }
+        try await host.pool.configureHosted(.init(vmCount: 2))
+        controls.hostedCount = 2
+        try await busy.claim(7, name: "owner/App")
+        let second = PublicVMSlot(2, controls: controls)
+        try await second.claim(7, name: "owner/App")
+        defer { second.release() }
+        controls.replacement.begin()
+        holdSecond = true
+        let changing = Task {
+            try await VMDeployment.withReplacementGuest(in: host, controls: controls, coordinator: nil, memoryPressure: { 0 }) {
+                scopes.append(try #require(controls.replacement.reservedSlot))
+            }
+        }
+        defer { changing.cancel() }
+        try await waitForObservation { controls.replacement.reservedSlot == 2 }
+        try await host.pool.configureHosted(.init(vmCount: 1))
+        controls.hostedCount = 1
+        busy.release()
+        // Slot 2 has not finished its old cleanup. A now-disabled reservation must not keep waiting for it.
+        try await changing.value
+        #expect(scopes == [2, 1, 1, 1])
+        second.release()
+        finishSecondCleanup.continuation.finish()
+        controls.replacement.end()
+        firstWorker.cancel()
+        secondWorker.cancel()
+        await firstWorker.value
+        await secondWorker.value
     }
     #endif
 
