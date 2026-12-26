@@ -12,6 +12,261 @@ import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
+    @Test(arguments: [false, true])
+    func coordinatorUpdateReportsConfirmedNativeWorkerFailures(storageFailure: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        try await worker.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let storage = try worker.installation.initializeStorage()
+        worker.storageDidBecomeAvailable(storage)
+        worker.hostState = .running
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        let saved = """
+        {"running":[{"mac":"\(mac.id)","number":0},{"id":"\(UUID())","repository":1,"runner":11,"service":"\(UUID())"}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
+        try Data(saved.utf8).write(to: host.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
+        worker.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
+        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
+        if storageFailure { worker.storagePreparationFailed(CocoaError(.fileReadCorruptFile)) }
+        else {
+            worker.storageDidBecomeAvailable(storage)
+            worker.hostState = .running
+            worker.runnerScanError = "Could not scan native runner folders."
+        }
+        do {
+            _ = try await host.updateStatus()
+            Issue.record("A confirmed native worker failure left its assignments waiting indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Native GitHub assignments on Worker"))
+            #expect(error.localizedDescription.contains(storageFailure ? "Could not prepare storage" : "Could not scan native runner folders"))
+        }
+        worker.storageDidBecomeAvailable(storage)
+        worker.hostState = .running
+        worker.runnerScanError = nil
+        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func hostUpdateWaitsForManagedPublicEdits(relayed: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        host.hostState = .running
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        let state = try #require(host.managedMacs.settings(of: mac.id))
+        var sampler = RunnerMetricSampler()
+        var details = PublicRunnerStatus.Details(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+            hostSample: sampler.sample(), isPaused: false, vmCount: 1)
+        state.show(publicVM: .init(repositoryID: 0, repository: nil, state: .waitingForJob, details: details))
+        let target = try #require(state.publicVM?.target)
+        let id = UUID()
+        #expect(try host.pauseForUpdate(id) == .acquired)
+        try Data(("P" + id.uuidString).utf8).write(to: host.installation.updateHandoffLock)
+        let handoff = try FileHandle(forUpdating: host.installation.updateHandoffLock)
+        defer { try? handoff.close() }
+        #expect(flock(handoff.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let clock = ManualClock()
+        let edit = Task {
+            try await HostLink.$clock.withValue(clock) {
+                if relayed {
+                    let result = await host.managedMacsRelay.answer(.changePublic(.setPaused(true), target: target, mac: mac.id), from: nil, on: host)
+                    guard case .macs = result.reply else { throw HostLinkError.unexpectedReply }
+                } else { try await host.managedMacs.changePublic(.setPaused(true), target: target, of: mac.id) }
+            }
+        }
+        defer { edit.cancel(); _ = await edit.result }
+        try await clock.waitForTimer(after: PairedMacs.settingsInterval * 6)
+        let waiting = try await host.updateStatus(confirming: id)
+        #expect(waiting.pending["configuration"] == 1 && !waiting.ready)
+        #expect(try !host.isUpdatingHost())
+        let change = try #require(state.publicRunnerChange(nativeRepositoryIDs: nil))
+        details.isPaused = true
+        details.receipt = .init(id: change.id, error: nil)
+        try await host.managedMacs.answerPackageRequest(.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: []),
+            from: mac.pairing, reply: { _ in }, next: { .packageEnd })
+        try await edit.value
+        #expect(try await host.updateStatus(confirming: id).ready)
+        #expect(try host.isUpdatingHost())
+        let denied = await host.managedMacsRelay.answer(.changePublic(.setPaused(false), target: target, mac: mac.id), from: nil, on: host)
+        guard case .refused(let reason) = denied.reply else { throw HostLinkError.unexpectedReply }
+        #expect(reason.contains("updated"))
+        await #expect(throws: HostSettingsError.self) { try await host.managedMacs.changePublic(.setPaused(false), target: target, of: mac.id) }
+        await #expect(throws: HostSettingsError.self) { _ = try await host.managedMacs.relay(.setPaused(false), to: mac.id) }
+        #expect(state.pendingConfigurationCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func hostUpdateReportsTerminalWorkerConnections(incompatible: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        let saved = """
+        {"running":[{"mac":"\(mac.id)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
+        try Data(saved.utf8).write(to: host.installation.hostRoot.appending(path: "PublicVMRunners.json"))
+        let (server, endpoint) = try await listener(key: incompatible ? mac.pairing.symmetricKey : .init(data: Data(repeating: 9, count: 32)),
+            identity: mac.id.uuidString, version: incompatible ? HostLink.version - 1 : HostLink.version) { _, _, _ in throw HostLinkError.unexpectedReply }
+        defer { server.cancel() }
+        await host.managedMacs.checkStatus(of: mac.id, at: endpoint)
+        do {
+            _ = try await host.updateStatus()
+            Issue.record("A terminal worker connection left its assignment waiting indefinitely")
+        } catch { #expect(error.localizedDescription.contains(incompatible ? "incompatible" : "pairing was rejected")) }
+    }
+
+    @Test(arguments: [false, true])
+    func coordinatorUpdateReportsDisabledRestoredRemoteVMSlots(liveAssignment: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer { await closeAuditLogs(coordinator, runner) }
+        defer {
+            await runner.management.shutDown()
+            await coordinator.management.shutDown()
+            await coordinator.managedMacs.shutDown()
+        }
+        let mac = try await pair(coordinator.managedMacs, with: runner.management)
+        try await waitForObservation { runner.management.managementPort != nil }
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        coordinator.hostState = .running
+        try await coordinator.pool.configure(maximumConcurrentJobs: 1)
+        let saved = """
+        {"running":[{"mac":"\(mac.id)","number":2},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        if !liveAssignment { try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json")) }
+        try coordinator.github.dispatch.restore(in: root)
+        let assignedSlot = GitHubJobDispatch.Slot(mac: mac.id, number: 2)
+        let liveJob: GitHubRunnerJob?
+        if liveAssignment {
+            let (intake, _) = try await publicIntake(1, at: root.appending(path: "Intake"), runners: [9], assigned: 1,
+                after: [.init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)])
+            coordinator.github.dispatch.open(intake)
+            liveJob = try await coordinator.github.dispatch.offer(assignedSlot, pinned: nil) { _ in }
+            #expect(coordinator.github.dispatch.restoredMacs.isEmpty)
+        } else { liveJob = nil }
+        defer {
+            if let liveJob { try? await coordinator.github.dispatch.finish(assignedSlot, id: liveJob.id, error: nil) }
+        }
+        var sampler = RunnerMetricSampler()
+        runner.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1, slots: [], hosted: true))
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A disabled restored remote VM slot waited indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Runner, slots 2"))
+        }
+        runner.publicVM?.details?.slots = [.init(number: 2, state: .finishing, guest: nil, error: nil)]
+        #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        runner.publicVM?.details?.vmCount = 2
+        runner.publicVM?.details?.slots = [.init(number: 2, state: .waitingForJob, guest: nil, error: nil)]
+        #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        runner.publicVM?.details?.slots = []
+        for condition in [(paused: true, emptyRepositories: false), (paused: false, emptyRepositories: true)] {
+            runner.publicVM?.details?.isPaused = condition.paused
+            runner.publicVM?.details?.repositories = condition.emptyRepositories ? [] : nil
+            do {
+                _ = try await coordinator.updateStatus()
+                Issue.record("A restored remote VM slot with no eligible work waited indefinitely")
+            } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+        }
+        runner.publicVM?.details?.isPaused = false
+        runner.publicVM?.details?.repositories = nil
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 2, shareSimulatorSlots: true))
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A remote VM ignored its disabled shared Simulator capacity")
+        } catch { #expect(error.localizedDescription.contains("shared Simulator capacity")) }
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2, shareSimulatorSlots: true))
+        runner.publicVM?.details?.slots = [.init(number: 1, state: .waitingForJob,
+            guest: .init(macOS: nil, xcode: nil, preflight: try #require(.init(hits: 1, cacheableTasks: 1))), error: nil)]
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("An idle remote guest hid the shared capacity needed for reconciliation")
+        } catch { #expect(error.localizedDescription.contains("shared Simulator capacity")) }
+        var pinned = try #require(runner.publicVM?.details)
+        pinned.isPaused = nil
+        pinned.repositories = nil
+        pinned.slots = []
+        for state in [RunnerServiceState.waitingForRepositories, .paused] {
+            runner.publicVM = .init(repositoryID: 17, repository: "owner/Public", state: state, details: pinned)
+            do {
+                _ = try await coordinator.updateStatus()
+                Issue.record("A pinned VM's unavailable state was treated as eligible")
+            } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+        }
+        var dedicated = try #require(runner.publicVM?.details)
+        runner.publicVM = nil
+        runner.vmError = "Template volume unavailable"
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A confirmed image failure hid the worker's pending assignments")
+        } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "Template volume unavailable")) }
+        runner.vmSetup = .init(step: "Attaching image")
+        if let reason = HostSettingsModel.publicVMUnavailableReason {
+            do {
+                _ = try await coordinator.updateStatus()
+                Issue.record("An unsupported remote VM runtime was treated as preparation")
+            } catch { #expect(error.localizedDescription.contains(reason)) }
+        } else {
+            #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        }
+        runner.vmSetup = .init()
+        runner.vmError = nil
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("An unattached image hid the worker's pending assignments")
+        } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "No public VM image is attached")) }
+        runner.vmSetup = nil
+        dedicated.hosted = nil
+        dedicated.isPaused = false
+        dedicated.repositories = nil
+        dedicated.vmCount = 1
+        dedicated.slots = []
+        try await coordinator.managedMacs.answerPackageRequest(
+            .publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: dedicated, activity: []),
+            from: mac.pairing, reply: { _ in }, next: { .packageEnd })
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A disabled restored dedicated VM slot waited indefinitely")
+        } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+        let native = """
+        {"running":[{"mac":"\(mac.id)","number":0},{"id":"\(UUID())","repository":1,"runner":11,"service":"\(UUID())"}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        let queue = try #require(coordinator.github.native[.checks])
+        let nativeRoot = root.appending(path: "Native")
+        try FileManager.default.createDirectory(at: nativeRoot, withIntermediateDirectories: true)
+        try Data(native.utf8).write(to: nativeRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
+        try queue.restore(in: nativeRoot)
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A dedicated VM service was expected to retire native registrations")
+        } catch { #expect(error.localizedDescription.contains("Native GitHub assignments on Runner")) }
+    }
+
     @Test func guestBookmarkCannotOpenAReplacementFolderAtTheSamePath() throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -370,6 +625,20 @@ extension HostPairingTests {
         let disposable = destination.appending(path: ".xhr-transient-vm")
         try files.createDirectory(at: disposable, withIntermediateDirectories: false)
         let recovery = try VMStorage(initial: source, record: interrupted)
+        let failedRecord = root.appending(path: "failed-cleanup.json")
+        try files.copyItem(at: interrupted, to: failedRecord)
+        let failedCleanup = try VMStorage(initial: source, record: failedRecord)
+        let cleanup = VMGuestCleanup()
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: destination.path)
+        await failedCleanup.moveIfNeeded(discardInterruptedGuest: { root, slot in
+            try cleanup.discardGuest(inOwnedImage: root, slot: slot)
+        }) { _, _ in Issue.record("Verification must not start before interrupted guest cleanup.") }
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destination.path)
+        #expect(failedCleanup.pending == nil)
+        #expect(cleanup.failures.count == 1)
+        cleanup.recoverFailures()
+        #expect(cleanup.failures.isEmpty)
+        try files.createDirectory(at: disposable, withIntermediateDirectories: false)
         try Data("partial".utf8).write(to: destination.appending(path: "System.asif"), options: .atomic)
         await recovery.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
             #expect(try Data(contentsOf: copy.appending(path: "System.asif")) == Data("System.asif".utf8))

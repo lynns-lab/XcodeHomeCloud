@@ -64,6 +64,7 @@ final class PairedMacSettings {
     // Keep the draft's comparison baseline while the public service hides native settings.
     private var nativeReport: HostSettingsReport?
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
+    var runnerInventory: [RunnerSettingsRow]? { nativeReport?.runners }
     func updateAccess(_ report: AccessReport) {
         changeCount += 1
         nativeReport?.accessReport = report
@@ -78,6 +79,7 @@ final class PairedMacSettings {
     )
     @ObservationIgnored private var pendingChange: Pending?
     @ObservationIgnored private var pendingCheck: Pending?
+    var pendingConfigurationCount: Int { (pendingChange == nil ? 0 : 1) + (pendingCheck == nil ? 0 : 1) }
 
     var awaitingPublicChange: Bool { pendingChange != nil || pendingCheck != nil }
 
@@ -551,6 +553,11 @@ final class PairedMacs: MacList {
     private var confirmation: (id: UUID, continuation: CheckedContinuation<Void, any Error>)?
     /// Whether this Mac is pairing with a Mac. One pairing shows its code at a time.
     private(set) var isPairing = false
+    private var activePairingRemovals = 0
+    var pairingWorkForUpdate: Int { (isPairing ? 1 : 0) + activePairingRemovals }
+    private var outgoingActions: Set<UUID> = []
+    var outgoingActionsForUpdate: Int { outgoingActions.count }
+    var configurationWorkForUpdate: Int { outgoingActions.count + settings.values.reduce(0) { $0 + $1.pendingConfigurationCount } }
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
@@ -944,11 +951,18 @@ final class PairedMacs: MacList {
         if case .compilerCache(let operation) = request {
             do {
                 guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
+                if case .offer(let scope, _) = operation, !scope.isPublic, settings[pairing.id]?.runnerInventory == nil {
+                    throw HostAvailability.busy
+                }
                 try await owner.sharedCompilerCache.respond(to: operation, paired: {
                     self.allowsCompilerCache(operation, from: pairing)
                 }, ownsRunner: { job, scope in
-                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.report?.runners ?? [])
+                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.runnerInventory ?? [])
                 }, reply: reply, next: next)
+            } catch HostAvailability.busy {
+                // Close before the missing-key acknowledgment, so an uploading runner can
+                // retain this batch through a short coordinator handoff.
+                throw CancellationError()
             } catch {
                 try await reply(.refused("Compiler cache unavailable."))
             }
@@ -959,6 +973,7 @@ final class PairedMacs: MacList {
         }
         do { try await owner.github.servePackage(fetch, reply: reply, next: next) }
         catch {
+            if error is CancellationError { throw error }
             try await reply(.refused(error.localizedDescription))
             throw error
         }
@@ -1046,6 +1061,7 @@ final class PairedMacs: MacList {
     /// pairing on the Mac.
     @discardableResult
     func pair(at endpoint: NWEndpoint, access: MacAccess = .developer) async throws -> PairedMac {
+        try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission()
         guard !isPairing else { throw Self.alreadyPairing }
         try checkClientHasNoHost()
         let request = UUID()
@@ -1311,6 +1327,10 @@ final class PairedMacs: MacList {
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
         guard let mac = macs.first(where: { $0.id == id }) else { return }
+        do { try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission() }
+        catch { settings[id]?.removalError = error.localizedDescription; return }
+        activePairingRemovals += 1
+        defer { activePairingRemovals -= 1 }
         if role == .client { disconnectingHost = id }
         defer { disconnectingHost = nil }
         var notice: String?
@@ -1499,6 +1519,7 @@ final class PairedMacs: MacList {
                     let archive = sendPackage ? try desired.swiftBuild?.archive(in: owner.installation.hostRoot) : nil
                     let request = HostLinkRequest.syncJobOptions(desired, archive: archive)
                     let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
+                    if case .operation(.busy) = reply { throw HostAvailability.busy }
                     if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
                     guard case .settings(let saved) = reply, saved.jobOptions == desired,
                           !requiresSwiftBuild || desired.swiftBuild == nil || saved.swiftBuildInstalled == true else { throw HostLinkError.unexpectedReply }
@@ -1731,6 +1752,7 @@ final class PairedMacs: MacList {
     }
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
+        try managingHost?.requireConfigurationAdmission()
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
         try await AuditOperation.$current.withValue(AuditOperation.current ?? .init()) {
             var event: AuditEvent?
@@ -1790,31 +1812,54 @@ final class PairedMacs: MacList {
         _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout
     ) async throws -> HostLinkReply {
         if let mismatch = advertisedMismatches[mac.id] { throw HostLinkError.incompatible(mismatch) }
+        if request.requiresReplyBeforeHostUpdate {
+            let id: UUID
+            switch request {
+            case .keyRequest(let request, _), .cancelPreparation(let request): id = request
+            default: id = UUID()
+            }
+            return try await withOutgoingAction(id) {
+                try await HostLink.send(request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
+                                        timeout: timeout)
+            }
+        }
         return try await HostLink.send(
             request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
             timeout: timeout
         )
     }
 
+    private func withOutgoingAction<Result: Sendable>(_ id: UUID, operation: @MainActor () async throws -> Result) async throws -> Result {
+        let owns = !outgoingActions.contains(id)
+        if owns {
+            try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission()
+            outgoingActions.insert(id)
+        }
+        defer { if owns { outgoingActions.remove(id) } }
+        return try await operation()
+    }
+
     func keyReply(_ action: KeyRequest, on host: PairedMac) async throws -> HostLinkReply {
         let id = UUID()
-        try Task.checkCancellation()
-        // Obtain the receipt even if Cancel is pressed while the request is in flight.
-        var result = try await Task { try await clientReply(.keyRequest(id, action), from: host) }.value
-        do {
-            while case .pendingKeyRequest(let pending) = result {
-                guard id == pending else { throw HostLinkError.unexpectedReply }
-                try await Task.sleep(for: .seconds(1))
-                result = try await clientReply(.keyRequest(id, nil), from: host)
-            }
-            return result
-        } catch where Task.isCancelled {
-            switch action {
-            case .distribution(.prepare), .distribution(.start):
-                let reply = try await Task { try await clientReply(.cancelPreparation(id), from: host) }.value
-                if case .distribution = reply { return reply }
-                throw CancellationError()
-            default: throw error
+        return try await withOutgoingAction(id) {
+            try Task.checkCancellation()
+            // Obtain the receipt even if Cancel is pressed while the request is in flight.
+            var result = try await Task { try await clientReply(.keyRequest(id, action), from: host) }.value
+            do {
+                while case .pendingKeyRequest(let pending) = result {
+                    guard id == pending else { throw HostLinkError.unexpectedReply }
+                    try await HostLink.clock.sleep(for: .seconds(1))
+                    result = try await clientReply(.keyRequest(id, nil), from: host)
+                }
+                return result
+            } catch where Task.isCancelled {
+                switch action {
+                case .distribution(.prepare), .distribution(.start):
+                    let reply = try await Task { try await clientReply(.cancelPreparation(id), from: host) }.value
+                    if case .distribution = reply { return reply }
+                    throw CancellationError()
+                default: throw error
+                }
             }
         }
     }
@@ -2095,8 +2140,8 @@ final class PairedMacs: MacList {
 
     /// The coordinator window and client requests share each live slot probe. A settings read
     /// can contain an older pool snapshot and cannot replace the probe.
-    func readRunnerSlots() async -> [RunnerMacStatus] {
-        let reads = nativeMacs.map { mac in
+    func readRunnerSlots(for selected: Set<UUID>? = nil) async -> [RunnerMacStatus] {
+        let reads = nativeMacs.filter { selected?.contains($0.id) ?? true }.map { mac in
             if let read = slotReads[mac.id] { return read }
             let read = Task { [endpoint = endpoints[mac.id]] in
                 defer { if !Task.isCancelled { slotReads[mac.id] = nil } }
@@ -2118,7 +2163,26 @@ final class PairedMacs: MacList {
         }
         var samples: [RunnerMacStatus] = []
         for read in reads { samples.append(await read.value) }
+        if let selected {
+            // Dedicated services push reports with their existing expiry instead of answering native probes.
+            samples += macs.filter { selected.contains($0.id) && settings[$0.id]?.publicVM != nil }.map { runnerStatus(of: $0.listed) }
+        }
         return samples
+    }
+
+    /// Only updating an assigned Mac needs recovery diagnostics from a full settings read.
+    /// Keep those reports local to this decision, separate from the normal shared slot probe.
+    func readRunnerSlotsForUpdate(native: Set<UUID>, publicVM: Set<UUID>) async -> [(sample: RunnerMacStatus, report: HostSettingsReport?)] {
+        let samples = await readRunnerSlots(for: native.union(publicVM))
+        let reads = samples.map { sample in Task { () -> (sample: RunnerMacStatus, report: HostSettingsReport?) in
+            guard let id = sample.id, let mac = mac(id), let endpoint = endpoints[id], status(of: id) == .online,
+                  !sample.isDedicatedVM, native.contains(id) || (publicVM.contains(id) && sample.publicVM == nil) else { return (sample, nil) }
+            return (sample, try? await requestSettings(.read, from: mac, at: endpoint))
+        } }
+        defer { for read in reads { read.cancel() } }
+        var reports: [(sample: RunnerMacStatus, report: HostSettingsReport?)] = []
+        for read in reads { reports.append(await read.value) }
+        return reports
     }
 
     private func checkFoundMacs() {
@@ -2181,6 +2245,16 @@ private extension HostLinkReply {
 }
 
 extension HostLinkRequest {
+    fileprivate var requiresReplyBeforeHostUpdate: Bool {
+        if requiresAdmin { return true }
+        switch self {
+        case .keyRequest, .cancelPreparation, .cancelKeyJob, .access(.set), .applySettings: return true
+        case .distribution(let request):
+            switch request { case .list, .output: return false; default: return true }
+        default: return false
+        }
+    }
+
     /// How long a paired Mac has to answer the request. A Mac answers a read at once, and a change once it applied
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {

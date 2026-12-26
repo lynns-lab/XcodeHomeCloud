@@ -2,6 +2,7 @@
 import ComputeKit
 import DistributionKit
 import Foundation
+import Darwin
 import RunnerBuildKit
 import Synchronization
 import Testing
@@ -506,7 +507,7 @@ extension HostPairingTests {
         #expect(ended.contains(exit == .unused ? #""outcome":"failed""# : #""outcome":"finished""#))
     }
 
-    enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish }
+    enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish, rejected, incompatible }
 
     @Test(arguments: FinishPairing.allCases)
     func nativeReverseConnectionRetriesFinishAfterTheCoordinatorRestarts(_ pairing: FinishPairing) async throws {
@@ -540,8 +541,17 @@ extension HostPairingTests {
         }
         try await waitForObservation { dispatch.capacity(for: 1) == 1 }
         #expect(host.github.native[.macOS]?.capacity(for: 1) == 0)
+        try Data(("A" + UUID().uuidString).utf8).write(to: host.installation.updateHandoffLock)
+        let handoff = open(host.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(handoff >= 0)
+        defer { close(handoff) }
+        #expect(flock(handoff, LOCK_EX | LOCK_NB) == 0)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        #expect(dispatch.activeAssignmentCount == 0)
+        #expect(flock(handoff, LOCK_UN) == 0)
         let job = try await waiting
+        #expect(dispatch.activeAssignmentCount == 1)
+        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
         #expect(job.repositoryID == 1 && job.runnerID == 9)
         try dispatch.restore(in: root)
         await dispatch.reconnect(mac.id, service: service)
@@ -562,26 +572,43 @@ extension HostPairingTests {
             async let retry: Void = {
                 if pairing != .replacedBeforeFinish {
                     try await clock.waitForTimer(after: interval)
+                    #expect(await runner.nativeFinishReports == 1)
+                    if pairing == .rejected || pairing == .incompatible {
+                        do {
+                            _ = try await runner.updateStatus()
+                            Issue.record("An explicit completion connection rejection was treated as a transient wait")
+                        } catch { #expect(error.localizedDescription.contains("GitHub completion reports")) }
+                    } else {
+                        #expect(try await runner.updateStatus().pending["nativeFinishReports"] == 1)
+                    }
                     clock.advance(by: interval)
                 }
             }()
             try await slot.finish(job, error: nil, usage: usage, on: runner) { request in
                 attempts += 1
                 if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
-                if attempts == 1 { throw HostLinkError.timedOut }
+                if attempts == 1 {
+                    switch pairing {
+                    case .rejected: throw HostLinkError.rejected
+                    case .incompatible: throw HostLinkError.incompatible(.newer)
+                    default: throw HostLinkError.timedOut
+                    }
+                }
                 return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
             }
             try await retry
         }
+        #expect(runner.nativeFinishReports == 0)
+        #expect(try await runner.updateStatus().pending["nativeFinishReports"] == 0)
         switch pairing {
-        case .unchanged:
+        case .unchanged, .rejected, .incompatible:
             #expect(attempts == 2)
             let action = ActionJob(id: 37, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
             #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[37] == usage)
         case .removedDuringSend: #expect(attempts == 1)
         case .replacedBeforeFinish: #expect(attempts == 0)
         }
-        if pairing != .unchanged {
+        if pairing == .removedDuringSend || pairing == .replacedBeforeFinish {
             dispatch.unpair(mac.id)
             try await waitForObservation { dispatch.capacity(for: 1) == 0 }
         }
@@ -794,7 +821,8 @@ extension HostPairingTests {
     }
 
     @available(macOS 27, *)
-    @Test func disabledPublicVMSlotRetriesItsFinishAndFreesDemandForAnotherMac() async throws {
+    @Test(arguments: [HostLinkError.timedOut, .rejected, .incompatible(.newer)])
+    func disabledPublicVMSlotRetriesItsFinishAndFreesDemandForAnotherMac(_ connectionFailure: HostLinkError) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
@@ -820,6 +848,7 @@ extension HostPairingTests {
         dispatch.open(intake)
         let controls = PublicRunnerControls(installation: runner.installation)
         controls.hostedCount = 2
+        runner.vmControls = controls
         let slot = PublicVMSlot(2, controls: controls)
         defer { await slot.stopFinishRetry() }
         let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
@@ -829,14 +858,27 @@ extension HostPairingTests {
         let usage = try #require(CompilationCacheUsage(hits: 1, cacheableTasks: 3))
         let clock = ManualClock()
         await HostLink.$clock.withValue(clock) {
-            await #expect(throws: HostLinkError.timedOut) {
+            await #expect(throws: connectionFailure) {
                 try await slot.reportFinish(id: job.id, error: failure, usage: usage) { request in
                     attempts += 1
-                    if attempts == 1 { throw HostLinkError.timedOut }
+                    if attempts == 1 { throw connectionFailure }
                     return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
                 }
             }
         }
+        if connectionFailure.isConnectionFailure {
+            #expect(try await runner.updateStatus().pending["vmFinishReports"] == 1)
+        } else {
+            do {
+                _ = try await runner.updateStatus()
+                Issue.record("An explicit completion connection rejection was treated as a transient wait")
+            } catch { #expect(error.localizedDescription.contains("GitHub completion reports")) }
+        }
+        controls.coordinatorChanged = true
+        do {
+            _ = try await runner.updateStatus()
+            Issue.record("An old coordinator completion report was treated as a transient retry after pairing removal")
+        } catch { #expect(error.localizedDescription.contains("previous coordinator")) }
         async let reuse: Void = HostLink.$clock.withValue(clock) {
             try await slot.runIfAvailable { Issue.record("A new VM would retire the outstanding cache report") }
         }
@@ -844,11 +886,13 @@ extension HostPairingTests {
         try await clock.waitForTimer(after: PairedMacs.settingsInterval, count: 2)
         #expect(slot.state == .finishing)
         slot.failure = "The retired image failed preflight."
+        #expect(slot.report?.state == .finishing)
         slot.imageDidChange()
         #expect(slot.failure == nil)
         #expect(slot.state == .finishing)
         controls.hostedCount = 1
         #expect(slot.draining)
+        #expect(slot.report?.state == .finishing)
         let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
         let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
         try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
@@ -859,6 +903,8 @@ extension HostPairingTests {
         let next = try await waiting
         try await reuse
         #expect(attempts == 2)
+        try await waitForObservation { controls.pendingFinishReports == 0 }
+        #expect(try await runner.updateStatus().pending["vmFinishReports"] == 0)
         let action = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 9)
         #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[1] == usage)
         #expect(next.repositoryID == 1 && next.runnerID == 10)

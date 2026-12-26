@@ -132,6 +132,10 @@ import XcodeRunnerVM
         let file = installation.hostRoot.appending(path: "public-vm.json")
         while !Task.isCancelled {
             do {
+                if try installation.isUpdatingHost() {
+                    try await installation.waitForUpdateHandoffRelease()
+                    continue
+                }
                 guard let saved = try load(in: installation) else {
                     await waitForSetup(settings, file: file)
                     continue

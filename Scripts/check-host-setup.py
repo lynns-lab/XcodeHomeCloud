@@ -9,6 +9,7 @@ from pathlib import Path
 import plistlib
 import pwd
 import runpy
+import select
 import shutil
 import signal
 import stat
@@ -19,7 +20,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import uuid
+import unicodedata
 from unittest.mock import patch
 from execution_pool_probe import build_execution_pool_probe
 
@@ -80,6 +83,676 @@ def check_xcode_platform_setup():
         with patch.object(subprocess, "run", side_effect=AssertionError("The installed build should be reused")):
             receiver["install_platform"]("iOS", {})
 
+
+
+def check_host_update():
+    receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
+    update = receiver["update"]
+    app_exchange = runpy.run_path(str(scripts / "host-app-exchange.py"))
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure", "cliLinkMissing", "cliLinkMissingRollback", "hostPlistControl", "hostPlistTerminator", "hostPlistAppKitDefaults", "appAliasRollback", "appRelativeAliasRollback", "appPreviousAliasRollback", "appPreviousDirectoryRollback", "appPreviousDirectory", "previousExecutableRollback", "previousCLIRollback", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "activationBeforeExchange", "stageCleanup", "stageCleanupAfterFailure", "activationAfterStop", "appPreviousDirectoryUnicode", "cliFile", "cliFileRollback"):
+        with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
+            root = Path(temporary)
+            home = root / ("homeガ" if scenario == "appPreviousDirectoryUnicode" else "home")
+            host = home / "Library/Application Support/XcodeRunnerKit.noindex"
+            installed = home / "Applications/XcodeHomeRunner.app"
+            source = root / "input/XcodeHomeRunner.app"
+            if scenario == "hostPlistSymlink":
+                home.mkdir()
+                physical_applications = root / "physical Applications"
+                physical_applications.mkdir()
+                (home / "Applications").symlink_to(physical_applications, target_is_directory=True)
+            for app, text in ((source, "old" if scenario in ("current", "recover", "currentUnhealthy") else "new"), (installed, "old")):
+                (app / "Contents/Helpers").mkdir(parents=True)
+                (app / "Contents/Helpers/xcode-runner").write_text(text)
+                (app / "Contents/MacOS").mkdir()
+                (app / "Contents/MacOS/XcodeHomeRunner").write_text(text)
+                setup = app / "Contents/Resources/HostSetup"
+                setup.mkdir(parents=True)
+                (setup / "install-runner-host.sh").write_text("installer")
+                (setup / "stop-runner-service.py").write_text("stop")
+                (setup / "host-app-exchange.py").write_bytes((scripts / "host-app-exchange.py").read_bytes())
+            previous_app = installed.with_name("XcodeHomeRunner.previous.app")
+            if scenario.startswith("app"):
+                if scenario.startswith("appPreviousDirectory"):
+                    installed.rename(previous_app)
+                    installed.symlink_to(unicodedata.normalize("NFD", str(previous_app)) if scenario == "appPreviousDirectoryUnicode" else previous_app, target_is_directory=True)
+                else:
+                    versioned_app = root / "versioned app"
+                    installed.rename(versioned_app)
+                    target = versioned_app
+                    if scenario == "appPreviousAliasRollback":
+                        previous_app.symlink_to(versioned_app, target_is_directory=True)
+                        target = root / "intermediate app"
+                        target.symlink_to(previous_app, target_is_directory=True)
+                    installed.symlink_to(os.path.relpath(target, installed.parent) if scenario == "appRelativeAliasRollback" else target,
+                                         target_is_directory=True)
+            elif scenario in ("previousExecutableRollback", "previousCLIRollback"):
+                previous_app.symlink_to(installed, target_is_directory=True)
+            previous_entry = (previous_app.lstat().st_ino, os.readlink(previous_app) if previous_app.is_symlink() else None) if os.path.lexists(previous_app) else None
+            (host / "bin").mkdir(parents=True)
+            link = host / "bin/xcode-runner"
+            link.symlink_to(installed / "Contents/Helpers/xcode-runner")
+            if scenario.startswith("prepare"):
+                original_cli = root / "original-cli"
+                original_cli.write_text("old")
+                link.unlink()
+                link.symlink_to(original_cli)
+            if scenario == "previousCLIRollback":
+                link.unlink()
+                link.symlink_to(previous_app / "Contents/Helpers/xcode-runner")
+            if scenario.startswith("cliFile"):
+                link.unlink()
+                link.write_bytes(b"#!/bin/sh\nexit 0\n")
+                link.chmod(0o750)
+            old_link = app_exchange["snapshot_link"](link)
+            if scenario.startswith("cliLinkMissing"):
+                link.unlink()
+                old_link = None
+            plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
+            plist.parent.mkdir(parents=True)
+            agent = {"Label": "lynnpd.xcodehomerunner",
+                "ProgramArguments": [str(installed / "Contents/MacOS/XcodeHomeRunner"), "--host", "--settings-service"],
+                "MachServices": {"lynnpd.xcodehomerunner.settings": True}}
+            if scenario == "previousExecutableRollback":
+                agent["ProgramArguments"][0] = str(previous_app / "Contents/MacOS/XcodeHomeRunner")
+            elif scenario == "hostPlistExecutable":
+                agent["ProgramArguments"][0] = str(source / "Contents/MacOS/XcodeHomeRunner")
+            elif scenario == "hostPlistArguments":
+                agent["ProgramArguments"].remove("--settings-service")
+            elif scenario == "hostPlistMachService":
+                agent["MachServices"] = {}
+            elif scenario == "hostPlistControl":
+                agent["ProgramArguments"].append("--control")
+            elif scenario == "hostPlistTerminator":
+                agent["ProgramArguments"].insert(1, "--")
+            elif scenario == "hostPlistAppKitDefaults":
+                agent["ProgramArguments"] = [agent["ProgramArguments"][0], "--settings-service", "-NSDocumentRevisionsDebugMode", "YES", "--host"]
+            elif scenario == "hostPlistSymlink":
+                agent["ProgramArguments"][0] = str((installed / "Contents/MacOS/XcodeHomeRunner").resolve())
+            elif scenario == "hostPlistProgramKey":
+                agent["Program"] = agent["ProgramArguments"][0]
+                agent["ProgramArguments"][0] = "XcodeHomeRunner"
+            elif scenario == "hostPlistMachDictionary":
+                agent["MachServices"] = {"lynnpd.xcodehomerunner.settings": {}}
+            old_plist = plistlib.dumps(agent)
+            plist.write_bytes(old_plist)
+            if scenario == "hostPlistMissing":
+                plist.unlink()
+            elif scenario == "hostPlistInvalid":
+                plist.write_bytes(b"<plist><dict>")
+            elif scenario == "hostPlistOtherService":
+                plist.write_bytes(plistlib.dumps({"Label": "another.service"}))
+            awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
+            managed_plist = root / "Managed host.plist"
+            managed_awake = root / "Managed awake.plist"
+            old_awake = plistlib.dumps({"Label": "dev.lynnswap.XcodeRunnerKit.awake",
+                "ProgramArguments": ["/usr/bin/caffeinate", "-i", "-s"]})
+            if scenario == "hostPlistSymlinkRollback":
+                plist.rename(managed_plist)
+                plist.symlink_to(managed_plist)
+            elif scenario == "hostPlistHardLinkRollback":
+                os.link(plist, managed_plist)
+            elif scenario in ("awakePlistSymlinkRollback", "awakePlistDanglingRollback"):
+                if scenario == "awakePlistSymlinkRollback":
+                    managed_awake.write_bytes(old_awake)
+                awake_plist.symlink_to(managed_awake)
+            elif scenario == "hostPlistReadOnly":
+                plist.chmod(0o400)
+            elif scenario == "awakePlistReadOnly":
+                awake_plist.write_bytes(old_awake)
+                awake_plist.chmod(0o400)
+            elif scenario == "awakeParentReadOnly":
+                read_only = root / "Read-only configuration"
+                read_only.mkdir(mode=0o500)
+                awake_plist.symlink_to(read_only / "awake.plist")
+            stage = installed.parent / ".runner-host.fixture/XcodeHomeRunner.app"
+            identity = {"protocolVersion": 76, "executableIdentity": "new", "workflowEngine": "engine"}
+            old_identity = {**identity, "executableIdentity": "old"}
+            if scenario in ("current", "recover", "currentUnhealthy"):
+                identity = old_identity
+            paused = scenario in ("paused", "prepareInterruptedWhilePaused")
+            events = []
+            recovered = False
+            awake_loaded = scenario == "awakeInitiallyLoaded"
+            service_loaded = True
+            tokens = []
+
+            def read(command, **_):
+                if "--pause-for-update" in command:
+                    tokens.append(command[-1])
+                    if scenario == "waitingNeedsRecovery":
+                        assert len(tokens) == 1, "Waited again without checking recovery requirements"
+                        return "waiting"
+                    if scenario == "outbound" and "outbound waited" not in events:
+                        events.append("outbound waited")
+                        return "waiting"
+                    events.append(("pause", True))
+                    if scenario == "pauseReplyLost":
+                        raise InterruptedError("Pause reply lost")
+                    return "acquired"
+                if command[2:4] == ["storage", "status"]:
+                    return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
+                if command[-1] == "--identity":
+                    if Path(command[0]) == installed / "Contents/Helpers/xcode-runner":
+                        return {**old_identity, "executableIdentity": "unexpected"} if scenario == "installedMismatch" else old_identity
+                    return identity
+                assert command[-1] in ("--status", "--health"), command
+                if scenario == "waitingNeedsRecovery" and command[-1] == "--status":
+                    raise ValueError("Restore the disabled public VM slot before updating")
+                return {"identity": old_identity, "paused": paused, "pending": {}, **({"updatePauseID": "stale"} if scenario == "recover" and not recovered else {})}
+
+            def stage_app(command, **kwargs):
+                nonlocal paused, stage
+                assert command[0] == "/usr/bin/ditto" and Path(command[1]) == source, command
+                stage = Path(command[2])
+                events.append("stage")
+                if scenario == "concurrentPause":
+                    paused = True
+                if scenario == "stage":
+                    raise subprocess.CalledProcessError(1, command)
+                shutil.copytree(source, stage)
+                if scenario == "sourceRemoved":
+                    shutil.rmtree(source)
+                return str(stage) + "\n"
+
+            def pause(tool, value):
+                nonlocal recovered
+                if not value:
+                    recovered = True
+                events.append(("pause", value))
+
+            def finish(tool, token):
+                if scenario == "outputAndPauseRelease":
+                    raise OSError("pause release failed")
+                if tokens:
+                    assert token == tokens[-1]
+                elif scenario == "recover":
+                    assert token == "stale"
+                else:
+                    uuid.UUID(token)
+                pause(tool, False)
+                if scenario == "releaseInterrupted":
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+            def handoff(tool, root, update_id):
+                assert stage.exists()
+                assert paused or events[-1] == ("pause", True)
+                events.append("handoff")
+                if scenario == "outboundDuringDrain" and events.count("handoff") == 1:
+                    raise receiver["ExecutionDependency"]()
+                if scenario == "cleanup":
+                    raise ValueError("Cleanup requires a restart")
+                return types.SimpleNamespace(fileno=lambda: 101)
+
+            def run(command, **kwargs):
+                nonlocal awake_loaded, service_loaded
+                if command[0] == "/usr/bin/ditto":
+                    stage_app(command)
+                    return subprocess.CompletedProcess(command, 0)
+                if command[:2] == ["/bin/launchctl", "print"]:
+                    loaded = service_loaded if command[2].endswith("/lynnpd.xcodehomerunner") else awake_loaded
+                    return subprocess.CompletedProcess(command, 0 if loaded else 113)
+                if command[:2] == ["/bin/launchctl", "bootout"]:
+                    awake_loaded = False
+                    return subprocess.CompletedProcess(command, 0)
+                if command[0] == "/bin/bash":
+                    assert Path(command[1]) == stage / "Contents/Resources/HostSetup/install-runner-host.sh"
+                    assert Path(command[1]).exists()
+                    if command[2] == "--prepare-install":
+                        events.append("prepare")
+                        awake_plist.write_bytes(b"new awake plist")
+                        if scenario == "prepareAwakeFailure":
+                            raise subprocess.CalledProcessError(1, command)
+                        plist.write_bytes(b"new plist")
+                        if scenario == "preparePlistFailure":
+                            raise subprocess.CalledProcessError(1, command)
+                        pending = root / "prepared-link"
+                        pending.symlink_to(installed / "Contents/Helpers/xcode-runner")
+                        os.replace(pending, link)
+                        if scenario in ("prepareLinkFailure", "stageCleanupAfterFailure"):
+                            raise subprocess.CalledProcessError(1, command)
+                        if scenario in ("prepareInterrupted", "prepareInterruptedWhilePaused"):
+                            raise InterruptedError("Preparation interrupted")
+                        if scenario == "prepareUnconfirmed":
+                            raise receiver["UpdateProcessStillRunning"]("Preparation children could not be confirmed stopped")
+                        if scenario == "prepareRestoreFailure":
+                            plist.chmod(0o400)
+                            raise RuntimeError("Preparation failed after settings changed")
+                        return subprocess.CompletedProcess(command, 0)
+                    assert command[2] == "--activate-staged", command
+                    assert events[-1] == "handoff"
+                    events.append("install")
+                    if scenario == "activationAfterStop":
+                        service_loaded = False
+                        raise InterruptedError("Interrupted after stopping, before exchange")
+                    if scenario == "activationBeforeExchange":
+                        raise InterruptedError("Interrupted before atomic exchange")
+                    app_exchange["exchange"](stage, installed)
+                    awake_loaded = True
+                    service_loaded = True
+                    if scenario == "install":
+                        raise subprocess.CalledProcessError(1, command)
+                    if scenario == "interrupted":
+                        raise InterruptedError("interrupted")
+                    if scenario == "unconfirmed":
+                        raise receiver["UpdateProcessStillRunning"]("Installer children could not be confirmed stopped")
+                elif command[0] == "/usr/bin/python3":
+                    if command[3] == "state":
+                        value = app_exchange["state"](Path(command[4]), Path(command[5]), json.loads(command[6]), json.loads(command[7]))
+                        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(value.value))
+                    if command[3] in ("retain", "restore"):
+                        if command[3] == "retain" and scenario in ("finalization", "finalizationInterrupted"):
+                            if scenario == "finalizationInterrupted":
+                                raise InterruptedError("Finalization interrupted")
+                            raise OSError("Retaining the previous app failed")
+                        app_exchange["main"](*command[3:])
+                        if command[3] == "retain" and scenario == "finalizationAfterRetain":
+                            raise InterruptedError("Interrupted after retaining the previous app")
+                        return subprocess.CompletedProcess(command, 0, stdout="")
+                    events.append("stop")
+                    service_loaded = False
+                    if scenario == "rollbackInterrupted":
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                else:
+                    assert command[:2] == ["/bin/launchctl", "bootstrap"], command
+                    if scenario == "activationAfterStop":
+                        assert "stop" in events, "Bootstrap must wait for the original process ownership"
+                    if scenario == "bootstrapRetry" and "bootstrap" not in events:
+                        events.append("bootstrap")
+                        return subprocess.CompletedProcess(command, 5)
+                    events.append("bootstrap")
+                    if scenario == "rollback":
+                        raise subprocess.CalledProcessError(1, command)
+                    service_loaded = True
+                return subprocess.CompletedProcess(command, 0)
+
+            def healthy(tool, expected, **kwargs):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "cliLinkMissingRollback", "cliFileRollback", "previousExecutableRollback", "previousCLIRollback") or expected == identity and scenario.startswith("app") and scenario.endswith("Rollback"):
+                    raise ValueError("startup failed")
+                assert service_loaded
+                assert Path(tool).read_text() == expected["executableIdentity"]
+                events.append("healthy")
+                return {}
+
+            def output(*args, **kwargs):
+                if scenario in ("output", "outputAndPauseRelease") and args[0].startswith("Updated the running host"):
+                    raise BrokenPipeError("status output failed")
+                print(*args, **kwargs)
+
+            def signed(app, team=None):
+                if scenario == "teamChanged" and Path(app) == installed and team is not None:
+                    with (host / "host-update-install.lock").open("a+b") as competing:
+                        try:
+                            fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            raise AssertionError("The installed signing team was rechecked without the installation lock")
+                    raise ValueError("The installed signing team changed during candidate verification")
+                return "TEAM"
+
+            remove_tree = shutil.rmtree
+            def cleanup(path, *args, **kwargs):
+                if scenario.startswith("stageCleanup") and Path(path) == stage.parent:
+                    raise PermissionError("Staging cleanup denied")
+                return remove_tree(path, *args, **kwargs)
+
+            with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
+                "signature": signed, "read_json": read, "finish_update": finish, "print": output,
+                "run_update_process": lambda command, capture_output=False, check=True, **kwargs: run(command, **kwargs),
+                "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
+            }), patch.object(time, "sleep"), patch.object(subprocess, "run", run), patch.object(shutil, "rmtree", cleanup):
+                failure = None
+                try:
+                    connection_checks = []
+                    def disconnect():
+                        connection_checks.append(None)
+                        if scenario == "prepareDisconnected" or len(connection_checks) > 1:
+                            raise InterruptedError("SSH disconnected")
+                    update(source, types.SimpleNamespace(check=disconnect, cancel=lambda: None) if scenario in ("disconnected", "prepareDisconnected") else None)
+                except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+                    failure = error
+            if scenario == "activationAfterStop":
+                assert "stop" in events, events
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults", "appPreviousDirectory", "appPreviousDirectoryUnicode", "cliFile")), (scenario, failure)
+            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup") or failure is None and scenario not in ("current", "recover") else "old")
+            if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup"):
+                assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
+            assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed", "prepareUnconfirmed", "prepareRestoreFailure", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup", "stageCleanupAfterFailure")), (scenario, events)
+            if scenario in ("stage", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistControl", "hostPlistTerminator"):
+                assert events == ["stage"]
+            elif scenario in ("hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "stageCleanupAfterFailure"):
+                assert "stop" not in events and "install" not in events and "handoff" not in events, events
+                assert events == ["stage", "prepare", ("pause", False), "released"], events
+                assert plist.read_bytes() == old_plist and os.readlink(link) == old_link
+                assert paused == (scenario == "prepareInterruptedWhilePaused")
+            elif scenario in ("prepareUnconfirmed", "prepareRestoreFailure"):
+                assert "stop" not in events and "install" not in events and "handoff" not in events, events
+                assert ("pause", True) not in events and ("pause", False) not in events
+                assert "running host was not stopped" in str(failure)
+                if scenario == "prepareRestoreFailure":
+                    assert "Restoring its settings also failed" in str(failure)
+                    assert os.readlink(link) == old_link and not awake_plist.exists()
+                    receipt = stage.parent / "installation.json"
+                    saved_files, saved_link, saved_target = app_exchange["configuration_from_receipt"](json.loads(receipt.read_text()))
+                    assert saved_files[plist.resolve()][0] == old_plist
+                    assert saved_link == link and saved_target == old_link
+                    assert receipt.stat().st_mode & 0o777 == 0o600
+
+            elif scenario == "activationBeforeExchange":
+                assert "stop" not in events and "bootstrap" not in events and service_loaded
+                assert plist.read_bytes() == old_plist and os.readlink(link) == old_link
+                assert events[-2:] == [("pause", False), "released"]
+            elif scenario == "stageCleanup":
+                assert "Could not remove the update staging folder" in str(failure)
+                assert "stop" not in events and "bootstrap" not in events
+                assert events[-2:] == [("pause", False), "released"]
+            elif scenario.startswith("finalization"):
+                assert "running and verified" in str(failure)
+                assert "stop" not in events and "bootstrap" not in events
+                assert events[-2:] == [("pause", False), "released"]
+            elif scenario == "current":
+                assert events == ["healthy"]
+            elif scenario in ("currentUnhealthy", "teamChanged", "installedMismatch"):
+                assert events == []
+            elif scenario == "recover":
+                assert events == ["healthy", ("pause", False), "healthy"]
+            elif scenario == "unconfirmed":
+                assert "bootstrap" not in events
+                assert ("pause", False) not in events
+                assert "Local execution remains paused" in str(failure)
+                assert str(installed) in str(failure)
+                assert (installed / "Contents/Helpers/xcode-runner").read_text() == "new"
+            elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "releaseInterrupted"):
+                assert "bootstrap" not in events
+                if scenario == "outputAndPauseRelease":
+                    assert "status output failed" in str(failure) and "pause release failed" in str(failure)
+                    assert ("pause", False) not in events
+                else:
+                    assert events[-2:] == [("pause", False), "released"]
+            elif scenario in ("cleanup", "pauseReplyLost", "waitingNeedsRecovery"):
+                assert "install" not in events
+                assert events[-2:] == [("pause", False), "released"]
+            else:
+                assert events.index("stage") < events.index("handoff") < events.index("install")
+                if scenario == "rollback":
+                    assert ("pause", False) not in events
+                    assert "Restoring the previous host also failed" in str(failure)
+                    candidate = stage
+                    assert str(candidate) in str(failure)
+                    assert (candidate / "Contents/Helpers/xcode-runner").read_text() == "new"
+                else:
+                    assert events[-2:] == [("pause", False), "released"], (scenario, events)
+                if failure:
+                    assert plist.read_bytes() == old_plist
+                    assert "bootstrap" in events
+                    if scenario != "rollback":
+                        assert "previous host was restored" in str(failure)
+            if scenario == "appPreviousDirectoryUnicode":
+                assert previous_app.lstat().st_ino == previous_entry[0] and not previous_app.is_symlink()
+                assert (previous_app / "Contents/Helpers/xcode-runner").read_text() == "old"
+            if scenario.endswith("Rollback") and previous_entry is not None:
+                assert previous_app.lstat().st_ino == previous_entry[0]
+                if previous_entry[1] is not None:
+                    assert os.readlink(previous_app) == previous_entry[1]
+                assert plist.read_bytes() == old_plist and os.readlink(link) == old_link
+            if scenario == "cliFileRollback":
+                assert not link.is_symlink() and app_exchange["snapshot_link"](link) == old_link
+            elif scenario == "cliFile":
+                assert link.is_symlink() and link.resolve() == (installed / "Contents/Helpers/xcode-runner").resolve()
+            elif scenario == "cliLinkMissing":
+                assert link.resolve() == (installed / "Contents/Helpers/xcode-runner").resolve()
+            elif scenario == "cliLinkMissingRollback":
+                assert not link.exists() and not link.is_symlink()
+            elif scenario == "hostPlistSymlinkRollback":
+                assert plist.is_symlink() and managed_plist.read_bytes() == old_plist
+            elif scenario == "hostPlistHardLinkRollback":
+                assert plist.samefile(managed_plist) and managed_plist.read_bytes() == old_plist
+            elif scenario == "awakePlistSymlinkRollback":
+                assert awake_plist.is_symlink() and managed_awake.read_bytes() == old_awake
+            elif scenario == "awakePlistDanglingRollback":
+                assert awake_plist.is_symlink() and not managed_awake.exists()
+
+    with tempfile.TemporaryDirectory(prefix="Unchanged recovery file ") as temporary:
+        path = Path(temporary) / "agent.plist"
+        path.write_bytes(b"unchanged")
+        path.chmod(0o400)
+        app_exchange["restore_file"](path, (b"unchanged", 0o400))
+        assert path.read_bytes() == b"unchanged" and path.stat().st_mode & 0o777 == 0o400
+
+    for unconfirmed in (False, True):
+        with tempfile.TemporaryDirectory(prefix="Owned host staging ") as temporary:
+            home = Path(temporary)
+            applications = home / "Applications"
+            applications.mkdir()
+            copied = []
+            def interrupted_copy(command, **kwargs):
+                assert command[0] == "/usr/bin/ditto"
+                path = Path(command[2])
+                path.mkdir()
+                (path / "payload").write_text("completed candidate")
+                copied.append(path)
+                if unconfirmed:
+                    raise receiver["UpdateProcessStillRunning"]("The copy process still owns its output")
+                raise InterruptedError("Copy finished but its result was interrupted")
+            with patch.dict(os.environ, HOME=str(home)), patch.dict(receiver["staged_app"].__wrapped__.__globals__, run_update_process=interrupted_copy):
+                try:
+                    with receiver["staged_app"](home / "source.app"):
+                        raise AssertionError("An interrupted copy entered activation")
+                except (InterruptedError, receiver["UpdateProcessStillRunning"]) as error:
+                    if unconfirmed:
+                        assert str(copied[0].parent) in str(error)
+            assert copied[0].parent.exists() == unconfirmed
+
+    waiting = receiver["wait_for_handoff"]
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        samples = iter(((False, False), (True, False), (False, True), (True, False), (True, True)))
+        sampled = []
+        def readiness(command, **_):
+            ready, locked = next(samples)
+            path = root / "host-update-handoff.lock"
+            with path.open("a+b") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    assert locked
+                else:
+                    assert not locked
+            if locked:
+                assert "--confirm-handoff" in command
+                assert path.read_text() == "P" + "00000000-0000-0000-0000-000000000001"
+                if ready:
+                    with path.open("r+b") as record:
+                        record.write(b"A")
+            else:
+                assert command[-1] == "--status"
+            sampled.append((ready, locked))
+            return {"readiness": "ready" if ready else "draining", "paused": True, "pending": {"vmWorkers": int(not ready)}}
+        def after_busy(_):
+            with (root / "host-update-handoff.lock").open("a+b") as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.dict(waiting.__globals__, read_json=readiness), patch.object(time, "sleep", after_busy):
+            hold = waiting("unused", root, "00000000-0000-0000-0000-000000000001")
+            assert (root / "host-update-handoff.lock").read_bytes().startswith(b"A")
+            assert len(sampled) == 5
+            hold.close()
+
+    health = receiver["wait_for_host"]
+    states = iter(("Starting", "Preparing storage", "Running"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": "same-process", "hostState": next(states)}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 100, 101, 200, 201]):
+        assert health("unused", {}, wait_while_preparing=True)["hostState"] == "Running"
+    instances = iter(("first", "restarted", "restarted-again"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": next(instances), "hostState": "Preparing storage"}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 10, 11, 50, 71]):
+        try:
+            health("unused", {}, wait_while_preparing=True)
+        except ValueError as error:
+            assert "did not start" in str(error)
+        else:
+            raise AssertionError("Repeated host crashes indefinitely extended startup verification")
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": "Needs attention"}):
+        try:
+            health("unused", {}, timeout=0)
+        except (ValueError, RuntimeError) as error:
+            assert "storage" in str(error)
+        else:
+            raise AssertionError("The updater accepted an unprepared host")
+
+    recovery_states = iter(("Preparing storage", "Running"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": "same-process", "hostState": next(recovery_states)}), patch.object(time, "sleep"), patch("builtins.print", side_effect=BrokenPipeError("disconnected")):
+        assert health("unused", {}, report_progress=False)["hostState"] == "Running"
+
+    with patch.dict(health.__globals__, read_json=lambda _: (_ for _ in ()).throw(InterruptedError("interrupted"))):
+        try:
+            health("unused", {}, timeout=0)
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError("A startup interrupt was swallowed")
+
+    # A silent SSH channel must still cancel the receiver when its reader disappears.
+    reader, writer = os.pipe()
+    disconnected = threading.Event()
+    with patch.object(os, "kill", lambda *_: disconnected.set()):
+        with receiver["SSHConnection"](writer) as connection:
+            connection.check()
+            os.close(reader)
+            assert disconnected.wait(5), "The closed SSH channel did not interrupt the receiver"
+            try:
+                connection.check()
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("A closed channel was accepted at commit")
+    os.close(writer)
+
+    # Reproduce an interrupted installer whose descendant ignores SIGTERM.
+    real_popen = subprocess.Popen
+    processes = []
+    child_pid = None
+    def interrupting_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        processes.append(process)
+        nonlocal child_pid
+        child_pid = int(process.stdout.readline())
+        os.kill(os.getpid(), signal.SIGINT)
+        return process
+    child = "import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print(os.getpid(),flush=True); time.sleep(60)"
+    installer = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1]]).wait()"
+    try:
+        boundary = types.SimpleNamespace(Popen=interrupting_popen, PIPE=subprocess.PIPE, CompletedProcess=subprocess.CompletedProcess, check_output=subprocess.check_output)
+        with patch.dict(receiver["run_update_process"].__globals__, subprocess=boundary):
+            try:
+                receiver["run_update_process"]([sys.executable, "-c", installer, child], capture_output=True)
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("The interrupted installer was accepted")
+        status = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+        assert not status.stdout.strip() or status.stdout.strip().startswith("Z"), "An installer child survived rollback admission"
+    finally:
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+    # A mutating command keeps both ownership locks after its receiver cannot confirm shutdown.
+    with tempfile.TemporaryDirectory() as temporary:
+        paths = [Path(temporary) / name for name in ("installation.lock", "handoff.lock")]
+        locks = [path.open("a+b") for path in paths]
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        processes.clear()
+        try:
+            boundary = types.SimpleNamespace(Popen=interrupting_popen, PIPE=subprocess.PIPE, CompletedProcess=subprocess.CompletedProcess, check_output=subprocess.check_output)
+            def unconfirmed(_):
+                raise OSError("process status unavailable")
+            with patch.dict(receiver["run_update_process"].__globals__, subprocess=boundary, stop_update_process=unconfirmed):
+                try:
+                    receiver["run_update_process"](["/bin/sh", "-c", "echo $$; sleep 60"], capture_output=True,
+                                                   pass_fds=tuple(lock.fileno() for lock in locks))
+                except receiver["UpdateProcessStillRunning"]:
+                    pass
+                else:
+                    raise AssertionError("Unconfirmed shutdown was accepted")
+            for lock in locks:
+                lock.close()
+            for path in paths:
+                with path.open("a+b") as competing:
+                    try:
+                        fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError("A surviving installer lost update ownership")
+        finally:
+            for lock in locks:
+                lock.close()
+            for process in processes:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+
+    # The archive ends at its declared byte count; cancellation keeps the same channel open.
+    channel_probe = """
+import pathlib,runpy,sys,threading
+receiver=runpy.run_path(sys.argv[1])
+def unpack(command, **_):
+    assert pathlib.Path(command[2]).read_bytes() == b'candidate'
+def wait_for_cancel(*_):
+    print('ready',flush=True)
+    threading.Event().wait()
+receiver['main'].__globals__.update(run_update_process=unpack,update=wait_for_cancel)
+try:
+    receiver['main']('receive','XcodeHomeRunner.app','9')
+except InterruptedError:
+    print('cancelled',flush=True)
+    sys.exit(17)
+"""
+    process = subprocess.Popen([sys.executable, "-c", channel_probe, str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py")],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        process.stdin.write(b"candidatestart\n")
+        process.stdin.flush()
+        assert process.stdout.readline() == b"\x00XHR_ARCHIVE_RECEIVED\x00ready\n"
+        process.stdin.write(b"cancel\n")
+        process.stdin.flush()
+        output, error = process.communicate(timeout=30)
+        assert process.returncode == 17 and b"cancelled" in output, (process.returncode, output, error)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+    verify = receiver["signature"]
+    with tempfile.TemporaryDirectory() as temporary:
+        app = Path(temporary)
+        (app / "Contents").mkdir()
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "lynnpd.xcodehomerunner", "CFBundleExecutable": "XcodeHomeRunner",
+        }))
+        with patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value="TeamIdentifier=TEAM\n"):
+            assert verify(app, "TEAM") == "TEAM"
+            try:
+                verify(app, "OTHER")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("A different signing team was accepted")
+        with patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value="Signature=adhoc\n"):
+            try:
+                verify(app)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("An ad hoc candidate was accepted")
+
+
+check_host_update()
 
 check_xcode_platform_setup()
 computer_name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True)
@@ -146,6 +819,14 @@ def install_cli(home):
     installed = home / "Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner"
     installed.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, installed)
+
+
+def stage_for_installer(app, home):
+    updater = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
+    (home / "Applications").mkdir(parents=True, exist_ok=True)
+    with patch.dict(os.environ, HOME=str(home)):
+        with updater["staged_app"](app, may_remove=lambda: False) as stage:
+            return str(stage)
 
 
 def host_app(directory):
@@ -1185,6 +1866,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
         readonly.chmod(0o755)
 
 with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
+    app_exchange = runpy.run_path(str(scripts / "host-app-exchange.py"))
     root = Path(temporary)
     home = root / "home"
     home.mkdir()
@@ -1192,8 +1874,10 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     tools.mkdir()
     launchctl_log = root / "launchctl.log"
     fake_launchctl = ('echo "$*" >> "$LAUNCHCTL_LOG"\n'
+                      'if [[ "$1" == bootout ]]; then printf "%s" "$2" > "$LAUNCHCTL_STATE"; fi\n'
+                      'if [[ "$1" == bootstrap ]]; then rm -f "$LAUNCHCTL_STATE"; fi\n'
                       'if [[ "$1" == bootout && -n "$NEXT_STORAGE" ]]; then printf "%s" "$NEXT_STORAGE" > "$STORAGE_RECORD"; fi\n'
-                      'if [[ "$1" == print ]]; then [[ "$2" == */"${ACTIVE_SERVICE:-}" ]]; fi')
+                      'if [[ "$1" == print ]]; then stopped=; if [[ -f "$LAUNCHCTL_STATE" ]]; then read -r stopped < "$LAUNCHCTL_STATE"; fi; [[ "$2" == */"${ACTIVE_SERVICE:-}" && "$stopped" != "$2" ]]; fi')
     for name, body in {"codesign": "exit 0", "launchctl": fake_launchctl}.items():
         tool = tools / name
         tool.write_text("#!/bin/bash\n" + body + "\n")
@@ -1203,11 +1887,15 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     setup.mkdir(parents=True)
     (setup / "install-github-runner.sh").write_text("first setup script")
     env = {**os.environ, "HOME": str(home), "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-           "LAUNCHCTL_LOG": str(launchctl_log)}
+           "LAUNCHCTL_LOG": str(launchctl_log), "LAUNCHCTL_STATE": str(root / "launchctl.state")}
     runners = home / "Library/XcodeRunnerKit.noindex/runners"
     host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
+    staged_without_storage = stage_for_installer(app, home)
+    assert not (host / "storage-directory").exists(), "Staging initialized the host's storage selection"
+    assert not launchctl_log.exists(), "Staging contacted launchd"
+    shutil.rmtree(Path(staged_without_storage).parent)
     subprocess.run(command, env=env, check=True, capture_output=True)
     plist = plistlib.loads((home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist").read_bytes())
     assert plist["AssociatedBundleIdentifiers"] == ["lynnpd.xcodehomerunner"]
@@ -1222,14 +1910,201 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert awake["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "-s"]
     (app / "Contents/MacOS/XcodeHomeRunner").write_text("updated executable")
     (setup / "install-github-runner.sh").write_text("updated setup script")
+    before_stage = launchctl_log.read_bytes()
+    staged = stage_for_installer(app, home)
+    assert launchctl_log.read_bytes() == before_stage, "Preparing an update changed the live service"
+    assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     with (host / "storage.lock").open("rb") as coordinator:
         fcntl.flock(coordinator, fcntl.LOCK_EX)
-        subprocess.run(command, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+        with (host / "host-update-install.lock").open("a+b") as installation:
+            fcntl.flock(installation, fcntl.LOCK_EX)
+            rejected = subprocess.run(command, env=env, capture_output=True, text=True, timeout=HANG_LIMIT)
+            assert rejected.returncode != 0 and "installation lock" in rejected.stderr
+            assert launchctl_log.read_bytes() == before_stage
+            with (root / "unrelated-lock").open("a+b") as unrelated:
+                rejected = subprocess.run(command, env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(unrelated.fileno())},
+                                          pass_fds=(unrelated.fileno(),), capture_output=True, text=True, timeout=HANG_LIMIT)
+                assert rejected.returncode != 0 and "does not match" in rejected.stderr
+            (Path(staged).parent / "caller notes").write_text("preserved caller data")
+            subprocess.run(["bash", str(scripts / "install-runner-host.sh"), staged],
+                           env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(installation.fileno())},
+                           pass_fds=(installation.fileno(),), check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert Path(staged).exists() and (Path(staged).parent / "caller notes").read_text() == "preserved caller data"
+    shutil.rmtree(Path(staged).parent)
     assert (applications / "XcodeHomeRunner.previous.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
     assert (applications / "XcodeHomeRunner.previous.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"
     assert (applications / "XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "updated setup script"
     assert (host / "bin/xcode-runner").resolve() == installed_cli
+    staged = stage_for_installer(app, home)
+    host_plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
+    awake_plist = home / "Library/LaunchAgents/dev.lynnswap.XcodeRunnerKit.awake.plist"
+    cli_link = host / "bin/xcode-runner"
+    stable_host, stable_awake = host_plist.read_bytes(), awake_plist.read_bytes()
+    before_prepare = launchctl_log.read_bytes()
+    prepare = command[:2] + ["--prepare-install", staged]
+    installed_app = applications / "XcodeHomeRunner.app"
+    previous_app = applications / "XcodeHomeRunner.previous.app"
+    preserved_previous = root / "preserved previous.app"
+    previous_app.rename(preserved_previous)
+    installed_app.rename(previous_app)
+    installed_app.symlink_to(previous_app, target_is_directory=True)
+    try:
+        subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+        assert installed_app.is_symlink()
+        assert launchctl_log.read_bytes() == before_prepare
+        assert (previous_app / "Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+        assert Path(staged).exists()
+    finally:
+        installed_app.unlink()
+        previous_app.rename(installed_app)
+        preserved_previous.rename(previous_app)
+    host_plist.chmod(0o400)
+    subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert host_plist.stat().st_mode & 0o777 == 0o400
+    assert launchctl_log.read_bytes() == before_prepare, "Preparation contacted launchd"
+    assert Path(staged).exists(), "Preparation consumed the candidate"
+    host_plist.chmod(0o600)
+    codesign = tools / "codesign"
+    saved_codesign = codesign.read_bytes()
+    counter = root / "verification-count"
+    codesign.write_text("""#!/bin/bash
+if [[ "$1" == --verify ]]; then
+    count=0
+    if [[ -f "$CODESIGN_COUNTER" ]]; then read -r count < "$CODESIGN_COUNTER"; fi
+    count=$((count + 1))
+    printf '%s\\n' "$count" > "$CODESIGN_COUNTER"
+    if [[ "$count" -eq 2 ]]; then
+        if [[ -n "${VERIFICATION_EXIT:-}" ]]; then exit "$VERIFICATION_EXIT"; fi
+        exec python3 - <<'PYREADY'
+import os, signal
+# A CI background pipeline can inherit SIG_IGN; cancel this verifier before announcing readiness.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+os.write(int(os.environ["READY_DESCRIPTOR"]), b"ready\\n")
+signal.pause()
+PYREADY
+    fi
+fi
+exit 0
+""")
+    candidate_entry = app_exchange["identity"](Path(staged))
+    original_entry = app_exchange["identity"](installed_app)
+    try:
+        with (host / "host-update-install.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            verify_env = {**env, "CODESIGN_COUNTER": str(counter), "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(lock.fileno())}
+            rejected = subprocess.run(command[:2] + ["--activate-staged", staged],
+                                      env={**verify_env, "VERIFICATION_EXIT": "1"}, pass_fds=(lock.fileno(),),
+                                      capture_output=True, text=True, timeout=HANG_LIMIT)
+            assert rejected.returncode != 0 and counter.read_text().strip() == "2"
+            assert app_exchange["identity"](Path(staged)) == candidate_entry
+            assert app_exchange["identity"](installed_app) == original_entry
+            assert launchctl_log.read_bytes() == before_prepare
+            counter.unlink()
+            ready_read, ready_write = os.pipe()
+            process = None
+            try:
+                process = subprocess.Popen(command[:2] + ["--activate-staged", staged],
+                                           env={**verify_env, "READY_DESCRIPTOR": str(ready_write)},
+                                           pass_fds=(lock.fileno(), ready_write), start_new_session=True,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                os.close(ready_write)
+                ready_write = None
+                assert select.select([ready_read], [], [], HANG_LIMIT)[0], "Verification did not reach its signal boundary"
+                assert os.read(ready_read, 6) == b"ready\n"
+                os.killpg(process.pid, signal.SIGINT)
+                process.communicate(timeout=HANG_LIMIT)
+                assert process.returncode != 0
+            finally:
+                os.close(ready_read)
+                if ready_write is not None:
+                    os.close(ready_write)
+                if process is not None and process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate(timeout=HANG_LIMIT)
+            assert app_exchange["identity"](Path(staged)) == candidate_entry
+            assert app_exchange["identity"](installed_app) == original_entry
+            assert launchctl_log.read_bytes() == before_prepare
+    finally:
+        codesign.write_bytes(saved_codesign)
+    for failing_target in ("host", "link"):
+        changed_host = plistlib.loads(stable_host)
+        changed_host["ThrottleInterval"] = 99
+        host_plist.write_bytes(plistlib.dumps(changed_host))
+        changed_awake = plistlib.loads(stable_awake)
+        changed_awake["RunAtLoad"] = False
+        awake_plist.write_bytes(plistlib.dumps(changed_awake))
+        if failing_target == "host":
+            host_plist.chmod(0o400)
+        else:
+            cli_link.unlink()
+            cli_link.symlink_to(root / "old-cli")
+            cli_link.parent.chmod(0o500)
+        saved_files = {path: app_exchange["snapshot_file"](path) for path in (host_plist, awake_plist)}
+        old_link = os.readlink(cli_link)
+        try:
+            failure = subprocess.run(prepare, env=env, capture_output=True, text=True, timeout=HANG_LIMIT)
+            assert failure.returncode != 0 and "PermissionError" in failure.stderr, failure.stderr
+            assert launchctl_log.read_bytes() == before_prepare, "Failed preparation stopped the live service"
+            assert Path(staged).exists(), "Failed preparation removed the candidate before recovery"
+            assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+            app_exchange["restore_configuration"](saved_files, cli_link, old_link)
+            assert all(path.read_bytes() == saved[0] for path, saved in saved_files.items())
+            assert os.readlink(cli_link) == old_link
+        finally:
+            host_plist.chmod(0o600)
+            cli_link.parent.chmod(0o700)
+            host_plist.write_bytes(stable_host)
+            awake_plist.write_bytes(stable_awake)
+            cli_link.unlink()
+            cli_link.symlink_to(installed_cli)
+    versioned_app = root / "versioned app\n"
+    installed_app.rename(versioned_app)
+    installed_app.symlink_to(versioned_app, target_is_directory=True)
+    cli_link.unlink()
+    cli_link.symlink_to(versioned_app / "Contents/Helpers/xcode-runner")
+    subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert os.readlink(cli_link) == str(installed_cli), "Preparation kept a link tied to the old version"
+    assert installed_app.is_symlink() and launchctl_log.read_bytes() == before_prepare
+    previous_app.rename(preserved_previous)
+    previous_app.symlink_to(versioned_app, target_is_directory=True)
+    intermediate_alias = root / "intermediate app"
+    intermediate_alias.symlink_to(previous_app, target_is_directory=True)
+    installed_app.unlink()
+    installed_app.symlink_to(intermediate_alias, target_is_directory=True)
+    cli_link.unlink()
+    subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert cli_link.resolve() == installed_cli.resolve()
+    assert launchctl_log.read_bytes() == before_prepare
+    original_entry = app_exchange["identity"](installed_app)
+    candidate_entry = app_exchange["identity"](Path(staged))
+    original_target = installed_app.resolve()
+    previous_entry = app_exchange["identity"](previous_app)
+    original_link = os.readlink(installed_app)
+    host_plist.chmod(0o400)
+    awake_plist.chmod(0o400)
+    try:
+        subprocess.run(command[:2] + ["--activate-staged", staged], env=env, check=True,
+                       capture_output=True, timeout=HANG_LIMIT)
+        assert host_plist.read_bytes() == stable_host and awake_plist.read_bytes() == stable_awake
+        assert host_plist.stat().st_mode & 0o777 == 0o400
+        assert awake_plist.stat().st_mode & 0o777 == 0o400
+    finally:
+        host_plist.chmod(0o600)
+        awake_plist.chmod(0o600)
+    assert Path(staged).parent.exists(), "Activation removed the original app before verification"
+    assert not installed_app.is_symlink() and versioned_app.exists()
+    assert app_exchange["identity"](previous_app) == previous_entry
+    app_exchange["restore"](Path(staged), installed_app, original_entry, candidate_entry)
+    assert app_exchange["identity"](installed_app) == original_entry and os.readlink(installed_app) == original_link
+    assert installed_app.samefile(versioned_app)
+    assert (installed_app / "Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+    assert cli_link.resolve() == (versioned_app / "Contents/Helpers/xcode-runner").resolve()
+    subprocess.run(command[:2] + ["--activate-staged", staged], env=env, check=True,
+                   capture_output=True, timeout=HANG_LIMIT)
+    app_exchange["retain_previous"](Path(staged), previous_app, original_target)
+    assert previous_app.samefile(versioned_app) and not installed_app.is_symlink()
+    shutil.rmtree(Path(staged).parent)
     launchctl_log.write_text("")
     record = host / "storage-directory"
     old_storage = record.read_text()
@@ -1237,11 +2112,28 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     nearly_matching.mkdir()
     new_storage = root / "Migrated storage\n"
     new_storage.mkdir()
+    original_host = plistlib.loads(host_plist.read_bytes())
+    original_host["EnvironmentVariables"] = {"INSTALLER_TEST_MARKER": "original"}
+    host_plist.write_bytes(plistlib.dumps(original_host))
+    host_plist.chmod(0o640)
+    original_awake = plistlib.loads(awake_plist.read_bytes())
+    original_awake["RunAtLoad"] = False
+    awake_plist.write_bytes(plistlib.dumps(original_awake))
+    awake_plist.chmod(0o604)
+    cli_link.unlink()
+    cli_link.write_text('#!/bin/sh\nexec "$HOME/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$@"\n')
+    cli_link.chmod(0o750)
+    original_configuration = {path: app_exchange["snapshot_file"](path) for path in (host_plist, awake_plist)}
+    original_cli = app_exchange["snapshot_link"](cli_link)
+    stages_before = set(applications.glob(".runner-host.*"))
     failure = subprocess.run(command + [old_storage], capture_output=True, timeout=HANG_LIMIT,
                              env={**env, "ACTIVE_SERVICE": "lynnpd.xcodehomerunner",
                                   "STORAGE_RECORD": str(record), "NEXT_STORAGE": str(new_storage.resolve())})
     assert failure.returncode != 0
     assert record.read_text() == str(new_storage.resolve())
+    assert all(app_exchange["snapshot_file"](path) == saved for path, saved in original_configuration.items())
+    assert not cli_link.is_symlink() and app_exchange["snapshot_link"](cli_link) == original_cli
+    assert set(applications.glob(".runner-host.*")) == stages_before
     calls = launchctl_log.read_text().splitlines()
     assert f"bootout gui/{os.getuid()}/lynnpd.xcodehomerunner" in calls
     assert calls[-1] == f"bootstrap gui/{os.getuid()} {home}/Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
@@ -1252,9 +2144,71 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert failure.returncode != 0
     assert not any(call.startswith("bootout ") for call in launchctl_log.read_text().splitlines())
     assert record.read_text() == str(new_storage.resolve())
+    # A caller's source directory is never the installer's private recovery directory.
+    staged = stage_for_installer(app, home)
+    sidecar = Path(staged).parent / "caller notes"
+    sidecar.write_text("preserved source data")
+    original_entry = app_exchange["identity"](installed_app)
+    previous_entry = app_exchange["identity"](previous_app)
+    previous_flags = previous_app.lstat().st_flags
+    stages_before = set(applications.glob(".runner-host.*"))
+    retained = None
+    try:
+        os.chflags(previous_app, previous_flags | stat.UF_IMMUTABLE, follow_symlinks=False)
+        failure = subprocess.run(command[:2] + [staged], env=env,
+                                 capture_output=True, text=True, timeout=HANG_LIMIT)
+        assert failure.returncode != 0 and "replacement service started" in failure.stderr
+        new_stages = set(applications.glob(".runner-host.*")) - stages_before
+        assert len(new_stages) == 1
+        retained = new_stages.pop()
+        receipt = retained / "installation.json"
+        record_data = json.loads(receipt.read_text())
+        assert app_exchange["identity"](installed_app) == tuple(record_data["candidate"])
+        assert app_exchange["identity"](retained / "XcodeHomeRunner.app") == original_entry
+        assert app_exchange["identity"](previous_app) == previous_entry
+        saved_files, saved_link, saved_target = app_exchange["configuration_from_receipt"](record_data)
+        assert saved_files == {path.resolve(): saved for path, saved in original_configuration.items()}
+        assert saved_link.parent.samefile(cli_link.parent) and saved_link.name == cli_link.name
+        assert saved_target == original_cli and receipt.stat().st_mode & 0o777 == 0o600
+        assert sidecar.read_text() == "preserved source data" and Path(staged).exists()
+        assert f"bootstrap gui/{os.getuid()} {host_plist}" in launchctl_log.read_text().splitlines()
+    finally:
+        os.chflags(previous_app, previous_flags, follow_symlinks=False)
+        if retained is not None:
+            shutil.rmtree(retained)
+        shutil.rmtree(Path(staged).parent)
     (tools / "codesign").write_text("#!/bin/bash\nif [[ \"$1\" == -dv ]]; then echo Signature=adhoc >&2; fi\n")
     failure = subprocess.run(command, env=env, capture_output=True)
     assert failure.returncode != 0 and b"certificate signing identity" in failure.stderr
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+
+    (tools / "codesign").write_text("#!/bin/bash\nexit 0\n")
+    for has_previous in (False, True):
+        dangling_home = root / ("dangling with backup" if has_previous else "dangling without backup")
+        dangling_app = dangling_home / "Applications/XcodeHomeRunner.app"
+        dangling_app.parent.mkdir(parents=True)
+        dangling_app.symlink_to("missing version.app", target_is_directory=True)
+        dangling_entry = app_exchange["identity"](dangling_app)
+        previous = dangling_app.with_name("XcodeHomeRunner.previous.app")
+        if has_previous:
+            previous.mkdir()
+            (previous / "payload").write_text("preserved backup")
+            previous_entry = app_exchange["identity"](previous)
+        dangling_log = root / ("dangling-backup.log" if has_previous else "dangling.log")
+        result = subprocess.run(command, env={**env, "HOME": str(dangling_home), "LAUNCHCTL_LOG": str(dangling_log)},
+                                capture_output=True, text=True, timeout=HANG_LIMIT)
+        if has_previous:
+            assert result.returncode != 0 and "keep the existing previous bundle" in result.stderr
+            assert app_exchange["identity"](dangling_app) == dangling_entry
+            assert app_exchange["identity"](previous) == previous_entry
+            assert (previous / "payload").read_text() == "preserved backup"
+            assert not (dangling_home / "Library/Application Support/XcodeRunnerKit.noindex/storage-directory").exists()
+            assert not dangling_log.exists()
+        else:
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert "original app alias was dangling" in result.stderr
+            assert not dangling_app.is_symlink() and (dangling_app / "Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+            assert app_exchange["identity"](previous) == dangling_entry
+            assert previous.is_symlink() and os.readlink(previous) == "missing version.app"
 
 print("PASS: unified storage, serialized initial selection and runner registration/startup migration, unavailable parent rejection at setup and admitted execution, saved and per-operation build service selection, a saved Xcode behind DEVELOPER_DIR and --developer-directory, explicit overrides, managed directory recovery and permissions, existing data preservation, cleanup, physical runner work paths, runner service opt-in, app and bundled CLI installation, and signature requirements")

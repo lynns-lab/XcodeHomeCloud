@@ -167,7 +167,11 @@ final class VMStorage {
     /// Called once every listener has closed its session and discarded its overlays.
     @discardableResult
     func moveIfNeeded<Result>(
-        prepare: () throws -> Void = {}, verify: (URL, FileHandle) async throws -> Result
+        prepare: () throws -> Void = {},
+        discardInterruptedGuest: (URL, Int) throws -> Void = { root, slot in
+            try VMFiles.discardGuest(at: root.appending(path: VMGuestInfo.directoryName(slot)))
+        },
+        verify: (URL, FileHandle) async throws -> Result
     ) async -> Result? {
         guard let target = selection.pending, !isCopying else { return nil }
         isCopying = true
@@ -209,7 +213,7 @@ final class VMStorage {
             try checkCopy()
             if selection.copyInode != nil {
                 // Verification can leave its own disposable disks behind after an interrupted boot.
-                try VMFiles.discardGuest(at: destination.appending(path: ".xhr-transient-vm"))
+                try discardInterruptedGuest(destination, 1)
                 // Only this volume and APFS file ID belong to the interrupted request.
                 for name in Self.template {
                     if unlinkat(fd, name, 0) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }

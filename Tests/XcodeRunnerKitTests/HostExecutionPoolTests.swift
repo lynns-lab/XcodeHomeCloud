@@ -5,6 +5,63 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostExecutionPoolTests {
+    @Test(arguments: RunnerWorkload.allCases, [false, true])
+    func hostUpdateKeepsStandaloneWaitersAndLetsExistingJobsContinue(_ workload: RunnerWorkload, symlinkedPool: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appending(path: "ExecutionPool")
+        if symlinkedPool {
+            let physical = root.appending(path: "Moved/ExecutionPool")
+            try FileManager.default.createDirectory(at: physical, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: physical)
+        }
+        let base = HostExecutionPool(directory: directory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let pool = workload.pool(in: base)
+        let standalone = pool.respectingHostUpdates(in: root)
+        let existing = try #require(try await pool.reserveAvailableSlot())
+        let local = try await standalone.enqueue(requestedAt: .now.addingTimeInterval(-10))
+        let paired = try await pool.enqueue(requestedAt: .now.addingTimeInterval(-5), work: .paired(workload, intake: RunnerIntake(hostRoot: root)))
+        let continuingPool = workload.pool(in: HostExecutionPool(directory: base.directory))
+        let continuation = try await continuingPool.enqueue(requestedAt: .now)
+        defer { try? local.withdraw(); try? paired.withdraw(); try? continuation.withdraw() }
+        let intake = RunnerIntake(hostRoot: root)
+        enum PreviousWork: Decodable {
+            case continuingWork
+            case paired(RunnerWorkload, intake: RunnerIntake)
+        }
+        let waiterRecords = try FileManager.default.contentsOfDirectory(at: pool.directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("waiter-") }
+        var continuingRecords = 0
+        var pairedRecords = 0
+        for record in waiterRecords {
+            let data = try Data(contentsOf: record)
+            if data.isEmpty { continue }
+            switch try JSONDecoder().decode(PreviousWork.self, from: data) {
+            case .continuingWork: continuingRecords += 1
+            case .paired: pairedRecords += 1
+            }
+        }
+        #expect(continuingRecords == 1 && pairedRecords == 1)
+        try Data().write(to: intake.pausedRecord)
+        try Data(UUID().uuidString.utf8).write(to: intake.updatePauseRecord)
+        let running = try await base.workloadStatusesForUpdate()
+        #expect(running[workload]?.activeJobCount == 1)
+        try await existing.withDescriptor { _ in }
+        #expect(try await standalone.reserveAvailableSlot() == nil)
+        #expect(try await standalone.reserve(local) == nil)
+        let finishing = try #require(try await continuingPool.reserve(continuation))
+        try await finishing.withDescriptor { _ in }
+        #expect(try await pool.status()?.waitingJobCount == 2)
+        try FileManager.default.removeItem(at: intake.updatePauseRecord)
+        let localSlot = try #require(try await standalone.reserve(local))
+        try await localSlot.withDescriptor { _ in }
+        #expect(try await pool.reserve(paired) == nil)
+        try FileManager.default.removeItem(at: intake.pausedRecord)
+        let pairedSlot = try #require(try await pool.reserve(paired))
+        try await pairedSlot.withDescriptor { _ in }
+    }
+
     @Test func jobsRequireExplicitConfiguration() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -16,9 +16,14 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Configure the paired coordinator, its runners, and the local XcodeHomeRunner service.",
         subcommands: [
-            Status.self, Audit.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
+            Status.self, UpdateIdentity.self, Audit.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
         ]
     )
+
+    struct UpdateIdentity: ParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "update-identity", shouldDisplay: false)
+        func run() throws { try HostControl.write(try HostUpdateIdentity.current()) }
+    }
 
     /// Changes the same settings as the selected Mac's pane.
     /// `xcode-runner host settings` changes the same settings on this Mac, with a catalog of their types.
@@ -674,7 +679,7 @@ struct HostControl: AsyncParsableCommand {
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
                 case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, jobStorageFreeBytes, jobStorageVolumeUUID
-                case additionalPoolStatus, hostState, isPaused
+                case additionalPoolStatus, hostState, isPaused, savedPaused
                 case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, nativeListenerErrors, poolStatus, hasLoadedPoolStatus
                 case poolError, defaultPoolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
@@ -717,6 +722,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.additionalPoolStatus, forKey: .additionalPoolStatus)
                 try container.encode(report.hostState, forKey: .hostState)
                 try container.encode(report.isPaused, forKey: .isPaused)
+                try container.encodeIfPresent(report.savedPaused, forKey: .savedPaused)
                 try container.encode(report.runnerLabels, forKey: .runnerLabels)
                 try container.encodeIfPresent(report.runnerLabelsReadError, forKey: .runnerLabelsReadError)
                 try container.encodeIfPresent(report.environmentLabels, forKey: .environmentLabels)

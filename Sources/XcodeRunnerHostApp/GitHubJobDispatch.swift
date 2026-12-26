@@ -69,6 +69,7 @@ struct PublicRunnerPlan: Codable, Sendable {
     let errors: [Int: String]
     let completed: Set<UUID>
     let withdrawn: Set<UUID>
+    var isRestoringRepositories: Bool? = nil
 }
 
 /// One listener per repository. A reservation counts against demand during JIT creation, too.
@@ -77,6 +78,7 @@ final class GitHubJobDispatch {
     let workload: RunnerWorkload?
     @ObservationIgnored weak var host: HostSettingsModel?
     @ObservationIgnored weak var audit: AuditLog?
+    @ObservationIgnored private var handoffResume: Task<Void, Never>?
     var runnerOrder: (() -> [UUID])?
 
     private let now: () -> Date
@@ -244,6 +246,18 @@ final class GitHubJobDispatch {
     }
 
     private var waiting: [Waiting] = []
+    var activeAssignmentCount: Int { active.count }
+    /// Retirement already in progress no longer needs another offer from the worker slot.
+    var assignedMacs: Set<UUID> { Set(active.compactMap { $0.value.removal == nil ? $0.key.mac : nil }) }
+    func assignedSlots(on mac: UUID) -> Set<Int> {
+        Set(active.compactMap { $0.key.mac == mac && $0.value.removal == nil ? $0.key.number : nil })
+    }
+    var restoredMacs: Set<UUID> { Set(active.compactMap { $0.value.intake == nil && $0.value.removal == nil ? $0.key.mac : nil }) }
+    func restoredSlots(on mac: UUID) -> Set<Int> {
+        Set(active.compactMap { $0.key.mac == mac && $0.value.intake == nil && $0.value.removal == nil ? $0.key.number : nil })
+    }
+    func hasRestoredAssignments(on mac: UUID) -> Bool { !restoredSlots(on: mac).isEmpty }
+
     private var active: [Slot: Reservation] = [:]
     private var intakes: [Int: Intake] = [:]
     // GitHub can renew an assignment with a different job ID. Keep one entry per
@@ -572,6 +586,28 @@ final class GitHubJobDispatch {
     }
 
     func schedule() {
+        do {
+            if let host, try host.isUpdatingHost() {
+                if handoffResume == nil {
+                    let installation = host.installation
+                    handoffResume = Task { [weak self] in
+                        do {
+                            try await installation.waitForUpdateHandoffRelease()
+                            self?.handoffResume = nil
+                            self?.schedule()
+                        } catch {
+                            self?.handoffResume = nil
+                            if let self { for intake in self.intakes.values { intake.failure = error } }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        catch {
+            for intake in intakes.values { intake.failure = error }
+            return
+        }
         defer { for intake in intakes.values { recordWait(intake) } }
         lazy var running = jobsPerMac
         lazy var measurements = durations?.estimates(route: workload == nil ? .publicVM : .runner)

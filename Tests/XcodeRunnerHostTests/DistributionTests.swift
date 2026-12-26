@@ -2,6 +2,7 @@ import ArtifactStoreKit
 import ComputeKit
 import CryptoKit
 @testable import DistributionKit
+import Darwin
 import Foundation
 import Network
 import SecretsManagerKit
@@ -12,6 +13,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
+@testable import XcodeRunnerCLI
 
 final class MemoryReleaseCloud: SynchronizedSecrets {
     private let items = Mutex<[UUID: (UUID, Data)]>([:])
@@ -35,6 +37,187 @@ final class MemoryReleaseCloud: SynchronizedSecrets {
 
 @MainActor @Suite(.timeLimit(.minutes(2)))
 struct DistributionTests {
+    @Test(arguments: [false, true], [false, true])
+    func cancelledPreparationWaitsForCleanupAndCancellationDelivery(finishesBeforeDelivery: Bool, deliveryFails: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try host.management.prepareLocalSubmission()
+        let client = host.management.hostID
+        let started = AsyncStream<Void>.makeStream()
+        let finished = AsyncStream<Void>.makeStream()
+        let cleanup = AsyncStream<Void>.makeStream()
+        let sending = AsyncStream<Void>.makeStream()
+        let deliver = AsyncStream<Void>.makeStream()
+        let cleanupTask = Task { var permit = cleanup.stream.makeAsyncIterator(); _ = await permit.next() }
+        let deliveryTask = Task { var permit = deliver.stream.makeAsyncIterator(); _ = await permit.next() }
+        defer {
+            cleanupTask.cancel(); deliveryTask.cancel()
+            started.continuation.finish(); finished.continuation.finish(); cleanup.continuation.finish()
+            sending.continuation.finish(); deliver.continuation.finish()
+        }
+        var attempts = 0
+        let keys = KeyJobs { _, _, _ in
+            attempts += 1
+            started.continuation.yield()
+            await cleanupTask.value
+            finished.continuation.yield()
+            return .distribution(.init(environments: [], runs: []))
+        }
+        let id = UUID()
+        try await keys.reply(id, request: .distribution(.prepare(17)), client: client, on: host) { response in
+            guard case .pendingKeyRequest(id) = response else { throw HostLinkError.unexpectedReply }
+        }
+        var began = started.stream.makeAsyncIterator()
+        _ = await began.next(isolation: MainActor.shared)
+        let cancellation = Task {
+            try await keys.cancelPreparation(id, client: client, on: host) { response in
+                guard case .pendingKeyRequest(id) = response else { throw HostLinkError.unexpectedReply }
+                sending.continuation.yield()
+                await deliveryTask.value
+                if deliveryFails { throw HostLinkError.timedOut }
+            }
+        }
+        defer {
+            cancellation.cancel()
+            cleanup.continuation.yield(); deliver.continuation.yield()
+            _ = await cancellation.result
+        }
+        var sent = sending.stream.makeAsyncIterator()
+        _ = await sent.next(isolation: MainActor.shared)
+        var completed = finished.stream.makeAsyncIterator()
+        if finishesBeforeDelivery {
+            cleanup.continuation.yield()
+            _ = await completed.next(isolation: MainActor.shared)
+        }
+        #expect(keys.pendingRequestCount == 1)
+        deliver.continuation.yield()
+        if deliveryFails {
+            await #expect(throws: HostLinkError.timedOut) { try await cancellation.value }
+        } else { try await cancellation.value }
+        if !finishesBeforeDelivery {
+            #expect(keys.pendingRequestCount == 1)
+            cleanup.continuation.yield()
+            _ = await completed.next(isolation: MainActor.shared)
+        }
+        #expect(keys.pendingRequestCount == (deliveryFails ? 1 : 0))
+        try await keys.cancelPreparation(id, client: client, on: host) { response in
+            guard case .distribution = response else { throw HostLinkError.unexpectedReply }
+        }
+        #expect(keys.pendingRequestCount == 0)
+        try await keys.reply(id, request: .distribution(.prepare(17)), client: client, on: host) { response in
+            guard case .distribution = response else { throw HostLinkError.unexpectedReply }
+        }
+        #expect(attempts == 1)
+    }
+
+    @Test func completedKeyRepliesStayProtectedUntilDeliveryOrExpiry() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try host.management.prepareLocalSubmission()
+        let client = host.management.hostID
+        let prepared = AsyncStream<Void>.makeStream()
+        var results = prepared.stream.makeAsyncIterator()
+        let keys = KeyJobs { _, _, _ in
+            prepared.continuation.yield()
+            return .distribution(.init(environments: [], runs: []))
+        }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            let id = UUID()
+            try await keys.reply(id, request: .distribution(.list), client: client, on: host) { response in
+                guard case .pendingKeyRequest(id) = response else { throw HostLinkError.unexpectedReply }
+            }
+            _ = await results.next(isolation: MainActor.shared)
+            #expect(keys.pendingRequestCount == 1)
+            await #expect(throws: HostLinkError.timedOut) {
+                try await keys.reply(id, request: nil, client: client, on: host) { response in
+                    guard case .distribution = response else { throw HostLinkError.unexpectedReply }
+                    throw HostLinkError.timedOut
+                }
+            }
+            #expect(keys.pendingRequestCount == 1)
+            try await keys.reply(id, request: nil, client: client, on: host) { response in
+                guard case .distribution = response else { throw HostLinkError.unexpectedReply }
+            }
+            #expect(keys.pendingRequestCount == 0)
+            let abandoned = UUID()
+            try await keys.reply(abandoned, request: .distribution(.list), client: client, on: host) { _ in }
+            _ = await results.next(isolation: MainActor.shared)
+            #expect(keys.pendingRequestCount == 1)
+            clock.advance(by: .seconds(901))
+            #expect(keys.pendingRequestCount == 0)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func localUpdateWaitsForWindowRequestsWithoutClientJobs(keyRequest: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(local) }
+        local.storageDidBecomeAvailable(try local.installation.initializeStorage())
+        local.hostState = .running
+        try await local.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let entered = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        let (mac, endpoint, listener) = try await distributionListener { request, reply, _ in
+            switch request {
+            case .keyRequest(let id, .some): try await reply(.pendingKeyRequest(id))
+            case .keyRequest(_, nil), .distribution(.cancel):
+                entered.continuation.yield()
+                var permit = finish.stream.makeAsyncIterator()
+                _ = await permit.next()
+                if keyRequest { try await reply(.releaseKeys(.init())) }
+                else { try await reply(.distribution(.init(environments: [], runs: []))) }
+            case .runs: try await reply(.runs(.init(runs: [])))
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { listener.cancel(); _ = await listener.result }
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([mac]))
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        local.management.attachClient(client)
+        defer { await client.shutDown() }
+        await client.checkStatus(of: mac.id, at: endpoint)
+        let clock = ManualClock()
+        let request = Task {
+            try await HostLink.$clock.withValue(clock) {
+                if keyRequest { _ = try await client.keyReply(.keys(.test(UUID(), UUID(), grant: nil)), on: mac) }
+                else { _ = try await client.distribution(.cancel(UUID()), on: mac) }
+            }
+        }
+        defer { request.cancel(); finish.continuation.yield(); _ = await request.result }
+        if keyRequest {
+            try await clock.waitForTimer(after: .seconds(1))
+            #expect(local.management.outboundSubmissionsForUpdate == 1)
+            #expect(try local.pauseForUpdate(UUID()) == .waiting)
+            clock.advance(by: .seconds(1))
+        }
+        var entry = entered.stream.makeAsyncIterator()
+        _ = await entry.next()
+        #expect(client.clientJobs.activeJobs.isEmpty)
+        #expect(local.management.outboundSubmissionsForUpdate == 1)
+        #expect(try await local.updateStatus().readiness == .waitingForExecution)
+        #expect(try local.pauseForUpdate(UUID()) == .waiting)
+        finish.continuation.yield()
+        try await request.value
+        #expect(local.management.outboundSubmissionsForUpdate == 0)
+        let id = UUID()
+        #expect(try local.pauseForUpdate(id) == .acquired)
+        try Data(("P" + id.uuidString).utf8).write(to: local.installation.updateHandoffLock)
+        let handoff = try FileHandle(forUpdating: local.installation.updateHandoffLock)
+        defer { try? handoff.close() }
+        #expect(flock(handoff.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        #expect(try await local.updateStatus(confirming: id).ready)
+        await #expect(throws: HostSettingsError.self) { _ = try await client.distribution(.cancel(UUID()), on: mac) }
+        guard case .runs = try await client.clientReply(.runs, from: mac) else { throw HostLinkError.unexpectedReply }
+    }
+
     private final class Host: DistributionHost {
         let activities = RunActivityCounter()
         var beginActivity: RunActivity.Begin { activities.begin }
@@ -44,6 +227,9 @@ struct DistributionTests {
         var visible = true
         var commit = "commit"
         var holdCommit = false
+        var admission: (() throws -> Void)?
+        var observeCommit: (() -> Void)?
+        func requireDistributionAdmission() throws { try admission?() }
         func requireAdmin(_ client: UUID) throws {}
         func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
         func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool { paired.contains(client) && client != excluded }
@@ -51,6 +237,7 @@ struct DistributionTests {
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
         func releaseCommit(_ environment: SigningEnvironment) async throws -> String {
+            observeCommit?()
             try await waitUntil { !holdCommit }
             return commit
         }
@@ -485,6 +672,8 @@ struct DistributionTests {
         let start = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         let retry = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         try await waitForObservation { host.activities.active == 2 }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        #expect(!settings.isPaused)
         let quitting = "1 archive will stop. Quitting stops runner services and public VMs on this Mac."
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 archive will stop. Laptop"))
@@ -495,6 +684,8 @@ struct DistributionTests {
         host.holdCommit = false
         _ = try await start.value
         try await waitUntil { service.paused }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        #expect(!settings.isPaused)
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 TestFlight upload will stop. Laptop"))
         await coordinator.shutdown()
@@ -562,9 +753,26 @@ struct DistributionTests {
     @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let contextPipe = root.appending(path: "context")
+        let releasePipe = root.appending(path: "release")
+        try #require(mkfifo(contextPipe.path, S_IRUSR | S_IWUSR) == 0)
+        try #require(mkfifo(releasePipe.path, S_IRUSR | S_IWUSR) == 0)
+        let descriptor = open(contextPipe.path, O_RDWR | O_NONBLOCK)
+        try #require(descriptor >= 0)
+        let contextInput = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let (contextOutput, contextContinuation) = AsyncStream<Data>.makeStream()
+        contextInput.readabilityHandler = { contextContinuation.yield($0.availableData) }
+        defer {
+            contextInput.readabilityHandler = nil
+            contextContinuation.finish()
+            try? contextInput.close()
+        }
         let activities = RunActivityCounter()
         var confirmation: String?
         let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: activities, script: """
+        printf '%s\\n' "$XCODE_RUNNER_REMOTE_OPERATION_LEASE" > "\(contextPipe.path)"
+        IFS= read -r released < "\(releasePipe.path)"
         app=App.xcarchive/Products/Applications/Project.app
         mkdir -p "$app"
         cat > "$app/Info.plist" <<'EOF'
@@ -578,6 +786,11 @@ struct DistributionTests {
         """) { runner in
             confirmation = runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs())
             #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
+            do {
+                #expect(try runner.updateNeedsExecution())
+                #expect(try runner.pauseForUpdate(UUID()) == .waiting)
+                #expect(try runner.installation.updatePauseID() == nil)
+            } catch { Issue.record(error) }
         }
         defer {
             listener.cancel()
@@ -587,16 +800,113 @@ struct DistributionTests {
         try await runner.pool.configureHosted(.init(vmCount: 1, shareSimulatorSlots: true))
         var guest = try await runner.pool.reserveVM(1, forJob: false)
         try #require(guest != nil)
-        _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                      mac: mac, endpoint: endpoint) {
-            // The runner must accept before waiting for the VM to finish closing its sessions.
-            #expect(guest != nil)
-            guest = nil
+        let archive = Task {
+            try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
+                                                       mac: mac, endpoint: endpoint) {
+                // An already accepted archive keeps its execution lease when this Mac pauses.
+                #expect(guest != nil)
+                runner.setPaused(true)
+                guest = nil
+            }
         }
+        defer { archive.cancel(); _ = await archive.result }
+        var line = Data()
+        for await chunk in contextOutput {
+            line.append(chunk)
+            if line.contains(10) { break }
+        }
+        try #require(line.last == 10)
+        let context = HostExecutionContext.operation(lease: URL(filePath: String(decoding: line.dropLast(), as: UTF8.self)))
+        #expect(throws: (any Error).self) {
+            try XcodeRunnerCLI.Host.Update.requireIndependentCaller(environment: context.environment, installation: HostInstallation(homeDirectory: root.appending(path: "Other")))
+        }
+        let release = try FileHandle(forWritingTo: releasePipe)
+        try release.write(contentsOf: Data("release\n".utf8))
+        try release.close()
+        _ = try await archive.value
+        try XcodeRunnerCLI.Host.Update.requireIndependentCaller(environment: context.environment, installation: runner.installation)
         #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
         try await waitForObservation { activities.active == 0 }
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
+        #expect(try !runner.updateNeedsExecution())
+        let updateID = UUID()
+        #expect(try runner.pauseForUpdate(updateID) == .acquired)
+        try runner.finishUpdate(updateID)
+        #expect(runner.installation.savedPaused)
+    }
+
+    @Test(arguments: [(false, false), (true, false), (true, true)])
+    func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff(restartBeforeRetry: Bool, staysOffline: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helpers = HostPairingTests()
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Coordinator/Home"))
+        let repository = GitHubRepository(id: 17, fullName: "owner/Project", isPrivate: true, visibility: "private")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(clientID: "app", account: .init(id: 1, login: "owner"),
+            accessToken: "token", refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil)))
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: String(decoding: try JSONEncoder().encode(["repositories": [repository]]), as: UTF8.self))
+        ])
+        let client = await transport.client
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
+        await github.restore()
+        let coordinator = helpers.managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"), github: { _ in github })
+        let worker = helpers.managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await closeAuditLogs(coordinator, worker) }
+        defer {
+            await coordinator.managedMacs.shutDown()
+            await coordinator.management.shutDown()
+            await worker.management.shutDown()
+        }
+        coordinator.storageDidBecomeAvailable(try installation.initializeStorage())
+        coordinator.hostState = .running
+        try await coordinator.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        worker.hostState = .running
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let mac = try await helpers.pair(coordinator.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        try await coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
+        let id = UUID()
+        try Data(("A" + id.uuidString).utf8).write(to: worker.installation.updateHandoffLock)
+        let hold = try FileHandle(forUpdating: worker.installation.updateHandoffLock)
+        defer { try? hold.close() }
+        #expect(flock(hold.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let clock = ManualClock()
+        let (waiting, signal) = AsyncStream<Void>.makeStream()
+        let scheduled = Task {
+            defer { signal.finish() }
+            return try await HostLink.$clock.withValue(clock) {
+                try await LocalDistributionService(settings: coordinator).schedule(run().plan,
+                    tar: root.appending(path: "Source.tar.gz"), file: root.appending(path: "Result.zip")) { progress in
+                    if case .waiting = progress { signal.yield(()) }
+                    else { Issue.record("An archive started while its job defaults were held by an update") }
+                }
+            }
+        }
+        defer { scheduled.cancel() }
+        var events = waiting.makeAsyncIterator()
+        try #require(await events.next() != nil)
+        if restartBeforeRetry {
+            await worker.management.shutDown()
+            try await clock.waitForTimer(after: .seconds(3))
+            clock.advance(by: .seconds(3))
+            #expect(await events.next() != nil, "An archive already queued at a busy worker must keep waiting while its listener restarts")
+            if staysOffline {
+                try await clock.waitForTimer(after: .seconds(3))
+                clock.advance(by: RemoteOperation.keepaliveTimeout)
+                await #expect(throws: HostSettingsError.self) { _ = try await scheduled.value }
+                return
+            }
+        }
+        scheduled.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await scheduled.value }
     }
 
     private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String,
@@ -1265,11 +1575,23 @@ struct DistributionTests {
         let host = Host()
         host.paired = [admin]
         entry.allowedMacs = [paired: Data(repeating: 7, count: 32)]
+        host.admission = { throw HostSettingsError("The coordinator is being updated.") }
+        await #expect(throws: HostSettingsError.self) {
+            try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
+        }
+        #expect(app.activeRequestCount == 0)
+        host.admission = nil
+        host.observeCommit = { #expect(app.activeRequestCount == 1) }
         try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
         await #expect(throws: HostSettingsError.self) {
             try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
         }
-        try app.remove(#require(app.ledger.environments.first), client: admin)
+        host.admission = { throw HostSettingsError("The coordinator is being updated.") }
+        #expect(throws: HostSettingsError.self) {
+            try app.remove(#require(app.ledger.environments.first), settings: host, client: admin)
+        }
+        host.admission = nil
+        try app.remove(#require(app.ledger.environments.first), settings: host, client: admin)
         let access = events.filter(\.restricted)
         #expect(access.map(\.action) == ["grantTestFlight", "revokeTestFlight"])
         let saved = try #require(events.first { $0.action == "saveEnvironment" && $0.outcome == "succeeded" }?.operationID)

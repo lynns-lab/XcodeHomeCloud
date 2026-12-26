@@ -12,6 +12,79 @@ import XcodeRunnerKit
 import XcodeRunnerVM
 
 @MainActor @Observable
+final class VMGuestCleanup {
+    struct Guest: Hashable {
+        let device: dev_t
+        let inode: ino_t
+        let slot: Int
+    }
+    struct Failure {
+        let directory: URL
+        let image: VMFiles.GuestFolder
+        let message: String
+    }
+    private(set) var failures: [Guest: Failure] = [:]
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    func discardInterruptedGuest(in image: VMImage, slot: Int, checking storage: () throws -> Void = {}) throws {
+        try storage()
+        let record = try observer(imageRoot: image.root, slot: slot)
+        try image.discardInterruptedGuest(slot: slot, cleanedUp: record)
+    }
+    #endif
+
+    /// The caller holds the image lock and has established ownership of its directory.
+    func discardGuest(inOwnedImage root: URL, slot: Int) throws {
+        let record = try observer(imageRoot: root, slot: slot)
+        do { try VMFiles.discardGuest(at: root.appending(path: VMGuestInfo.directoryName(slot))); record(.success(())) }
+        catch { record(.failure(error)); throw error }
+    }
+
+    func recoverFailures() { recoverFailures(ownedRoot: nil) }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    func recoverFailures(holding image: VMImage, checking storage: () throws -> Void) {
+        recoverFailures(ownedRoot: image.root, checking: storage)
+    }
+    #endif
+
+    private func recoverFailures(ownedRoot: URL?, checking storage: () throws -> Void = {}) {
+        for (guest, failure) in failures {
+            do {
+                let root = try failure.image.resolve()
+                defer { root.stopAccessingSecurityScopedResource() }
+                let owned = ownedRoot.map { (try? failure.image.check($0)) != nil } ?? false
+                if owned { try storage() }
+                let lock = try owned ? nil : VMFiles.lock(root)
+                defer { withExtendedLifetime(lock) {} }
+                try failure.image.check(root)
+                try VMFiles.discardGuest(at: root.appending(path: VMGuestInfo.directoryName(guest.slot)))
+                failures[guest] = nil
+            } catch {
+                failures[guest] = Failure(directory: failure.directory, image: failure.image, message: error.localizedDescription)
+            }
+        }
+    }
+
+    func observer(imageRoot: URL, slot: Int) throws -> @MainActor (Result<Void, any Error>) -> Void {
+        var attributes = stat()
+        guard stat(imageRoot.path, &attributes) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let guest = Guest(device: attributes.st_dev, inode: attributes.st_ino, slot: slot)
+        let directory = imageRoot.appending(path: VMGuestInfo.directoryName(slot))
+        let image = try VMFiles.GuestFolder(imageRoot)
+        // Capture identity before starting a guest; cleanup can fail after a directory is moved.
+        return { [self] result in
+            switch result {
+            case .success: failures[guest] = nil
+            case .failure(let error): failures[guest] = Failure(directory: directory, image: image, message: error.localizedDescription)
+            }
+        }
+    }
+}
+
+@MainActor @Observable
 final class PublicRunnerControls {
     struct Paused: Error {}
 
@@ -24,6 +97,7 @@ final class PublicRunnerControls {
     var incompatibleCoordinator = false
     var coordinatorChanged = false
     private(set) var plan: PublicRunnerPlan?
+    var hasLoadedRepositories: Bool { plan != nil && plan?.isRestoringRepositories != true }
     var repositoryIDs: Set<Int> { Set(repositories.map(\.id)) }
     var waitingForMemory: Bool { memoryPressure == 4 }
 
@@ -41,7 +115,15 @@ final class PublicRunnerControls {
 
     var storage: VMStorage?
     let replacement = VMImageReplacement()
+    let pairingID: UUID?
     var activeSlots: Set<Int> = []
+    var activeGuestSlots: Set<Int> = []
+    var finishingReports: [Int: HostSettingsModel.GitHubFinishReport] = [:]
+    var finishingSlots: Set<Int> { Set(finishingReports.keys) }
+    let guestCleanup: VMGuestCleanup
+    var recoverGuestCleanup: (@MainActor () -> Void)?
+    var activeGuestWorkers: Int { activeGuestSlots.count }
+    var pendingFinishReports: Int { finishingSlots.count }
     var memoryPressure: Int32?
     var hostedCount: Int?
     weak var host: HostSettingsModel?
@@ -70,8 +152,10 @@ final class PublicRunnerControls {
         host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleCoordinator || coordinatorChanged
     }
 
-    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
+    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil, pairingID: UUID? = nil, guestCleanup: VMGuestCleanup = .init()) {
         self.pinnedRepositoryID = pinnedRepositoryID
+        self.pairingID = pairingID
+        self.guestCleanup = guestCleanup
         self.storage = storage
         self.installation = installation
         isPaused = installation.isPaused()
@@ -106,6 +190,7 @@ final class PublicRunnerControls {
                 guard let storage else { throw HostSettingsError("VM settings are unavailable.") }
                 try storage.setVMCount(count)
             case .saveStorage(let path):
+                guard try !installation.isUpdatingHost() else { throw HostAvailability.busy }
                 guard let storage else { throw HostSettingsError("VM storage is unavailable.") }
                 guard !replacement.isPreparing, !replacement.isSwitching else { throw HostSettingsError("Finish replacing the VM image first.") }
                 try storage.request(path)
@@ -141,6 +226,7 @@ final class PublicRunnerControls {
 
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
+        if try installation.isUpdatingHost() { throw Paused() }
         if shouldDrain || replacement.blocks(slot) || waitingForMemory || slot > vmCount { throw Paused() }
         // A saved reduction takes effect even while the service is cleaning up retired Simulators.
         if let host, slot > (try host.pool.configuration()?.vmCount ?? 0) { throw Paused() }
@@ -201,15 +287,23 @@ final class PublicRunnerControls {
         catch let refusal as HostSettingsError { throw refusal }
         catch {
             // The slot can be paused or disabled before it ever offers another guest.
-            finishRetry = Task { [weak self] in
-                defer { self?.finishRetry = nil }
+            controls.finishingReports[number] = .init(retrying: error)
+            let number = number
+            finishRetry = Task { [weak self, controls] in
+                defer {
+                    self?.finishRetry = nil
+                    controls.finishingReports[number] = nil
+                }
                 while !Task.isCancelled {
                     do { try await HostLink.clock.sleep(for: PairedMacs.settingsInterval) } catch { return }
                     do { try await notify(); return }
                     catch let refusal as HostSettingsError {
                         self?.failure = refusal.localizedDescription
                         return
-                    } catch { continue }
+                    } catch {
+                        controls.finishingReports[number] = .init(retrying: error)
+                        continue
+                    }
                 }
             }
             throw error
@@ -322,18 +416,31 @@ final class PublicRunnerControls {
     }
 
     func release() {
-        if !consumed { jobReservation = nil }
+        if !consumed {
+            jobReservation = nil
+            controls.activeSlots.remove(number)
+        }
         claimed = nil
-        controls.activeSlots.remove(number)
         serving = nil
-        state = consumed ? .preparingVM : .waitingForJob
+        state = consumed ? .finishing : .waitingForJob
+    }
+
+    func discardInterruptedGuest(in image: VMImage, storage: VMStorage) throws {
+        try controls.guestCleanup.discardInterruptedGuest(in: image, slot: number, checking: storage.checkActive)
     }
 
     func withFreshGuest(_ operation: () async throws -> Void) async rethrows {
+        controls.activeGuestSlots.insert(number)
+        defer { controls.activeGuestSlots.remove(number) }
         release()
         state = .preparingVM
         // A job consumes the guest until the worker has stopped and discarded its files.
-        defer { jobActivity = nil; jobReservation = nil }
+        defer {
+            controls.activeSlots.remove(number)
+            jobActivity = nil
+            jobReservation = nil
+            if state == .finishing { state = .preparingVM }
+        }
         try await operation()
     }
 
@@ -355,6 +462,7 @@ final class PublicRunnerControls {
             return
         }
         defer { withExtendedLifetime(guest) {} }
+        try controls.checkAdmission(slot: number)
         try await withFreshGuest {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { try await self.runAdmittedGuest(operation) }
@@ -406,9 +514,11 @@ final class PublicRunnerControls {
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil { return nil }
+        let finishing = controls.finishingSlots.contains(number)
+        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && !finishing && failure == nil { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { controls.plan?.errors[$0] != nil }
-        let status: RunnerServiceState = if failure != nil || (unavailable && !draining) { .failed }
+        let status: RunnerServiceState = if finishing { .finishing }
+        else if failure != nil || (unavailable && !draining) { .failed }
         else if draining { busy ? .finishing : .paused }
         else { current }
         let issues = [failure, controls.pinnedRepositoryID.flatMap { controls.plan?.errors[$0] }].compactMap { $0 }
@@ -467,13 +577,16 @@ extension VMImage {
             }
         }
         var storage = initialStorage
-        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
+        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID, pairingID: pairing, guestCleanup: settings?.vmGuestCleanup ?? .init())
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
-        for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
+        controls.recoverGuestCleanup = { [weak controls] in
+            controls?.guestCleanup.recoverFailures(holding: image, checking: storage.checkActive)
+        }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         // Status is independent of admission. Losing a paired Mac update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
+        for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }
         if let settings {
             let count = try settings.pool.configuration()?.vmCount ?? 0
             settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
@@ -516,9 +629,9 @@ extension VMImage {
             let reports = slots.compactMap(\.report)
             let states = reports.map(\.state)
             let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForMemory, .waitingForSlot]
-            let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.repositoryIDs.isEmpty
+            let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.hasLoadedRepositories && controls.repositoryIDs.isEmpty
                 ? .waitingForRepositories : .preparingVM)
-            let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
+            let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil && controls.hasLoadedRepositories ? controls.repositories.map { repository in
                 let active = slots.filter { $0.number <= controls.vmCount }
                 return .init(id: repository.id, fullName: repository.fullName,
                              error: controls.plan?.errors[repository.id],
@@ -554,6 +667,7 @@ extension VMImage {
         }
         defer {
             replacement.cancel()
+            controls.recoverGuestCleanup = nil
             settings?.maximumVMCount = 0
             settings?.vmControls = nil
             settings?.publicVM = nil
@@ -638,8 +752,7 @@ extension VMImage {
                 do {
                     if controls.replacement.reservedSlot == slot.number {
                         do {
-                            try storage.checkActive()
-                            try image.discardInterruptedGuest(slot: slot.number)
+                            try slot.discardInterruptedGuest(in: image, storage: storage)
                         } catch {
                             controls.replacement.failedToRetire(error)
                             throw error
@@ -651,8 +764,7 @@ extension VMImage {
                     }
                     if slot.draining || controls.repositoryIDs.isEmpty {
                         if slot.failure != nil {
-                            try storage.checkActive()
-                            try image.discardInterruptedGuest(slot: slot.number)
+                            try slot.discardInterruptedGuest(in: image, storage: storage)
                         }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))
@@ -666,10 +778,18 @@ extension VMImage {
                     }
                     try await slot.runIfAvailable {
                         var admission: RunnerAudit?
-                        try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { success in
-                            discardedJob = success == true && slot.consumed
-                            if success == false { admission?.cleanupFailed = true }
-                            admission?.cleanedUp(confirmed: success != nil)
+                        let recordCleanup = try controls.guestCleanup.observer(imageRoot: image.root, slot: slot.number)
+                        try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { result in
+                            recordCleanup(result.map { _ in () })
+                            switch result {
+                            case .success(let success):
+                                discardedJob = success == true && slot.consumed
+                                if success == false { admission?.cleanupFailed = true }
+                                admission?.cleanedUp(confirmed: success != nil)
+                            case .failure:
+                                admission?.cleanupFailed = true
+                                admission?.cleanedUp(confirmed: true)
+                            }
                         }) { wire, listener in
                             slot.worker = listener
                             slot.failure = nil
@@ -763,15 +883,17 @@ extension VMImage {
                         throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
                     }
                     controls.replacement.activateIfReady {
-                        try storage.checkActive()
-                        for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
+                        for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }
                     }
                     if storage.pending != nil {
                         let verified = await storage.moveIfNeeded(prepare: {
-                            for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
+                            for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }
+                        }, discardInterruptedGuest: { root, slot in
+                            try controls.guestCleanup.discardGuest(inOwnedImage: root, slot: slot)
                         }) { url, lock in
                             let copy = try VMImage(root: url, holding: lock)
-                            try await VMWorker.verify(copy)
+                            let recordCleanup = try controls.guestCleanup.observer(imageRoot: copy.root, slot: 1)
+                            try await VMWorker.verify(copy, cleanedUp: { recordCleanup($0.map { _ in () }) })
                             return copy
                         }
                         if let verified { image = verified }

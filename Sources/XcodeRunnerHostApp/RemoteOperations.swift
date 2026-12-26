@@ -136,6 +136,14 @@ final class RemoteOperations {
     }
     // A superseded connection can still reference the request after its last valid hold ends.
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
+    private(set) var updateActivityRevision: UInt64 = 0
+    private(set) var activeOperations = 0 {
+        didSet { updateActivityRevision &+= 1 }
+    }
+    private(set) var activeCleanup = 0 {
+        didSet { updateActivityRevision &+= 1 }
+    }
+    var activeForwardings = 0
     private var nextRunnerIndex = 0
     private var nextGitHubRunnerIndex = 0
 
@@ -301,6 +309,7 @@ final class RemoteOperations {
         try request?.checkWaiting()
         // Storage preparation or a worker's offer may have suspended across beginShutdown().
         guard host?.hostState != .stopping else { throw HostStopping() }
+        guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
         try await reply(answer)
         endDispatch(request, reason: "dispatchedElsewhere")
     }
@@ -326,7 +335,11 @@ final class RemoteOperations {
         if let request, request.peers[mac.id] == nil {
             request.peers[mac.id] = RemoteOperationClient.SubmissionHold(relayKeepalives: request.hold != nil)
         }
-        _ = try await macs.synchronizedSettings(of: mac, at: endpoint, for: command)
+        do { _ = try await macs.synchronizedSettings(of: mac, at: endpoint, for: command) }
+        catch HostAvailability.busy {
+            request?.peers[mac.id]?.didReachDispatch()
+            throw HostAvailability.busy
+        }
         guard let request else { return nil }
         try request.checkWaiting()
         guard let hold = request.peers[mac.id] else { throw SubmissionHoldEnded() }
@@ -402,8 +415,12 @@ final class RemoteOperations {
     ) -> AsyncStream<[String]> {
         let (finished, result) = AsyncStream<[String]>.makeStream(bufferingPolicy: .bufferingNewest(1))
         // The operation can release its reservation even if the deletion is still in progress.
+        activeCleanup += 1
         Task { [operationStorage] in
-            defer { withExtendedLifetime(activity) {} }
+            defer {
+                activeCleanup -= 1
+                withExtendedLifetime(activity) {}
+            }
             let warnings = await operationStorage.finish(folders, workflowMayHaveStarted: workflowMayHaveStarted)
             for warning in warnings { print(warning) }
             result.yield(warnings)
@@ -436,6 +453,9 @@ final class RemoteOperations {
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
+        guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let cacheStorage = storage, let storage = jobStorage else {
             throw HostAvailability.unavailable("\(HostPane.macName) has not prepared its storage.")
         }
@@ -498,7 +518,7 @@ final class RemoteOperations {
         let output = folders.output.url
         let descriptor = folders.lease.fileDescriptor
         hostEnvironment["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
-        hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
+        hostEnvironment = HostExecutionContext.operation(lease: folders.record.appending(path: "lease")).adding(to: hostEnvironment)
         let environment = hostEnvironment
         let runner = runnerName
         let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)
@@ -668,6 +688,9 @@ final class RemoteOperations {
     }
 
     func withArchiveWorkspace<Value>(_ operation: (URL, Int32) async throws -> Value) async throws -> Value {
+        guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let storage else { throw HostSettingsError("No build storage available.") }
         try await Self.requireStorage(storage)
         let allocation = try await operationStorage.prepare(in: storage, repository: "Distribution", workflow: false)
@@ -709,6 +732,10 @@ final class RemoteOperations {
         if pending {
             throw HostSettingsError("A macOS job still needs cleanup. Close tools using its files and restart the Mac before moving storage.")
         }
+    }
+
+    func pendingCleanupForUpdate(allowDeferred: Bool) async throws -> Int {
+        try await operationStorage.pendingCleanupForUpdate(allowDeferred: allowDeferred)
     }
 
     func recoverLeftovers(macOSStorage: HostInstallation.Storage? = nil) async {
@@ -808,7 +835,7 @@ final class RemoteOperations {
         return name
     }
 
-    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act") }
+    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/\(HostInstallation.workflowEngineVersion)/xrk-act") }
 
     fileprivate func workflowLabels() throws -> [String] {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
@@ -1147,15 +1174,48 @@ private actor RemoteOperationStorage {
         imageUUID.map { records.appending(path: "Images").appending(component: $0) } ?? records
     }
 
+    private func imageReceiptDirectories() throws -> [URL] {
+        let images: [URL]
+        do { images = try files.contentsOfDirectory(at: records.appending(path: "Images"), includingPropertiesForKeys: [.isDirectoryKey]) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
+        return try images.filter { image in
+            guard UUID(uuidString: image.lastPathComponent) != nil else { return false }
+            do { return try image.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true }
+            catch CocoaError.fileReadNoSuchFile { return false }
+        }
+    }
+
+    func pendingCleanupForUpdate(allowDeferred: Bool) throws -> Int {
+        func entries(_ directory: URL) throws -> [URL] {
+            do { return try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+            catch CocoaError.fileReadNoSuchFile { return [] }
+        }
+        var receipts = try entries(records).filter { UUID(uuidString: $0.lastPathComponent) != nil }
+        for image in try imageReceiptDirectories() {
+            receipts += try entries(image).filter { UUID(uuidString: $0.lastPathComponent) != nil }
+        }
+        if !allowDeferred {
+            for record in receipts {
+                let lease: FileHandle?
+                do { lease = try lock(record) }
+                catch let error as POSIXError where error.code == .ENOENT { continue }
+                guard let lease else { continue }
+                defer { withExtendedLifetime(lease) {} }
+                // An unlocked receipt cannot finish itself; some workflow holds require a reboot.
+                throw HostSettingsError("Remote operation cleanup remains at \(record.path). Retry cleanup, or restart this Mac if a workflow deferred cleanup, before updating the host.")
+            }
+        }
+        return receipts.count
+    }
+
     func hasImageReceipts(for uuid: String? = nil) throws -> Bool {
-        let directory = uuid.map { records(for: $0) } ?? records.appending(path: "Images")
+        guard let uuid else {
+            return try imageReceiptDirectories().contains { try hasImageReceipts(for: $0.lastPathComponent) }
+        }
+        let directory = records(for: uuid)
         do {
             let entries = try files.contentsOfDirectory(atPath: directory.path)
-            return try entries.contains { name in
-                guard UUID(uuidString: name) != nil else { return false }
-                if uuid != nil { return true }
-                return try hasImageReceipts(for: name)
-            }
+            return entries.contains { UUID(uuidString: $0) != nil }
         } catch CocoaError.fileReadNoSuchFile { return false }
     }
 
@@ -1557,6 +1617,11 @@ extension HostSettingsModel {
             let (request, activity) = try operations.resumeDispatch(operation, from: client)
             defer { withExtendedLifetime(activity) {} }
             if request?.dispatching == true { return try await reply(deferred) }
+            try request?.checkWaiting()
+            guard try !isUpdatingHost() else {
+                operations.endDispatch(request, expectsRetry: true)
+                return try await reply(.operation(.busy))
+            }
             if let request {
                 request.dispatch = .offering(authorizedBy: operation.submissionHold == nil ? nil : request.hold)
             }
@@ -1564,7 +1629,6 @@ extension HostSettingsModel {
                 request?.dispatch = .waiting
                 if let request, case .ended = request.contact { operations.endDispatch(request, reason: "connectionLost") }
             }
-            try request?.checkWaiting()
             let run = includingManagedMacs ? management.client(client).map {
                 HostRun(operation: operation, client: $0)
             } : nil
@@ -1756,6 +1820,8 @@ extension HostSettingsModel {
                     do {
                         routed.submissionHold = try await operations.prepareRunner(mac, at: endpoint, managedBy: managedMacs,
                                                                                     for: routed.command, pending: request)
+                    } catch HostAvailability.busy {
+                        throw HostAvailability.busy
                     } catch let error as HostLinkError where error.isConnectionFailure {
                         try Task.checkCancellation()
                         throw HostAvailability.retryDispatch(error.localizedDescription)
@@ -1764,6 +1830,9 @@ extension HostSettingsModel {
                         throw HostAvailability.unavailable(error.localizedDescription)
                     }
                     try request?.checkWaiting()
+                    guard try !isUpdatingHost() else { throw HostAvailability.busy }
+                    operations.activeForwardings += 1
+                    defer { operations.activeForwardings -= 1 }
                     expectsRetry = true
                     try await RemoteOperations.forward(
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,

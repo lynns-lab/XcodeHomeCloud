@@ -76,7 +76,7 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    private func schedule(_ plan: ArchivePlan, tar: URL, file: URL,
+    func schedule(_ plan: ArchivePlan, tar: URL, file: URL,
                           progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
         let job = ArchiveJob(plan)
         let peers = settings.managedMacs
@@ -86,6 +86,14 @@ struct LocalDistributionService: DistributionService {
                 throw HostSettingsError("The coordinator stopped or the repository is no longer selected.")
             }
         }
+        var queuedMacs: [UUID: ContinuousClock.Instant] = [:]
+        func canReconnect(_ id: UUID) -> Bool {
+            guard let deadline = queuedMacs[id], HostLink.clock.now < deadline else {
+                queuedMacs[id] = nil
+                return false
+            }
+            return true
+        }
         while true {
             var busy = false
             var reasons: [String] = []
@@ -93,20 +101,44 @@ struct LocalDistributionService: DistributionService {
                 try requireDispatch()
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else {
+                        if canReconnect(mac.id) {
+                            switch peers.status(of: mac.id) {
+                            case .rejected, .incompatible: queuedMacs[mac.id] = nil
+                            default: busy = true
+                            }
+                        }
                         reasons.append("\(mac.name) is offline.")
                         continue
                     }
-                    do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
-                    catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
-                    try requireDispatch()
                     do {
+                        do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
+                        catch HostAvailability.busy { throw HostAvailability.busy }
+                        catch let error as HostLinkError where error.isConnectionFailure {
+                            try Task.checkCancellation()
+                            throw HostAvailability.retryDispatch(error.localizedDescription)
+                        }
+                        catch {
+                            try Task.checkCancellation()
+                            throw HostAvailability.unavailable(error.localizedDescription)
+                        }
+                        try requireDispatch()
                         return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
                             try requireDispatch()
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
                             try progress(.building(mac.name, mac: mac.id))
                         }
-                    } catch HostAvailability.busy { busy = true }
-                    catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
+                    } catch HostAvailability.busy {
+                        queuedMacs[mac.id] = HostLink.clock.now + RemoteOperation.keepaliveTimeout
+                        busy = true
+                    }
+                    catch HostAvailability.retryDispatch(let reason) {
+                        if canReconnect(mac.id) { busy = true }
+                        reasons.append("\(mac.name): \(reason)")
+                    }
+                    catch HostAvailability.unavailable(let reason) {
+                        queuedMacs[mac.id] = nil
+                        reasons.append("\(mac.name): \(reason)")
+                    }
                 } else {
                     let slot: HostSettingsModel.ArchiveSlot
                     do { slot = try await settings.archiveSlot() }
@@ -122,7 +154,7 @@ struct LocalDistributionService: DistributionService {
                 throw HostSettingsError("No private runner is available for iOS jobs. " + reasons.joined(separator: " "))
             }
             try progress(.waiting(reasons))
-            try await Task.sleep(for: .seconds(3))
+            try await HostLink.clock.sleep(for: .seconds(3))
         }
     }
 
@@ -203,6 +235,9 @@ struct LocalDistributionService: DistributionService {
                 throw error
             }
             if phase.withLock({ $0 != .requesting }) || error is HostAvailability { throw error }
+            if let failure = error as? HostLinkError, failure.isConnectionFailure {
+                throw HostAvailability.retryDispatch(failure.localizedDescription)
+            }
             throw HostAvailability.unavailable(error.localizedDescription)
         }
     }
@@ -256,6 +291,10 @@ extension HostSettingsModel: DistributionHost {
 
     var isRunning: Bool { hostState == .running }
 
+    func requireDistributionAdmission() throws {
+        guard try !isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+    }
+
     func requireAdmin(_ client: UUID) throws {
         guard authorizesClient(client), client == management.hostID ||
                 management.client(client).map(management.isAdmin) == true else {
@@ -303,16 +342,22 @@ extension HostSettingsModel {
         let buildService: URL?
     }
 
+    func requireArchiveAdmission() throws {
+        guard try !isUpdatingHost() else { throw HostAvailability.busy }
+        if isPaused, try installation.updatePauseID() != nil { throw HostAvailability.busy }
+        guard !isPaused, hostState == .running else { throw HostSettingsError("The runner is paused or unavailable.") }
+    }
+
     func archiveSlot() async throws -> ArchiveSlot {
-        guard !isPaused, hostState == .running, let storage = operations.storage else {
-            throw HostSettingsError("The runner is paused or unavailable.")
-        }
+        try requireArchiveAdmission()
+        guard let storage = operations.storage else { throw HostSettingsError("The runner is paused or unavailable.") }
         try await RemoteOperations.requireStorage(storage)
         let admission = RunnerWorkload.simulator.pool(in: pool)
         guard let configuration = try admission.configuration(), configuration.maximumConcurrentJobs > 0 else {
             throw HostSettingsError("The runner has no iOS job slots.")
         }
         guard let slot = try await admission.reserveAvailableSlot() else { throw HostAvailability.busy }
+        try requireArchiveAdmission()
         let developer = try distributionDeveloperDirectory()
         let service = try jobOptions?.swiftBuild?.executable(in: installation.hostRoot)
         return ArchiveSlot(reservation: slot, developer: developer, buildService: service)
@@ -320,7 +365,6 @@ extension HostSettingsModel {
 
     func runArchive(_ job: ArchiveJob, slot: ArchiveSlot, source: URL, result: URL,
                     xcodebuild: String = "/usr/bin/xcodebuild") async throws {
-        guard !isPaused else { throw HostSettingsError("Runner unavailable.") }
         try await operations.withArchiveWorkspace { root, lease in
             do {
                 try await slot.reservation.withDescriptor { descriptor in
@@ -351,6 +395,7 @@ extension HostSettingsModel {
                     let source = folder.appending(path: "Source.tar.gz")
                     let result = folder.appending(path: "Archive.zip")
                     let output = try ArtifactStore.output(source)
+                    try requireArchiveAdmission()
                     try await reply(.archiveEvent(.accepted))
                     accepted = true
                     archivesFromCoordinator += 1

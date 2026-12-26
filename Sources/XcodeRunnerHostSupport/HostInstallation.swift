@@ -26,6 +26,7 @@ package struct HostInstallation: Sendable {
 
     /// The limit a service's pool starts with until its settings change it.
     package static let defaultMaximumConcurrentJobs = 4
+    package static let workflowEngineVersion = "act-0.2.98-xrk9"
 
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit.noindex") }
     /// Runner installations of storage folders whose path contains whitespace.
@@ -58,6 +59,78 @@ package struct HostInstallation: Sendable {
     /// The running service and its runner service helpers hold this lock. It stays outside storage,
     /// so that the service can own its runners while it waits for a storage volume.
     package var ownershipLock: URL { hostRoot.appending(path: "runner-host.lock") }
+    package var updateHandoffLock: URL { hostRoot.appending(path: "host-update-handoff.lock") }
+
+    package enum UpdateHandoffState: Equatable, Sendable {
+        case idle
+        case preparing(UUID)
+        case committed(UUID)
+    }
+
+    package func updateHandoffState() throws -> UpdateHandoffState {
+        let descriptor = open(updateHandoffLock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return .idle }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { close(descriptor) }
+        return try Self.updateHandoffState(descriptor)
+    }
+
+    package func isUpdatingHost() throws -> Bool {
+        if case .committed = try updateHandoffState() { return true }
+        return false
+    }
+
+    private static func updateHandoffState(_ descriptor: Int32) throws -> UpdateHandoffState {
+        var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard query.l_type == F_WRLCK else { return .idle }
+        let contents = try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).readToEnd() ?? Data()
+        guard let id = UUID(uuidString: String(decoding: contents.dropFirst(), as: UTF8.self)) else {
+            throw ConfigurationError.hostUpdate("The host update handoff record is invalid.")
+        }
+        switch contents.first {
+        case 0x50: return .preparing(id)
+        case 0x41: return .committed(id)
+        default: throw ConfigurationError.hostUpdate("The host update handoff phase is invalid.")
+        }
+    }
+
+    /// Use nonblocking attempts so stopping a replacement can cancel its VM monitor.
+    @concurrent package func waitForUpdateHandoffRelease() async throws {
+        let descriptor = open(updateHandoffLock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
+            let code = errno
+            guard code == EWOULDBLOCK || code == EINTR else { throw POSIXError(.init(rawValue: code) ?? .EIO) }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
+    }
+
+    /// Called by the service under its actor and storage lock after its final idle decision.
+    package func commitUpdateHandoff(_ id: UUID) throws {
+        let descriptor = open(updateHandoffLock.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(descriptor) }
+        let state = try Self.updateHandoffState(descriptor)
+        if state == .committed(id) { return }
+        guard state == .preparing(id) else { throw ConfigurationError.hostUpdate("The update receiver no longer owns this handoff.") }
+        // Keep the locked inode. One byte changes the phase without an intermediate unlocked record.
+        var phase: UInt8 = 0x41
+        while true {
+            let written = pwrite(descriptor, &phase, 1, 0)
+            if written == 1 { return }
+            if written == -1 && errno == EINTR { continue }
+            throw POSIXError(.init(rawValue: written == -1 ? errno : EIO) ?? .EIO)
+        }
+    }
+
     /// The storage that the service uses when none was chosen.
     package var defaultStorageDirectory: URL { hostRoot.appending(path: "Storage") }
 
@@ -458,6 +531,19 @@ package struct HostInstallation: Sendable {
         return try operation()
     }
 
+    /// Try a synchronous critical section without blocking an actor on another process.
+    package func withStorageLockIfAvailable<Result>(_ operation: () throws -> Result) throws -> Result? {
+        let descriptors = try storageLockDescriptors()
+        defer { close(descriptors.owned) }
+        while flock(descriptors.locking, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            if code == EWOULDBLOCK { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+        return try operation()
+    }
+
     @concurrent package func withStorageLock<Result: Sendable>(
         _ operation: @Sendable () throws -> Result
     ) async throws -> Result {
@@ -536,6 +622,28 @@ package struct HostInstallation: Sendable {
         try hostedLocations(environment)?.poolDirectory
     }
 
+    /// Retains an existing submitted operation through its command's lifetime. Stale environment
+    /// values do not grant a new command the execution reservation of a finished workflow.
+    package static func hostedOperationLease(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> FileHandle? {
+        guard let path = environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] else { return nil }
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        var retained = false
+        defer { if !retained { close(descriptor) } }
+        var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard query.l_type == F_RDLCK else { return nil }
+        guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        retained = true
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
     static func hostedLocations(_ environment: [String: String]) throws -> (storageDirectory: URL, hostRoot: URL, poolDirectory: URL, isWorkflow: Bool)? {
         let directory = environment["XCODE_RUNNER_HOST_STORAGE_DIRECTORY"]
         let root = environment["XCODE_RUNNER_HOST_ROOT"]
@@ -563,6 +671,7 @@ package struct HostInstallation: Sendable {
         case invalidStorageRecord(URL)
         case wrongVolume(URL)
         case unsafeStorage(String)
+        case hostUpdate(String)
         case invalidBuildServiceRecord(URL)
         case invalidDeveloperDirectoryRecord(URL)
         case alreadyConfigured(URL)
@@ -570,7 +679,7 @@ package struct HostInstallation: Sendable {
 
         package var errorDescription: String? {
             switch self {
-            case .unsafeStorage(let reason): reason
+            case .unsafeStorage(let reason), .hostUpdate(let reason): reason
             case .wrongVolume(let url): "Reconnect the selected storage volume for \(url.path)."
             case .invalidStorageRecord(let url): "Invalid storage configuration at \(url.path(percentEncoded: false))."
             case .invalidBuildServiceRecord(let url): "Invalid build service configuration at \(url.path(percentEncoded: false))."

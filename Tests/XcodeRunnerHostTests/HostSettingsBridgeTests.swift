@@ -1,14 +1,758 @@
 import Foundation
+import Darwin
+import Synchronization
 import RunnerBuildKit
 import Testing
 import XcodeHomeCloudKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
-import XcodeRunnerKit
+import XcodeRunnerHostService
+import XcodeRunnerVM
+@testable import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
+
+private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, removed, attached }
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func anAcceptedRestartKeepsTheUpdateHandoffPending() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
+        settings.hostState = .running
+        settings.restartHost = {}
+        try await settings.pool.configure(maximumConcurrentJobs: 1)
+        let updateID = UUID()
+        #expect(try settings.pauseForUpdate(updateID) == .acquired)
+        guard case .settings = await settings.answer(.restart) else { throw HostLinkError.unexpectedReply }
+        let handoff = settings.installation.updateHandoffLock
+        try Data(("P" + updateID.uuidString).utf8).write(to: handoff)
+        let descriptor = try FileHandle(forUpdating: handoff)
+        defer { try? descriptor.close() }
+        #expect(flock(descriptor.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let status = try await settings.updateStatus(confirming: updateID)
+        #expect(status.pending["restart"] == 1)
+        #expect(!status.ready)
+        #expect(try !settings.isUpdatingHost())
+        try settings.finishUpdate(updateID)
+    }
+
+    @Test func unavailableVMRuntimeIsNotAnErrorOnANativeHost() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let original = HostSettingsReport(settings)
+        var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        let reason = "Public VMs require macOS 27 or later."
+        fields["publicVMUnavailableReason"] = reason
+        let unsupported = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
+        let displayed = PairedMacSettings()
+        displayed.show(unsupported)
+        #expect(displayed.report?.vmError == nil)
+        #expect(unsupported.missingPublicVMDeploymentReason == reason)
+        fields.removeValue(forKey: "publicVMUnavailableReason")
+        let legacy = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(legacy.publicVMUnavailableReason == nil)
+        #expect(legacy.missingPublicVMDeploymentReason == nil)
+    }
+
+    @Test func localBuildsKeepExecutionAvailableUntilTheirSlotContextEnds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let updateID = UUID()
+        let result = await RunnerWorkload.macOS.pool(in: settings.pool).respectingHostUpdates(in: settings.installation.hostRoot)
+            .slotOutcome(requestedAt: Date()) { _ in
+            await MainActor.run {
+                Result<Void, any Error> {
+                    #expect(try settings.pauseForUpdate(updateID) == .waiting)
+                    #expect(try settings.installation.updatePauseID() == nil)
+                    // Even if a slot starts between the pause and the next status scan, the updater releases
+                    // that pause through its existing waitingForExecution path before trying again.
+                    try settings.installation.pauseForUpdate(updateID)
+                    #expect(try settings.updateNeedsExecution())
+                    try settings.finishUpdate(updateID)
+                }
+            }
+        }
+        try result.value.get().get()
+        #expect(result.cleanupErrors.isEmpty)
+        let nextUpdate = UUID()
+        #expect(try settings.pauseForUpdate(nextUpdate) == .acquired)
+        try settings.finishUpdate(nextUpdate)
+    }
+
+    @Test func anUnreadablePairingStoreCannotLeaveAssignmentsWaiting() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let peers = MemorySecretStore()
+        try peers.write(Data("unreadable".utf8))
+        let settings = host(HostInstallation(homeDirectory: root), managedStore: peers)
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try FileManager.default.createDirectory(at: settings.installation.hostRoot, withIntermediateDirectories: true)
+        let saved = """
+        {"running":[{"mac":"\(UUID())","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: "PublicVMRunners.json"))
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An unreadable pairing store left an assignment waiting indefinitely")
+        } catch { #expect(error.localizedDescription.contains("Could not read the paired Macs")) }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func aChangedCoordinatorRoleReportsItsOldRegistrations(publicVM: Bool, local: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let ownerID = local ? hostID : UUID()
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID,
+            coordinator: .init(id: UUID(), name: "New coordinator", key: Data(repeating: 1, count: 32)))))
+        let peers = MemorySecretStore()
+        if !local {
+            try peers.write(JSONEncoder().encode([PairedMac(pairing: .init(id: ownerID, name: "Previous worker", key: Data(repeating: 2, count: 32)), hostID: UUID())]))
+        }
+        let settings = host(HostInstallation(homeDirectory: root), managedStore: peers, managementStore: store)
+        defer { await settings.management.shutDown(); await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try FileManager.default.createDirectory(at: settings.installation.hostRoot, withIntermediateDirectories: true)
+        let saved = """
+        {"running":[{"mac":"\(ownerID)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        let name = publicVM ? "PublicVMRunners.json" : RunnerWorkload.checks.rawValue + "-runners.json"
+        try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: name))
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A former coordinator waited for a native report now sent to its new coordinator")
+        } catch { #expect(error.localizedDescription.contains("former coordinator role")) }
+        await #expect(throws: HostLinkError.rejected) {
+            try await settings.sharedCompilerCache.respond(to: .offer(.init(repository: 1, owner: 2, isPublic: true), []),
+                paired: { true }, ownsRunner: { _, _ in true },
+                reply: { _ in Issue.record("A managed worker accepted a coordinator cache contribution") }, next: { .packageEnd })
+        }
+        #expect(throws: HostSettingsError.self) { _ = try settings.pauseForUpdate(UUID()) }
+        #expect(try settings.installation.updatePauseID() == nil)
+    }
+
+    @Test func aRegistryReadFailureCannotAuthorizeAnEmptyHandoff() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        let record = settings.installation.hostRoot.appending(path: "PublicVMRunners.json")
+        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
+        await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+        #expect(throws: HostSettingsError.self) { _ = try settings.pauseForUpdate(UUID()) }
+        #expect(try settings.installation.updatePauseID() == nil)
+        try FileManager.default.removeItem(at: record)
+        let saved = """
+        {"running":[{"mac":"\(settings.management.hostID)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: record)
+        settings.vmSetup = .init(step: "Attaching image")
+        if let reason = HostSettingsModel.publicVMUnavailableReason {
+            do {
+                _ = try await settings.updateStatus()
+                Issue.record("An unavailable VM runtime was treated as preparation")
+            } catch { #expect(error.localizedDescription.contains(reason)) }
+        } else {
+            #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+    }
+
+    @Test func aPausedHostWaitsForNativeRegistrationRetirement() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.setPaused(true)
+        let saved = """
+        {"running":[{"mac":"\(settings.management.hostID)","number":0},
+         {"id":"\(UUID())","repository":1,"runner":9,"deliveredAt":0,"service":"\(UUID())"}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
+        let jobs = try #require(settings.github.native[.checks])
+        try jobs.restore(in: settings.installation.hostRoot)
+        settings.runnerScanError = "Could not scan native runner folders."
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 0, checkJobs: 1))
+        let running = try #require(try await RunnerWorkload.checks.pool(in: settings.pool).reserveAvailableSlot())
+        #expect(try await settings.updateStatus().pending["nativeJobs"] == 1)
+        try await running.withDescriptor { _ in }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An unreadable local runner inventory left restored registrations waiting indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Local native GitHub assignments"))
+            #expect(error.localizedDescription.contains("Could not scan native runner folders"))
+        }
+        #expect(try settings.installation.updatePauseID() == nil)
+        settings.runnerScanError = nil
+        #expect(try await settings.updateStatus().pending["restoredLocalAssignments"] == 1)
+        _ = try await settings.github.nativePlan(.init(service: UUID(), labels: [:]), from: settings.management.hostID)
+        #expect(jobs.activeAssignmentCount == 0)
+        #expect(try settings.pauseForUpdate(UUID()) == .acquired)
+    }
+
+    @Test func handoffExpiresAnUnmonitoredSubmission() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let activities = RunActivityCounter()
+        let settings = HostLink.$clock.withValue(clock) { host(HostInstallation(homeDirectory: root), beginActivity: activities.begin) }
+        defer { await closeAuditLogs(settings) }
+        try FileManager.default.createDirectory(at: settings.installation.hostRoot, withIntermediateDirectories: true)
+        settings.hostState = .running
+        try settings.management.prepareLocalSubmission()
+        try Data(("A" + UUID().uuidString).utf8).write(to: settings.installation.updateHandoffLock)
+        let descriptor = try FileHandle(forUpdating: settings.installation.updateHandoffLock)
+        defer { try? descriptor.close() }
+        #expect(flock(descriptor.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                        submission: .init(id: UUID(), requestedAt: .now))
+        try await settings.dispatch(operation, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+            guard case .operation(.busy) = answer else { throw HostLinkError.unexpectedReply }
+        })
+        #expect(activities.active == 1)
+        try await clock.waitForTimer(after: .seconds(5))
+        clock.advance(by: .seconds(5))
+        try await waitForObservation { activities.active == 0 }
+    }
+
+    @Test func updateHandoffIgnoresQueuedWorkAndEndsWithItsLock() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
+        settings.hostState = .running
+        var restarts = 0
+        settings.restartHost = { restarts += 1 }
+        try settings.management.prepareLocalSubmission()
+        try await settings.pool.configure(maximumConcurrentJobs: 1)
+        let (server, bridge) = serve(settings)
+        defer { server.stop() }
+        let vm = PublicRunnerControls(installation: settings.installation)
+        let updateID = UUID()
+        guard case .updatePause(let firstPause) = try await bridge.request(.pauseForUpdate(updateID)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(firstPause == .acquired)
+        let competingID = UUID()
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(competingID)) }
+        #expect(try settings.installation.updatePauseID() == updateID)
+        _ = try await bridge.request(.finishUpdate(competingID))
+        #expect(try settings.installation.updatePauseID() == updateID)
+        let waiter = try await settings.pool.enqueue(requestedAt: .now)
+        defer { try? waiter.withdraw() }
+        guard case .updateStatus(let waiting) = try await bridge.request(.getUpdateStatus) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(waiting.ready)
+        #expect(waiting.hostState == "Running")
+        let preparing = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let temporaryPause = Mutex(false)
+        let (received, receipt) = AsyncStream<Void>.makeStream()
+        let (release, finished) = AsyncStream<Void>.makeStream()
+        let dispatching = Task {
+            defer { receipt.finish() }
+            try await settings.dispatch(preparing, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                        next: { throw HostLinkError.unexpectedReply }, reply: { reply in
+                guard case .operation(.busy) = reply else { return }
+                temporaryPause.withLock { $0 = true }
+                receipt.yield()
+                for await _ in release { break }
+            })
+        }
+        defer { finished.finish(); dispatching.cancel() }
+        for await _ in received { break }
+        #expect(temporaryPause.withLock { $0 })
+        let whileQueued = try await settings.updateStatus()
+        #expect(whileQueued.pending["forwardings"] == 0)
+        #expect(whileQueued.ready)
+        finished.yield()
+        try await dispatching.value
+        guard case .updateHealth(let health) = try await bridge.request(.getUpdateHealth) else { throw HostLinkError.unexpectedReply }
+        #expect(health.hostState == "Running" && health.updatePauseID == updateID)
+        guard case .updatePause(let changed) = try await bridge.request(.pauseForUpdate(updateID)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(changed == .acquired)
+        try Data(("P" + updateID.uuidString).utf8).write(to: settings.installation.updateHandoffLock)
+        let descriptor = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(descriptor >= 0)
+        defer { close(descriptor) }
+        #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
+        #expect(try !settings.isUpdatingHost())
+        let storageLock = open(settings.installation.hostRoot.appending(path: "storage.lock").path, O_RDWR | O_CLOEXEC)
+        #expect(storageLock >= 0)
+        defer { close(storageLock) }
+        #expect(flock(storageLock, LOCK_EX | LOCK_NB) == 0)
+        let storageAvailable = try settings.installation.withStorageLockIfAvailable { true }
+        #expect(storageAvailable == nil)
+        guard case .updateStatus(let busyStorage) = try await bridge.request(.confirmUpdateHandoff(updateID)) else { throw HostLinkError.unexpectedReply }
+        #expect(busyStorage.readiness == .draining)
+        #expect(busyStorage.pending["storageConfiguration"] == 1)
+        #expect(try !settings.isUpdatingHost())
+        guard case .updateHealth = try await bridge.request(.getUpdateHealth) else { throw HostLinkError.unexpectedReply }
+        #expect(flock(storageLock, LOCK_UN) == 0)
+        guard case .updateStatus(let committed) = try await bridge.request(.confirmUpdateHandoff(updateID)) else { throw HostLinkError.unexpectedReply }
+        #expect(committed.ready)
+        #expect(try settings.installation.updateHandoffState() == .committed(updateID))
+        #expect(try settings.isUpdatingHost())
+        #expect(!settings.canRestart)
+        settings.restart()
+        #expect(restarts == 0)
+        guard case .refused(let restart) = await settings.answer(.restart) else { throw HostLinkError.unexpectedReply }
+        #expect(restart.contains("updated"))
+        let cancelledWait = Task { try await settings.installation.waitForUpdateHandoffRelease() }
+        cancelledWait.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelledWait.value }
+        #expect(try settings.isUpdatingHost())
+        try settings.management.prepareLocalSubmission()
+        let operatorID = CoordinatorSource.local(settings).submitterID
+        try await settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) { response in
+            if case .refused(let reason) = response { #expect(reason.contains("updated")) }
+            else { Issue.record("A new distribution request was admitted during handoff") }
+        }
+        do {
+            _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
+            Issue.record("A local upload was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        settings.github.storageIsReady = true
+        let download = GitHubRunnerDownload(filename: "runner.tar.gz", downloadURL: URL(string: "https://example.invalid/runner.tar.gz")!, sha256Checksum: "checksum")
+        guard case .refused(let runnerChange) = await settings.github.answer(.prepareArchive(download)) else { throw HostLinkError.unexpectedReply }
+        #expect(runnerChange.contains("updated"))
+        do {
+            _ = try await settings.repositoryEntries(.init(repository: .init(id: 1, fullName: "owner/Project"), kind: .variable, action: .set("REGION", "value", replacing: false)))
+            Issue.record("Repository environment edits were admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        await #expect(throws: CancellationError.self) {
+            try await settings.github.servePackage(.init(repository: "owner/Package", operation: .refs, protocolV2: false, gzip: false),
+                                                  reply: { _ in Issue.record("A package transfer started during handoff") }, next: { .packageEnd })
+        }
+        #expect(throws: HostSettingsError.self) { try settings.management.waitToPair(as: .client) }
+        await #expect(throws: (any Error).self) {
+            try await settings.sharedCompilerCache.respond(to: .offer(.init(repository: 1, owner: 42, isPublic: true), []),
+                                                          paired: { true }, ownsRunner: { _, _ in true },
+                                                          reply: { _ in Issue.record("A contribution started during committed handoff") },
+                                                          next: { .packageEnd })
+        }
+        await #expect(throws: HostSettingsError.self) { try await settings.managedMacs.pair(at: .hostPort(host: "127.0.0.1", port: 1)) }
+        settings.github.signIn(opensBrowser: false)
+        #expect(!settings.github.isConnecting)
+        #expect(settings.github.errorMessage?.contains("updated") == true)
+        do {
+            _ = try await settings.saveJobOptions(.init(swiftBatching: .fixed(10)))
+            Issue.record("Job defaults changed during committed handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
+            _ = try await settings.configureReleaseCloud(.enable)
+            Issue.record("Cloud key recovery was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
+            _ = try await settings.manageReleaseKeys(.list)
+            Issue.record("Local key management was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
+            _ = try await settings.installation.requestStorageDirectory(root)
+            Issue.record("A direct settings/MCP storage change was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        settings.runnerDraft.storageDirectory = root.appending(path: "New native storage").path
+        await settings.saveStorageSelection()
+        #expect(settings.runnerDraft.errors[.storage] != nil)
+        #expect(try settings.installation.requestedStorageDirectory() == nil)
+        settings.setPaused(false)
+        #expect(settings.isPaused)
+        #expect(HostSettingsReport(settings).savedPaused == false)
+        #expect(!settings.savedPaused)
+        let preferences = HostSettingsService(installation: settings.installation, hostRequest: bridge.request)
+        let resumed = try await preferences.update(.paused(false))
+        #expect(resumed.settings.first?.value == .bool(false))
+        #expect(resumed.settings.first?.activeValue == .bool(true))
+        #expect(throws: PublicRunnerControls.Paused.self) { try vm.checkAdmission() }
+        do {
+            _ = try await settings.simulatorRuntimes.answer(.install(.init(platform: .iOS, version: "26.5")), settings: settings)
+            Issue.record("A runtime installation started during handoff")
+        } catch HostAvailability.busy { }
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let busy = Mutex(false)
+        try await settings.dispatch(operation, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { reply in
+            if case .operation(.busy) = reply { busy.withLock { $0 = true } }
+        })
+        #expect(busy.withLock { $0 })
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = UUID()
+        let (confirmed, confirmation) = AsyncStream<Void>.makeStream()
+        let hold = Task {
+            try await settings.operations.holdSubmission(submission.id, from: settings.management.hostID, token: token,
+                next: { try await Task.sleep(for: .seconds(90)); return .operation(.keepalive) }, reply: { answer in
+                    if case .completed = answer { confirmation.finish() }
+                })
+        }
+        defer { hold.cancel(); _ = await hold.result }
+        for await _ in confirmed {}
+        let queuedOperation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                              submission: submission, submissionHold: token)
+        try await settings.dispatch(queuedOperation, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+            guard case .operation(.busy) = answer else { throw HostLinkError.unexpectedReply }
+        })
+        let remote = PairedMac(pairing: .init(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let submitted = ClientJobs().submit(RunPlan(), to: remote, installation: settings.installation)
+        #expect(submitted.task == nil)
+        #expect(submitted.issue != nil)
+        #expect(flock(descriptor, LOCK_UN) == 0)
+        #expect(flock(descriptor, LOCK_SH | LOCK_NB) == 0)
+        #expect(try !settings.isUpdatingHost())
+        #expect(flock(descriptor, LOCK_UN) == 0)
+        #expect(settings.isPaused)
+        _ = try await bridge.request(.setPaused(true))
+        #expect(HostSettingsReport(settings).savedPaused == true)
+        #expect(settings.savedPaused)
+        _ = try await bridge.request(.finishUpdate(updateID))
+        #expect(settings.isPaused)
+        #expect(try settings.installation.updatePauseID() == nil)
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(updateID)) }
+        _ = try await bridge.request(.setPaused(false))
+        #expect(!settings.isPaused)
+        settings.storagePreparationIsTakingLonger()
+        #expect(try await settings.updateStatus().pending["nativeStorage"] == 1)
+        #expect(try await settings.updateStatus().readiness == .draining)
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
+        settings.hostState = .running
+        let target = root.appending(path: "Pending native storage")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        _ = try await settings.installation.requestStorageDirectory(target)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("The updater used a cached native storage selection")
+        } catch { #expect(error.localizedDescription.contains("saved native storage")) }
+    }
+
+    @Test func updateReadinessProtectsManagedRunnerTransfersAndExecutionLeases() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try await settings.pool.configure(maximumConcurrentJobs: 1)
+        let (server, bridge) = serve(settings)
+        defer { server.stop() }
+        _ = try await bridge.request(.setPaused(true))
+        let reservation = try #require(try await settings.pool.reserveAvailableSlot())
+        try await reservation.withDescriptor { _ in
+            let status = try await settings.updateStatus()
+            #expect(status.pending["nativeJobs"] == 1)
+            #expect(!status.ready)
+        }
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, client: .init(id: UUID(), name: "Client", key: Data()))
+        settings.operations.history.begin(run)
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 0)
+        settings.operations.history.record(.operation(.accepted(checkoutDirectory: "/checkout", outputDirectory: "/output", runner: "Other Mac")), for: run.id, runnerID: UUID())
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 1)
+        settings.operations.history.record(.operation(.exited(0)), for: run.id)
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 1)
+        settings.operations.history.record(.operation(.finished(cleanupWarning: nil)), for: run.id)
+        #expect(try await settings.updateStatus().pending["routedRuns"] == 0)
+        let image = root.appending(path: "Image")
+        try FileManager.default.createDirectory(at: image, withIntermediateDirectories: true)
+        for name in ["HardwareModel", "MachineID", "AuxiliaryStorage", "System.asif", "Cache.asif"] {
+            try Data(name.utf8).write(to: image.appending(path: name))
+        }
+        let storage = try VMStorage(initial: image, record: root.appending(path: "vm-storage.json"))
+        let controls = PublicRunnerControls(installation: settings.installation, storage: storage, guestCleanup: settings.vmGuestCleanup)
+        settings.vmControls = controls
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: image, slot: 1)
+        recordCleanup(.failure(HostSettingsError("The disposable guest disk is still busy.")))
+        settings.vmControls = nil
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A failed guest cleanup was treated as an idle VM")
+        } catch { #expect(error.localizedDescription.contains("guest disk")) }
+        settings.vmControls = controls
+        controls.activeGuestSlots.insert(1)
+        recordCleanup(.success(()))
+        let recovering = try await settings.updateStatus()
+        #expect(recovering.pending["vmWorkers"] == 1)
+        #expect(recovering.pending["vmCleanup"] == 0)
+        controls.activeGuestSlots.remove(1)
+        let candidate = root.appending(path: "Candidate")
+        try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        let candidateCleanup = try settings.vmGuestCleanup.observer(imageRoot: candidate, slot: 1)
+        candidateCleanup(.failure(HostSettingsError("Candidate cleanup failed.")))
+        recordCleanup(.success(()))
+        #expect(settings.vmGuestCleanup.failures.count == 1)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("Cleanup of another image cleared a candidate's failed cleanup")
+        } catch { #expect(error.localizedDescription.contains("Candidate cleanup")) }
+        candidateCleanup(.success(()))
+        #expect(try await settings.updateStatus().pending["vmCleanup"] == 0)
+        try storage.request(root.appending(path: "Moved image").path)
+        #expect(try await settings.updateStatus().pending["vmStorageMove"] == 1)
+        await storage.moveIfNeeded { _, _ in
+            let copying = try await settings.updateStatus()
+            #expect(copying.pending["vmWorkers"] == 0)
+            #expect(copying.pending["vmStorageMove"] == 1)
+            #expect(!copying.ready)
+        }
+        #expect(storage.status(volumes: nil).error == nil)
+        #expect(try await settings.updateStatus().pending["vmStorageMove"] == 0)
+        try storage.request(root.appending(path: "Unsaved move").path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+        await storage.moveIfNeeded { _, _ in throw HostSettingsError("Verification failed.") }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        #expect(storage.pending == nil && storage.saveFailure != nil)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An uncleared on-disk VM move was treated as drained")
+        } catch { #expect(error.localizedDescription.contains("unsaved VM storage")) }
+        try Data(("A" + UUID().uuidString).utf8).write(to: settings.installation.updateHandoffLock)
+        let handoff = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(handoff >= 0)
+        defer { close(handoff) }
+        #expect(flock(handoff, LOCK_EX | LOCK_NB) == 0)
+        await controls.apply(.init(id: UUID(), operation: .saveStorage(directory: root.appending(path: "Another image").path)))
+        #expect(controls.receipt?.error != nil)
+        #expect(storage.pending == nil)
+    }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    @Test func initialVMRepositoryRestorationIsNotAnEmptySelection() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.maximumVMCount = 1
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let controls = PublicRunnerControls(installation: settings.installation)
+        controls.attach(to: settings, count: 1)
+        settings.vmControls = controls
+        let saved = """
+        {"running":[{"mac":"\(settings.management.hostID)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        try settings.github.dispatch.restore(in: root)
+        #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        controls.update(.init(repositories: [], listening: [], readySlots: [], errors: [:], completed: [], withdrawn: [], isRestoringRepositories: true))
+        #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        controls.update(.init(repositories: [], listening: [], readySlots: [], errors: [:], completed: [], withdrawn: []))
+        await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+    }
+
+    @available(macOS 27, *)
+    @Test(arguments: FailedVMImageChange.allCases)
+    private func verificationCleanupFailureStaysWithTheImage(change: FailedVMImageChange) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let directory = root.appending(path: "Verification image")
+        let guest = directory.appending(path: VMGuestInfo.directoryName(1))
+        try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
+        for name in ["HardwareModel", "System.asif"] { try Data(name.utf8).write(to: directory.appending(path: name)) }
+        var image: VMImage? = try VMImage(root: directory)
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        await #expect(throws: (any Error).self) {
+            try await VMWorker.verify(try #require(image), cleanedUp: { recordCleanup($0.map { _ in () }) })
+        }
+        #expect(FileManager.default.fileExists(atPath: guest.path))
+        #expect(settings.vmGuestCleanup.failures.count == 1)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A verification cleanup failure disappeared before VM service attachment")
+        } catch { #expect(error.localizedDescription.contains("cleanup needs recovery")) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        settings.recoverVMGuestCleanupForUpdate()
+        #expect(settings.vmGuestCleanup.failures.count == 1)
+        #expect(FileManager.default.fileExists(atPath: guest.path))
+        if change == .attached {
+            let attached = try #require(image)
+            let controls = PublicRunnerControls(installation: settings.installation)
+            controls.recoverGuestCleanup = { settings.vmGuestCleanup.recoverFailures(holding: attached, checking: {}) }
+            settings.vmControls = controls
+            settings.recoverVMGuestCleanupForUpdate()
+            #expect(settings.vmGuestCleanup.failures.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: guest.path))
+            #expect(throws: HostSettingsError.self) { _ = try VMFiles.lock(directory) }
+            controls.recoverGuestCleanup = nil
+            return
+        }
+        image = nil
+        let remainingGuest: URL
+        switch change {
+        case .removed:
+            try FileManager.default.removeItem(at: directory)
+            remainingGuest = guest
+        case .renamed:
+            let renamed = root.appending(path: "Renamed image")
+            try FileManager.default.moveItem(at: directory, to: renamed)
+            remainingGuest = renamed.appending(path: VMGuestInfo.directoryName(1))
+        case .abandoned:
+            // A failed storage move has already removed the trusted template files.
+            for name in ["HardwareModel", "System.asif", "VM.lock"] {
+                let file = directory.appending(path: name)
+                if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            }
+            remainingGuest = guest
+        case .attached: return
+        }
+        _ = try settings.pauseForUpdate(UUID())
+        if change == .removed {
+            #expect(settings.vmGuestCleanup.failures.count == 1)
+            await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+        } else {
+            #expect(settings.vmGuestCleanup.failures.isEmpty)
+        }
+        #expect(!FileManager.default.fileExists(atPath: remainingGuest.path))
+    }
+
+    @available(macOS 27, *)
+    @Test func invalidTemplateDoesNotBecomeADeferredCleanupRequest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let guest = root.appending(path: VMGuestInfo.directoryName(1))
+        try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
+        let image = try VMImage(root: root)
+        #expect(throws: HostSettingsError.self) { try settings.vmGuestCleanup.discardInterruptedGuest(in: image, slot: 1) }
+        let cleanup = try settings.vmGuestCleanup.observer(imageRoot: root, slot: 1)
+        await #expect(throws: HostSettingsError.self) {
+            try await VMWorker.verify(image, cleanedUp: { cleanup($0.map { _ in () }) })
+        }
+        #expect(settings.vmGuestCleanup.failures.isEmpty)
+        _ = try settings.pauseForUpdate(UUID())
+        #expect(FileManager.default.fileExists(atPath: guest.path))
+    }
+
+    @available(macOS 27, *)
+    @Test func updateReportsRestoredVMsWhoseSlotsCannotReconcile() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.maximumVMCount = 2
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let deploymentID = UUID()
+        let savedDeployment = VMDeployment(initial: root.appending(path: "Image"), repositoryID: nil, coordinator: nil, pairing: deploymentID)
+        try JSONEncoder().encode(savedDeployment).write(to: settings.installation.hostRoot.appending(path: "public-vm.json"))
+        let controls = PublicRunnerControls(installation: settings.installation, pairingID: deploymentID)
+        controls.attach(to: settings, count: 2)
+        settings.vmControls = controls
+        for (slot, paused, sharedLimit, count, emptyRepositories, hostPaused) in [(1, true, nil as Int?, 1, false, false), (2, false, nil, 1, false, false), (1, false, 0, 1, false, false), (1, false, nil, 1, true, false), (2, false, 1, 2, false, false), (1, false, nil, 1, false, true)] {
+            try await settings.pool.configureHosted(.init(maximumConcurrentJobs: sharedLimit ?? 1, vmCount: count, shareSimulatorSlots: sharedLimit != nil))
+            controls.update(.init(repositories: emptyRepositories ? [] : [.init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public")],
+                                  listening: [], readySlots: [], errors: [:], completed: [], withdrawn: []))
+            let saved = """
+            {"running":[{"mac":"\(deploymentID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
+             "removals":{},"scaleSets":{"1":"coordinator"}}
+            """
+            try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+            try settings.github.dispatch.restore(in: root)
+            settings.setPaused(hostPaused)
+            settings.vmControls = nil
+            #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+            settings.vmSetup = .init()
+            await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+            settings.vmSetup = .init(step: "Attaching image")
+            #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+            settings.vmSetup = nil
+            settings.vmControls = controls
+            await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
+            let unrelated = PublicVMSlot(slot == 1 ? 2 : 1, controls: controls)
+            try await unrelated.withFreshGuest {
+                do {
+                    _ = try await settings.updateStatus()
+                    Issue.record("An unrelated idle guest hid an unavailable restored VM slot")
+                } catch { #expect(error.localizedDescription.contains("public VM")) }
+                if sharedLimit == 1, slot == 2 {
+                    try await unrelated.claim(1, name: "owner/Public")
+                    try unrelated.consume(1)
+                    unrelated.release()
+                    #expect(controls.activeSlots.contains(1))
+                    #expect(unrelated.report?.state == .finishing)
+                    #expect(try await settings.updateStatus().pending["vmWorkers"] == 1)
+                }
+            }
+            #expect(controls.activeSlots.isEmpty)
+            let reconciling = PublicVMSlot(slot, controls: controls)
+            try await reconciling.withFreshGuest {
+                let status = try await settings.updateStatus()
+                #expect(status.pending["vmWorkers"] == 1)
+            }
+            #expect(try settings.updateHealth().hostState == "Running")
+        }
+        let orphan = """
+        {"running":[{"mac":"\(UUID())","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(orphan.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        try settings.github.dispatch.restore(in: root)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An assignment from a removed public VM pairing waited indefinitely")
+        } catch { #expect(error.localizedDescription.contains("removed pairings")) }
+    }
+
+    #endif
+
+    @Test func updateReportsCleanupThatCannotFinishWithoutIntervention() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let images = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup/Images")
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        for name in [".DS_Store", UUID().uuidString] { try Data("unrelated".utf8).write(to: images.appending(path: name)) }
+        #expect(try await settings.updateStatus().pending["cleanupRecords"] == 0)
+        let record = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup").appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
+        let lease = open(record.appending(path: "lease").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(lease >= 0)
+        defer { close(lease) }
+        #expect(flock(lease, LOCK_SH | LOCK_NB) == 0)
+        #expect(try await settings.updateStatus().pending["cleanupRecords"] == 1)
+        #expect(flock(lease, LOCK_UN) == 0)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An orphaned cleanup receipt was treated as work that would finish itself")
+        } catch {
+            #expect(error.localizedDescription.contains(record.path))
+        }
+        try FileManager.default.removeItem(at: record)
+        settings.storagePreparationFailed(CocoaError(.fileReadCorruptFile))
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A terminated storage preparation was treated as work that would finish itself")
+        } catch { #expect(error.localizedDescription.contains("preparation failure")) }
+    }
+
     @Test func knownServiceStatesKeepTheirWireNames() throws {
         let hosts: [(HostState, String)] = [
             (.starting, "Starting"), (.preparingStorage, "Preparing storage"),
@@ -838,11 +1582,13 @@ struct HostSettingsBridgeTests {
         await host.managedMacs.shutDown()
     }
 
-    private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Coordinator") -> HostSettingsModel {
+    private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Coordinator",
+                      beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
+                      managedStore: MemorySecretStore = MemorySecretStore(), managementStore: MemorySecretStore = MemorySecretStore()) -> HostSettingsModel {
         HostSettingsModel(
             installation: installation, github: github,
-            management: HostManagement(store: MemorySecretStore(), name: name, advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .coordinator, browses: false)
+            management: HostManagement(store: managementStore, name: name, advertises: false),
+            managedMacs: PairedMacs(store: managedStore, name: name, role: .coordinator, browses: false), beginActivity: beginActivity
         )
     }
 

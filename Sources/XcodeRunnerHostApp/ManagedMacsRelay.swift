@@ -52,7 +52,7 @@ extension RunnerSlots {
         if host.isPaused || host.hostState != .running || host.activeStorageDirectory == nil {
             let reason = host.isPaused ? nil : (host.storageError ?? host.hostState.rawValue)
             return Self(state: host.isPaused ? "paused" : "unavailable", limit: limit, active: active,
-                              waiting: waiting, reason: reason, workloads: slots.workloads)
+                              waiting: waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
         return slots
     }
@@ -336,6 +336,9 @@ final class ManagedMacsRelay {
 
         var registrationsChanged = false
         do {
+            if request.isChange {
+                try host.requireConfigurationAdmission()
+            }
             switch request {
             case .listRunners:
                 async let peers = macs.readRunnerSlots()

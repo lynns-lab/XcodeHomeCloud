@@ -260,6 +260,15 @@ final class GitHubHostSettings {
     let reservations = GitHubJobReservations()
     private var isShuttingDown = false
     var storageIsReady = false
+    private var configurationOperations = 0
+    private(set) var activePackageTransfers = 0
+    var configurationWorkForUpdate: Int {
+        (isBusy || isLoadingRepositories ? 1 : 0) + configurationOperations
+    }
+
+    private func requireConfigurationAdmission() throws {
+        try management?.settings?.requireConfigurationAdmission()
+    }
 
     /// Connection, selection, and registration updates serialize changes to the saved GitHub settings.
     var isBusy: Bool { isRestoring || accountChange != nil || isSynchronizing || isSavingSelection }
@@ -306,6 +315,7 @@ final class GitHubHostSettings {
 
     /// An unreadable file may still list repositories whose runners need to be removed.
     private func updateConfiguration(_ update: (inout GitHubHostConfiguration) throws -> Void) throws {
+        try requireConfigurationAdmission()
         if let configurationReadError { throw HostSettingsError(configurationReadError) }
         var next = configuration
         try update(&next)
@@ -478,6 +488,8 @@ final class GitHubHostSettings {
 
     /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A client opens it on its own Mac.
     func signIn(opensBrowser: Bool = true) {
+        do { try requireConfigurationAdmission() }
+        catch { actionError = error.localizedDescription; return }
         guard !isBusy else { return }
         let operation = AuditOperation.current ?? .init()
         management?.settings?.recordChange("github.signIn", "requested", operation: operation.id)
@@ -535,6 +547,10 @@ final class GitHubHostSettings {
     }
 
     func signOut(confirmedLogin: String?) async {
+        do { try requireConfigurationAdmission() }
+        catch { actionError = error.localizedDescription; return }
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         guard canDisconnect else {
             actionError = Self.busy.localizedDescription
             return
@@ -557,6 +573,8 @@ final class GitHubHostSettings {
     }
 
     func reloadRepositories() async {
+        do { try requireConfigurationAdmission() }
+        catch { actionError = error.localizedDescription; return }
         guard canReloadRepositories else { return }
         if account == nil {
             readConfiguration()
@@ -689,6 +707,7 @@ final class GitHubHostSettings {
 
     /// Reserves registration management. A retry uses the coordinator's saved selection, including edits from another Mac.
     private func beginSelectionUpdate(_ selectedIDs: Set<Int>?) throws {
+        try requireConfigurationAdmission()
         guard !isShuttingDown else { throw HostSettingsError("XcodeHomeRunner is stopping.") }
         guard !isBusy, !isLoadingRepositories else { throw Self.busy }
         if let selectedIDs { try saveSelection(selectedIDs) }
@@ -801,6 +820,11 @@ final class GitHubHostSettings {
         defer {
             if AuditOperation.current != nil { audit?.recordChange("github.synchronize", result) }
         }
+        do {
+            if try installation.isUpdatingHost() { try await installation.waitForUpdateHandoffRelease() }
+            try Task.checkCancellation()
+        } catch is CancellationError { return }
+        catch { registrationError = error.localizedDescription; return }
         guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isRestoring, accountChange == nil else { return }
         guard management?.coordinator == nil else {
             runnerStatuses = []
@@ -997,6 +1021,13 @@ final class GitHubHostSettings {
             }
         }
         do {
+            let changes: Bool
+            switch request {
+            case .hostName, .inventory: changes = false
+            default: changes = true
+            }
+            if changes { try requireConfigurationAdmission(); configurationOperations += 1 }
+            defer { if changes { configurationOperations -= 1 } }
             return try await provisioner.perform { mac in
                 switch request {
                 case .hostName: return .hostName(try await mac.hostName())
@@ -1050,6 +1081,9 @@ final class GitHubHostSettings {
     }
 
     func setCacheBranch(_ value: String?, repository: Int, login: String) async throws {
+        try requireConfigurationAdmission()
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         let branch = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !branch.isEmpty {
             let check = try await Subprocess.run(.path("/usr/bin/git"), arguments: ["check-ref-format", "--branch", branch],
@@ -1816,7 +1850,21 @@ extension GitHubHostSettings {
     }
 
     func publicPlan(for mac: UUID) -> PublicRunnerPlan {
-        dispatch.plan(selectedPublicRepositories, for: mac)
+        var plan = dispatch.plan(selectedPublicRepositories, for: mac)
+        plan.isRestoringRepositories = !hasRestored ? true : nil
+        return plan
+    }
+
+    func restoreJobQueuesForUpdate() throws {
+        for jobs in jobQueues {
+            do { try jobs.restoreIfNeeded(in: installation.hostRoot) }
+            catch {
+                throw HostSettingsError("Could not restore GitHub assignments for \(jobs.workload?.rawValue ?? "public VMs"): \(error.localizedDescription) Resolve the saved runner registry before updating.")
+            }
+        }
+        if let coordinator = management?.coordinator, jobQueues.contains(where: { !$0.assignedMacs.isEmpty }) {
+            throw HostSettingsError("This Mac is now managed by \(coordinator.name), but still owns GitHub registrations from its former coordinator role. Reconcile those registrations on this Mac before updating.")
+        }
     }
 
     func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {
@@ -2060,6 +2108,10 @@ extension GitHubHostSettings {
         _ fetch: PackageFetch, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest
     ) async throws {
+        // Close before acknowledgment so the runner can reconnect without replaying a Git body.
+        if try management?.settings?.isUpdatingHost() == true { throw CancellationError() }
+        activePackageTransfers += 1
+        defer { activePackageTransfers -= 1 }
         if let packageAccess, !(await packageAccess.isRunning) { await preparePackageAccess() }
         guard management?.coordinator == nil, Checkout.validRepository(fetch.repository) else {
             throw HostSettingsError("The coordinator cannot process this package request.")

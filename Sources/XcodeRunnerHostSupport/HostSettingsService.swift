@@ -298,7 +298,7 @@ package struct HostSettingsService: Sendable {
                     settings: [Self.repositorySetting(saved, editable: true)], errors: errors
                 )
             case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
-            case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The service did not return the saved repository selection.")
+            case .saved, .cleanupFailed, .vmCapacity, .updateStatus, .updateHealth, .updatePause: throw HostSettingsError("The service did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
             _ = try await send(.updateRunnerLabels(labels))
@@ -425,7 +425,8 @@ package struct HostSettingsService: Sendable {
             key: "paused", scope: .paused, type: "boolean", defaultValue: .bool(false), constraints: [:], choices: [],
             appliesAt: "afterRunningJobs"
         )
-        item.value = .bool(installation.isPaused())
+        item.value = .bool(installation.savedPaused)
+        item.activeValue = .bool(installation.isPaused())
         return item
     }
 

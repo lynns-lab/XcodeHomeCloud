@@ -22,7 +22,10 @@ extension HostSettingsModel {
     }
 
     func configureReleaseCloud(_ action: ReleaseCloudAction) async throws -> ReleaseKeyReport {
-        try await AuditOperation.$current.withValue(.init()) {
+        guard try !isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+        signingRequests += 1
+        defer { signingRequests -= 1 }
+        return try await AuditOperation.$current.withValue(.init()) {
             let steps = Mutex<[ReleaseKeychain.RecoveryStep]>([])
             var outcome = "refused"
             defer {
@@ -54,6 +57,9 @@ extension HostSettingsModel {
     }
 
     func manageReleaseKeys(_ request: ReleaseKeyRequest, from client: UUID? = nil) async throws -> ReleaseKeyReport {
+        guard try !isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+        signingRequests += 1
+        defer { signingRequests -= 1 }
         @MainActor func checkAccess() throws {
             try management.restorePairingsIfNeeded()
             guard management.coordinator == nil, client.map({ id in
@@ -228,6 +234,8 @@ extension HostSettingsModel {
     }
 
     func repositoryEntries(_ request: RepositoryEnvironmentRequest, from client: UUID? = nil) async throws -> [RepositoryEntry] {
+        if request.isChange { try requireConfigurationAdmission(); configurationOperations += 1 }
+        defer { if request.isChange { configurationOperations -= 1 } }
         var outcome = "refused"
         defer {
             if let fields = request.action.audit(kind: request.kind, store: "coordinator") {

@@ -840,13 +840,20 @@ enum HostLink {
     /// - Parameter version: The version of this Mac's messages.
     static func exchange<Result: Sendable>(
         with endpoint: NWEndpoint, key: SymmetricKey, identity: String, version: Int = version, forOperation: Bool = false,
+        authenticationDeadline: ContinuousClock.Instant? = nil,
         _ body: @escaping @Sendable (Exchange) async throws -> Result
     ) async throws -> Result {
         let connection = NetworkConnection(to: endpoint) {
             clientTLS(operation: forOperation)
         }
         return try await whileConnected(connection, waitForPath: forOperation) { connection in
-            try await authenticate(connection, key: key, identity: identity, as: .client, version: version)
+            if let authenticationDeadline {
+                try await before(authenticationDeadline) {
+                    try await authenticate(connection, key: key, identity: identity, as: .client, version: version)
+                }
+            } else {
+                try await authenticate(connection, key: key, identity: identity, as: .client, version: version)
+            }
             let messages = Messages<HostLinkRequest, HostLinkReply>(authenticated: connection)
             return try await body(Exchange(
                 send: { request in

@@ -5,6 +5,17 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
+extension HostSettingsModel {
+    nonisolated static var publicVMUnavailableReason: String? {
+        #if arch(arm64)
+        if #available(macOS 27, *) { return nil }
+        return "Public VMs require macOS 27 or later."
+        #else
+        return "Public macOS VMs require Apple silicon."
+        #endif
+    }
+}
+
 struct VMSetupStatus: Codable, Equatable, Sendable {
     var step: String?
     var directory: String?
@@ -224,12 +235,14 @@ extension VMDeployment {
         let deployment: VMDeployment
         let storage: VMStorage
         let image: VMImage
+        private let guestCleanup: VMGuestCleanup
         private let files: [String: VMFiles.InputFileState]
 
-        init(deployment: VMDeployment, storage: VMStorage, image: VMImage) throws {
+        init(deployment: VMDeployment, storage: VMStorage, image: VMImage, guestCleanup: VMGuestCleanup) throws {
             self.deployment = deployment
             self.storage = storage
             self.image = image
+            self.guestCleanup = guestCleanup
             files = try Self.snapshot(in: image.root)
         }
 
@@ -242,7 +255,9 @@ extension VMDeployment {
             guard files == (try Self.snapshot(in: image.root)) else {
                 throw HostSettingsError("The candidate template changed after verification. Verify the image again.")
             }
-            for slot in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: slot) }
+            for slot in PublicRunnerStatus.supportedVMCounts {
+                try guestCleanup.discardInterruptedGuest(in: image, slot: slot)
+            }
         }
     }
 
@@ -293,8 +308,9 @@ extension VMDeployment {
         try storage.checkActive()
         _ = try VMFiles.guestSources(in: directory)
         let image = try VMImage(root: directory)
-        let prepared = try PreparedImage(deployment: deployment, storage: storage, image: image)
-        try await VMWorker.verify(image, usingGuest: { operation in
+        let prepared = try PreparedImage(deployment: deployment, storage: storage, image: image, guestCleanup: settings.vmGuestCleanup)
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: image.root, slot: 1)
+        try await VMWorker.verify(image, cleanedUp: { recordCleanup($0.map { _ in () }) }, usingGuest: { operation in
             settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
             try await usingGuest {
                 try prepared.checkStorageAndDiscardGuests()
@@ -594,7 +610,8 @@ extension VMDeployment {
         try Task.checkCancellation()
         try storage.checkActive()
         settings.vmSetup?.step = "Building the compiler cache"
-        try await VMImage(root: directory).publishCache(usingGuest: { operation in
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
+        try await VMImage(root: directory).publishCache(cleanedUp: recordCleanup, usingGuest: { operation in
             settings.vmSetup?.step = "Waiting for one VM slot to build and validate the compiler cache"
             try await usingGuest {
                 try storage.checkActive()

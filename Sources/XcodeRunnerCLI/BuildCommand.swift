@@ -184,6 +184,52 @@ struct BuildOptions: ParsableArguments {
         destinations.dropFirst().flatMap { ["-destination", $0] } + additionalArguments
     }
 
+    func configureExecutionPools(of runner: inout XcodeRunner, host: (poolDirectory: URL, hostRoot: URL, isWorkflow: Bool)?,
+                                 environment: [String: String], installation: HostInstallation = .init()) throws {
+        let requestedPool = poolDirectory.map(Self.url)
+        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destinations.first ?? "platform=macOS", additionalArguments: xcodeArguments) : .simulator
+        let reserved: RunnerWorkload?
+        if let host, let job = environment["XCODE_RUNNER_GITHUB_JOB"] {
+            reserved = try HostExecutionPool(directory: host.poolDirectory).workloadForGitHubJob(job)
+        } else { reserved = nil }
+        if let host, let reserved,
+           requestedPool == nil || requestedPool?.resolvingSymlinksInPath().standardizedFileURL.pathComponents == host.poolDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents {
+            let base = HostExecutionPool(directory: host.poolDirectory)
+            if workload == .simulator, reserved != .simulator {
+                runner.executionPool = base
+            } else {
+                runner.simulatorPool = base.simulatorPool
+            }
+        } else if let requestedPool {
+            runner.executionPool = HostExecutionPool(directory: requestedPool)
+        } else if let host {
+            let pool = HostExecutionPool(directory: host.poolDirectory)
+            if let reservedSlot {
+                try pool.useHostedSlot(reservedSlot)
+                runner.simulatorPool = pool.simulatorPool
+            } else if host.isWorkflow && runner.remoteOperationLease != nil {
+                runner.simulatorPool = pool.simulatorPool
+            } else {
+                let selected = workload.pool(in: pool)
+                runner.executionPool = try selected.configuration() == nil ? pool : selected
+            }
+        } else if local {
+            let base = HostExecutionPool(directory: installation.poolDirectory)
+            if try base.configuration() != nil {
+                let selected = workload.pool(in: base)
+                runner.executionPool = try selected.configuration() == nil ? base : selected
+            }
+        }
+        if reserved == nil, runner.remoteOperationLease == nil, let execution = runner.executionPool {
+            let base = HostExecutionPool(directory: host?.poolDirectory ?? installation.poolDirectory)
+            let hostedPools = [base] + RunnerWorkload.allCases.map { $0.pool(in: base) }
+            let executionPath = execution.directory.standardizedFileURL.pathComponents
+            if hostedPools.contains(where: { $0.directory.standardizedFileURL.pathComponents == executionPath }) {
+                runner.executionPool = execution.respectingHostUpdates(in: host?.hostRoot ?? installation.hostRoot)
+            }
+        }
+    }
+
     func run(_ action: XcodeBuildAction, warmCache: Bool = false) async throws {
         let requestedAt = Date()
         if warmCache && (derivedData != nil || additionalArguments.contains(where: {
@@ -366,15 +412,8 @@ struct BuildOptions: ParsableArguments {
             runner.observeCacheWarmup = { data in cacheNotes.withLock { $0.append(data) } }
         }
         runner.removesImplicitDerivedData = warmCache || action == .test || action == .testWithoutBuilding
-        let operationLease: FileHandle?
-        if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {
-            let descriptor = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
-            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            operationLease = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            runner.remoteOperationLease = descriptor
-        } else {
-            operationLease = nil
-        }
+        let operationLease = try host == nil ? nil : HostInstallation.hostedOperationLease()
+        runner.remoteOperationLease = operationLease?.fileDescriptor
         defer { withExtendedLifetime(operationLease) {} }
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
@@ -390,37 +429,7 @@ struct BuildOptions: ParsableArguments {
             }
         }
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
-        let requestedPool = poolDirectory.map(Self.url)
-        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destinations.first ?? "platform=macOS", additionalArguments: request.arguments) : .simulator
-        if let host, let job = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_JOB"],
-           requestedPool == nil || requestedPool?.resolvingSymlinksInPath().standardizedFileURL.pathComponents == host.poolDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents,
-           let reserved = try HostExecutionPool(directory: host.poolDirectory).workloadForGitHubJob(job) {
-            let base = HostExecutionPool(directory: host.poolDirectory)
-            if workload == .simulator, reserved != .simulator {
-                runner.executionPool = base
-            } else {
-                runner.simulatorPool = base.simulatorPool
-            }
-        } else if let requestedPool {
-            runner.executionPool = HostExecutionPool(directory: requestedPool)
-        } else if let host {
-            let pool = HostExecutionPool(directory: host.poolDirectory)
-            if let reservedSlot {
-                try pool.useHostedSlot(reservedSlot)
-                runner.simulatorPool = pool.simulatorPool
-            } else if host.isWorkflow {
-                runner.simulatorPool = pool.simulatorPool
-            } else {
-                let selected = workload.pool(in: pool)
-                runner.executionPool = try selected.configuration() == nil ? pool : selected
-            }
-        } else if local {
-            let base = HostExecutionPool(directory: HostInstallation().poolDirectory)
-            if try base.configuration() != nil {
-                let selected = workload.pool(in: base)
-                runner.executionPool = try selected.configuration() == nil ? base : selected
-            }
-        }
+        try configureExecutionPools(of: &runner, host: host.map { ($0.poolDirectory, $0.hostRoot, $0.isWorkflow) }, environment: processEnvironment)
         // The Git adapter may start after xcodebuild has already been reaped.
         request.environment["XCODE_RUNNER_BUILD_SUPERVISOR_PID"] = String(getpid())
         let configuredRunner = runner

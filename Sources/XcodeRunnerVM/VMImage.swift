@@ -169,7 +169,8 @@ extension VZMacOSRestoreImage {
         }
     }
 
-    package func publishCache(usingGuest: UsingGuest = { operation in try await operation() }) async throws {
+    package func publishCache(cleanedUp: @escaping @MainActor (Result<Void, any Error>) -> Void = { _ in },
+                              usingGuest: UsingGuest = { operation in try await operation() }) async throws {
         let staged = root.appending(path: "Pending-\(UUID()).asif")
         let mount = root.appending(path: "Empty-\(UUID())")
         let owner = try VMFiles.GuestFolder(root)
@@ -196,7 +197,7 @@ extension VZMacOSRestoreImage {
             try Task.checkCancellation()
             try await usingGuest {
                 try checkStaging()
-                try await self.withGuest(cacheSource: .building(staged)) { wire, _ in
+                try await self.withGuest(cacheSource: .building(staged), cleanedUp: cleanedUp) { wire, _ in
                     try await wire.send(VMTask.sealCache)
                     _ = try await wire.result()
                 }
@@ -206,7 +207,7 @@ extension VZMacOSRestoreImage {
             // Verify reuse through a new overlay before replacing a known working cache.
             try await usingGuest {
                 try checkStaging()
-                try await self.withGuest(cacheSource: .validating(staged)) { _, _ in }
+                try await self.withGuest(cacheSource: .validating(staged), cleanedUp: cleanedUp) { _, _ in }
             }
             try Task.checkCancellation()
             try checkStaging()
@@ -228,10 +229,9 @@ extension VZMacOSRestoreImage {
         }
     }
 
-    private func cleanup(_ directory: URL, after failure: any Error, cleanupFailed: () -> Void = {}) throws -> Never {
+    private func cleanup(_ directory: URL, after failure: any Error) throws -> Never {
         do { try files.removeItem(at: directory) }
         catch {
-            cleanupFailed()
             throw HostSettingsError("\(failure.localizedDescription) Cleanup of \(directory.path) failed: \(error.localizedDescription)")
         }
         throw failure
@@ -241,21 +241,25 @@ extension VZMacOSRestoreImage {
         case building(URL), validating(URL), published
     }
 
-    package func discardInterruptedGuest(slot: Int) throws {
+    package func discardInterruptedGuest(slot: Int, cleanedUp: (Result<Void, any Error>) -> Void = { _ in }) throws {
         let current = root.appending(path: VMGuestInfo.directoryName(slot))
         // Clean up an interrupted run only inside an initialized, locked image directory.
         guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
               files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
-        try VMFiles.discardGuest(at: current)
+        do { try VMFiles.discardGuest(at: current) }
+        catch { cleanedUp(.failure(error)); throw error }
+        cleanedUp(.success(()))
     }
 
     func withGuest(
-        slot: Int = 1, cacheSource: CacheSource = .published, cleanupFailed: () -> Void = {},
+        slot: Int = 1, cacheSource: CacheSource = .published,
+        cleanedUp: @escaping @MainActor (Result<Void, any Error>) -> Void = { _ in },
         perform: @MainActor (VMWire, VMListener) async throws -> Void
     ) async throws {
         let current = root.appending(path: VMGuestInfo.directoryName(slot))
-        try discardInterruptedGuest(slot: slot)
+        try discardInterruptedGuest(slot: slot, cleanedUp: cleanedUp)
         try files.createDirectory(at: current, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var stopFailure: (any Error)?
         do {
             let systemDisk = try overlay(system, in: current)
             let cacheDisk: DiskImage
@@ -291,16 +295,28 @@ extension VZMacOSRestoreImage {
                 await listener.stopClockUpdates()
                 do { if machine.canStop { try await machine.stop() } }
                 catch let stop {
-                    cleanupFailed()
-                    throw HostSettingsError("\(error.localizedDescription) Failed to stop guest: \(stop.localizedDescription)")
+                    let failure = HostSettingsError("\(error.localizedDescription) Failed to stop guest: \(stop.localizedDescription)")
+                    stopFailure = failure
+                    throw failure
                 }
                 throw error
             }
             do { if machine.canStop { try await machine.stop() } }
-            catch { cleanupFailed(); throw error }
-        } catch { try cleanup(current, after: error, cleanupFailed: cleanupFailed) }
+            catch { stopFailure = error; throw error }
+        } catch {
+            do { try files.removeItem(at: current) }
+            catch let cleanup {
+                let failure = HostSettingsError("\(error.localizedDescription) Cleanup of \(current.path) failed: \(cleanup.localizedDescription)")
+                cleanedUp(.failure(failure))
+                throw failure
+            }
+            if let stopFailure { cleanedUp(.failure(stopFailure)) }
+            else { cleanedUp(.success(())) }
+            throw error
+        }
         do { try files.removeItem(at: current) }
-        catch { cleanupFailed(); throw error }
+        catch { cleanedUp(.failure(error)); throw error }
+        cleanedUp(.success(()))
     }
 
     private func overlay(_ base: URL, in current: URL) throws -> DiskImage {

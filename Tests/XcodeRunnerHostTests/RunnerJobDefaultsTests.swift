@@ -336,11 +336,15 @@ extension HostPairingTests {
             }
         }
         for await _ in installing.stream {}
+        let duringInstall = try await runner.updateStatus()
+        #expect(duringInstall.pending["configuration"] == 1)
+        #expect(!duringInstall.ready)
         let confirmed = try await macs.synchronizedSettings(of: mac, at: endpoint)
         #expect(confirmed.jobOptions == cleared.jobOptions)
         finish.continuation.finish()
         await #expect(throws: HostSettingsError.self) { try await pending.value }
         #expect(try runner.optionsForJobs() == cleared.jobOptions)
+        #expect(try await runner.updateStatus().pending["configuration"] == 0)
         environment["XCODE_RUNNER_SWIFT_BUILD"] = nil
         #expect(try HostInstallation.hostedConfiguration(environment: environment, overridesBuildService: true)?.buildServiceExecutableURL == nil)
         #expect(try HostInstallation.hostedConfiguration(environment: environment)?.buildServiceExecutableURL?.path == localService.path)

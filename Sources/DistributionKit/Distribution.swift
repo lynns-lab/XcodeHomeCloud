@@ -182,6 +182,13 @@ package enum DistributionRequest: Codable, Sendable {
     case output(UUID)
     case upload(UUID, Delivery)
     case check(UUID)
+
+    var requiresAdmission: Bool {
+        switch self {
+        case .list, .output, .cancel: false
+        case .save, .remove, .prepare, .start, .upload, .check: true
+        }
+    }
 }
 
 package struct KeyJobStatus: Codable, Sendable, Identifiable {
@@ -267,6 +274,7 @@ package final class DistributionManager {
     @ObservationIgnored private var postUpload: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var statusChecks: [Int: Task<Void, Never>] = [:]
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
+    @ObservationIgnored package private(set) var activeRequestCount = 0
     @ObservationIgnored private var starting: [UUID: (plan: UUID, client: UUID)] = [:]
     private let service: any DistributionService
     private let keys: ReleaseKeychain?
@@ -378,6 +386,9 @@ package final class DistributionManager {
     }
 
     package func apply(_ proposed: SigningEnvironment, update: SigningUpdate, settings: any DistributionHost, client: UUID? = nil) async throws {
+        try settings.requireDistributionAdmission()
+        activeRequestCount += 1
+        defer { activeRequestCount -= 1 }
         let operationID = UUID()
         var outcome = "failed"
         defer {
@@ -415,7 +426,8 @@ package final class DistributionManager {
         outcome = "succeeded"
     }
 
-    package func remove(_ entry: SigningEnvironment, client: UUID? = nil) throws {
+    package func remove(_ entry: SigningEnvironment, settings: any DistributionHost, client: UUID? = nil) throws {
+        try settings.requireDistributionAdmission()
         let operationID = UUID()
         var outcome = "failed"
         defer { audit(.init("removeEnvironment", outcome, client: client, repository: entry.id, operationID: operationID)) }
@@ -509,6 +521,14 @@ package final class DistributionManager {
     package func answer(_ request: DistributionRequest, from id: UUID, settings: any DistributionHost) async throws -> DistributionReport {
         if let readFailure { throw HostSettingsError(readFailure) }
         try requireClient(id, settings: settings)
+        if case .start(let plan) = request, ledger.runs.contains(where: { $0.id == plan.id && $0.operatorID == id }) {
+            return report(settings: settings)
+        }
+        if request.requiresAdmission {
+            try settings.requireDistributionAdmission()
+            activeRequestCount += 1
+        }
+        defer { if request.requiresAdmission { activeRequestCount -= 1 } }
         await migrateKeys()
         try requireClient(id, settings: settings)
         var offer: ArchivePlan?
@@ -520,7 +540,7 @@ package final class DistributionManager {
             try settings.requireAdmin(id)
             let env = try ledger.environment(repository)
             guard env.revision == revision else { throw HostSettingsError("Refresh the environment before removing it.") }
-            try remove(env, client: id)
+            try remove(env, settings: settings, client: id)
         case .prepare(let repository):
             defer { audit(.init("plan", offer == nil ? "failed" : "succeeded", client: id, plan: offer, repository: repository)) }
             let env = try ledger.environment(repository)
@@ -599,6 +619,10 @@ package final class DistributionManager {
             _ = try run.resumed(with: current, forUpload: false)
             await check(run, client: id)
         }
+        return report(settings: settings, offer: offer)
+    }
+
+    private func report(settings: any DistributionHost, offer: ArchivePlan? = nil) -> DistributionReport {
         let visible = ledger.environments.filter { settings.hasPrivateRepository($0.id) }
         return DistributionReport(environments: visible, runs: ledger.history(for: Set(visible.map(\.id))),
                                   plan: offer, warning: issue(visibleTo: settings))

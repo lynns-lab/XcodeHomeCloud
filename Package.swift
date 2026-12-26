@@ -52,7 +52,7 @@ let package = Package(
         ]),
         .target(name: "ArtifactStoreKit"),
         .target(name: "DistributionKit", dependencies: [
-            "ArtifactStoreKit", "SecretsManagerKit", "XcodeRunnerHostProtocol", "XcodeRunnerHostSupport",
+            "ArtifactStoreKit", "SecretsManagerKit", "XcodeRunnerHostProtocol", "XcodeRunnerHostSupport", "XcodeRunnerKit",
             .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
         .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),
@@ -94,7 +94,7 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "MCP", package: "swift-sdk"),
             ],
-            resources: [.embedInCode("install-xcode.py")],
+            resources: [.embedInCode("install-xcode.py"), .embedInCode("update-host.py")],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .executableTarget(
@@ -145,7 +145,7 @@ let package = Package(
             dependencies: [
                 .product(name: "CryptoExtras", package: "swift-crypto"),
                 "CompilerCacheKit", "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
-                "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
+                "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerCLI", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
                 "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
             ],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]

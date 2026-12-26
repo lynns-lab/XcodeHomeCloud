@@ -130,11 +130,11 @@ import XcodeRunnerVM
 
     /// The bookmark grants access only to disposable APFS clones. No credential or template directory is shared.
     package static func withGuest(
-        image: VMImage, slot: Int, cleanedUp: @escaping @MainActor (Bool?) -> Void = { _ in },
+        image: VMImage, slot: Int, cleanedUp: @escaping @MainActor (Result<Bool?, any Error>) -> Void = { _ in },
         perform: @MainActor (VMWire, VMWorker) async throws -> Void
     ) async throws {
         let folder = image.root.appending(path: VMGuestInfo.directoryName(slot), directoryHint: .isDirectory)
-        try image.discardInterruptedGuest(slot: slot)
+        try image.discardInterruptedGuest(slot: slot, cleanedUp: { cleanedUp($0.map { nil }) })
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var retired: Bool? = false
         try await VMImage.withCleanup {
@@ -160,15 +160,16 @@ import XcodeRunnerVM
             }
         } cleanup: {
             do { try VMFiles.discardGuest(at: folder) }
-            catch { cleanedUp(false); throw error }
-            cleanedUp(retired)
+            catch { cleanedUp(.failure(error)); throw error }
+            cleanedUp(.success(retired))
         }
     }
 
-    package static func verify(_ image: VMImage, usingGuest: VMImage.UsingGuest = { operation in try await operation() }) async throws {
+    package static func verify(_ image: VMImage, cleanedUp: @escaping @MainActor (Result<Bool?, any Error>) -> Void = { _ in },
+                               usingGuest: VMImage.UsingGuest = { operation in try await operation() }) async throws {
         for task in [VMTask.writeMarkers, .checkIsolation] {
             try await usingGuest {
-                try await withGuest(image: image, slot: 1) { wire, worker in
+                try await withGuest(image: image, slot: 1, cleanedUp: cleanedUp) { wire, worker in
                     guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
                     try await worker.resumeForJob()
                     try await wire.send(task, clock: .suspending)

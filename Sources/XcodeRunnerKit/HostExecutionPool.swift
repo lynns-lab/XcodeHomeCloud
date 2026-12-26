@@ -48,21 +48,49 @@ package struct RunnerIntake: Codable, Sendable {
     package init(hostRoot: URL) { self.hostRoot = hostRoot }
 
     package var pausedRecord: URL { hostRoot.appending(path: "paused") }
+    package var updatePauseRecord: URL { hostRoot.appending(path: "host-update-pause") }
+    package var isUpdating: Bool { FileManager.default.fileExists(atPath: updatePauseRecord.path) }
+    package var savedPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
+    package var isPaused: Bool { savedPaused || isUpdating }
 
-    package var isPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
-
-    /// A command can open the same Pool through a different symlink. Only the writer knows which host admitted it.
+    /// Admission follows its writer's host even when another process opens the pool through an alias.
     package enum Work: Codable, Sendable {
         case continuingWork
         case paired(RunnerWorkload, intake: RunnerIntake)
+        case standalone(RunnerIntake)
+
+        // Older pool users treat standalone waiters as continuing work. Keep that case on
+        // disk and extend its container; only updated readers apply the update pause.
+        private enum Record: Codable {
+            case continuingWork(intake: RunnerIntake? = nil)
+            case paired(RunnerWorkload, intake: RunnerIntake)
+        }
+
+        package init(from decoder: any Decoder) throws {
+            switch try Record(from: decoder) {
+            case .continuingWork(let intake): self = intake.map(Self.standalone) ?? .continuingWork
+            case .paired(let workload, let intake): self = .paired(workload, intake: intake)
+            }
+        }
+
+        package func encode(to encoder: any Encoder) throws {
+            let record: Record = switch self {
+            case .continuingWork: .continuingWork()
+            case .standalone(let intake): .continuingWork(intake: intake)
+            case .paired(let workload, let intake): .paired(workload, intake: intake)
+            }
+            try record.encode(to: encoder)
+        }
 
         var isPaused: Bool {
             switch self {
             case .continuingWork: false
             case .paired(_, let intake): intake.isPaused
+            case .standalone(let intake): intake.isUpdating
             }
         }
     }
+
 }
 
 /// Shares an execution limit between cooperating processes on one Mac.
@@ -74,6 +102,13 @@ public struct HostExecutionPool: Sendable {
     public let directory: URL
     private let root: URL
     private let workload: RunnerWorkload
+    private var updateIntake: RunnerIntake?
+
+    package func respectingHostUpdates(in hostRoot: URL) -> Self {
+        var result = self
+        result.updateIntake = RunnerIntake(hostRoot: hostRoot)
+        return result
+    }
 
     fileprivate init(root: URL, workload: RunnerWorkload) {
         self.root = root
@@ -223,6 +258,19 @@ public struct HostExecutionPool: Sendable {
     @concurrent
     package func workloadStatuses() async throws -> [RunnerWorkload: Status] {
         guard let configuration = try configurationForStatus() else { return [:] }
+        return try readWorkloadStatuses(configuration)
+    }
+
+    /// An update pause is saved before this read. Serialize with any admission that started before it.
+    package func workloadStatusesForUpdate() async throws -> [RunnerWorkload: Status] {
+        guard try configurationForStatus() != nil else { return [:] }
+        return try await withCoordinator {
+            guard let configuration = try configuration() else { return [:] }
+            return try readWorkloadStatuses(configuration)
+        }
+    }
+
+    private func readWorkloadStatuses(_ configuration: Configuration) throws -> [RunnerWorkload: Status] {
         var statuses: [RunnerWorkload: Status] = [.simulator: try readStatus(configuration)]
         if configuration.macOSJobs != nil || configuration.checkJobs != nil {
             for kind in RunnerWorkload.allCases where kind != .simulator {
@@ -423,9 +471,28 @@ public struct HostExecutionPool: Sendable {
     ///
     /// The value is a failure only when the operation did not start.
     func slotOutcome<Value: Sendable>(
-        requestedAt: Date, operation: @Sendable () async -> Value
+        requestedAt: Date, operation: @Sendable (HostExecutionContext?) async -> Value
     ) async -> CleanupOutcome<Value> {
-        await slotOutcomeWithDescriptor(requestedAt: requestedAt) { _ in await operation() }
+        guard updateIntake != nil else {
+            return await slotOutcomeWithDescriptor(requestedAt: requestedAt) { _ in await operation(nil) }
+        }
+        let slot = await slotOutcomeWithDescriptor(requestedAt: requestedAt) { descriptor in
+            let marker: FileHandle
+            let token: String
+            do { (marker, token) = try await Self.openExecutionContext(slot: descriptor, kind: .localBuild) }
+            catch { return CleanupOutcome<Value>(value: .failure(error)) }
+            let context = HostExecutionContext.slot(kind: .localBuild, token: token, poolDirectory: root)
+            var outcome = CleanupOutcome(value: .success(await operation(context)))
+            do { try marker.close() } catch { outcome.cleanupErrors.append(error) }
+            return outcome
+        }
+        switch slot.value {
+        case .success(var operation):
+            operation.cleanupErrors.append(contentsOf: slot.cleanupErrors)
+            return operation
+        case .failure(let error):
+            return CleanupOutcome(value: .failure(error), cleanupErrors: slot.cleanupErrors)
+        }
     }
 
     private func slotOutcomeWithDescriptor<Value: Sendable>(
@@ -528,31 +595,69 @@ public struct HostExecutionPool: Sendable {
     package static func withGitHubJob<Result: Sendable>(
         slot: Int32, operation: @Sendable (String) async throws -> Result
     ) async throws -> Result {
+        let (marker, token) = try await openExecutionContext(slot: slot, kind: .gitHub)
+        return try await withHandle(marker) { try await operation(token) }
+    }
+
+    private static func openExecutionContext(slot: Int32, kind: HostExecutionContext.SlotKind) async throws -> (FileHandle, String) {
         let file = try slotFile(slot)
         let name = file.deletingPathExtension().lastPathComponent
+        // Keep the existing file and GitHub token format: installed job supervisors also read these records.
         let marker = try open(file.deletingLastPathComponent().appending(path: "github-" + name))
-        let token = UUID().uuidString
-        return try await withHandle(marker) {
+        let token = (kind == .localBuild ? "local:" : "") + UUID().uuidString
+        do {
             // The caller already holds the unique slot lock. Publish its new token before marking it active.
             try marker.truncate(atOffset: 0)
             try marker.write(contentsOf: Data(token.utf8))
             try await lock(marker)
-            return try await operation(name + ":" + token)
+            return (marker, name + ":" + token)
+        } catch {
+            return try withHandle(marker) { throw error }
         }
     }
 
     package func hasGitHubJob(_ value: String) throws -> Bool {
+        try hasExecutionContext(value, kind: .gitHub)
+    }
+
+    private func hasExecutionContext(_ value: String, kind: HostExecutionContext.SlotKind) throws -> Bool {
         let parts = value.split(separator: ":", maxSplits: 1)
-        guard parts.count == 2, let index = Int(parts[0].dropFirst(5)), index >= 0,
-              parts[0] == "slot-\(index)", UUID(uuidString: String(parts[1])) != nil else { return false }
-        let marker: FileHandle
-        do { marker = try Self.open(directory.appending(path: "github-" + parts[0]), create: false) }
-        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return false }
+        guard parts.count == 2, Self.isSlotName(String(parts[0])), kind.accepts(String(parts[1])),
+              try Self.isLocked(directory.appending(path: String(parts[0]) + ".lock")),
+              let marker = try Self.openIfPresent(directory.appending(path: "github-" + parts[0])) else { return false }
         return try Self.withHandle(marker) {
             if flock(marker.fileDescriptor, LOCK_SH | LOCK_NB) == 0 { return false }
             guard errno == EWOULDBLOCK else { throw Self.posixError() }
             return try marker.readToEnd() == Data(parts[1].utf8)
         }
+    }
+
+    private static func isSlotName(_ name: String) -> Bool {
+        guard let index = Int(name.dropFirst(5)), index >= 0 else { return false }
+        return name == "slot-\(index)"
+    }
+
+    /// An executing local build can still submit nested work. Let it finish before stopping intake.
+    package func hasLocalBuildsForUpdate() throws -> Bool {
+        for workload in RunnerWorkload.allCases {
+            let pool = workload.pool(in: self)
+            let entries: [String]
+            do { entries = try pool.entryNames() }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileReadNoSuchFile.rawValue { continue }
+            for entry in entries where entry.hasPrefix("github-slot-") {
+                let name = String(entry.dropFirst(7))
+                guard Self.isSlotName(name), let marker = try Self.openIfPresent(pool.directory.appending(path: entry)) else { continue }
+                let token = try Self.withHandle(marker) {
+                    String(decoding: try marker.readToEnd() ?? Data(), as: UTF8.self)
+                }
+                if try pool.hasExecutionContext(name + ":" + token, kind: .localBuild) { return true }
+            }
+        }
+        return false
+    }
+
+    package func workloadForLocalBuild(_ token: String) throws -> RunnerWorkload? {
+        try RunnerWorkload.allCases.first { try $0.pool(in: self).hasExecutionContext(token, kind: .localBuild) }
     }
 
     private static func slotFile(_ descriptor: Int32) throws -> URL {
@@ -688,6 +793,7 @@ public struct HostExecutionPool: Sendable {
             guard try mayClaimSlot(for: waiter) else { return nil }
         }
         return try await withCoordinator {
+            guard updateIntake?.isUpdating != true else { return nil }
             guard let configuration = try configuration() else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
@@ -781,7 +887,10 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> (waiter: Waiter, ownership: FileHandle) {
-        try await withCoordinator {
+        let admission: RunnerIntake.Work
+        if case .continuingWork = work, let updateIntake { admission = .standalone(updateIntake) }
+        else { admission = work }
+        return try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
@@ -794,8 +903,9 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
-                // Local commands and steps of running jobs keep their empty waiter records.
-                if case .paired = work { try handle.write(contentsOf: JSONEncoder().encode(work)) }
+                if case .continuingWork = admission {} else {
+                    try handle.write(contentsOf: JSONEncoder().encode(admission))
+                }
                 try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
                 return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {

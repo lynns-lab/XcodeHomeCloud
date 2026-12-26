@@ -1,5 +1,6 @@
 @testable import CompilerCacheKit
 import DistributionKit
+import Darwin
 import Foundation
 import Network
 import RunnerBuildKit
@@ -517,7 +518,7 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
-    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator }
+    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator, jobDefaultsDuringUpdate }
 
     @Test(arguments: QueuedAction.allCases)
     func aPausedRunnerKeepsTheSubmissionQueuedWithoutTakingASlot(action: QueuedAction) async throws {
@@ -534,6 +535,9 @@ extension HostPairingTests {
         let activities = RunActivityCounter()
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: activities)
         var worker: HostSettingsModel?
+        var handoff: FileHandle?
+        let updateID = UUID()
+        defer { try? handoff?.close() }
         defer {
             await host.managedMacs.shutDown()
             await host.management.shutDown()
@@ -543,7 +547,7 @@ extension HostPairingTests {
             }
             await closeAuditLogs(host)
         }
-        if action == .restartWorker {
+        if action == .restartWorker || action == .jobDefaultsDuringUpdate {
             // Only this managed runner can take the job. Its reply must keep the client queued.
             try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
             let mac = managedMac(named: "Worker", at: root.appending(path: "Worker"), operationTool: try operationTool(at: root))
@@ -556,6 +560,14 @@ extension HostPairingTests {
         let runner = worker ?? host
         try await runner.pool.configure(maximumConcurrentJobs: 1)
         runner.setPaused(true)
+        if action == .jobDefaultsDuringUpdate {
+            try await host.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
+            try runner.installation.pauseForUpdate(updateID)
+            runner.refreshPause()
+            try Data(("A" + updateID.uuidString).utf8).write(to: runner.installation.updateHandoffLock)
+            handoff = try FileHandle(forUpdating: runner.installation.updateHandoffLock)
+            #expect(flock(try #require(handoff).fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        }
         let checkout = try await Checkout.containing(directory)
         let id = UUID()
         let clock = ManualClock()
@@ -597,7 +609,7 @@ extension HostPairingTests {
         #expect(queued.map(\.state) == [.queued])
         #expect(queued.first?.id.submission == id)
         let status = try #require(try await runner.pool.status())
-        #expect(status.activeJobCount == 0 && status.waitingJobCount == 1)
+        #expect(status.activeJobCount == 0 && status.waitingJobCount == (action == .jobDefaultsDuringUpdate ? 0 : 1))
         let first = try #require(queued.first)
         if action == .resume {
             // A command using --pool-directory can open the same pool by its physical path.
@@ -629,7 +641,13 @@ extension HostPairingTests {
                 let restarted = try local(host.management.ports[shown.id])
                 address.withLock { $0 = restarted }
             }
-            if let worker {
+            if action == .jobDefaultsDuringUpdate {
+                try handoff?.close()
+                handoff = nil
+                try runner.installation.finishUpdate(updateID)
+                runner.refreshPause()
+            }
+            if action == .restartWorker, let worker {
                 let paired = try #require(host.managedMacs.nativeMacs.first)
                 await worker.management.shutDown()
                 worker.management.start()
@@ -649,6 +667,7 @@ extension HostPairingTests {
             let runs = await host.operations.history.report().runs
             #expect(runs.map(\.id) == queued.map(\.id))
             #expect(runs.first?.requestedAt == queued.first?.requestedAt)
+            if action == .jobDefaultsDuringUpdate { #expect(runner.jobOptions == host.jobOptions?.enabledEntries) }
         }
     }
 

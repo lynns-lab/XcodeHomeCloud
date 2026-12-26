@@ -576,7 +576,8 @@ struct HostSettingsTests {
         for name in inputs { try Data([1]).write(to: directory.appending(path: name)) }
         let storage = try VMStorage(initial: directory, record: root.appending(path: "selection.json"))
         let deployment = VMDeployment(initial: directory, repositoryID: 7, coordinator: nil, pairing: UUID())
-        var candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory))
+        let cleanup = VMGuestCleanup()
+        var candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory), guestCleanup: cleanup)
         let guests = PublicRunnerStatus.supportedVMCounts.map { directory.appending(path: VMGuestInfo.directoryName($0)) }
         for guest in guests {
             try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: false)
@@ -597,7 +598,7 @@ struct HostSettingsTests {
         #expect(try Data(contentsOf: interrupted) == Data([1]))
         try Data([1]).write(to: directory.appending(path: "Cache.asif"))
         #expect(throws: HostSettingsError.self) { try candidate.checkStorageAndDiscardGuests() }
-        candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: candidate.image)
+        candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: candidate.image, guestCleanup: cleanup)
         try candidate.checkStorageAndDiscardGuests()
         try FileManager.default.moveItem(at: directory, to: root.appending(path: "Original"))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -761,9 +762,15 @@ struct HostSettingsTests {
             try await RunnerWorkload.checks.pool(in: pool).withSlot {}
             try slot.consume(7)
             slot.release()
+            #expect(controls.activeSlots == [1])
+            let updating = try await host.updateStatus()
+            #expect(updating.pending["vmWorkers"] == 1)
+            #expect(!updating.ready)
             #expect(try await pool.reserveAvailableSlot() == nil)
             #expect(try await pool.excessVMs().isEmpty)
         }
+        #expect(controls.activeSlots.isEmpty)
+        #expect(controls.activeGuestWorkers == 0)
         // As above: a starting process can hold a copy of the job lock that the guest's cleanup released.
         try await waitUntil { try await pool.reserveAvailableSlot() != nil }
     }

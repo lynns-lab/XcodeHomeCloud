@@ -34,6 +34,8 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         }
     }
     public package(set) var workloads: [Workload]?
+    /// A non-nil limit also applies to public VMs, including when it is zero.
+    public package(set) var sharedSimulatorLimit: Int?
 
     public var activity: String { activity(includingSharedVMs: true) }
 
@@ -72,7 +74,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public let waiting: Int?
     public let reason: String?
 
-    package init(state: String, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil, workloads: [Workload]? = nil) {
+    package init(state: String, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil, workloads: [Workload]? = nil, sharedSimulatorLimit: Int? = nil) {
         self.state = state
         self.available = available
         self.limit = limit
@@ -80,6 +82,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         self.waiting = waiting
         self.reason = reason
         self.workloads = workloads
+        self.sharedSimulatorLimit = sharedSimulatorLimit
     }
 
     package init(pool: HostExecutionPool.Status?, additional: [RunnerWorkload: HostExecutionPool.Status] = [:], poolError: String?, storageError: String?) {
@@ -103,6 +106,9 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
                                 active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs)
             }
+        }
+        if let pool, pool.configuration.shareSimulatorSlots == true {
+            sharedSimulatorLimit = pool.configuration.maximumConcurrentJobs
         }
     }
 }
