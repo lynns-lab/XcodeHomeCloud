@@ -25,10 +25,11 @@ extension RunnerSlots.Workload {
     var capacity: String {
         let slots = limit == 0 ? "Off" : "\(active + (sharedVMJobs ?? 0)) of \(limit)"
         let usage = waiting > 0 ? "\(slots) · \(waiting) waiting" : slots
+        let policy = partialPauseSummary.map { "\(usage) · \($0)" } ?? usage
         return switch admission {
         case .paused: "Paused · \(usage)"
         case .unknown(let value): "\(value) · \(usage)"
-        case .accepting, nil: usage
+        case .accepting, nil: policy
         }
     }
 }
@@ -55,6 +56,14 @@ private struct RunnerTable: View {
                 }
             }
             .width(min: 150, ideal: 195)
+            if inventory.contains(where: { $0.slots.workloads?.contains(where: { $0.sharedWorkloads != nil }) == true }) {
+                TableColumn("Shared native") { mac in
+                    if let work = mac.slots.workloads?.first(where: { $0.sharedWorkloads != nil }) {
+                        capacity(work)
+                    }
+                }
+                .width(min: 78)
+            }
             TableColumn("Simulator") { capacity($0, .simulator) }.width(min: 63)
             TableColumn("macOS") { capacity($0, .macOS) }.width(min: 48)
             TableColumn("Short checks") { capacity($0, .checks) }.width(min: 78)
@@ -72,14 +81,18 @@ private struct RunnerTable: View {
     }
 
     @ViewBuilder private func capacity(_ mac: RunnerMacStatus, _ kind: RunnerWorkload) -> some View {
-        if let work = mac.slots.workloads?.first(where: { $0.id == kind.rawValue }) {
-            if let reason = work.reason {
-                Label(work.capacity, systemImage: "exclamationmark.triangle").monospacedDigit().help(reason)
-                    .accessibilityHint(reason)
-            } else {
-                Text(work.capacity).monospacedDigit().help(work.capacity)
-                    .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
-            }
+        if let work = mac.slots.workloads?.first(where: { $0.sharedWorkloads == nil && $0.id == kind.rawValue }) {
+            capacity(work)
+        }
+    }
+
+    @ViewBuilder private func capacity(_ work: RunnerSlots.Workload) -> some View {
+        if let reason = work.reason {
+            Label(work.capacity, systemImage: "exclamationmark.triangle").monospacedDigit().help(reason)
+                .accessibilityHint(reason)
+        } else {
+            Text(work.capacity).monospacedDigit().help(work.capacity)
+                .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
         }
     }
 }

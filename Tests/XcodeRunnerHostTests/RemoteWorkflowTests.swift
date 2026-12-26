@@ -866,7 +866,10 @@ extension HostPairingTests {
         }
         #expect(inventory.macs.isEmpty)
         #expect(inventory.runnerMacs == [
-            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: .available, available: 3, limit: 3, active: 0, waiting: 0)),
+            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: .available, available: 3, limit: 3, active: 0, waiting: 0, workloads: [
+                .init(id: RunnerWorkload.simulator.rawValue, limit: 3, active: 0, waiting: 0, admission: .accepting,
+                      sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), readyWaiting: 0),
+            ])),
         ])
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         #expect(checkout.directory == "App/Empty")

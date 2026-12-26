@@ -806,10 +806,15 @@ struct HostSettingsBridgeTests {
         let (server, bridge) = serve(settings)
         defer { server.stop() }
 
-        guard case .repositories(let before, _, let supportsWorkloadPauses) = try await bridge.request(.getRepositories) else {
+        guard case .repositories(let before, _, let supportsWorkloadPauses) = try await bridge.request(.getRepositories(root: installation.hostRoot)) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(supportsWorkloadPauses == true)
+        let legacyRequest = try JSONDecoder().decode(HostSettingsBridgeRequest.self, from: Data(#"{"getRepositories":{}}"#.utf8))
+        guard case .repositories(_, _, let legacySupport) = try await bridge.request(legacyRequest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(legacySupport == false)
         #expect(before.selectedRepositoryIDs == [1, 2])
         #expect(before.choices.map(\.fullName) == ["owner/First", "owner/Second"])
         guard case .repositories(let updated, let error, _) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1])) else {
@@ -872,6 +877,9 @@ struct HostSettingsBridgeTests {
         }
 
         let differentRoot = root.appending(path: "Different")
+        await #expect(throws: HostSettingsError.self) {
+            try await bridge.request(.getRepositories(root: differentRoot))
+        }
         await #expect(throws: HostSettingsError.self) {
             try await bridge.request(.updateRunnerLimits(.init(macOSJobs: 1, vmCount: 0), root: differentRoot))
         }

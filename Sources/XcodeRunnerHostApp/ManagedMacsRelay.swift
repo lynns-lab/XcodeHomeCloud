@@ -47,14 +47,13 @@ extension RunnerSlots {
         var slots = self
         if let workloads = slots.workloads {
             for (index, workload) in workloads.enumerated() {
-                let members = workload.sharedWorkloads ?? [workload.id]
-                let pausedMembers = members.filter { RunnerWorkload(rawValue: $0).map(host.pausedWorkloads.contains) == true }
-                let paused = host.isPaused || pausedMembers.count == members.count
-                slots.workloads?[index].admission = paused ? .paused : .accepting
-                if workload.sharedWorkloads != nil, !pausedMembers.isEmpty, !paused {
-                    let names = pausedMembers.map { Workload.name(for: $0) }.joined(separator: ", ")
-                    slots.workloads?[index].reason = "Paused queues: \(names)."
-                }
+                let members = workload.sharedWorkloads.map { Array($0.keys) } ?? [workload.id]
+                let admissions = Dictionary(uniqueKeysWithValues: members.map { id -> (String, Workload.Admission) in
+                    let paused = host.isPaused || RunnerWorkload(rawValue: id).map(host.pausedWorkloads.contains) == true
+                    return (id, paused ? .paused : .accepting)
+                })
+                slots.workloads?[index].admission = admissions.values.allSatisfy { $0 == .paused } ? .paused : .accepting
+                if workload.sharedWorkloads != nil { slots.workloads?[index].sharedWorkloads = admissions }
             }
         }
         // Direct builds can still use the macOS slots, so keep the counts.

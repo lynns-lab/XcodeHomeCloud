@@ -46,7 +46,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case getVMCapacity(root: URL)
     case updateRunnerLimits(HostExecutionPool.ConfigurationUpdate, root: URL)
     case updateSharedRunnerLimits(HostExecutionPool.ConfigurationUpdate, root: URL)
-    case getRepositories
+    case getRepositories(root: URL?)
     case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])
     case setPaused(Bool)

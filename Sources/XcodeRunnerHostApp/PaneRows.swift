@@ -175,7 +175,8 @@ struct RunnerActivity {
         } else if slots.status == .nativePaused {
             parts.append("Native queues paused")
         }
-        if slots.workloads == nil, let active = slots.active, let limit = slots.limit, let waiting = slots.waiting {
+        if slots.workloads == nil || slots.workloads?.contains(where: { $0.sharedWorkloads != nil }) == true,
+           let active = slots.active, let limit = slots.limit, let waiting = slots.waiting {
             parts.append("\(active) of \(limit) in use")
             if waiting > 0 { parts.append("\(waiting) waiting") }
         }

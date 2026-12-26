@@ -147,12 +147,15 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         case .updateRunnerLimits(let changes, let root), .updateSharedRunnerLimits(let changes, let root):
             guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
             return try await change(.configureRunner(changes))
-        case .getRepositories:
-            return (.repositories(github.repositorySettings, supportsWorkloadPauses: true), nil)
+        case .getRepositories(let root):
+            if let root, root != settings.installation.hostRoot {
+                throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.")
+            }
+            return (.repositories(github.repositorySettings, supportsWorkloadPauses: root != nil), nil)
         case .selectRepositoriesWithPrivateRunners(let repositoryIDs):
             do {
                 let synchronizationError = try await github.updateRepositorySelection(Set(repositoryIDs))
-                return (.repositories(github.repositorySettings, synchronizationError: synchronizationError, supportsWorkloadPauses: true), nil)
+                return (.repositories(github.repositorySettings, synchronizationError: synchronizationError), nil)
             } catch {
                 return (.rejectedSelection(github.repositorySettings, reason: error.localizedDescription), nil)
             }

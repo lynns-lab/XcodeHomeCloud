@@ -138,9 +138,10 @@ extension JobDurations.Estimates {
         fields["available"] = slots?.available.map(String.init)
         fields["limit"] = slots?.limit.map(String.init)
         for workload in slots?.workloads ?? [] {
-            fields[workload.id + ".active"] = String(workload.active)
-            fields[workload.id + ".limit"] = String(workload.limit)
-            fields[workload.id + ".waiting"] = String(workload.waiting)
+            let pool = workload.sharedWorkloads == nil ? workload.id : "sharedNative"
+            fields[pool + ".active"] = String(workload.active)
+            fields[pool + ".limit"] = String(workload.limit)
+            fields[pool + ".waiting"] = String(workload.waiting)
         }
         return fields
     }

@@ -2146,7 +2146,10 @@ struct HostSettingsTests {
         host.hostState = .running
         let older = try await pool.enqueue(requestedAt: Date())
         let slots = await host.readRunnerSlots()
-        #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1))
+        #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
+            .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
+                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), readyWaiting: 1),
+        ]))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")
         await host.refreshPoolStatus()

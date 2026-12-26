@@ -146,9 +146,12 @@ struct HostSettingsServiceTests {
         let installation = HostInstallation(homeDirectory: root)
         let legacy = try JSONDecoder().decode(HostSettingsBridgeResponse.self, from:
             Data(#"{"repositories":{"_0":{"selectedRepositoryIDs":[],"choices":[]}}}"#.utf8))
+        enum LegacyRequest: Decodable { case getRepositories }
         let service = HostSettingsService(installation: installation, hostRequest: { request in
             switch request {
-            case .getRepositories: return legacy
+            case .getRepositories:
+                _ = try JSONDecoder().decode(LegacyRequest.self, from: JSONEncoder().encode(request))
+                return legacy
             case .setPaused(let value):
                 try installation.savePaused(value)
                 return .saved
@@ -178,6 +181,22 @@ struct HostSettingsServiceTests {
         #expect(installation.isPaused())
         let paused = await service.getSettings(scope: .paused)
         #expect(paused.settings.allSatisfy { $0.activeValue == .bool(true) })
+    }
+
+    @Test func anUnavailableServiceKeepsEffectivePauseUnknown() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        try installation.savePaused(true)
+        try installation.saveWorkloadPaused(true, workload: .simulator)
+        let service = HostSettingsService(installation: installation, hostRequest: { _ in
+            throw HostSettingsError("The service connection was interrupted.")
+        })
+        let snapshot = await service.getSettings(scope: .paused)
+        #expect(snapshot.settings.count == 4)
+        #expect(snapshot.settings.allSatisfy { !$0.editable && $0.activeValue == nil && $0.unavailableReason == "The service connection was interrupted." })
+        #expect(snapshot.settings.first { $0.key == "paused" }?.value == .bool(true))
+        #expect(snapshot.settings.first { $0.key == "simulatorPaused" }?.value == .bool(true))
     }
 
     @Test func synchronizationFailureReportsSavedRepositorySelection() async throws {

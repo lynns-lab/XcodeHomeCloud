@@ -87,12 +87,12 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         public package(set) var admission: Admission?
         package var sharedVMJobs: Int?
         /// Queues using this same capacity when separate workload limits are not configured.
-        public package(set) var sharedWorkloads: [String]?
+        public package(set) var sharedWorkloads: [String: Admission]?
         package var readyWaiting: Int?
 
         package init(id: String, limit: Int, active: Int, waiting: Int, reason: String? = nil,
                      admission: Admission? = nil, sharedVMJobs: Int? = nil,
-                     sharedWorkloads: [String]? = nil, readyWaiting: Int? = nil) {
+                     sharedWorkloads: [String: Admission]? = nil, readyWaiting: Int? = nil) {
             self.id = id
             self.limit = limit
             self.active = active
@@ -121,6 +121,12 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             }
         }
 
+        package var partialPauseSummary: String? {
+            guard admission != .paused, let sharedWorkloads else { return nil }
+            let names = sharedWorkloads.filter { $0.value == .paused }.keys.sorted().map(Self.name(for:))
+            return names.isEmpty ? nil : "Paused queues: " + names.joined(separator: ", ")
+        }
+
         public var summary: String {
             let usage = Self.summary(limit: limit, active: active, waiting: waiting, sharedVMJobs: sharedVMJobs)
             let counts: String = switch admission {
@@ -128,7 +134,8 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             case .unknown(let value): "\(value) · \(usage)"
             case .accepting, nil: usage
             }
-            return reason.map { "\(counts) · \($0)" } ?? counts
+            let policy = partialPauseSummary.map { "\(counts) · \($0)" } ?? counts
+            return reason.map { "\(policy) · \($0)" } ?? policy
         }
 
         package static func summary(limit: Int, active: Int, waiting: Int, sharedVMJobs: Int? = nil) -> String {
@@ -211,11 +218,13 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.init(state: .unknown, available: nil, reason: poolError ?? "No pool status.")
         }
         if let pool {
+            let shared: [String: Workload.Admission]? = additional.isEmpty
+                ? Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }) : nil
             self.workloads = RunnerWorkload.allCases.compactMap { kind in
                 guard let status = kind == .simulator ? pool : additional[kind] else { return nil }
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
                                 active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs,
-                                sharedWorkloads: additional.isEmpty ? RunnerWorkload.allCases.map(\.rawValue) : nil,
+                                sharedWorkloads: shared,
                                 readyWaiting: status.readyWaitingJobCount)
             }
         }
