@@ -214,16 +214,12 @@ package enum VMGuest {
                 .split(whereSeparator: \.isNewline)
         } catch CocoaError.fileReadNoSuchFile { return [] }
 
-        struct Listing: Decodable { let runtimes: [Runtime] }
-        // Keep JSON separate from any diagnostics on the command's combined output pipe.
-        let output = URL.temporaryDirectory.appending(path: "ios-runtimes.json")
         // A cold boot can report a ready disk before CoreSimulator finishes mounting its runtime.
         let deadline = ContinuousClock.now + .seconds(300)
         while true {
-            try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json", "--json-output=\(output.path)"])
-            let listing = try JSONDecoder().decode(Listing.self, from: Data(contentsOf: output))
+            let listing = try listedSimulatorRuntimes()
             let installed = builds.compactMap { build in
-                listing.runtimes.first { $0.buildversion == build && $0.isAvailable }
+                listing.first { $0.buildversion == build && $0.isAvailable }
             }
             if installed.count == builds.count { return installed }
             guard ContinuousClock.now < deadline else {
@@ -232,6 +228,14 @@ package enum VMGuest {
             }
             try await Task.sleep(for: .seconds(2))
         }
+    }
+
+    private static func listedSimulatorRuntimes() throws -> [Runtime] {
+        struct Listing: Decodable { let runtimes: [Runtime] }
+        // Keep JSON separate from any diagnostics on the command's combined output pipe.
+        let output = URL.temporaryDirectory.appending(path: "ios-runtimes.json")
+        try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json", "--json-output=\(output.path)"])
+        return try JSONDecoder().decode(Listing.self, from: Data(contentsOf: output)).runtimes
     }
 
     // Test on a fresh machine identity after the provisioning network has been removed.
@@ -265,6 +269,7 @@ package enum VMGuest {
     private static func verifySimulatorTemplates(_ runtimes: [Runtime]) async throws {
         let templates = SimulatorTemplates(directory: SimulatorTemplates.directory(in: home))
         guard let entries = try templates.devices() else { return }
+        let installed = try listedSimulatorRuntimes()
         let output = home.appending(path: "verified-simulators.json")
         func requireDevice(_ identifier: String, type: String, runtime: Runtime) throws {
             try execute("/usr/bin/xcrun", ["simctl", "list", "devices", "--json", "--json-output=\(output.path)"])
@@ -273,6 +278,20 @@ package enum VMGuest {
                   listing.devices[runtime.identifier]?.contains(where: {
                       $0.udid == identifier && $0.deviceTypeIdentifier == type && $0.isAvailable
                   }) == true else { throw HostSettingsError("Simulator templates escaped their separate device set or a clone has the wrong device type.") }
+            let candidates = installed.filter { $0.identifier == runtime.identifier }
+            let actual: String
+            if candidates.count == 1, let unique = candidates.first {
+                actual = unique.buildversion
+            } else {
+                // The device list groups builds under one identifier. Read the running device when that identifier is ambiguous.
+                try execute("/usr/bin/xcrun", ["simctl", "bootstatus", identifier, "-b"])
+                actual = String(decoding: try execute("/usr/bin/xcrun", [
+                    "simctl", "getenv", identifier, "SIMULATOR_RUNTIME_BUILD_VERSION"
+                ]), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard actual == runtime.buildversion else {
+                throw HostSettingsError("Simulator \(identifier) resolves to iOS build \(actual), expected \(runtime.buildversion).")
+            }
         }
         func withDevice(_ identifier: String, operation: () throws -> Void) throws {
             do { try operation() }

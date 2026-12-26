@@ -195,6 +195,9 @@ for build in (home / "ios-runtime-builds").read_text().splitlines():
                                          device_type, runtime["bundlePath"]).strip())).upper()
         try:
             simctl("bootstatus", identifier, "-b")
+            actual = simctl("getenv", identifier, "SIMULATOR_RUNTIME_BUILD_VERSION").strip()
+            if actual != build:
+                raise RuntimeError(f"Simulator {identifier} booted iOS build {actual}, expected {build}.")
             simctl("shutdown", identifier)
         except BaseException:
             try:
