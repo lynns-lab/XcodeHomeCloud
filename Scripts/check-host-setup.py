@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure", "cliLinkMissing", "cliLinkMissingRollback", "hostPlistControl", "hostPlistTerminator", "hostPlistAppKitDefaults"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -116,6 +116,9 @@ def check_host_update():
                 link.unlink()
                 link.symlink_to(original_cli)
             old_link = os.readlink(link)
+            if scenario.startswith("cliLinkMissing"):
+                link.unlink()
+                old_link = None
             plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
             plist.parent.mkdir(parents=True)
             agent = {"Label": "lynnpd.xcodehomerunner",
@@ -127,6 +130,12 @@ def check_host_update():
                 agent["ProgramArguments"].remove("--settings-service")
             elif scenario == "hostPlistMachService":
                 agent["MachServices"] = {}
+            elif scenario == "hostPlistControl":
+                agent["ProgramArguments"].append("--control")
+            elif scenario == "hostPlistTerminator":
+                agent["ProgramArguments"].insert(1, "--")
+            elif scenario == "hostPlistAppKitDefaults":
+                agent["ProgramArguments"] = [agent["ProgramArguments"][0], "--settings-service", "-NSDocumentRevisionsDebugMode", "YES", "--host"]
             elif scenario == "hostPlistSymlink":
                 agent["ProgramArguments"][0] = str((installed / "Contents/MacOS/XcodeHomeRunner").resolve())
             elif scenario == "hostPlistProgramKey":
@@ -301,7 +310,7 @@ def check_host_update():
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected, **kwargs):
-                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "cliLinkMissingRollback"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
                 events.append("healthy")
@@ -339,12 +348,12 @@ def check_host_update():
                     update(source, types.SimpleNamespace(check=disconnect, cancel=lambda: None) if scenario in ("disconnected", "prepareDisconnected") else None)
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
-            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary")), (scenario, failure)
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted") or failure is None and scenario not in ("current", "recover") else "old")
             if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted"):
                 assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
             assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed", "prepareUnconfirmed", "prepareRestoreFailure")), (scenario, events)
-            if scenario in ("stage", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService"):
+            if scenario in ("stage", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistControl", "hostPlistTerminator"):
                 assert events == ["stage"]
             elif scenario in ("hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected"):
                 assert "stop" not in events and "install" not in events and "handoff" not in events, events
@@ -396,7 +405,11 @@ def check_host_update():
                     assert "bootstrap" in events
                     if scenario != "rollback":
                         assert "previous host was restored" in str(failure)
-            if scenario == "hostPlistSymlinkRollback":
+            if scenario == "cliLinkMissing":
+                assert link.resolve() == (installed / "Contents/Helpers/xcode-runner").resolve()
+            elif scenario == "cliLinkMissingRollback":
+                assert not link.exists() and not link.is_symlink()
+            elif scenario == "hostPlistSymlinkRollback":
                 assert plist.is_symlink() and managed_plist.read_bytes() == old_plist
             elif scenario == "hostPlistHardLinkRollback":
                 assert plist.samefile(managed_plist) and managed_plist.read_bytes() == old_plist
@@ -1858,7 +1871,10 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
             awake_plist.write_bytes(stable_awake)
             cli_link.unlink()
             cli_link.symlink_to(installed_cli)
+    cli_link.unlink()
     subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert cli_link.resolve() == installed_cli
+    assert launchctl_log.read_bytes() == before_prepare
     host_plist.chmod(0o400)
     awake_plist.chmod(0o400)
     try:

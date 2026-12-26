@@ -344,6 +344,9 @@ def restore_file(path, contents):
 
 
 def restore_link(path, target):
+    if target is None:
+        path.unlink(missing_ok=True)
+        return
     if path.is_symlink() and os.readlink(path) == target:
         return
     pending = path.with_name(".host-update-cli-" + str(uuid.uuid4()))
@@ -433,7 +436,20 @@ def rollback_agent(plist, installed):
     if not isinstance(agent, dict) or agent.get("Label") != IDENTIFIER:
         raise ValueError(f"Restore the {IDENTIFIER} LaunchAgent at {plist} before updating; rollback must bootstrap the same service.")
     arguments = agent.get("ProgramArguments")
-    if not isinstance(arguments, list) or not all(isinstance(value, str) for value in arguments) or not {"--host", "--settings-service"}.issubset(arguments[1:]):
+    if not isinstance(arguments, list) or not arguments or not all(isinstance(value, str) for value in arguments):
+        raise ValueError(f"Restore the host and settings-service arguments in {plist} before updating.")
+    service_arguments = []
+    index = 1
+    while index < len(arguments):
+        argument = arguments[index]
+        # Match HostOptions.ownArguments: AppKit consumes single-dash default/value pairs.
+        if argument.startswith("-") and not argument.startswith("--"):
+            index += 2
+        else:
+            service_arguments.append(argument)
+            index += 1
+    # These are the service-mode arguments the installer writes; another mode cannot restore this host.
+    if sorted(service_arguments) != ["--host", "--settings-service"]:
         raise ValueError(f"Restore the host and settings-service arguments in {plist} before updating.")
     program = agent.get("Program", arguments[0])
     if isinstance(program, str) and not Path(program).is_absolute():
@@ -504,7 +520,10 @@ def update(source, connection=None):
             saved_files = {rollback_plist: rollback_agent(rollback_plist, installed),
                            rollback_awake_plist: snapshot_file(rollback_awake_plist)}
             link = root / "bin/xcode-runner"
-            old_link = os.readlink(link)
+            try:
+                old_link = os.readlink(link)
+            except FileNotFoundError:
+                old_link = None
             old_inode = installed.stat().st_ino
             hold = None
             phase = UpdatePhase.PREPARED
