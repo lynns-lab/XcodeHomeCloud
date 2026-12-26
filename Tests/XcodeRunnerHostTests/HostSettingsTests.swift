@@ -576,7 +576,8 @@ struct HostSettingsTests {
         for name in inputs { try Data([1]).write(to: directory.appending(path: name)) }
         let storage = try VMStorage(initial: directory, record: root.appending(path: "selection.json"))
         let deployment = VMDeployment(initial: directory, repositoryID: 7, coordinator: nil, pairing: UUID())
-        var candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory))
+        let cleanup = VMGuestCleanup()
+        var candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: VMImage(root: directory), guestCleanup: cleanup)
         let guests = PublicRunnerStatus.supportedVMCounts.map { directory.appending(path: VMGuestInfo.directoryName($0)) }
         for guest in guests {
             try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: false)
@@ -597,7 +598,7 @@ struct HostSettingsTests {
         #expect(try Data(contentsOf: interrupted) == Data([1]))
         try Data([1]).write(to: directory.appending(path: "Cache.asif"))
         #expect(throws: HostSettingsError.self) { try candidate.checkStorageAndDiscardGuests() }
-        candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: candidate.image)
+        candidate = try VMDeployment.PreparedImage(deployment: deployment, storage: storage, image: candidate.image, guestCleanup: cleanup)
         try candidate.checkStorageAndDiscardGuests()
         try FileManager.default.moveItem(at: directory, to: root.appending(path: "Original"))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -761,9 +762,15 @@ struct HostSettingsTests {
             try await RunnerWorkload.checks.pool(in: pool).withSlot {}
             try slot.consume(7)
             slot.release()
+            #expect(controls.activeSlots == [1])
+            let updating = try await host.updateStatus()
+            #expect(updating.pending["vmWorkers"] == 1)
+            #expect(!updating.ready)
             #expect(try await pool.reserveAvailableSlot() == nil)
             #expect(try await pool.excessVMs().isEmpty)
         }
+        #expect(controls.activeSlots.isEmpty)
+        #expect(controls.activeGuestWorkers == 0)
         // As above: a starting process can hold a copy of the job lock that the guest's cleanup released.
         try await waitUntil { try await pool.reserveAvailableSlot() != nil }
     }
@@ -1298,6 +1305,11 @@ struct HostSettingsTests {
             #expect(own.limit == before.limit(for: workload) && own.active == 1)
             #expect(own.summary.hasPrefix("Paused · "))
             #expect(slots.available == 6 - before.limit(for: workload))
+            #expect(slots.sharedSimulatorLimit == 2)
+            #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(slots)).sharedSimulatorLimit == 2)
+            if workload == .simulator {
+                #expect(throws: HostSettingsError.self) { try host.requireArchiveAdmission() }
+            } else { try host.requireArchiveAdmission() }
             #expect(slots.workloads?.filter { $0.admission == .paused }.map(\.id) == [workload.rawValue])
             #expect(try host.pool.configuration() == before)
         }
@@ -1319,11 +1331,28 @@ struct HostSettingsTests {
         #expect(try host.pool.configuration() == before)
         #expect(await host.readRunnerSlots().available == 6)
         #expect(host.pauseEvent(true, workload: workload).details["workload"] == workload.commandName)
+        let updateID = UUID()
+        try host.installation.pauseForUpdate(updateID)
+        host.refreshPause()
+        host.setWorkloadPaused(true, workload: workload)
+        host.setPaused(false)
+        #expect(host.isPaused && !host.savedPaused && host.pausedWorkloads == [workload])
+        #expect((await host.readRunnerSlots()).available == 0)
+        host.setPaused(true)
+        try host.installation.finishUpdate(updateID)
+        host.refreshPause()
+        #expect(host.savedPaused && host.isPaused)
+        host.setPaused(false)
+        #expect(!host.isPaused && host.pausedWorkloads == [workload])
+        #expect(try host.pool.configuration() == before)
         if workload == .simulator {
             for kind in RunnerWorkload.allCases { host.setWorkloadPaused(true, workload: kind) }
             let paused = await host.readRunnerSlots()
-            #expect(paused.status == .paused && paused.available == 0 && paused.limit == 6)
+            #expect(paused.status == .nativePaused && paused.available == 0 && paused.limit == 6)
             #expect(!host.isPaused && !controls.shouldDrain)
+            #expect(paused.status != .paused)
+            #expect(paused.summary == "Native queues paused")
+            #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(paused)).state == "nativePaused")
             host.setWorkloadPaused(false, workload: .checks)
             let checksOnly = await host.readRunnerSlots()
             #expect(checksOnly.status == .available && checksOnly.available == 1)
@@ -1342,8 +1371,17 @@ struct HostSettingsTests {
         let paired = try await pool.enqueue(requestedAt: Date(), work: .paired(workload, intake: installation.intake))
         try installation.saveWorkloadPaused(true, workload: workload)
         #expect(try await pool.reserve(paired) == nil)
-        let local = try await pool.enqueue(requestedAt: Date().addingTimeInterval(1))
-        let localSlot = try #require(try await pool.reserve(local))
+        let standalone = pool.respectingHostUpdates(in: installation.hostRoot)
+        let local = try await standalone.enqueue(requestedAt: Date().addingTimeInterval(1))
+        let updateID = UUID()
+        try installation.pauseForUpdate(updateID)
+        #expect(try await pool.reserve(paired) == nil)
+        #expect(try await standalone.reserve(local) == nil)
+        let continuing = try await pool.enqueue(requestedAt: Date().addingTimeInterval(2))
+        let finishing = try #require(try await pool.reserve(continuing))
+        try await finishing.withDescriptor { _ in }
+        try installation.finishUpdate(updateID)
+        let localSlot = try #require(try await standalone.reserve(local))
         try await localSlot.withDescriptor { _ in }
         let vm = try #require(try await base.reserveVM(1, forJob: true))
         #expect(try await base.status()?.sharedVMJobs == 1)

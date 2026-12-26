@@ -5,6 +5,7 @@ extension HostInstallation {
     package var intake: RunnerIntake { RunnerIntake(hostRoot: hostRoot) }
 
     package func isPaused() -> Bool { intake.isPaused }
+    package var savedPaused: Bool { intake.savedPaused }
 
     package func pausedWorkloads() -> Set<RunnerWorkload> { intake.pausedWorkloads }
 
@@ -26,5 +27,27 @@ extension HostInstallation {
         }
         try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
         try Data().write(to: pausedRecord)
+    }
+
+    package var updatePauseRecord: URL { intake.updatePauseRecord }
+
+    package func updatePauseID() throws -> UUID? {
+        let data: Data
+        do { data = try Data(contentsOf: updatePauseRecord) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        guard let value = String(data: data, encoding: .utf8), let id = UUID(uuidString: value) else {
+            throw ConfigurationError.hostUpdate("The host update pause record is unreadable. Inspect \(updatePauseRecord.path).")
+        }
+        return id
+    }
+
+    package func pauseForUpdate(_ id: UUID) throws {
+        try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
+        try Data(id.uuidString.utf8).write(to: updatePauseRecord, options: .atomic)
+    }
+
+    package func finishUpdate(_ id: UUID) throws {
+        guard try updatePauseID() == id else { return }
+        try FileManager.default.removeItem(at: updatePauseRecord)
     }
 }

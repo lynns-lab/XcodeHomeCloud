@@ -68,6 +68,7 @@ package protocol DistributionService {
 package protocol DistributionHost: AnyObject {
     var beginActivity: @Sendable () -> () -> Void { get }
     var isRunning: Bool { get }
+    func requireDistributionAdmission() throws
     func requireAdmin(_ client: UUID) throws
     func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data]
     func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool

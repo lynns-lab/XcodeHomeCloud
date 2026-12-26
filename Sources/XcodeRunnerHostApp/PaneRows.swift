@@ -172,6 +172,8 @@ struct RunnerActivity {
             if serviceWarning == nil { parts.append(report.stateTitle) }
         } else if slots.status == .paused {
             parts.append("Paused")
+        } else if slots.status == .nativePaused {
+            parts.append("Native queues paused")
         }
         if slots.workloads == nil, let active = slots.active, let limit = slots.limit, let waiting = slots.waiting {
             parts.append("\(active) of \(limit) in use")

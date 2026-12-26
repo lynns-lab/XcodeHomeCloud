@@ -392,6 +392,7 @@ protocol RunnerMac: Sendable {
 /// Owned by the runner. Admission and the decision to remove a registration run on the same actor.
 @MainActor final class GitHubJobReservations {
     private var runners: Set<String> = []
+    var count: Int { runners.count }
 
     nonisolated init() {}
 

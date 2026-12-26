@@ -12,6 +12,7 @@ extension HostInstallation {
     package func requestedStorageDirectory() throws -> URL? { try requestedStorage()?.directory }
 
     @concurrent package func requestStorageDirectory(_ directory: URL) async throws -> URL {
+        guard try !isUpdatingHost() else { throw ConfigurationError.hostUpdate("The host is being updated. Retry the storage change when it returns.") }
         let resolved = directory.resolvingSymlinksInPath()
         guard try resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw StorageMigrationError("Choose an existing folder for storage.")
@@ -34,6 +35,7 @@ extension HostInstallation {
                     try validateDestination(target, from: active)
                 }
             }
+            guard try !isUpdatingHost() else { throw ConfigurationError.hostUpdate("The host is being updated. Retry the storage change when it returns.") }
             try save(target, to: requestedStorageRecord)
         }
         return physical

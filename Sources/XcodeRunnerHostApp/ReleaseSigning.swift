@@ -17,6 +17,9 @@ struct ReleaseSigning: Sendable {
     @MainActor
     func respond(to request: SigningFrame, on host: HostSettingsModel, mac: UUID, paired: Bool,
                  send: @escaping Send, receive: @escaping Receive) async throws {
+        guard try !host.isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+        host.signingRequests += 1
+        defer { host.signingRequests -= 1 }
         let audit = SigningAudit(self, on: host, mac: mac, paired: paired)
         audit.record("request", "requested")
         @MainActor func checkJob() throws {
@@ -126,11 +129,7 @@ struct ReleaseSigning: Sendable {
             audit.stage = "input"
             audit.reason = "workspaceUnavailable"
             let endActivity = host.beginActivity()
-            host.signingRequests += 1
-            defer {
-                host.signingRequests -= 1
-                endActivity()
-            }
+            defer { endActivity() }
             let receipt = try await host.operations.withArchiveWorkspace { root, lease in
                 let input = root.appending(path: "request")
                 audit.reason = "inputTransferFailed"

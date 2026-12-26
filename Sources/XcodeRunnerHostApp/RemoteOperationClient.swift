@@ -546,7 +546,7 @@ enum RemoteOperationClient {
             _ = canRetryDispatch(for: start.duration(to: deadline))
         }
 
-        fileprivate func didReachDispatch() {
+        func didReachDispatch() {
             if case .waiting(_, let expiry) = retry { expiry.cancel() }
             retry = .none
         }

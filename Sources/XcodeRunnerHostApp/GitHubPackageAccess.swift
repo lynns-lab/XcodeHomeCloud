@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Network
 import SecretsManagerKit
+import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
@@ -113,33 +114,51 @@ struct PackageFetch: Codable, Sendable {
         try await transfer(to: endpoint, coordinator: coordinator, input: input, output: output)
     }
 
+    static let connectionRetryDelay = Duration.milliseconds(250)
+
     func transfer(to endpoint: NWEndpoint, coordinator: HostPairing, input: FileHandle, output: FileHandle) async throws {
-        try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { connection in
-            let exchange = HostLink.Exchange(
-                send: { message in try await HostLink.within(.seconds(Self.idleTimeout)) { try await connection.send(message) } },
-                receive: { try await HostLink.within(.seconds(Self.idleTimeout), connection.receive) }
-            )
-            try await HostLink.within(HostLink.requestTimeout) {
-                try await exchange.send(.fetchPackage(self))
-                let reply = try await exchange.receive()
-                if case .refused(let reason) = reply { throw HostSettingsError(reason) }
-                guard case .completed = reply else { throw HostLinkError.unexpectedReply }
-            }
-            while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
-                try await exchange.send(.packageData(chunk))
-            }
-            try await exchange.send(.packageEnd)
-            let first = try await exchange.receive()
-            if case .refused(let reason) = first { throw HostSettingsError(reason) }
-            guard case .packageResponse(let headers) = first else { throw HostLinkError.unexpectedReply }
-            try output.write(contentsOf: JSONEncoder().encode(headers) + Data([10]))
-            while true {
-                switch try await exchange.receive() {
-                case .packageData(let chunk): try output.write(contentsOf: chunk)
-                case .packageEnd: return
-                case .refused(let reason): throw HostSettingsError(reason)
-                default: throw HostLinkError.unexpectedReply
+        let deadline = HostLink.clock.now + .seconds(Self.idleTimeout)
+        let admitted = Mutex(false)
+        while true {
+            try Task.checkCancellation()
+            guard HostLink.clock.now < deadline else { throw HostLinkError.timedOut }
+            do {
+                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString, authenticationDeadline: deadline) { connection in
+                    let exchange = HostLink.Exchange(
+                        send: { message in try await HostLink.within(.seconds(Self.idleTimeout)) { try await connection.send(message) } },
+                        receive: { try await HostLink.within(.seconds(Self.idleTimeout), connection.receive) }
+                    )
+                    try await HostLink.before(min(deadline, HostLink.clock.now + HostLink.requestTimeout)) {
+                        try await exchange.send(.fetchPackage(self))
+                        let reply = try await exchange.receive()
+                        if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+                        guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                    }
+                    admitted.withLock { $0 = true }
+                    // Once acknowledged, neither input nor output may be replayed.
+                    while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                        try await exchange.send(.packageData(chunk))
+                    }
+                    try await exchange.send(.packageEnd)
+                    let first = try await exchange.receive()
+                    if case .refused(let reason) = first { throw HostSettingsError(reason) }
+                    guard case .packageResponse(let headers) = first else { throw HostLinkError.unexpectedReply }
+                    try output.write(contentsOf: JSONEncoder().encode(headers) + Data([10]))
+                    while true {
+                        switch try await exchange.receive() {
+                        case .packageData(let chunk): try output.write(contentsOf: chunk)
+                        case .packageEnd: return
+                        case .refused(let reason): throw HostSettingsError(reason)
+                        default: throw HostLinkError.unexpectedReply
+                        }
+                    }
                 }
+                return
+            } catch {
+                try Task.checkCancellation()
+                guard !admitted.withLock({ $0 }), let failure = error as? HostLinkError,
+                      failure.isConnectionFailure, HostLink.clock.now < deadline else { throw error }
+                try await HostLink.clock.sleep(until: min(deadline, HostLink.clock.now + Self.connectionRetryDelay), tolerance: nil)
             }
         }
     }

@@ -2,6 +2,7 @@
 import ComputeKit
 import CryptoKit
 import DistributionKit
+import Darwin
 import Foundation
 import Network
 import Observation
@@ -82,6 +83,42 @@ final class ManualClock: HostDeadlineClock {
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostPairingTests {
+    @Test func hostUpdateWaitsForPairingConfirmationAndPersistence() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer { await closeAuditLogs(coordinator, runner) }
+        let endpoint = try await waitToPair(runner.management)
+        try FileManager.default.createDirectory(at: runner.installation.hostRoot, withIntermediateDirectories: true)
+        try Data(("A" + UUID().uuidString).utf8).write(to: runner.installation.updateHandoffLock)
+        let handoff = open(runner.installation.updateHandoffLock.path, O_RDWR | O_CLOEXEC)
+        try #require(handoff >= 0)
+        defer { close(handoff) }
+        try #require(flock(handoff, LOCK_EX | LOCK_NB) == 0)
+        await #expect {
+            _ = try await coordinator.managedMacs.pair(at: endpoint)
+        } throws: { error in
+            guard case .refused(let reason) = error as? HostLinkError else { return false }
+            return reason.contains("updated")
+        }
+        #expect(runner.management.pairingWorkForUpdate == 0)
+        try #require(flock(handoff, LOCK_UN) == 0)
+        let pairing = Task { try await coordinator.managedMacs.pair(at: endpoint) }
+        defer { pairing.cancel() }
+        try await waitForObservation { coordinator.managedMacs.codeConfirmation != nil && runner.management.pairingWindow?.request?.code != nil }
+        #expect(try await coordinator.updateStatus().pending["configuration", default: 0] > 0)
+        #expect(try await runner.updateStatus().pending["configuration", default: 0] > 0)
+        coordinator.managedMacs.confirmCode()
+        runner.management.allowPairing()
+        _ = try await pairing.value
+        try await waitForObservation { coordinator.configurationWorkForUpdate == 0 && runner.configurationWorkForUpdate == 0 }
+        #expect(coordinator.managedMacs.macs.count == 1)
+        #expect(runner.management.coordinator != nil)
+        await coordinator.managedMacs.shutDown()
+        await runner.management.shutDown()
+    }
+
     func waitToPair(_ management: HostManagement, as role: PairingRole = .coordinator) async throws -> NWEndpoint {
         switch role {
         case .coordinator: management.allowManagement()
@@ -94,6 +131,7 @@ struct HostPairingTests {
     /// A Mac that answers requests with `handle`, in place of a paired Mac's settings.
     func listener(
         key: SymmetricKey, identity: String = "listener", version: Int = HostLink.version,
+        connected: @escaping @Sendable (Int) async -> Void = { _ in },
         handle: @escaping @Sendable (
             HostLinkRequest, _ reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
             _ next: @escaping @Sendable () async throws -> HostLinkRequest
@@ -102,7 +140,7 @@ struct HostPairingTests {
         let (ports, port) = AsyncStream<NWEndpoint.Port>.makeStream()
         let task = Task {
             try await HostLink.listen(
-                key: key, identity: identity, version: version, advertising: nil, ready: { port.yield($0) }, connected: { _ in }, handle: handle
+                key: key, identity: identity, version: version, advertising: nil, ready: { port.yield($0) }, connected: connected, handle: handle
             )
         }
         var found = ports.makeAsyncIterator()

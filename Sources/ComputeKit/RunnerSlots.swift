@@ -3,7 +3,7 @@ import XcodeRunnerKit
 /// A Mac's reported capacity for a new Xcode job. A job's Xcode and destination are checked at dispatch.
 public struct RunnerSlots: Codable, Equatable, Sendable {
     package enum State: RawRepresentable, Codable, Equatable, Sendable {
-        case available, busy, paused, unavailable, unknown
+        case available, busy, paused, nativePaused, unavailable, unknown
         case unrecognized(String)
 
         package init(rawValue: String) {
@@ -11,6 +11,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             case "available": .available
             case "busy": .busy
             case "paused": .paused
+            case "nativePaused": .nativePaused
             case "unavailable": .unavailable
             case "unknown": .unknown
             default: .unrecognized(rawValue)
@@ -22,6 +23,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             case .available: "available"
             case .busy: "busy"
             case .paused: "paused"
+            case .nativePaused: "nativePaused"
             case .unavailable: "unavailable"
             case .unknown: "unknown"
             case .unrecognized(let value): value
@@ -40,7 +42,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case status = "state"
-        case available, limit, active, waiting, reason, workloads
+        case available, limit, active, waiting, reason, workloads, sharedSimulatorLimit
     }
 
     public struct Workload: Codable, Equatable, Sendable, Identifiable {
@@ -128,13 +130,16 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         }
     }
     public package(set) var workloads: [Workload]?
+    /// A non-nil limit also applies to public VMs, including when it is zero.
+    public package(set) var sharedSimulatorLimit: Int?
 
     public var activity: String { activity(includingSharedVMs: true) }
 
     package func activity(includingSharedVMs: Bool) -> String {
-        guard status == .available || status == .busy || status == .paused else { return summary }
+        guard status == .available || status == .busy || status == .paused || status == .nativePaused else { return summary }
         var parts: [String] = []
         if status == .paused { parts.append("Paused") }
+        if status == .nativePaused { parts.append("Native queues paused") }
         let shared = workloads?.first(where: { $0.id == RunnerWorkload.simulator.rawValue })?.sharedVMJobs ?? 0
         if let active = active.map({ $0 + (includingSharedVMs ? shared : 0) }), active > 0 || (waiting ?? 0) > 0 {
             parts.append("\(active) running")
@@ -156,6 +161,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         case .unavailable, .unknown:
             if let reason { return reason }
         case .paused: break
+        case .nativePaused: return "Native queues paused"
         case .unrecognized(let value): return value
         }
         return state.capitalized
@@ -168,7 +174,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public let waiting: Int?
     public let reason: String?
 
-    package init(state: State, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil, workloads: [Workload]? = nil) {
+    package init(state: State, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil, workloads: [Workload]? = nil, sharedSimulatorLimit: Int? = nil) {
         status = state
         self.available = available
         self.limit = limit
@@ -176,6 +182,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         self.waiting = waiting
         self.reason = reason
         self.workloads = workloads
+        self.sharedSimulatorLimit = sharedSimulatorLimit
     }
 
     package init(pool: HostExecutionPool.Status?, additional: [RunnerWorkload: HostExecutionPool.Status] = [:], poolError: String?, storageError: String?) {
@@ -199,6 +206,9 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
                                 active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs)
             }
+        }
+        if let pool, pool.configuration.shareSimulatorSlots == true {
+            sharedSimulatorLimit = pool.configuration.maximumConcurrentJobs
         }
     }
 }

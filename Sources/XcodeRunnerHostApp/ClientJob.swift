@@ -301,6 +301,12 @@ final class ClientJob: Identifiable {
 
     func start(installation: HostInstallation = .init(), local: HostSettingsModel? = nil,
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
+        do {
+            guard try !installation.isUpdatingHost() else { throw HostAvailability.busy }
+        } catch {
+            phase = .failed(error.localizedDescription, exitCode: nil)
+            return
+        }
         task = Task {
             // Receiving or saving results can fail after the command has exited.
             var commandExit: (code: Int32, workflowSkipped: Bool?)?

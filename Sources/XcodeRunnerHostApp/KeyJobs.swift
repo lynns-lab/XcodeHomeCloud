@@ -47,6 +47,9 @@ final class KeyJobs {
             return current.result ?? .pendingKeyRequest(id)
         }
         guard let request else { return .refused("Request expired. Refresh Runs before trying again.") }
+        do {
+            guard try !host.isUpdatingHost() else { return .refused("The coordinator is being updated. Retry when it returns.") }
+        } catch { return .refused(error.localizedDescription) }
         let requiresAdministrator: Bool = switch request {
         case .keys, .distribution(.save), .distribution(.remove): true
         default: false
@@ -83,6 +86,8 @@ final class KeyJobs {
     }
 
     private var jobs: [UUID: Job] = [:]
+    var activeCount: Int { jobs.count }
+    var pendingRequestCount: Int { requests.values.count { $0.result == nil } }
 
     func statuses(for client: UUID?) -> [KeyJobStatus] {
         jobs.values.filter { $0.client == client || $0.client == nil }.map {
@@ -99,6 +104,7 @@ final class KeyJobs {
 
     func begin(_ access: KeyAccess, on host: HostSettingsModel, client: UUID?,
                validate: @MainActor () async throws -> Void) async throws -> Job {
+        guard try !host.isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
         let job = Job(access, client: client)
         let id = job.status.id
         jobs[id] = job

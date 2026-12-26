@@ -62,14 +62,14 @@ extension RunnerSlots {
         if host.isPaused || host.hostState != .running || host.activeStorageDirectory == nil {
             let reason = host.isPaused ? nil : (host.storageError ?? host.hostState.rawValue)
             return Self(state: host.isPaused ? .paused : .unavailable, limit: limit, active: active,
-                              waiting: waiting, reason: reason, workloads: slots.workloads)
+                              waiting: waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
         if (status == .available || status == .busy || status == .paused), let workloads = slots.workloads {
             let free = workloads.reduce(0) { $0 + $1.available }
             let enabled = workloads.filter { $0.limit > 0 }
             let allPaused = !enabled.isEmpty && enabled.allSatisfy { $0.admission == .paused }
-            return Self(state: allPaused ? .paused : free > 0 ? .available : .busy, available: free, limit: limit, active: active,
-                        waiting: waiting, reason: reason, workloads: workloads)
+            return Self(state: allPaused ? .nativePaused : free > 0 ? .available : .busy, available: free, limit: limit, active: active,
+                        waiting: waiting, reason: reason, workloads: workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
         return slots
     }
@@ -197,6 +197,7 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let slots: RunnerSlots
     var publicVM: PublicRunnerStatus?
+    var publicVMError: String?
 
     var isDedicatedVM: Bool { publicVM != nil && publicVM?.details?.hosted != true }
 
@@ -212,7 +213,7 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
            current.session == next.session, current.elapsed < next.elapsed {
             latest = fresh
         }
-        return Self(id: id, name: name, slots: sample.slots, publicVM: latest)
+        return Self(id: id, name: name, slots: sample.slots, publicVM: latest, publicVMError: sample.publicVMError)
     }
 }
 

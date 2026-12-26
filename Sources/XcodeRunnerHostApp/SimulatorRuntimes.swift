@@ -61,6 +61,7 @@ final class SimulatorRuntimeManager {
         }
     }
 
+    var activeCount: Int { active.count }
     private var active: [Operation] = []
     private var completed: [RuntimeInstallation] = []
     private var installations: [RuntimeInstallation] { completed + active.map(\.snapshot) }
@@ -75,7 +76,9 @@ final class SimulatorRuntimeManager {
             }
             return .installation(installation)
         case .install(let release, let expectedDirectory):
+            guard try !settings.isUpdatingHost() else { throw HostAvailability.busy }
             let xcode = try await selectedXcode(settings)
+            guard try !settings.isUpdatingHost() else { throw HostAvailability.busy }
             if let expectedDirectory, expectedDirectory != xcode.developerDirectory {
                 throw HostSettingsError("The runner’s selected Xcode changed. Refresh its runtime list before installing.")
             }

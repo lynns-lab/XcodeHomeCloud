@@ -2,6 +2,7 @@
 import ComputeKit
 import DistributionKit
 import Foundation
+import Darwin
 import Network
 import RunnerBuildKit
 import SecretsManagerKit
@@ -414,6 +415,23 @@ extension HostPairingTests {
         }
         try await waitUntil { received.text.contains("started\n") }
         #expect(activities.active == 1)
+        let updating = try await host.updateStatus()
+        #expect(updating.pending["clientOperations"] == 1)
+        #expect(updating.pending["cleanupRecords"] == 1)
+        let updateID = UUID()
+        #expect(try host.pauseForUpdate(updateID) == .acquired)
+        try Data(("P" + updateID.uuidString).utf8).write(to: host.installation.updateHandoffLock)
+        let handoff = open(host.installation.updateHandoffLock.path, O_RDWR | O_CLOEXEC)
+        #expect(handoff >= 0)
+        defer { close(handoff) }
+        #expect(flock(handoff, LOCK_EX | LOCK_NB) == 0)
+        let raced = try await host.updateStatus(confirming: updateID)
+        #expect(!raced.ready)
+        #expect(try host.installation.updateHandoffState() == .preparing(updateID))
+        #expect(try !host.isUpdatingHost())
+        #expect(activities.active == 1)
+        try host.finishUpdate(updateID)
+        #expect(flock(handoff, LOCK_UN) == 0)
         #expect(received.text.contains("folder: 0\n"))
         let runningFolders = remoteFolders(in: storage)
         let recovering = managedMac(at: root)
@@ -440,6 +458,10 @@ extension HostPairingTests {
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
         try await waitForObservation { activities.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)
+        let drained = try await host.updateStatus()
+        #expect(drained.pending["clientOperations"] == 0)
+        #expect(drained.pending["clientCleanup"] == 0)
+        #expect(drained.pending["cleanupRecords"] == 0)
 
         await host.management.shutDown()
     }

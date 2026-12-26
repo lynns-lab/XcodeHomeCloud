@@ -311,7 +311,7 @@ package struct HostSettingsService: Sendable {
                     settings: [Self.repositorySetting(saved, editable: true)], errors: errors
                 )
             case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
-            case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The service did not return the saved repository selection.")
+            case .saved, .cleanupFailed, .vmCapacity, .updateStatus, .updateHealth, .updatePause: throw HostSettingsError("The service did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
             _ = try await send(.updateRunnerLabels(labels))
@@ -440,7 +440,8 @@ package struct HostSettingsService: Sendable {
     private static let workloadPauseUnavailable = "Update the running XcodeHomeRunner service to pause individual workloads."
 
     private func pausedSettings(unavailableReason: String?, supportsWorkloadPauses: Bool) -> [HostSetting] {
-        let allPaused = installation.isPaused()
+        let savedPaused = installation.savedPaused
+        let allPaused = savedPaused || installation.intake.isUpdating
         let workloads = installation.pausedWorkloads()
         func setting(_ workload: RunnerWorkload?) -> HostSetting {
             var item = HostSetting(
@@ -453,7 +454,10 @@ package struct HostSettingsService: Sendable {
             if let workload {
                 item.value = .bool(workloads.contains(workload))
                 item.activeValue = .bool(allPaused || workloads.contains(workload))
-            } else { item.value = .bool(allPaused) }
+            } else {
+                item.value = .bool(savedPaused)
+                item.activeValue = .bool(allPaused)
+            }
             return item
         }
         return [setting(nil)] + RunnerWorkload.allCases.map { setting($0) }

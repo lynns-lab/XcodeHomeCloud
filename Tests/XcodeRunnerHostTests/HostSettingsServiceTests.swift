@@ -119,6 +119,18 @@ struct HostSettingsServiceTests {
         let settings = await service.getSettings(scope: .paused)
         let own = try #require(settings.settings.first { $0.key == workload.commandName + "Paused" })
         #expect(own.value == .bool(false) && own.activeValue == .bool(true))
+        let updateID = UUID()
+        try installation.pauseForUpdate(updateID)
+        _ = try await service.update(.paused(false))
+        let updating = await service.getSettings(scope: .paused)
+        let whole = try #require(updating.settings.first { $0.key == "paused" })
+        #expect(whole.value == .bool(false) && whole.activeValue == .bool(true))
+        _ = try await service.update(.paused(true, workload: workload))
+        try installation.finishUpdate(updateID)
+        let resumed = await service.getSettings(scope: .paused)
+        let queue = try #require(resumed.settings.first { $0.key == workload.commandName + "Paused" })
+        #expect(queue.value == .bool(true) && queue.activeValue == .bool(true))
+        #expect(!installation.isPaused())
         #expect(throws: (any Error).self) {
             try JSONDecoder().decode(HostSettingsUpdate.self, from: Data(#"{"scope":"paused","paused":true,"workload":null}"#.utf8))
         }

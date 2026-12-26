@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import uuid
 from unittest.mock import patch
 from execution_pool_probe import build_execution_pool_probe
@@ -80,6 +81,428 @@ def check_xcode_platform_setup():
         with patch.object(subprocess, "run", side_effect=AssertionError("The installed build should be reused")):
             receiver["install_platform"]("iOS", {})
 
+
+
+def check_host_update():
+    receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
+    update = receiver["update"]
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged"):
+        with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            host = home / "Library/Application Support/XcodeRunnerKit.noindex"
+            installed = home / "Applications/XcodeHomeRunner.app"
+            source = root / "input/XcodeHomeRunner.app"
+            for app, text in ((source, "old" if scenario in ("current", "recover", "currentUnhealthy") else "new"), (installed, "old")):
+                (app / "Contents/Helpers").mkdir(parents=True)
+                (app / "Contents/Helpers/xcode-runner").write_text(text)
+                setup = app / "Contents/Resources/HostSetup"
+                setup.mkdir(parents=True)
+                (setup / "install-runner-host.sh").write_text("installer")
+                (setup / "stop-runner-service.py").write_text("stop")
+            (host / "bin").mkdir(parents=True)
+            link = host / "bin/xcode-runner"
+            link.symlink_to(installed / "Contents/Helpers/xcode-runner")
+            plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
+            plist.parent.mkdir(parents=True)
+            plist.write_bytes(b"old plist")
+            stage = installed.parent / ".runner-host.fixture/XcodeHomeRunner.app"
+            identity = {"protocolVersion": 76, "executableIdentity": "new", "workflowEngine": "engine"}
+            old_identity = {**identity, "executableIdentity": "old"}
+            if scenario in ("current", "recover", "currentUnhealthy"):
+                identity = old_identity
+            paused = scenario == "paused"
+            events = []
+            recovered = False
+            awake_loaded = scenario == "awakeInitiallyLoaded"
+            tokens = []
+
+            def read(command, **_):
+                if "--pause-for-update" in command:
+                    tokens.append(command[-1])
+                    if scenario == "waitingNeedsRecovery":
+                        assert len(tokens) == 1, "Waited again without checking recovery requirements"
+                        return "waiting"
+                    if scenario == "outbound" and "outbound waited" not in events:
+                        events.append("outbound waited")
+                        return "waiting"
+                    events.append(("pause", True))
+                    if scenario == "pauseReplyLost":
+                        raise InterruptedError("Pause reply lost")
+                    return "acquired"
+                if command[2:4] == ["storage", "status"]:
+                    return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
+                if command[-1] == "--identity":
+                    return identity
+                assert command[-1] in ("--status", "--health"), command
+                if scenario == "waitingNeedsRecovery" and command[-1] == "--status":
+                    raise ValueError("Restore the disabled public VM slot before updating")
+                return {"identity": old_identity, "paused": paused, "pending": {}, **({"updatePauseID": "stale"} if scenario == "recover" and not recovered else {})}
+
+            def stage_app(command, **kwargs):
+                nonlocal paused
+                assert command[2] == "--stage-only", command
+                events.append("stage")
+                if scenario == "concurrentPause":
+                    paused = True
+                if scenario == "stage":
+                    raise subprocess.CalledProcessError(1, command)
+                shutil.copytree(source, stage)
+                if scenario == "sourceRemoved":
+                    shutil.rmtree(source)
+                return str(stage) + "\n"
+
+            def pause(tool, value):
+                nonlocal recovered
+                if not value:
+                    recovered = True
+                events.append(("pause", value))
+
+            def finish(tool, token):
+                if scenario == "outputAndPauseRelease":
+                    raise OSError("pause release failed")
+                assert token == (tokens[-1] if tokens else "stale")
+                pause(tool, False)
+                if scenario == "releaseInterrupted":
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+            def handoff(tool, root, update_id):
+                assert stage.exists()
+                assert paused or events[-1] == ("pause", True)
+                events.append("handoff")
+                if scenario == "outboundDuringDrain" and events.count("handoff") == 1:
+                    raise receiver["ExecutionDependency"]()
+                if scenario == "cleanup":
+                    raise ValueError("Cleanup requires a restart")
+                return types.SimpleNamespace(fileno=lambda: 101)
+
+            def run(command, **kwargs):
+                nonlocal awake_loaded
+                if command[:2] == ["/bin/launchctl", "print"]:
+                    return subprocess.CompletedProcess(command, 0 if awake_loaded else 113)
+                if command[:2] == ["/bin/launchctl", "bootout"]:
+                    awake_loaded = False
+                    return subprocess.CompletedProcess(command, 0)
+                if command[0] == "/bin/bash":
+                    assert Path(command[1]) == stage / "Contents/Resources/HostSetup/install-runner-host.sh"
+                    assert Path(command[1]).exists()
+                    assert events[-1] == "handoff"
+                    events.append("install")
+                    awake_loaded = True
+                    previous = installed.with_name("XcodeHomeRunner.previous.app")
+                    os.replace(installed, previous)
+                    os.replace(stage, installed)
+                    plist.write_bytes(b"new plist")
+                    if scenario == "install":
+                        raise subprocess.CalledProcessError(1, command)
+                    if scenario == "interrupted":
+                        raise InterruptedError("interrupted")
+                    if scenario == "unconfirmed":
+                        raise receiver["UpdateProcessStillRunning"]("Installer children could not be confirmed stopped")
+                elif command[0] == "/usr/bin/python3":
+                    events.append("stop")
+                    if scenario == "rollbackInterrupted":
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                else:
+                    assert command[:2] == ["/bin/launchctl", "bootstrap"], command
+                    if scenario == "bootstrapRetry" and "bootstrap" not in events:
+                        events.append("bootstrap")
+                        return subprocess.CompletedProcess(command, 5)
+                    events.append("bootstrap")
+                    if scenario == "rollback":
+                        raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 0)
+
+            def healthy(tool, expected, **kwargs):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded"):
+                    raise ValueError("startup failed")
+                assert Path(tool).read_text() == expected["executableIdentity"]
+                events.append("healthy")
+                return {}
+
+            def output(*args, **kwargs):
+                if scenario in ("output", "outputAndPauseRelease") and args[0].startswith("Updated the running host"):
+                    raise BrokenPipeError("status output failed")
+                print(*args, **kwargs)
+
+            def signed(app, team=None):
+                if scenario == "teamChanged" and Path(app) == installed and team is not None:
+                    with (host / "host-update-install.lock").open("a+b") as competing:
+                        try:
+                            fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            raise AssertionError("The installed signing team was rechecked without the installation lock")
+                    raise ValueError("The installed signing team changed during candidate verification")
+                return "TEAM"
+
+            with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
+                "signature": signed, "read_json": read, "finish_update": finish, "print": output,
+                "run_update_process": lambda command, capture_output=False, check=True, **kwargs: subprocess.CompletedProcess(command, 0, stage_app(command)) if capture_output else run(command),
+                "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
+            }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
+                failure = None
+                try:
+                    def disconnect():
+                        raise InterruptedError("SSH disconnected")
+                    update(source, types.SimpleNamespace(check=disconnect, cancel=lambda: None) if scenario == "disconnected" else None)
+                except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+                    failure = error
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
+            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted") or failure is None and scenario not in ("current", "recover") else "old")
+            if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted"):
+                assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
+            assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed")), (scenario, events)
+            if scenario == "stage":
+                assert events == ["stage"]
+            elif scenario == "current":
+                assert events == ["healthy"]
+            elif scenario in ("currentUnhealthy", "teamChanged"):
+                assert events == []
+            elif scenario == "recover":
+                assert events == ["healthy", ("pause", False), "healthy"]
+            elif scenario == "unconfirmed":
+                assert "bootstrap" not in events
+                assert ("pause", False) not in events
+                assert "Local execution remains paused" in str(failure)
+                assert str(installed) in str(failure)
+                assert (installed / "Contents/Helpers/xcode-runner").read_text() == "new"
+            elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "releaseInterrupted"):
+                assert "bootstrap" not in events
+                if scenario == "outputAndPauseRelease":
+                    assert "status output failed" in str(failure) and "pause release failed" in str(failure)
+                    assert ("pause", False) not in events
+                else:
+                    assert events[-2:] == [("pause", False), "released"]
+            elif scenario in ("cleanup", "pauseReplyLost", "waitingNeedsRecovery"):
+                assert "install" not in events
+                assert events[-2:] == [("pause", False), "released"]
+            else:
+                assert events.index("stage") < events.index("handoff") < events.index("install")
+                if scenario == "rollback":
+                    assert ("pause", False) not in events
+                    assert "Restoring the previous host also failed" in str(failure)
+                    candidate = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
+                    assert str(candidate) in str(failure)
+                    assert (candidate / "Contents/Helpers/xcode-runner").read_text() == "new"
+                else:
+                    assert events[-2:] == [("pause", False), "released"], (scenario, events)
+                if failure:
+                    assert plist.read_bytes() == b"old plist"
+                    assert "bootstrap" in events
+                    if scenario != "rollback":
+                        assert "previous host was restored" in str(failure)
+
+    waiting = receiver["wait_for_handoff"]
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        samples = iter(((False, False), (True, False), (False, True), (True, False), (True, True)))
+        sampled = []
+        def readiness(command, **_):
+            ready, locked = next(samples)
+            path = root / "host-update-handoff.lock"
+            with path.open("a+b") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    assert locked
+                else:
+                    assert not locked
+            if locked:
+                assert "--confirm-handoff" in command
+                assert path.read_text() == "P" + "00000000-0000-0000-0000-000000000001"
+                if ready:
+                    with path.open("r+b") as record:
+                        record.write(b"A")
+            else:
+                assert command[-1] == "--status"
+            sampled.append((ready, locked))
+            return {"readiness": "ready" if ready else "draining", "paused": True, "pending": {"vmWorkers": int(not ready)}}
+        def after_busy(_):
+            with (root / "host-update-handoff.lock").open("a+b") as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.dict(waiting.__globals__, read_json=readiness), patch.object(time, "sleep", after_busy):
+            hold = waiting("unused", root, "00000000-0000-0000-0000-000000000001")
+            assert (root / "host-update-handoff.lock").read_bytes().startswith(b"A")
+            assert len(sampled) == 5
+            hold.close()
+
+    health = receiver["wait_for_host"]
+    states = iter(("Starting", "Preparing storage", "Running"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": "same-process", "hostState": next(states)}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 100, 101, 200, 201]):
+        assert health("unused", {}, wait_while_preparing=True)["hostState"] == "Running"
+    instances = iter(("first", "restarted", "restarted-again"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": next(instances), "hostState": "Preparing storage"}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 10, 11, 50, 71]):
+        try:
+            health("unused", {}, wait_while_preparing=True)
+        except ValueError as error:
+            assert "did not start" in str(error)
+        else:
+            raise AssertionError("Repeated host crashes indefinitely extended startup verification")
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": "Needs attention"}):
+        try:
+            health("unused", {}, timeout=0)
+        except (ValueError, RuntimeError) as error:
+            assert "storage" in str(error)
+        else:
+            raise AssertionError("The updater accepted an unprepared host")
+
+    recovery_states = iter(("Preparing storage", "Running"))
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "serviceInstance": "same-process", "hostState": next(recovery_states)}), patch.object(time, "sleep"), patch("builtins.print", side_effect=BrokenPipeError("disconnected")):
+        assert health("unused", {}, report_progress=False)["hostState"] == "Running"
+
+    with patch.dict(health.__globals__, read_json=lambda _: (_ for _ in ()).throw(InterruptedError("interrupted"))):
+        try:
+            health("unused", {}, timeout=0)
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError("A startup interrupt was swallowed")
+
+    # A silent SSH channel must still cancel the receiver when its reader disappears.
+    reader, writer = os.pipe()
+    disconnected = threading.Event()
+    with patch.object(os, "kill", lambda *_: disconnected.set()):
+        with receiver["SSHConnection"](writer) as connection:
+            connection.check()
+            os.close(reader)
+            assert disconnected.wait(5), "The closed SSH channel did not interrupt the receiver"
+            try:
+                connection.check()
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("A closed channel was accepted at commit")
+    os.close(writer)
+
+    # Reproduce an interrupted installer whose descendant ignores SIGTERM.
+    real_popen = subprocess.Popen
+    processes = []
+    child_pid = None
+    def interrupting_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        processes.append(process)
+        nonlocal child_pid
+        child_pid = int(process.stdout.readline())
+        os.kill(os.getpid(), signal.SIGINT)
+        return process
+    child = "import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print(os.getpid(),flush=True); time.sleep(60)"
+    installer = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1]]).wait()"
+    try:
+        boundary = types.SimpleNamespace(Popen=interrupting_popen, PIPE=subprocess.PIPE, CompletedProcess=subprocess.CompletedProcess, check_output=subprocess.check_output)
+        with patch.dict(receiver["run_update_process"].__globals__, subprocess=boundary):
+            try:
+                receiver["run_update_process"]([sys.executable, "-c", installer, child], capture_output=True)
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("The interrupted installer was accepted")
+        status = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+        assert not status.stdout.strip() or status.stdout.strip().startswith("Z"), "An installer child survived rollback admission"
+    finally:
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+    # A mutating command keeps both ownership locks after its receiver cannot confirm shutdown.
+    with tempfile.TemporaryDirectory() as temporary:
+        paths = [Path(temporary) / name for name in ("installation.lock", "handoff.lock")]
+        locks = [path.open("a+b") for path in paths]
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        processes.clear()
+        try:
+            boundary = types.SimpleNamespace(Popen=interrupting_popen, PIPE=subprocess.PIPE, CompletedProcess=subprocess.CompletedProcess, check_output=subprocess.check_output)
+            def unconfirmed(_):
+                raise OSError("process status unavailable")
+            with patch.dict(receiver["run_update_process"].__globals__, subprocess=boundary, stop_update_process=unconfirmed):
+                try:
+                    receiver["run_update_process"](["/bin/sh", "-c", "echo $$; sleep 60"], capture_output=True,
+                                                   pass_fds=tuple(lock.fileno() for lock in locks))
+                except receiver["UpdateProcessStillRunning"]:
+                    pass
+                else:
+                    raise AssertionError("Unconfirmed shutdown was accepted")
+            for lock in locks:
+                lock.close()
+            for path in paths:
+                with path.open("a+b") as competing:
+                    try:
+                        fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError("A surviving installer lost update ownership")
+        finally:
+            for lock in locks:
+                lock.close()
+            for process in processes:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+
+    # The archive ends at its declared byte count; cancellation keeps the same channel open.
+    channel_probe = """
+import pathlib,runpy,sys,threading
+receiver=runpy.run_path(sys.argv[1])
+def unpack(command, **_):
+    assert pathlib.Path(command[2]).read_bytes() == b'candidate'
+def wait_for_cancel(*_):
+    print('ready',flush=True)
+    threading.Event().wait()
+receiver['main'].__globals__.update(run_update_process=unpack,update=wait_for_cancel)
+try:
+    receiver['main']('receive','XcodeHomeRunner.app','9')
+except InterruptedError:
+    print('cancelled',flush=True)
+    sys.exit(17)
+"""
+    process = subprocess.Popen([sys.executable, "-c", channel_probe, str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py")],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        process.stdin.write(b"candidatestart\n")
+        process.stdin.flush()
+        assert process.stdout.readline() == b"\x00XHR_ARCHIVE_RECEIVED\x00ready\n"
+        process.stdin.write(b"cancel\n")
+        process.stdin.flush()
+        output, error = process.communicate(timeout=30)
+        assert process.returncode == 17 and b"cancelled" in output, (process.returncode, output, error)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+    verify = receiver["signature"]
+    with tempfile.TemporaryDirectory() as temporary:
+        app = Path(temporary)
+        (app / "Contents").mkdir()
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "lynnpd.xcodehomerunner", "CFBundleExecutable": "XcodeHomeRunner",
+        }))
+        with patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value="TeamIdentifier=TEAM\n"):
+            assert verify(app, "TEAM") == "TEAM"
+            try:
+                verify(app, "OTHER")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("A different signing team was accepted")
+        with patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value="Signature=adhoc\n"):
+            try:
+                verify(app)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("An ad hoc candidate was accepted")
+
+
+check_host_update()
 
 check_xcode_platform_setup()
 computer_name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True)
@@ -1208,6 +1631,10 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
+    staged_without_storage = subprocess.check_output(command[:2] + ["--stage-only", str(app)], env=env, text=True).removesuffix("\n")
+    assert not (host / "storage-directory").exists(), "Staging initialized the host's storage selection"
+    assert not launchctl_log.exists(), "Staging contacted launchd"
+    shutil.rmtree(Path(staged_without_storage).parent)
     subprocess.run(command, env=env, check=True, capture_output=True)
     plist = plistlib.loads((home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist").read_bytes())
     assert plist["AssociatedBundleIdentifiers"] == ["lynnpd.xcodehomerunner"]
@@ -1222,9 +1649,26 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert awake["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "-s"]
     (app / "Contents/MacOS/XcodeHomeRunner").write_text("updated executable")
     (setup / "install-github-runner.sh").write_text("updated setup script")
+    before_stage = launchctl_log.read_bytes()
+    staged = subprocess.check_output(["bash", str(scripts / "install-runner-host.sh"), "--stage-only", str(app)],
+                                     env=env, text=True).removesuffix("\n")
+    assert launchctl_log.read_bytes() == before_stage, "Preparing an update changed the live service"
+    assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     with (host / "storage.lock").open("rb") as coordinator:
         fcntl.flock(coordinator, fcntl.LOCK_EX)
-        subprocess.run(command, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+        with (host / "host-update-install.lock").open("a+b") as installation:
+            fcntl.flock(installation, fcntl.LOCK_EX)
+            rejected = subprocess.run(command, env=env, capture_output=True, text=True, timeout=HANG_LIMIT)
+            assert rejected.returncode != 0 and "installation lock" in rejected.stderr
+            assert launchctl_log.read_bytes() == before_stage
+            with (root / "unrelated-lock").open("a+b") as unrelated:
+                rejected = subprocess.run(command, env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(unrelated.fileno())},
+                                          pass_fds=(unrelated.fileno(),), capture_output=True, text=True, timeout=HANG_LIMIT)
+                assert rejected.returncode != 0 and "does not match" in rejected.stderr
+            subprocess.run(["bash", str(scripts / "install-runner-host.sh"), "--install-staged", staged],
+                           env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(installation.fileno())},
+                           pass_fds=(installation.fileno(),), check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert not Path(staged).parent.exists()
     assert (applications / "XcodeHomeRunner.previous.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
     assert (applications / "XcodeHomeRunner.previous.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"

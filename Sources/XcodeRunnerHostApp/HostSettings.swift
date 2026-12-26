@@ -392,6 +392,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let isPaused: Bool
     /// Missing on hosts that cannot pause native queues independently. Empty means no independent queue pauses.
     var pausedWorkloads: Set<RunnerWorkload>?
+    let savedPaused: Bool?
     /// Only a change reply carries the previous safe fields, observed by the Mac that applied the edit.
     var previousAuditValues: [String: String]?
     let runnerLabels: [String]
@@ -447,6 +448,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         hostState = settings.hostState
         isPaused = settings.isPaused
         pausedWorkloads = settings.pausedWorkloads
+        savedPaused = settings.savedPaused
         runnerLabels = settings.runnerLabels
         runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels
@@ -701,6 +703,9 @@ final class HostSettingsModel {
     var runsFromCoordinator: [UUID: HostRun] = [:]
     var archivesFromCoordinator = 0
     let repositoryStore: (Int) -> any SecretStore
+    @ObservationIgnored private var finishedHostUpdates: Set<UUID> = []
+    @ObservationIgnored private var nativeStorageTasks = 0
+    @ObservationIgnored var nativeFinishReports = 0
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
                                                           localStore: KeychainSecretStore.localKeys(hostRoot: installation.hostRoot))
@@ -759,7 +764,15 @@ final class HostSettingsModel {
             }
         }
     }
-    private(set) var isPaused: Bool
+    private enum Pause {
+        case accepting, updating, paused
+        init(_ installation: HostInstallation) {
+            self = installation.savedPaused ? .paused : installation.intake.isUpdating ? .updating : .accepting
+        }
+    }
+    private var pause: Pause
+    var savedPaused: Bool { pause == .paused }
+    var isPaused: Bool { pause != .accepting }
     private(set) var pausedWorkloads: Set<RunnerWorkload>
     private(set) var pauseError: String?
     private(set) var workloadPauseErrors: [RunnerWorkload: String] = [:]
@@ -774,6 +787,7 @@ final class HostSettingsModel {
     var vmSetupRequests: AsyncStream<VMSetupSubmission>.Continuation?
 
     func prepareVM(_ setup: VMSetupRequest) throws {
+        guard try !isUpdatingHost() else { throw HostAvailability.busy }
         guard let status = vmSetup, !status.isRunning, let vmSetupRequests, !hasAcceptedRestart, hostState != .stopping else {
             throw HostSettingsError("VM setup is unavailable or already running. Refresh this Mac and try again.")
         }
@@ -787,6 +801,7 @@ final class HostSettingsModel {
 
     var maximumVMCount = 0
     var vmError: String?
+    let vmGuestCleanup = VMGuestCleanup()
     var vmControls: PublicRunnerControls?
 
     func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target,
@@ -819,6 +834,10 @@ final class HostSettingsModel {
     }
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
+    var configurationOperations = 0
+    var configurationWorkForUpdate: Int {
+        configurationOperations + writes.count + management.pairingWorkForUpdate + managedMacs.pairingWorkForUpdate
+    }
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []
     var runnerScanError: String?
@@ -902,6 +921,9 @@ final class HostSettingsModel {
 
     @discardableResult
     func saveJobOptions(_ edits: HostJobOptions.Edits) async throws -> [String: String] {
+        try requireConfigurationAdmission()
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         guard management.coordinator == nil else { throw HostSettingsError("Edit job defaults on the coordinator.") }
         let release: SwiftBuildRelease?
         switch edits.swiftBuild {
@@ -941,6 +963,9 @@ final class HostSettingsModel {
         _ options: HostJobOptions, from coordinator: UUID, archive: Data? = nil,
         install: (SwiftBuildRelease, Data, URL) async throws -> Void = { try await $0.install($1, in: $2) }
     ) async throws {
+        guard try !isUpdatingHost() else { throw HostAvailability.busy }
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         guard management.coordinator?.id == coordinator else { throw HostSettingsError("Only the coordinator can supply job defaults.") }
         // A reconnect may deliver a newer snapshot while the previous package is unpacking.
         pendingSwiftBuild = nil
@@ -989,7 +1014,7 @@ final class HostSettingsModel {
             KeychainSecretStore.repository(id, hostRoot: installation.hostRoot)
         }
         self.installation = installation
-        self.isPaused = installation.isPaused()
+        pause = Pause(installation)
         self.pausedWorkloads = installation.pausedWorkloads()
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
@@ -1121,7 +1146,7 @@ final class HostSettingsModel {
     /// Reads the record again, which can change outside this window as the saved storage folder and Xcode can. The
     /// scan of the runner services calls this, because reading the pool's status can wait for another process.
     func refreshPause() {
-        isPaused = installation.isPaused()
+        pause = Pause(installation)
         pausedWorkloads = installation.pausedWorkloads()
     }
 
@@ -1157,6 +1182,33 @@ final class HostSettingsModel {
         } catch {
             throw HostSettingsError("Could not change \(workload.commandName) admission on \(HostPane.macName): \(error.localizedDescription)")
         }
+    }
+
+    var nativeStorageWorkForUpdate: Int {
+        nativeStorageTasks + (hostState == .running ? 0 : 1) + (writes.contains(.storage) ? 1 : 0)
+    }
+
+    /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
+    func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
+        guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
+        recoverVMGuestCleanupForUpdate()
+        guard try !updateNeedsExecution() else { return .waiting }
+        try installation.pauseForUpdate(id)
+        refreshPause()
+        return .acquired
+    }
+
+    func requireActiveUpdate(_ id: UUID) throws {
+        guard !finishedHostUpdates.contains(id), try installation.updatePauseID() == id else {
+            throw HostSettingsError("The host update request no longer owns this pause.")
+        }
+    }
+
+    func finishUpdate(_ id: UUID) throws {
+        // A disconnected XPC client may still have an acquisition task queued on this actor.
+        finishedHostUpdates.insert(id)
+        try installation.finishUpdate(id)
+        refreshPause()
     }
 
     /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops
@@ -1287,6 +1339,14 @@ final class HostSettingsModel {
         run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo,
         isExternal: @Sendable (URL) throws -> Bool = XcodeJobImage.isExternal
     ) async {
+        do {
+            if hostState == .running, try isUpdatingHost() { return }
+        } catch {
+            xcodeStoragePreparationError = error.localizedDescription
+            return
+        }
+        nativeStorageTasks += 1
+        defer { nativeStorageTasks -= 1 }
         let image = XcodeJobImage(storage: storage, installation: installation)
         var mounted = mountedJobStorage
         if let current = mounted {
@@ -1497,6 +1557,8 @@ final class HostSettingsModel {
 
     /// Saves the default limit on a new installation, so runners can register and jobs can start before the limit is edited.
     func configureDefaultPool() async {
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         do {
             let saved = try pool.configuration()
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
@@ -1641,6 +1703,7 @@ final class HostSettingsModel {
     }
 
     private func savePoolConfiguration(_ changes: HostExecutionPool.ConfigurationUpdate) async throws -> HostExecutionPool.Configuration {
+        try requireConfigurationAdmission()
         if let count = changes.vmCount, count > maximumVMCount {
             throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
         }

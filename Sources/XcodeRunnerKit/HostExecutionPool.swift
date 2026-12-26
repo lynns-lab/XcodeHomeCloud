@@ -61,8 +61,10 @@ package struct RunnerIntake: Codable, Sendable {
     package init(hostRoot: URL) { self.hostRoot = hostRoot }
 
     package var pausedRecord: URL { hostRoot.appending(path: "paused") }
-
-    package var isPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
+    package var updatePauseRecord: URL { hostRoot.appending(path: "host-update-pause") }
+    package var isUpdating: Bool { FileManager.default.fileExists(atPath: updatePauseRecord.path) }
+    package var savedPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
+    package var isPaused: Bool { savedPaused || isUpdating }
 
     package func pausedRecord(for workload: RunnerWorkload) -> URL {
         hostRoot.appending(path: "paused-" + workload.commandName)
@@ -80,14 +82,40 @@ package struct RunnerIntake: Codable, Sendable {
     package enum Work: Codable, Sendable {
         case continuingWork
         case paired(RunnerWorkload, intake: RunnerIntake)
+        case standalone(RunnerIntake)
+
+        // Older pool users treat standalone waiters as continuing work. Keep that case on
+        // disk and extend its container; only updated readers apply the update pause.
+        private enum Record: Codable {
+            case continuingWork(intake: RunnerIntake? = nil)
+            case paired(RunnerWorkload, intake: RunnerIntake)
+        }
+
+        package init(from decoder: any Decoder) throws {
+            switch try Record(from: decoder) {
+            case .continuingWork(let intake): self = intake.map(Self.standalone) ?? .continuingWork
+            case .paired(let workload, let intake): self = .paired(workload, intake: intake)
+            }
+        }
+
+        package func encode(to encoder: any Encoder) throws {
+            let record: Record = switch self {
+            case .continuingWork: .continuingWork()
+            case .standalone(let intake): .continuingWork(intake: intake)
+            case .paired(let workload, let intake): .paired(workload, intake: intake)
+            }
+            try record.encode(to: encoder)
+        }
 
         var isPaused: Bool {
             switch self {
             case .continuingWork: false
             case .paired(let workload, let intake): intake.isPaused(for: workload)
+            case .standalone(let intake): intake.isUpdating
             }
         }
     }
+
 }
 
 /// Shares an execution limit between cooperating processes on one Mac.
@@ -99,6 +127,13 @@ public struct HostExecutionPool: Sendable {
     public let directory: URL
     private let root: URL
     private let workload: RunnerWorkload
+    private var updateIntake: RunnerIntake?
+
+    package func respectingHostUpdates(in hostRoot: URL) -> Self {
+        var result = self
+        result.updateIntake = RunnerIntake(hostRoot: hostRoot)
+        return result
+    }
 
     fileprivate init(root: URL, workload: RunnerWorkload) {
         self.root = root
@@ -248,6 +283,19 @@ public struct HostExecutionPool: Sendable {
     @concurrent
     package func workloadStatuses() async throws -> [RunnerWorkload: Status] {
         guard let configuration = try configurationForStatus() else { return [:] }
+        return try readWorkloadStatuses(configuration)
+    }
+
+    /// An update pause is saved before this read. Serialize with any admission that started before it.
+    package func workloadStatusesForUpdate() async throws -> [RunnerWorkload: Status] {
+        guard try configurationForStatus() != nil else { return [:] }
+        return try await withCoordinator {
+            guard let configuration = try configuration() else { return [:] }
+            return try readWorkloadStatuses(configuration)
+        }
+    }
+
+    private func readWorkloadStatuses(_ configuration: Configuration) throws -> [RunnerWorkload: Status] {
         var statuses: [RunnerWorkload: Status] = [.simulator: try readStatus(configuration)]
         if configuration.macOSJobs != nil || configuration.checkJobs != nil {
             for kind in RunnerWorkload.allCases where kind != .simulator {
@@ -713,6 +761,7 @@ public struct HostExecutionPool: Sendable {
             guard try mayClaimSlot(for: waiter) else { return nil }
         }
         return try await withCoordinator {
+            guard updateIntake?.isUpdating != true else { return nil }
             guard let configuration = try configuration() else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
@@ -806,7 +855,10 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> (waiter: Waiter, ownership: FileHandle) {
-        try await withCoordinator {
+        let admission: RunnerIntake.Work
+        if case .continuingWork = work, let updateIntake { admission = .standalone(updateIntake) }
+        else { admission = work }
+        return try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
@@ -819,8 +871,9 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
-                // Local commands and steps of running jobs keep their empty waiter records.
-                if case .paired = work { try handle.write(contentsOf: JSONEncoder().encode(work)) }
+                if case .continuingWork = admission {} else {
+                    try handle.write(contentsOf: JSONEncoder().encode(admission))
+                }
                 try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
                 return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {

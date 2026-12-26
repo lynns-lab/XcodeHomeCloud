@@ -40,7 +40,7 @@ extension Host {
             let build = try PropertyListDecoder().decode(
                 Version.self, from: Data(contentsOf: app.appending(path: "Contents/version.plist"))
             ).build
-            lazy var archive = Task { try await makeArchive(of: app) }
+            lazy var archive = Task { try await HostTransfer.archive(of: app) }
             var failures: [String] = []
             for host in destinations {
                 do {
@@ -71,20 +71,6 @@ extension Host {
             if !failures.isEmpty { throw HostSettingsError(failures.joined(separator: "\n")) }
         }
 
-        private func makeArchive(of app: URL) async throws -> FileHandle {
-            // tmpfile unlinks the archive immediately, including for a command interrupted during transfer.
-            guard let file = tmpfile() else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-            defer { fclose(file) }
-            let descriptor = dup(fileno(file))
-            guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-            let archive = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            print("Archiving \(app.path)…")
-            fflush(nil)
-            let status = try await run("/usr/bin/ditto", ["-c", "-z", "--rsrc", app.path, "-"], output: archive)
-            guard status == 0 else { throw HostSettingsError("ditto exited with status \(status).") }
-            return archive
-        }
-
         private func contact(_ host: String, app: URL, build: String, mode: String, archive: FileHandle? = nil) async throws -> Int32 {
             // SSH passes this command through the account's login shell. Keep the script and paths
             // out of shell syntax, and leave stdin available for the archive.
@@ -92,7 +78,7 @@ extension Host {
             let setup = authorizeFirstLaunch ? "admin" : runFirstLaunch ? "setup" : "check"
             let options = try JSONEncoder().encode([mode, app.lastPathComponent, build, setup] + platform).base64EncodedString()
             let command = "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' \(receiver) \(options)"
-            return try await run("/usr/bin/ssh", ["-T", "--", host, command], input: archive)
+            return try await HostTransfer.run("/usr/bin/ssh", ["-T", "--", host, command], input: archive)
         }
 
         private func authorizeSetup(on host: String, app: URL, build: String) async throws {
@@ -102,7 +88,7 @@ extension Host {
             let version = Data(build.utf8).base64EncodedString()
             let helper = "/Library/PrivilegedHelperTools/lynnpd.xcodehomerunner.first-launch"
             let command = "/usr/bin/sudo -H \(interactive ? "" : "-n ")-- \(helper) \(name) \(version)"
-            let status = try await run("/usr/bin/ssh", [interactive ? "-t" : "-T", "--", host, command],
+            let status = try await HostTransfer.run("/usr/bin/ssh", [interactive ? "-t" : "-T", "--", host, command],
                                        input: interactive ? .standardInput : nil)
             guard status == 0 else {
                 let prompt = interactive ? "" : " Run from a terminal if sudo requires a password."
@@ -110,25 +96,5 @@ extension Host {
             }
         }
 
-        private func run(
-            _ executable: String, _ arguments: [String], input: FileHandle? = nil, output: FileHandle? = nil
-        ) async throws -> Int32 {
-            func spawn(_ source: some InputProtocol) async throws -> TerminationStatus {
-                try await Subprocess.run(
-                    .path(.init(executable)), arguments: .init(arguments), input: source,
-                    output: .fileDescriptor(.init(rawValue: (output ?? .standardOutput).fileDescriptor), closeAfterSpawningProcess: false),
-                    error: .currentStandardError
-                ).terminationStatus
-            }
-            let status = if let input {
-                try await spawn(.fileDescriptor(.init(rawValue: input.fileDescriptor), closeAfterSpawningProcess: false))
-            } else {
-                try await spawn(.none)
-            }
-            switch status {
-            case .exited(let code): return code
-            case .signaled(let signal): return 128 + signal
-            }
-        }
     }
 }

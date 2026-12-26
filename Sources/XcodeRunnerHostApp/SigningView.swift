@@ -118,7 +118,7 @@ struct SigningView: View {
                                 Task {
                                     defer { removing = false }
                                     do {
-                                        if let settings { try settings.distribution.remove(env) }
+                                        if let settings { try settings.distribution.remove(env, settings: settings) }
                                         else { try await send(.remove(env.id, env.revision)) }
                                         issue = nil
                                         await loadRegistry()

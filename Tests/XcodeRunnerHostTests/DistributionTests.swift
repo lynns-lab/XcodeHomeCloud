@@ -44,6 +44,9 @@ struct DistributionTests {
         var visible = true
         var commit = "commit"
         var holdCommit = false
+        var admission: (() throws -> Void)?
+        var observeCommit: (() -> Void)?
+        func requireDistributionAdmission() throws { try admission?() }
         func requireAdmin(_ client: UUID) throws {}
         func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
         func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool { paired.contains(client) && client != excluded }
@@ -51,6 +54,7 @@ struct DistributionTests {
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
         func releaseCommit(_ environment: SigningEnvironment) async throws -> String {
+            observeCommit?()
             try await waitUntil { !holdCommit }
             return commit
         }
@@ -485,6 +489,8 @@ struct DistributionTests {
         let start = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         let retry = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         try await waitForObservation { host.activities.active == 2 }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        #expect(!settings.isPaused)
         let quitting = "1 archive will stop. Quitting stops runner services and public VMs on this Mac."
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 archive will stop. Laptop"))
@@ -495,6 +501,8 @@ struct DistributionTests {
         host.holdCommit = false
         _ = try await start.value
         try await waitUntil { service.paused }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        #expect(!settings.isPaused)
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 TestFlight upload will stop. Laptop"))
         await coordinator.shutdown()
@@ -559,7 +567,8 @@ struct DistributionTests {
         await client.shutDown()
     }
 
-    @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
+    @Test(arguments: [false, true])
+    func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest(pausesWholeMac: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let activities = RunActivityCounter()
@@ -589,14 +598,89 @@ struct DistributionTests {
         try #require(guest != nil)
         _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
                                                       mac: mac, endpoint: endpoint) {
-            // The runner must accept before waiting for the VM to finish closing its sessions.
+            // An already accepted archive keeps its execution lease when its queue pauses.
             #expect(guest != nil)
+            if pausesWholeMac { runner.setPaused(true) }
+            else { runner.setWorkloadPaused(true, workload: .simulator) }
             guest = nil
         }
         #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
         try await waitForObservation { activities.active == 0 }
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
+    }
+
+    @Test(arguments: [(false, false), (true, false), (true, true)])
+    func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff(restartBeforeRetry: Bool, staysOffline: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helpers = HostPairingTests()
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Coordinator/Home"))
+        let repository = GitHubRepository(id: 17, fullName: "owner/Project", isPrivate: true, visibility: "private")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(clientID: "app", account: .init(id: 1, login: "owner"),
+            accessToken: "token", refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil)))
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: String(decoding: try JSONEncoder().encode(["repositories": [repository]]), as: UTF8.self))
+        ])
+        let client = await transport.client
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
+        await github.restore()
+        let coordinator = helpers.managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"), github: { _ in github })
+        let worker = helpers.managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await closeAuditLogs(coordinator, worker) }
+        defer {
+            await coordinator.managedMacs.shutDown()
+            await coordinator.management.shutDown()
+            await worker.management.shutDown()
+        }
+        coordinator.storageDidBecomeAvailable(try installation.initializeStorage())
+        coordinator.hostState = .running
+        try await coordinator.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        worker.hostState = .running
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let mac = try await helpers.pair(coordinator.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        try await coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
+        let id = UUID()
+        try Data(("A" + id.uuidString).utf8).write(to: worker.installation.updateHandoffLock)
+        let hold = try FileHandle(forUpdating: worker.installation.updateHandoffLock)
+        defer { try? hold.close() }
+        #expect(flock(hold.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let clock = ManualClock()
+        let (waiting, signal) = AsyncStream<Void>.makeStream()
+        let scheduled = Task {
+            defer { signal.finish() }
+            return try await HostLink.$clock.withValue(clock) {
+                try await LocalDistributionService(settings: coordinator).schedule(run().plan,
+                    tar: root.appending(path: "Source.tar.gz"), file: root.appending(path: "Result.zip")) { progress in
+                    if case .waiting = progress { signal.yield(()) }
+                    else { Issue.record("An archive started while its job defaults were held by an update") }
+                }
+            }
+        }
+        defer { scheduled.cancel() }
+        var events = waiting.makeAsyncIterator()
+        try #require(await events.next() != nil)
+        if restartBeforeRetry {
+            await worker.management.shutDown()
+            try await clock.waitForTimer(after: .seconds(3))
+            clock.advance(by: .seconds(3))
+            #expect(await events.next() != nil, "An archive already queued at a busy worker must keep waiting while its listener restarts")
+            if staysOffline {
+                try await clock.waitForTimer(after: .seconds(3))
+                clock.advance(by: RemoteOperation.keepaliveTimeout)
+                await #expect(throws: HostSettingsError.self) { _ = try await scheduled.value }
+                return
+            }
+        }
+        scheduled.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await scheduled.value }
     }
 
     private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String,
@@ -1265,11 +1349,23 @@ struct DistributionTests {
         let host = Host()
         host.paired = [admin]
         entry.allowedMacs = [paired: Data(repeating: 7, count: 32)]
+        host.admission = { throw HostSettingsError("The coordinator is being updated.") }
+        await #expect(throws: HostSettingsError.self) {
+            try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
+        }
+        #expect(app.activeRequestCount == 0)
+        host.admission = nil
+        host.observeCommit = { #expect(app.activeRequestCount == 1) }
         try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
         await #expect(throws: HostSettingsError.self) {
             try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
         }
-        try app.remove(#require(app.ledger.environments.first), client: admin)
+        host.admission = { throw HostSettingsError("The coordinator is being updated.") }
+        #expect(throws: HostSettingsError.self) {
+            try app.remove(#require(app.ledger.environments.first), settings: host, client: admin)
+        }
+        host.admission = nil
+        try app.remove(#require(app.ledger.environments.first), settings: host, client: admin)
         let access = events.filter(\.restricted)
         #expect(access.map(\.action) == ["grantTestFlight", "revokeTestFlight"])
         let saved = try #require(events.first { $0.action == "saveEnvironment" && $0.outcome == "succeeded" }?.operationID)

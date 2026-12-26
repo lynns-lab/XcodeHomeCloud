@@ -15,6 +15,84 @@ struct GitHubHostSettingsTests {
         await model.shutDown()
     }
 
+    @Test func hostUpdateWaitsForGitHubAuthorization() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let blocked = AsyncStream<Void>.makeStream()
+        defer { blocked.continuation.finish() }
+        let client = GitHubClient { _ in
+            for await _ in blocked.stream {}
+            throw CancellationError()
+        }
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
+                                      authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()))
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        host.setPaused(true)
+        github.signIn(opensBrowser: false)
+        let pending = try await host.updateStatus()
+        #expect(pending.pending["configuration"] == 1)
+        #expect(!pending.ready)
+        github.cancelConnection()
+        blocked.continuation.finish()
+        await github.shutDown()
+        #expect(try await host.updateStatus().pending["configuration"] == 0)
+    }
+
+    @Test func hostUpdateWaitsForIncomingRunnerPreparation() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); release.continuation.finish() }
+        let prepared = root.appending(path: "runner.tar.gz")
+        let provisioner = RunnerProvisioner(installation: installation, installerURL: root.appending(path: "unused"), prepareArchive: { _ in
+            entered.continuation.finish()
+            for await _ in release.stream {}
+            return prepared
+        })
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), provisioner: provisioner)
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        github.storageIsReady = true
+        let download = GitHubRunnerDownload(filename: "runner.tar.gz", downloadURL: URL(string: "https://example.invalid/runner.tar.gz")!, sha256Checksum: "checksum")
+        let request = Task { await github.answer(.prepareArchive(download)) }
+        for await _ in entered.stream {}
+        #expect(try await host.updateStatus().pending["configuration"] == 1)
+        release.continuation.finish()
+        guard case .archive(let url) = await request.value else { throw HostLinkError.unexpectedReply }
+        #expect(url == prepared)
+        #expect(try await host.updateStatus().pending["configuration"] == 0)
+    }
+
+    @Test func hostUpdateWaitsForPackageTransfers() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); release.continuation.finish() }
+        let fetch = PackageFetch(repository: "owner/Package", operation: .refs, protocolV2: true, gzip: false)
+        let transfer = Task {
+            try await github.servePackage(fetch, reply: { reply in
+                if case .completed = reply {
+                    entered.continuation.finish()
+                    for await _ in release.stream {}
+                }
+            }, next: { .packageEnd })
+        }
+        for await _ in entered.stream {}
+        #expect(try await host.updateStatus().pending["packageTransfers"] == 1)
+        release.continuation.finish()
+        try await transfer.value
+        #expect(try await host.updateStatus().pending["packageTransfers"] == 0)
+    }
+
     enum Recovery: CaseIterable { case automatic, reload, cancelledSignIn, failedSignIn }
 
     @Test(arguments: Recovery.allCases)
@@ -39,12 +117,14 @@ struct GitHubHostSettingsTests {
         let auth = GitHubAuthentication(clientID: "app", client: client, store: store)
         let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                                         client: client, authentication: auth)
+        #expect(github.publicPlan(for: UUID()).isRestoringRepositories == true)
         try store.write(Data())
         github.startRestoring()
         await github.restore()
         #expect(github.account == nil && github.errorMessage != nil)
         #expect(github.report.hasRestored && !github.report.isBusy && github.canReloadRepositories)
         #expect(github.isRestoringRepositories)
+        #expect(github.publicPlan(for: UUID()).isRestoringRepositories != true)
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
@@ -74,6 +154,7 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.count == 1)
         #expect(github.errorMessage == nil)
         #expect(!github.isRestoringRepositories)
+        #expect(github.publicPlan(for: UUID()).isRestoringRepositories != true)
         await github.shutDown()
     }
 
@@ -349,9 +430,11 @@ struct GitHubHostSettingsTests {
             if pending {
                 let refresh = Duration.seconds(GitHubHostSettings.runningJobRefreshSeconds)
                 try await clock.waitForTimer(after: refresh)
+                #expect(try await host.updateStatus().pending["compilerCacheContributions"] == 1)
                 clock.advance(by: refresh)
             }
             await cache.upload?.value
+            #expect(try await host.updateStatus().pending["compilerCacheContributions"] == 0)
         }
         let reader = try #require(await cache.open(repository: 1, isPublic: true, job: nil))
         #expect(await reader.handle(.read(key)) == (conclusion == "success" ? value : nil))
@@ -361,6 +444,7 @@ struct GitHubHostSettingsTests {
             await #expect(throws: HostLinkError.rejected) {
                 try await cache.respond(to: .offer(scope, [.init(job: job, keys: [other])]),
                                         paired: { true }, ownsRunner: { _, _ in true }, reply: { _ in }) {
+                    #expect(try await host.updateStatus().pending["compilerCacheContributions"] == 1)
                     try await github.setCacheBranch("release", repository: 1, login: "owner")
                     return .compilerCache(.upload(other, CompilerPayload(value)))
                 }

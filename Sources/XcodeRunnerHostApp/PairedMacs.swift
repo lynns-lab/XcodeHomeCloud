@@ -64,6 +64,7 @@ final class PairedMacSettings {
     // Keep the draft's comparison baseline while the public service hides native settings.
     private var nativeReport: HostSettingsReport?
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
+    var runnerInventory: [RunnerSettingsRow]? { nativeReport?.runners }
     func updateAccess(_ report: AccessReport) {
         changeCount += 1
         nativeReport?.accessReport = report
@@ -560,6 +561,8 @@ final class PairedMacs: MacList {
     private var confirmation: (id: UUID, continuation: CheckedContinuation<Void, any Error>)?
     /// Whether this Mac is pairing with a Mac. One pairing shows its code at a time.
     private(set) var isPairing = false
+    private var activePairingRemovals = 0
+    var pairingWorkForUpdate: Int { (isPairing ? 1 : 0) + activePairingRemovals }
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
@@ -953,11 +956,18 @@ final class PairedMacs: MacList {
         if case .compilerCache(let operation) = request {
             do {
                 guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
+                if case .offer(let scope, _) = operation, !scope.isPublic, settings[pairing.id]?.runnerInventory == nil {
+                    throw HostAvailability.busy
+                }
                 try await owner.sharedCompilerCache.respond(to: operation, paired: {
                     self.allowsCompilerCache(operation, from: pairing)
                 }, ownsRunner: { job, scope in
-                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.report?.runners ?? [])
+                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.runnerInventory ?? [])
                 }, reply: reply, next: next)
+            } catch HostAvailability.busy {
+                // Close before the missing-key acknowledgment, so an uploading runner can
+                // retain this batch through a short coordinator handoff.
+                throw CancellationError()
             } catch {
                 try await reply(.refused("Compiler cache unavailable."))
             }
@@ -968,6 +978,7 @@ final class PairedMacs: MacList {
         }
         do { try await owner.github.servePackage(fetch, reply: reply, next: next) }
         catch {
+            if error is CancellationError { throw error }
             try await reply(.refused(error.localizedDescription))
             throw error
         }
@@ -1055,6 +1066,7 @@ final class PairedMacs: MacList {
     /// pairing on the Mac.
     @discardableResult
     func pair(at endpoint: NWEndpoint, access: MacAccess = .developer) async throws -> PairedMac {
+        try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission()
         guard !isPairing else { throw Self.alreadyPairing }
         try checkClientHasNoHost()
         let request = UUID()
@@ -1320,6 +1332,10 @@ final class PairedMacs: MacList {
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
         guard let mac = macs.first(where: { $0.id == id }) else { return }
+        do { try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission() }
+        catch { settings[id]?.removalError = error.localizedDescription; return }
+        activePairingRemovals += 1
+        defer { activePairingRemovals -= 1 }
         if role == .client { disconnectingHost = id }
         defer { disconnectingHost = nil }
         var notice: String?
@@ -1508,6 +1524,7 @@ final class PairedMacs: MacList {
                     let archive = sendPackage ? try desired.swiftBuild?.archive(in: owner.installation.hostRoot) : nil
                     let request = HostLinkRequest.syncJobOptions(desired, archive: archive)
                     let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
+                    if case .operation(.busy) = reply { throw HostAvailability.busy }
                     if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
                     guard case .settings(let saved) = reply, saved.jobOptions == desired,
                           !requiresSwiftBuild || desired.swiftBuild == nil || saved.swiftBuildInstalled == true else { throw HostLinkError.unexpectedReply }
@@ -2126,8 +2143,8 @@ final class PairedMacs: MacList {
 
     /// The coordinator window and client requests share each live slot probe. A settings read
     /// can contain an older pool snapshot and cannot replace the probe.
-    func readRunnerSlots() async -> [RunnerMacStatus] {
-        let reads = nativeMacs.map { mac in
+    func readRunnerSlots(for selected: Set<UUID>? = nil, diagnosingVMs: Set<UUID> = []) async -> [RunnerMacStatus] {
+        let reads = nativeMacs.filter { selected?.contains($0.id) ?? true }.map { mac in
             if let read = slotReads[mac.id] { return read }
             let read = Task { [endpoint = endpoints[mac.id]] in
                 defer { if !Task.isCancelled { slotReads[mac.id] = nil } }
@@ -2149,7 +2166,36 @@ final class PairedMacs: MacList {
         }
         var samples: [RunnerMacStatus] = []
         for read in reads { samples.append(await read.value) }
+        if let selected {
+            // Dedicated services push reports with their existing expiry instead of answering native probes.
+            samples += macs.filter { selected.contains($0.id) && settings[$0.id]?.publicVM != nil }.map { runnerStatus(of: $0.listed) }
+            // Only an update checking assigned jobs needs deployment diagnostics. Keep the shared
+            // slot probe independent of settings reads used for this recovery decision.
+            let diagnostics = samples.map { sample in Task {
+                guard let id = sample.id, diagnosingVMs.contains(id) else { return sample }
+                return await diagnoseVMForUpdate(sample)
+            } }
+            defer { for task in diagnostics { task.cancel() } }
+            samples = []
+            for task in diagnostics { samples.append(await task.value) }
+        }
         return samples
+    }
+
+    private func diagnoseVMForUpdate(_ sample: RunnerMacStatus) async -> RunnerMacStatus {
+        guard sample.publicVM == nil, let id = sample.id, let mac = mac(id),
+              let endpoint = endpoints[id], status(of: id) == .online else { return sample }
+        do {
+            let report = try await requestSettings(.read, from: mac, at: endpoint)
+            guard report.publicVM == nil, report.vmSetup?.isRunning != true, report.vmReplacement?.isRunning != true else { return sample }
+            var diagnosed = sample
+            if let error = report.vmError {
+                diagnosed.publicVMError = error
+            } else if report.vmSetup != nil {
+                diagnosed.publicVMError = "No public VM image is attached."
+            }
+            return diagnosed
+        } catch { return sample }
     }
 
     private func checkFoundMacs() {
