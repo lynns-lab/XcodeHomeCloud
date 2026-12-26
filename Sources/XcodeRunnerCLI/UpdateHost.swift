@@ -14,13 +14,14 @@ extension Host {
         @Flag(help: "Update this Mac. Omit SSH destinations.") var local = false
         @Flag(help: .hidden) var status = false
         @Flag(help: .hidden) var health = false
+        @Flag(help: .hidden) var confirmHandoff = false
         @Flag(help: .hidden) var identity = false
         @Flag(help: .hidden) var pauseForUpdate = false
         @Flag(help: .hidden) var finishUpdate = false
         @Option(help: .hidden) var updateID: String?
 
         func validate() throws {
-            let reads = [status, health, identity, pauseForUpdate, finishUpdate].filter { $0 }.count
+            let reads = [status, health, identity, pauseForUpdate, finishUpdate, confirmHandoff].filter { $0 }.count
             guard !(local && !destinations.isEmpty), reads <= 1, (reads == 0) == (application != nil), reads == 0 || destinations.isEmpty else {
                 throw ValidationError("Choose an app and optional SSH destinations.")
             }
@@ -42,6 +43,14 @@ extension Host {
                     throw HostSettingsError("The installed host does not support update readiness.")
                 }
                 try write(acquired)
+                return
+            }
+            if confirmHandoff {
+                guard let value = updateID, let id = UUID(uuidString: value) else { throw ValidationError("Supply --update-id with a UUID.") }
+                guard case .updateStatus(let report) = try await HostSettingsBridge().request(.confirmUpdateHandoff(id)) else {
+                    throw HostSettingsError("The installed host did not confirm its handoff.")
+                }
+                try write(report)
                 return
             }
             if health {

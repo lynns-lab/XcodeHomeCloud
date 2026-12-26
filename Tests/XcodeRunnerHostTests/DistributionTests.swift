@@ -44,6 +44,7 @@ struct DistributionTests {
         var visible = true
         var commit = "commit"
         var holdCommit = false
+        func requireDistributionAdmission() throws {}
         func requireAdmin(_ client: UUID) throws {}
         func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
         func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool { paired.contains(client) && client != excluded }

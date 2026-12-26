@@ -17,6 +17,7 @@ struct HostSettingsBridgeTests {
         let settings = host(HostInstallation(homeDirectory: root))
         defer { await closeAuditLogs(settings) }
         settings.hostState = .running
+        try settings.management.prepareLocalSubmission()
         try await settings.pool.configure(maximumConcurrentJobs: 1)
         let (server, bridge) = serve(settings)
         defer { server.stop() }
@@ -33,22 +34,59 @@ struct HostSettingsBridgeTests {
         }
         #expect(waiting.ready)
         #expect(waiting.hostState == "Running")
+        let preparing = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let temporaryPause = Mutex(false)
+        let (received, receipt) = AsyncStream<Void>.makeStream()
+        let (release, finished) = AsyncStream<Void>.makeStream()
+        let dispatching = Task {
+            try await settings.dispatch(preparing, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                        next: { throw HostLinkError.unexpectedReply }, reply: { reply in
+                if case .operation(.busy) = reply { temporaryPause.withLock { $0 = true } }
+                receipt.yield()
+                for await _ in release { break }
+            })
+        }
+        defer { finished.finish(); dispatching.cancel() }
+        for await _ in received { break }
+        #expect(temporaryPause.withLock { $0 })
+        let whileQueued = try await settings.updateStatus()
+        #expect(whileQueued.pending["forwardings"] == 0)
+        #expect(whileQueued.ready)
+        finished.yield()
+        try await dispatching.value
         guard case .updateHealth(let health) = try await bridge.request(.getUpdateHealth) else { throw HostLinkError.unexpectedReply }
         #expect(health.hostState == "Running" && health.updatePauseID == updateID)
         guard case .updatePause(let changed) = try await bridge.request(.pauseForUpdate(updateID)) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(changed == .acquired)
+        try Data(("P" + updateID.uuidString).utf8).write(to: settings.installation.updateHandoffLock)
         let descriptor = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(descriptor >= 0)
         defer { close(descriptor) }
         #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
+        #expect(try !settings.isUpdatingHost())
+        guard case .updateStatus(let committed) = try await bridge.request(.confirmUpdateHandoff(updateID)) else { throw HostLinkError.unexpectedReply }
+        #expect(committed.ready)
+        #expect(try settings.installation.updateHandoffState() == .committed(updateID))
         #expect(try settings.isUpdatingHost())
         try settings.management.prepareLocalSubmission()
         let operatorID = CoordinatorSource.local(settings).submitterID
         if case .refused(let reason) = settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) {
             #expect(reason.contains("updated"))
         } else { Issue.record("A new distribution request was admitted during handoff") }
+        do {
+            _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
+            Issue.record("A local upload was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
+            _ = try await settings.manageReleaseKeys(.list)
+            Issue.record("Local key management was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
+            _ = try await settings.installation.requestStorageDirectory(root)
+            Issue.record("A direct settings/MCP storage change was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
         settings.runnerDraft.storageDirectory = root.appending(path: "New native storage").path
         await settings.saveStorageSelection()
         #expect(settings.runnerDraft.errors[.storage] != nil)
@@ -84,6 +122,15 @@ struct HostSettingsBridgeTests {
         settings.storagePreparationIsTakingLonger()
         #expect(try await settings.updateStatus().pending["nativeStorage"] == 1)
         #expect(try await settings.updateStatus().readiness == .draining)
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage())
+        settings.hostState = .running
+        let target = root.appending(path: "Pending native storage")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        _ = try await settings.installation.requestStorageDirectory(target)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("The updater used a cached native storage selection")
+        } catch { #expect(error.localizedDescription.contains("saved native storage")) }
     }
 
     @Test func updateReadinessProtectsManagedRunnerTransfersAndExecutionLeases() async throws {
@@ -130,6 +177,7 @@ struct HostSettingsBridgeTests {
         }
         #expect(storage.status(volumes: nil).error == nil)
         #expect(try await settings.updateStatus().pending["vmStorageMove"] == 0)
+        try Data(("A" + UUID().uuidString).utf8).write(to: settings.installation.updateHandoffLock)
         let handoff = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(handoff >= 0)
         defer { close(handoff) }
@@ -150,7 +198,8 @@ struct HostSettingsBridgeTests {
         let controls = PublicRunnerControls(installation: settings.installation)
         controls.attach(to: settings, count: 2)
         settings.vmControls = controls
-        for (slot, paused) in [(1, true), (2, false)] {
+        for (slot, paused, sharedZero) in [(1, true, false), (2, false, false), (1, false, true)] {
+            if sharedZero { try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 1, shareSimulatorSlots: true)) }
             let saved = """
             {"running":[{"mac":"\(settings.management.hostID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
              "removals":{},"scaleSets":{"1":"coordinator"}}
@@ -185,6 +234,12 @@ struct HostSettingsBridgeTests {
         } catch {
             #expect(error.localizedDescription.contains(record.path))
         }
+        try FileManager.default.removeItem(at: record)
+        settings.storagePreparationFailed(CocoaError(.fileReadCorruptFile))
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A terminated storage preparation was treated as work that would finish itself")
+        } catch { #expect(error.localizedDescription.contains("preparation failure")) }
     }
 
     @Test func auditPreservesTheSettingsClientAcrossXPC() async throws {

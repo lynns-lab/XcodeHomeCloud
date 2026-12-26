@@ -256,6 +256,10 @@ extension HostSettingsModel: DistributionHost {
 
     var isRunning: Bool { hostState == .running }
 
+    func requireDistributionAdmission() throws {
+        guard try !isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+    }
+
     func requireAdmin(_ client: UUID) throws {
         guard authorizesClient(client), client == management.hostID ||
                 management.client(client).map(management.isAdmin) == true else {
@@ -304,6 +308,7 @@ extension HostSettingsModel {
     }
 
     func archiveSlot() async throws -> ArchiveSlot {
+        if isPaused, try installation.updatePauseID() != nil { throw HostAvailability.busy }
         guard !isPaused, hostState == .running, let storage = operations.storage else {
             throw HostSettingsError("The runner is paused or unavailable.")
         }

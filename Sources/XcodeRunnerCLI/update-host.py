@@ -77,7 +77,7 @@ class ExecutionDependency(Exception):
     pass
 
 
-def wait_for_handoff(tool, root):
+def wait_for_handoff(tool, root, update_id):
     previous = None
     while True:
         # Existing work must be able to request signing and archives while draining.
@@ -90,8 +90,13 @@ def wait_for_handoff(tool, root):
             hold = (root / "host-update-handoff.lock").open("a+b")
             try:
                 os.fchmod(hold.fileno(), 0o600)
+                # The installer lock serializes receivers. Clear an old committed phase before locking.
+                hold.seek(0)
+                hold.truncate()
+                hold.write(("P" + update_id).encode())
+                hold.flush()
                 fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                status = read_json([tool, "host", "update", "--status"])
+                status = read_json([tool, "host", "update", "--confirm-handoff", "--update-id", update_id])
                 if status["readiness"] == "ready":
                     return hold
             except BaseException:
@@ -106,23 +111,32 @@ def wait_for_handoff(tool, root):
         time.sleep(0.25)
 
 
-def wait_for_host(tool, expected, timeout=60):
+def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False):
     deadline = time.monotonic() + timeout
     failure = None
+    previous = None
     while True:
         try:
             status = read_json([tool, "host", "update", "--health"])
             if status["identity"] != expected:
                 raise ValueError("The running host does not match the selected signed app.")
-            if status["hostState"] == "Needs attention":
-                raise RuntimeError("The selected host could not prepare its storage; inspect the host service log.")
-            if status["hostState"] != "Running":
-                raise ValueError("The selected host has not finished startup: " + status["hostState"])
-            return status
         except InterruptedError:
             raise
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failure = error
+        else:
+            state = status["hostState"]
+            if state == "Needs attention":
+                raise RuntimeError("The selected host could not prepare its storage; inspect the host service log.")
+            if state == "Running":
+                return status
+            failure = ValueError("The selected host has not finished startup: " + state)
+            if wait_while_preparing:
+                # A responding replacement can still be mounting or preparing valid storage.
+                deadline = time.monotonic() + timeout
+            if previous != state:
+                print("Waiting for host startup: " + state, flush=True)
+                previous = state
         if time.monotonic() >= deadline:
             raise ValueError(f"The host did not start with the selected app: {failure}")
         time.sleep(0.25)
@@ -225,7 +239,7 @@ def update(source):
                         raise ValueError("The host returned an unknown update pause result.")
                     waiting_for_execution = False
                     try:
-                        hold = wait_for_handoff(staged_tool, root)
+                        hold = wait_for_handoff(staged_tool, root, update_id)
                         break
                     except ExecutionDependency:
                         finish_update(staged_tool, update_id)
@@ -236,7 +250,7 @@ def update(source):
                 phase = UpdatePhase.INSTALLING
                 subprocess.run(["/bin/bash", installer, "--install-staged", stage], check=True)
                 phase = UpdatePhase.VERIFYING
-                wait_for_host(cli(installed), identity)
+                wait_for_host(cli(installed), identity, wait_while_preparing=True)
                 phase = UpdatePhase.VERIFIED
                 print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
             except BaseException as error:
@@ -268,7 +282,7 @@ def update(source):
                     except BaseException as rollback:
                         phase = UpdatePhase.RECOVERY_REQUIRED
                         raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
-                                           f"The host remains paused; inspect {installed} and {previous}.") from error
+                                           f"Local execution remains paused; a responsive coordinator can continue forwarding. Inspect {installed} and {previous}.") from error
                     raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
                 raise
             finally:

@@ -52,6 +52,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case setPaused(Bool)
     case getUpdateStatus
     case getUpdateHealth
+    case confirmUpdateHandoff(UUID)
     case pauseForUpdate(UUID)
     case finishUpdate(UUID)
 }

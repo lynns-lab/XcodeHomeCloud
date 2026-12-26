@@ -54,6 +54,9 @@ extension HostSettingsModel {
     }
 
     func manageReleaseKeys(_ request: ReleaseKeyRequest, from client: UUID? = nil) async throws -> ReleaseKeyReport {
+        guard try !isUpdatingHost() else { throw HostSettingsError("The coordinator is being updated. Retry when it returns.") }
+        signingRequests += 1
+        defer { signingRequests -= 1 }
         @MainActor func checkAccess() throws {
             try management.restorePairingsIfNeeded()
             guard management.coordinator == nil, client.map({ id in

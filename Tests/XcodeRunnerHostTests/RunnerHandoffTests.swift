@@ -541,6 +541,7 @@ extension HostPairingTests {
         }
         try await waitForObservation { dispatch.capacity(for: 1) == 1 }
         #expect(host.github.native[.macOS]?.capacity(for: 1) == 0)
+        try Data(("A" + UUID().uuidString).utf8).write(to: host.installation.updateHandoffLock)
         let handoff = open(host.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(handoff >= 0)
         defer { close(handoff) }

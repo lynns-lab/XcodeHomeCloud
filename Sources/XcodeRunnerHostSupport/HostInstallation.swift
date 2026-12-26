@@ -62,16 +62,58 @@ package struct HostInstallation: Sendable {
     package var ownershipLock: URL { hostRoot.appending(path: "runner-host.lock") }
     package var updateHandoffLock: URL { hostRoot.appending(path: "host-update-handoff.lock") }
 
-    package func isUpdatingHost() throws -> Bool {
+    package enum UpdateHandoffState: Equatable, Sendable {
+        case idle
+        case preparing(UUID)
+        case committed(UUID)
+    }
+
+    package func updateHandoffState() throws -> UpdateHandoffState {
         let descriptor = open(updateHandoffLock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard descriptor >= 0 else {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return .idle }
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
         defer { close(descriptor) }
+        return try Self.updateHandoffState(descriptor)
+    }
+
+    package func isUpdatingHost() throws -> Bool {
+        if case .committed = try updateHandoffState() { return true }
+        return false
+    }
+
+    private static func updateHandoffState(_ descriptor: Int32) throws -> UpdateHandoffState {
         var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
         guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        return query.l_type != F_UNLCK
+        guard query.l_type != F_UNLCK else { return .idle }
+        let contents = try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).readToEnd() ?? Data()
+        guard let id = UUID(uuidString: String(decoding: contents.dropFirst(), as: UTF8.self)) else {
+            throw HostSettingsError("The host update handoff record is invalid.")
+        }
+        switch contents.first {
+        case 0x50: return .preparing(id)
+        case 0x41: return .committed(id)
+        default: throw HostSettingsError("The host update handoff phase is invalid.")
+        }
+    }
+
+    /// Called by the service under its actor and storage lock after its final idle decision.
+    package func commitUpdateHandoff(_ id: UUID) throws {
+        let descriptor = open(updateHandoffLock.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(descriptor) }
+        let state = try Self.updateHandoffState(descriptor)
+        if state == .committed(id) { return }
+        guard state == .preparing(id) else { throw HostSettingsError("The update receiver no longer owns this handoff.") }
+        // Keep the locked inode. One byte changes the phase without an intermediate unlocked record.
+        var phase: UInt8 = 0x41
+        while true {
+            let written = pwrite(descriptor, &phase, 1, 0)
+            if written == 1 { return }
+            if written == -1 && errno == EINTR { continue }
+            throw POSIXError(.init(rawValue: written == -1 ? errno : EIO) ?? .EIO)
+        }
     }
 
     /// The storage that the service uses when none was chosen.

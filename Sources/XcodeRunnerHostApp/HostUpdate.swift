@@ -36,9 +36,13 @@ extension HostSettingsModel {
     }
 
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
-    func updateStatus() async throws -> HostUpdateStatus {
+    func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
         let pools = try await pool.workloadStatuses()
-        if hasPendingNativeStorageChange {
+        let requestedStorage = try await installation.withStorageLock { try installation.requestedStorageDirectory() }
+        if hostState == .needsAttention {
+            throw HostSettingsError("Resolve the native storage preparation failure before updating: " + (storageError ?? "Inspect the host service and retry storage preparation."))
+        }
+        if hostState == .running, let requestedStorage, requestedStorage != activeStorageDirectory {
             throw HostSettingsError("Apply the saved native storage selection by restarting this Mac’s host before updating its app.")
         }
         let vmStorage = vmControls?.storage
@@ -50,7 +54,9 @@ extension HostSettingsModel {
            (vmControls?.activeGuestWorkers ?? 0) == 0, (vmControls?.pendingFinishReports ?? 0) == 0 {
             let publicSlots = github.dispatch.restoredSlots(on: management.hostID)
             if !publicSlots.isEmpty {
-                let limit = min(vmControls?.vmCount ?? 0, try pool.configuration()?.vmCount ?? 0)
+                let configuration = try pool.configuration()
+                let sharedSlotsUnavailable = configuration?.shareSimulatorSlots == true && configuration?.maximumConcurrentJobs == 0
+                let limit = sharedSlotsUnavailable ? 0 : min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0)
                 if vmControls?.isPaused != false || publicSlots.contains(where: { $0 > limit }) {
                     throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs and enable their previous slots before updating.")
                 }
@@ -77,8 +83,9 @@ extension HostSettingsModel {
             "outboundSubmissions": management.outboundSubmissionsForUpdate,
             "clientCleanup": operations.activeCleanup,
             "cleanupRecords": cleanup,
-            "dispatches": operations.activeDispatches,
+            "forwardings": operations.activeForwardings,
             "routedRuns": work.runs + work.transfers,
+            "distributionRequests": distribution.activeRequestCount,
             "archives": work.archives + work.uploads + archivesFromCoordinator + distribution.preparingArchiveCount(),
             "signingRequests": signingRequests,
             "authorizations": keyJobs.activeCount + keyJobs.pendingRequestCount,
@@ -91,13 +98,29 @@ extension HostSettingsModel {
         ]
         let readiness: HostUpdateReadiness = updateNeedsExecution ? .waitingForExecution
             : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining
+        if let id, readiness == .ready { try commitIdleHandoff(id) }
         return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending, hostState: hostState.rawValue, updatePauseID: updatePauseID, readiness: readiness)
+    }
+
+    // Stay synchronous: admission must close in the actor turn that decided the host was idle.
+    private func commitIdleHandoff(_ id: UUID) throws {
+        try installation.withStorageLock {
+            try requireActiveUpdate(id)
+            if let requested = try installation.requestedStorageDirectory(), requested != activeStorageDirectory {
+                throw HostSettingsError("The saved native storage selection changed during handoff. Apply it before updating.")
+            }
+            try installation.commitUpdateHandoff(id)
+        }
     }
 
     var updateNeedsExecution: Bool {
         management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
-            distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
+            distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
             github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
+    }
+
+    func executionPauseAvailability() throws -> HostAvailability {
+        try installation.updatePauseID() == nil ? .unavailable("Paused.") : .busy
     }
 
     /// Both the old and replacement service observe the receiver's kernel-held handoff.

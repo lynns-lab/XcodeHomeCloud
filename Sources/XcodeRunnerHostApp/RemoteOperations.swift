@@ -90,7 +90,7 @@ final class RemoteOperations {
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
     private(set) var activeOperations = 0
     private(set) var activeCleanup = 0
-    var activeDispatches = 0
+    var activeForwardings = 0
     private var nextRunnerIndex = 0
     private var nextGitHubRunnerIndex = 0
 
@@ -1500,8 +1500,6 @@ extension HostSettingsModel {
             try await reply(.operation(.busy))
             return
         }
-        operations.activeDispatches += 1
-        defer { operations.activeDispatches -= 1 }
         do {
             if includingManagedMacs, management.client(client) == nil {
                 throw HostSettingsError("The paired Mac pairing changed.")
@@ -1670,6 +1668,9 @@ extension HostSettingsModel {
                         throw HostAvailability.retryDispatch(error.localizedDescription)
                     } catch { throw HostAvailability.unavailable(error.localizedDescription) }
                     try request?.checkWaiting()
+                    guard try !isUpdatingHost() else { throw HostAvailability.busy }
+                    operations.activeForwardings += 1
+                    defer { operations.activeForwardings -= 1 }
                     expectsRetry = true
                     try await RemoteOperations.forward(
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
@@ -1722,7 +1723,7 @@ extension HostSettingsModel {
             do {
                 guard !isPaused else {
                     localWithdrawalReason = "runnerPaused"
-                    throw RemoteOperationFailure("Paused.")
+                    throw try executionPauseAvailability()
                 }
                 guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
                 try await RemoteOperations.requireStorage(storage)
@@ -1760,6 +1761,9 @@ extension HostSettingsModel {
                     continue
                 }
                 selected = (reservation, workload, labels, workflowXcode, configuration?.maximumConcurrentJobs)
+            } catch HostAvailability.busy {
+                busy = true
+                selected = nil
             } catch HostAvailability.needsRuntimeDownload {
                 needsDownload = true
                 localWithdrawalReason = "needsRuntimeDownload"
@@ -1786,7 +1790,7 @@ extension HostSettingsModel {
                     try await reservation.withDescriptor { descriptor in
                         let values = try await loadValues(on: nil)
                         try await request?.checkWaiting()
-                        guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
+                        guard await !self.isPaused else { throw try await self.executionPauseAvailability() }
                         try await self.operations.run(operation, for: client, workload: selected.workload,
                                                        jobStorage: self.jobStorage(for: selected.workload, command: operation.command),
                                                        slot: (descriptor, reservation),
@@ -1809,6 +1813,9 @@ extension HostSettingsModel {
                         })
                     }
                     return
+                } catch HostAvailability.busy {
+                    decision("busy", selected.workload, selected.limit)
+                    busy = true
                 } catch HostAvailability.unavailable(let reason) {
                     decision("unavailable", selected.workload, selected.limit)
                     expectsRetry = false

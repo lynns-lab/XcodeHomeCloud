@@ -1035,10 +1035,6 @@ final class HostSettingsModel {
         nativeStorageTasks + (hostState == .running ? 0 : 1) + (writes.contains(.storage) ? 1 : 0)
     }
 
-    var hasPendingNativeStorageChange: Bool {
-        hostState == .running && !writes.contains(.storage) && savedStorageDirectory != activeStorageDirectory
-    }
-
     /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
     func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
         guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
@@ -1046,6 +1042,12 @@ final class HostSettingsModel {
         try installation.pauseForUpdate(id)
         refreshPause()
         return .acquired
+    }
+
+    func requireActiveUpdate(_ id: UUID) throws {
+        guard !finishedHostUpdates.contains(id), try installation.updatePauseID() == id else {
+            throw HostSettingsError("The host update request no longer owns this pause.")
+        }
     }
 
     func finishUpdate(_ id: UUID) throws {
@@ -1094,7 +1096,6 @@ final class HostSettingsModel {
         writes.insert(.storage)
         defer { writes.remove(.storage) }
         do {
-            guard try !isUpdatingHost() else { throw HostAvailability.busy }
             let directory = try await installation.requestStorageDirectory(URL(filePath: path))
             savedStorageDirectory = directory
             storageReadError = nil

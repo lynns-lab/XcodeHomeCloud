@@ -162,7 +162,7 @@ def check_host_update():
                 assert token == (tokens[-1] if tokens else "stale")
                 pause(tool, False)
 
-            def handoff(tool, root):
+            def handoff(tool, root, update_id):
                 assert stage.exists()
                 assert paused or events[-1] == ("pause", True)
                 events.append("handoff")
@@ -198,7 +198,7 @@ def check_host_update():
                         raise subprocess.CalledProcessError(1, command)
                 return subprocess.CompletedProcess(command, 0)
 
-            def healthy(tool, expected):
+            def healthy(tool, expected, **kwargs):
                 if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
@@ -258,7 +258,7 @@ def check_host_update():
         root = Path(temporary)
         samples = iter(((False, False), (True, False), (False, True), (True, False), (True, True)))
         sampled = []
-        def readiness(_):
+        def readiness(command):
             ready, locked = next(samples)
             path = root / "host-update-handoff.lock"
             with path.open("a+b") as other:
@@ -268,20 +268,29 @@ def check_host_update():
                     assert locked
                 else:
                     assert not locked
+            if locked:
+                assert "--confirm-handoff" in command
+                assert path.read_text() == "P" + "00000000-0000-0000-0000-000000000001"
+                if ready:
+                    with path.open("r+b") as record:
+                        record.write(b"A")
+            else:
+                assert command[-1] == "--status"
             sampled.append((ready, locked))
             return {"readiness": "ready" if ready else "draining", "paused": True, "pending": {"vmWorkers": int(not ready)}}
         def after_busy(_):
             with (root / "host-update-handoff.lock").open("a+b") as other:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with patch.dict(waiting.__globals__, read_json=readiness), patch.object(time, "sleep", after_busy):
-            hold = waiting("unused", root)
+            hold = waiting("unused", root, "00000000-0000-0000-0000-000000000001")
+            assert (root / "host-update-handoff.lock").read_bytes().startswith(b"A")
             assert len(sampled) == 5
             hold.close()
 
     health = receiver["wait_for_host"]
     states = iter(("Starting", "Preparing storage", "Running"))
-    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": next(states)}), patch.object(time, "sleep"):
-        assert health("unused", {})["hostState"] == "Running"
+    with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": next(states)}), patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[0, 100, 101, 200, 201]):
+        assert health("unused", {}, wait_while_preparing=True)["hostState"] == "Running"
     with patch.dict(health.__globals__, read_json=lambda _: {"identity": {}, "hostState": "Needs attention"}):
         try:
             health("unused", {}, timeout=0)
