@@ -20,6 +20,15 @@ extension HostPairingTests {
         let pending = guest.appending(path: "Pending.asif")
         try Data([7]).write(to: pending)
         let staged = try VMFiles.InputFileState(pending.path)
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            let linked = root.appending(path: "LinkedImage")
+            try files.createSymbolicLink(at: linked, withDestinationURL: guest)
+            let image = try VMImage(root: linked)
+            #expect(image.root == guest.resolvingSymlinksInPath())
+            #expect(image.cache.deletingLastPathComponent() == image.root)
+        }
+        #endif
         let data = try JSONEncoder().encode(VMFiles.GuestFolder(guest))
         let folder = try JSONDecoder().decode(VMFiles.GuestFolder.self, from: data)
         let opened = try folder.resolve()

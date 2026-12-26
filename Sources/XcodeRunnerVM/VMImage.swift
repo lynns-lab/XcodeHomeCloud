@@ -25,6 +25,7 @@ extension VZMacOSRestoreImage {
     private let files = FileManager.default
 
     package init(root: URL, holding imageLock: FileHandle? = nil) throws {
+        let root = root.resolvingSymlinksInPath()
         self.root = root
         system = root.appending(path: "System.asif")
         cache = root.appending(path: "Cache.asif")
