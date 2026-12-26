@@ -55,8 +55,8 @@ struct HostTransferTests {
         #expect(try installation.updatePauseID() == nil)
     }
 
-    @Test(arguments: [false, true])
-    func expiredHostedWorkUsesFreshUpdateAwareAdmission(workflow: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func expiredHostedWorkUsesFreshUpdateAwareAdmission(workflow: Bool, trailingSlash: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -65,9 +65,10 @@ struct HostTransferTests {
         let marker = RunnerIntake(hostRoot: installation.hostRoot).updatePauseRecord
         try Data(UUID().uuidString.utf8).write(to: marker)
         let host = (poolDirectory: installation.poolDirectory, hostRoot: installation.hostRoot, isWorkflow: workflow)
+        let explicitPool = trailingSlash ? ["--pool-directory", installation.poolDirectory.path + "/"] : []
         let token = try await RunnerWorkload.macOS.pool(in: base).withSlotDescriptor { descriptor in
             try await HostExecutionPool.withGitHubJob(slot: descriptor) { token in
-                let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=iOS Simulator"])
+                let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=iOS Simulator"] + explicitPool)
                 var continuation = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))
                 try options.configureExecutionPools(of: &continuation, host: host, environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
                 let pool = try #require(continuation.executionPool)
@@ -76,7 +77,7 @@ struct HostTransferTests {
                 return token
             }
         }
-        let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"])
+        let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"] + explicitPool)
         var fresh = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))
         try options.configureExecutionPools(of: &fresh, host: host, environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
         let selected = try #require(fresh.executionPool)

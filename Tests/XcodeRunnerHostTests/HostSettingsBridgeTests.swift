@@ -172,6 +172,11 @@ struct HostSettingsBridgeTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(firstPause == .acquired)
+        let competingID = UUID()
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(competingID)) }
+        #expect(try settings.installation.updatePauseID() == updateID)
+        _ = try await bridge.request(.finishUpdate(competingID))
+        #expect(try settings.installation.updatePauseID() == updateID)
         let waiter = try await settings.pool.enqueue(requestedAt: .now)
         defer { try? waiter.withdraw() }
         guard case .updateStatus(let waiting) = try await bridge.request(.getUpdateStatus) else {

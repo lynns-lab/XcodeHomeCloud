@@ -30,7 +30,14 @@ extension HostInstallation {
         return id
     }
 
+    /// The local service serializes acquisition and release on its actor.
     package func pauseForUpdate(_ id: UUID) throws {
+        if let owner = try updatePauseID() {
+            guard owner == id else {
+                throw ConfigurationError.hostUpdate("Another host update owns the execution pause. Finish or recover that update before starting a new one.")
+            }
+            return
+        }
         try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
         try Data(id.uuidString.utf8).write(to: updatePauseRecord, options: .atomic)
     }

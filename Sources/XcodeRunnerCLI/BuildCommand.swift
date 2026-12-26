@@ -223,7 +223,8 @@ struct BuildOptions: ParsableArguments {
         if reserved == nil, runner.remoteOperationLease == nil, let execution = runner.executionPool {
             let base = HostExecutionPool(directory: host?.poolDirectory ?? installation.poolDirectory)
             let hostedPools = [base] + RunnerWorkload.allCases.map { $0.pool(in: base) }
-            if hostedPools.contains(where: { $0.directory == execution.directory }) {
+            let executionPath = execution.directory.standardizedFileURL.pathComponents
+            if hostedPools.contains(where: { $0.directory.standardizedFileURL.pathComponents == executionPath }) {
                 runner.executionPool = execution.respectingHostUpdates(in: host?.hostRoot ?? installation.hostRoot)
             }
         }
