@@ -1600,10 +1600,7 @@ final class HostSettingsModel {
     private var runnerStorageStatus = RunnerStorageStatus.unchecked
     @ObservationIgnored private let storageAvailabilityReader: @Sendable (HostInstallation.Storage) async throws -> Void
     @ObservationIgnored private var storageRead: Task<Void, Never>?
-    private enum RunnerSlotRead {
-        case storage(Task<Void, Never>), pool(Task<Void, Never>)
-    }
-    @ObservationIgnored private var slotRead: RunnerSlotRead?
+    @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: (sample: UInt64, continuation: AsyncStream<RunnerSlots>.Continuation)] = [:]
 
     var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
@@ -1616,7 +1613,7 @@ final class HostSettingsModel {
         } catch { return error.localizedDescription }
     }
 
-    /// A live reader can leave a stalled volume probe without changing anyone else's observation.
+    /// A reader's cancellation or deadline does not change the outcome of shared IO that remains in progress.
     func readRunnerSlots() async -> RunnerSlots {
         let id = UUID()
         let (events, continuation) = AsyncStream<RunnerSlots>.makeStream()
@@ -1632,27 +1629,19 @@ final class HostSettingsModel {
             return sample.forHost(self)
         } catch {
             let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
-            if !Task.isCancelled {
-                switch slotRead {
-                case .storage: runnerStorageStatus = .unavailable(error.localizedDescription)
-                case .pool: admissionSnapshotFailed(error)
-                case nil: break
-                }
-            }
             return unavailable.forHost(self)
         }
     }
 
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
-        let storage = startRunnerStorageSample()
-        let read = Task {
-            async let pool = readPoolSnapshot()
-            await storage.value
-            if case .storage(let task) = slotRead { slotRead = .pool(task) }
-            var completedSample = await pool
-            // A late reader may arrive after the pool result while storage is still pending.
-            while let sample = completedSample {
+        slotRead = Task {
+            while true {
+                let storage = startRunnerStorageSample()
+                async let pool = readPoolSnapshot()
+                await storage.value
+                guard let sample = await pool else { break }
+                // A late reader may arrive after either result, so the next batch checks both again.
                 let ready = slotReaders.filter { $0.value.sample <= sample }
                 for (id, reader) in ready {
                     reader.continuation.yield(sampledSlots)
@@ -1660,11 +1649,9 @@ final class HostSettingsModel {
                     slotReaders[id] = nil
                 }
                 if slotReaders.isEmpty { break }
-                completedSample = await readPoolSnapshot()
             }
             slotRead = nil
         }
-        slotRead = .storage(read)
     }
 
     private func startRunnerStorageSample() -> Task<Void, Never> {

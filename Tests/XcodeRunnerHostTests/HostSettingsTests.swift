@@ -2598,6 +2598,58 @@ struct HostSettingsTests {
         #expect(current.limit == 3 && current.active == 1 && current.available == 2)
     }
 
+    @Test func lateCapacityReadersRecheckStorageAfterTheFirstReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reads = Mutex(0)
+        let (firstStarted, captureFirst) = AsyncStream<Void>.makeStream()
+        let (secondStarted, captureSecond) = AsyncStream<Void>.makeStream()
+        let (releaseFirst, finishFirst) = AsyncStream<Void>.makeStream()
+        let (releaseSecond, finishSecond) = AsyncStream<Void>.makeStream()
+        defer { captureFirst.finish(); captureSecond.finish(); finishFirst.finish(); finishSecond.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                let sample = reads.withLock { value in defer { value += 1 }; return value }
+                if sample == 1 {
+                    captureFirst.yield(())
+                    for await _ in releaseFirst { break }
+                } else if sample == 2 {
+                    captureSecond.yield(())
+                    for await _ in releaseSecond { break }
+                }
+                return result
+            })
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Active"))
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        let first = Task { await host.readRunnerSlots() }
+        defer { first.cancel() }
+        var firstRead = firstStarted.makeAsyncIterator()
+        await firstRead.next()
+        let second = Task {
+            finishFirst.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { second.cancel() }
+        #expect((await first.value).available == 2)
+        var secondRead = secondStarted.makeAsyncIterator()
+        await secondRead.next()
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let later = Task {
+            finishSecond.finish()
+            return await host.readRunnerSlots()
+        }
+        defer { later.cancel() }
+        _ = await second.value
+        let unavailable = await later.value
+        #expect(unavailable.status == .unavailable && unavailable.reason?.contains("storage") == true)
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2 && host.poolError == nil)
+    }
+
     @Test func capacityWaitsForItsFirstStorageVerdict() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2625,7 +2677,7 @@ struct HostSettingsTests {
         #expect((await host.readRunnerSlots()).available == 2)
     }
 
-    @Test func repeatedStorageTimeoutsKeepTheHealthyPoolSample() async throws {
+    @Test func capacityReaderTimeoutsDoNotChangeCompletedIOResults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let blocking = Mutex(false)
@@ -2672,7 +2724,7 @@ struct HostSettingsTests {
             #expect((await second.value).status == .unknown)
             #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
             #expect(host.poolStatus?.activeJobCount == 0 && host.poolError == nil)
-            #expect(host.runnerSlots.status == .unavailable)
+            #expect(host.runnerSlots.status == .available)
             finishStorage.finish()
             finishPool.finish()
             #expect((await host.readRunnerSlots()).available == 2)
