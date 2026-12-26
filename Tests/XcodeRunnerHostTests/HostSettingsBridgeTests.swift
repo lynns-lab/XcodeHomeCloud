@@ -11,6 +11,8 @@ import XcodeRunnerVM
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
+private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, removed }
+
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
     @Test func updateHandoffIgnoresQueuedWorkAndEndsWithItsLock() async throws {
@@ -136,6 +138,11 @@ struct HostSettingsBridgeTests {
         #expect(try settings.installation.requestedStorageDirectory() == nil)
         settings.setPaused(false)
         #expect(settings.isPaused)
+        #expect(HostSettingsReport(settings).savedPaused == false)
+        let preferences = HostSettingsService(installation: settings.installation, hostRequest: bridge.request)
+        let resumed = try await preferences.update(.paused(false))
+        #expect(resumed.settings.first?.value == .bool(false))
+        #expect(resumed.settings.first?.activeValue == .bool(true))
         #expect(throws: PublicRunnerControls.Paused.self) { try vm.checkAdmission() }
         do {
             _ = try await settings.simulatorRuntimes.answer(.install(.init(platform: .iOS, version: "26.5")), settings: settings)
@@ -158,6 +165,7 @@ struct HostSettingsBridgeTests {
         #expect(flock(descriptor, LOCK_UN) == 0)
         #expect(settings.isPaused)
         _ = try await bridge.request(.setPaused(true))
+        #expect(HostSettingsReport(settings).savedPaused == true)
         _ = try await bridge.request(.finishUpdate(updateID))
         #expect(settings.isPaused)
         #expect(try settings.installation.updatePauseID() == nil)
@@ -269,8 +277,8 @@ struct HostSettingsBridgeTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
-    @Test(arguments: [false, true])
-    func verificationCleanupFailureStaysWithTheImage(manuallyRemoved: Bool) async throws {
+    @Test(arguments: FailedVMImageChange.allCases)
+    private func verificationCleanupFailureStaysWithTheImage(change: FailedVMImageChange) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
@@ -297,18 +305,31 @@ struct HostSettingsBridgeTests {
         #expect(settings.vmGuestCleanup.failures.count == 1)
         #expect(FileManager.default.fileExists(atPath: guest.path))
         image = nil
-        if manuallyRemoved {
+        let remainingGuest: URL
+        switch change {
+        case .removed:
             try FileManager.default.removeItem(at: directory)
-        } else {
+            remainingGuest = guest
+        case .renamed:
+            let renamed = root.appending(path: "Renamed image")
+            try FileManager.default.moveItem(at: directory, to: renamed)
+            remainingGuest = renamed.appending(path: VMGuestInfo.directoryName(1))
+        case .abandoned:
             // A failed storage move has already removed the trusted template files.
             for name in ["HardwareModel", "System.asif", "VM.lock"] {
                 let file = directory.appending(path: name)
                 if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
             }
+            remainingGuest = guest
         }
         _ = try settings.pauseForUpdate(UUID())
-        #expect(settings.vmGuestCleanup.failures.isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: guest.path))
+        if change == .removed {
+            #expect(settings.vmGuestCleanup.failures.count == 1)
+            await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+        } else {
+            #expect(settings.vmGuestCleanup.failures.isEmpty)
+        }
+        #expect(!FileManager.default.fileExists(atPath: remainingGuest.path))
     }
 
     @available(macOS 27, *)

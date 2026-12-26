@@ -682,7 +682,7 @@ struct HostControl: AsyncParsableCommand {
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
                 case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, jobStorageFreeBytes, jobStorageVolumeUUID
-                case additionalPoolStatus, hostState, isPaused
+                case additionalPoolStatus, hostState, isPaused, savedPaused
                 case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, nativeListenerErrors, poolStatus, hasLoadedPoolStatus
                 case poolError, defaultPoolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
@@ -725,6 +725,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.additionalPoolStatus, forKey: .additionalPoolStatus)
                 try container.encode(report.hostState, forKey: .hostState)
                 try container.encode(report.isPaused, forKey: .isPaused)
+                try container.encodeIfPresent(report.savedPaused, forKey: .savedPaused)
                 try container.encode(report.runnerLabels, forKey: .runnerLabels)
                 try container.encodeIfPresent(report.runnerLabelsReadError, forKey: .runnerLabelsReadError)
                 try container.encodeIfPresent(report.environmentLabels, forKey: .environmentLabels)

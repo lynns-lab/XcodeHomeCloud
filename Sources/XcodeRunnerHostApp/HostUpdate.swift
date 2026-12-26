@@ -46,6 +46,9 @@ extension HostSettingsModel {
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
+        let publicID = try publicVMPairingForUpdate()
+        let remoteAssignments = github.dispatch.restoredMacs.subtracting([publicID])
+        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlots(for: remoteAssignments)
         let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
@@ -71,7 +74,18 @@ extension HostSettingsModel {
         if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
-        let publicID = try publicVMPairingForUpdate()
+        for sample in remoteCapacity {
+            guard let mac = sample.id, managedMacs.status(of: mac) == .online,
+                  let vm = sample.publicVM, vm.state != .offline,
+                  let count = vm.details?.vmCount else { continue }
+            let active = Set((vm.details?.slots ?? []).filter {
+                $0.guest != nil || $0.state == .running || $0.state == .startingJob || $0.state == .finishing
+            }.map(\.number))
+            let blocked = github.dispatch.restoredSlots(on: mac).subtracting(active).filter { $0 > count }
+            if !blocked.isEmpty {
+                throw HostSettingsError("Restored public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Enable their previous slots before updating the coordinator.")
+            }
+        }
         if managedMacs.pairingMessage == nil, management.errorMessage == nil {
             let members = Set(managedMacs.macs.map(\.id) + [publicID])
             if !github.dispatch.restoredMacs.subtracting(members).isEmpty {

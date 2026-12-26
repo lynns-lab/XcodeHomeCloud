@@ -5,6 +5,7 @@ extension HostInstallation {
     package var intake: RunnerIntake { RunnerIntake(hostRoot: hostRoot) }
 
     package func isPaused() -> Bool { intake.isPaused }
+    package var savedPaused: Bool { intake.savedPaused }
 
     package func savePaused(_ isPaused: Bool) throws {
         let pausedRecord = intake.pausedRecord

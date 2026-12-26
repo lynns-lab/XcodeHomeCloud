@@ -20,7 +20,7 @@ final class VMGuestCleanup {
     }
     struct Failure {
         let directory: URL
-        let volume: String?
+        let image: VMFiles.GuestFolder
         let message: String
     }
     private(set) var failures: [Guest: Failure] = [:]
@@ -43,32 +43,16 @@ final class VMGuestCleanup {
 
     func recoverFailures() {
         for (guest, failure) in failures {
-            let root = failure.directory.deletingLastPathComponent()
-            var attributes = stat()
-            if stat(root.path, &attributes) != 0 {
-                guard errno == ENOENT, let volume = failure.volume,
-                      let current = try? URL(filePath: root.deletingLastPathComponent().path)
-                        .resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
-                      current == volume else { continue }
-                failures[guest] = nil
-                continue
-            }
-            guard attributes.st_dev == guest.device, attributes.st_ino == guest.inode else { continue }
-            if let volume = failure.volume {
-                guard let current = try? URL(filePath: root.path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
-                      current == volume else { continue }
-            }
             do {
+                let root = try failure.image.resolve()
+                defer { root.stopAccessingSecurityScopedResource() }
                 let lock = try VMFiles.lock(root)
                 defer { withExtendedLifetime(lock) {} }
-                var locked = stat()
-                guard stat(root.path, &locked) == 0, locked.st_dev == guest.device, locked.st_ino == guest.inode else {
-                    throw HostSettingsError("The VM image changed before cleanup recovery.")
-                }
-                try VMFiles.discardGuest(at: failure.directory)
+                try failure.image.check(root)
+                try VMFiles.discardGuest(at: root.appending(path: VMGuestInfo.directoryName(guest.slot)))
                 failures[guest] = nil
             } catch {
-                failures[guest] = Failure(directory: failure.directory, volume: failure.volume, message: error.localizedDescription)
+                failures[guest] = Failure(directory: failure.directory, image: failure.image, message: error.localizedDescription)
             }
         }
     }
@@ -78,12 +62,12 @@ final class VMGuestCleanup {
         guard stat(imageRoot.path, &attributes) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         let guest = Guest(device: attributes.st_dev, inode: attributes.st_ino, slot: slot)
         let directory = imageRoot.appending(path: VMGuestInfo.directoryName(slot))
-        let volume = try URL(filePath: imageRoot.path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        let image = try VMFiles.GuestFolder(imageRoot)
         // Capture identity before starting a guest; cleanup can fail after a directory is moved.
         return { [self] result in
             switch result {
             case .success: failures[guest] = nil
-            case .failure(let error): failures[guest] = Failure(directory: directory, volume: volume, message: error.localizedDescription)
+            case .failure(let error): failures[guest] = Failure(directory: directory, image: image, message: error.localizedDescription)
             }
         }
     }

@@ -425,7 +425,8 @@ package struct HostSettingsService: Sendable {
             key: "paused", scope: .paused, type: "boolean", defaultValue: .bool(false), constraints: [:], choices: [],
             appliesAt: "afterRunningJobs"
         )
-        item.value = .bool(installation.isPaused())
+        item.value = .bool(installation.savedPaused)
+        item.activeValue = .bool(installation.isPaused())
         return item
     }
 

@@ -2094,8 +2094,8 @@ final class PairedMacs: MacList {
 
     /// The coordinator window and client requests share each live slot probe. A settings read
     /// can contain an older pool snapshot and cannot replace the probe.
-    func readRunnerSlots() async -> [RunnerMacStatus] {
-        let reads = nativeMacs.map { mac in
+    func readRunnerSlots(for selected: Set<UUID>? = nil) async -> [RunnerMacStatus] {
+        let reads = nativeMacs.filter { selected?.contains($0.id) ?? true }.map { mac in
             if let read = slotReads[mac.id] { return read }
             let read = Task { [endpoint = endpoints[mac.id]] in
                 defer { if !Task.isCancelled { slotReads[mac.id] = nil } }
@@ -2117,6 +2117,10 @@ final class PairedMacs: MacList {
         }
         var samples: [RunnerMacStatus] = []
         for read in reads { samples.append(await read.value) }
+        if let selected {
+            // Dedicated services push reports with their existing expiry instead of answering native probes.
+            samples += macs.filter { selected.contains($0.id) && settings[$0.id]?.publicVM != nil }.map { runnerStatus(of: $0.listed) }
+        }
         return samples
     }
 

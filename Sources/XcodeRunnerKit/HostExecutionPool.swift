@@ -50,7 +50,8 @@ package struct RunnerIntake: Codable, Sendable {
     package var pausedRecord: URL { hostRoot.appending(path: "paused") }
     package var updatePauseRecord: URL { hostRoot.appending(path: "host-update-pause") }
     package var isUpdating: Bool { FileManager.default.fileExists(atPath: updatePauseRecord.path) }
-    package var isPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) || isUpdating }
+    package var savedPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
+    package var isPaused: Bool { savedPaused || isUpdating }
 
     /// Admission follows its writer's host even when another process opens the pool through an alias.
     package enum Work: Codable, Sendable {

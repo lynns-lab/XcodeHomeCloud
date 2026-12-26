@@ -11,6 +11,56 @@ import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
+    @Test func coordinatorUpdateReportsDisabledRestoredRemoteVMSlots() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer { await closeAuditLogs(coordinator, runner) }
+        defer {
+            await runner.management.shutDown()
+            await coordinator.management.shutDown()
+            await coordinator.managedMacs.shutDown()
+        }
+        let mac = try await pair(coordinator.managedMacs, with: runner.management)
+        try await waitForObservation { runner.management.managementPort != nil }
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        coordinator.hostState = .running
+        try await coordinator.pool.configure(maximumConcurrentJobs: 1)
+        let saved = """
+        {"running":[{"mac":"\(mac.id)","number":2},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        try coordinator.github.dispatch.restore(in: root)
+        var sampler = RunnerMetricSampler()
+        runner.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1, slots: [], hosted: true))
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A disabled restored remote VM slot waited indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Runner, slots 2"))
+        }
+        runner.publicVM?.details?.slots = [.init(number: 2, state: .finishing, guest: nil, error: nil)]
+        #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        runner.publicVM?.details?.vmCount = 2
+        runner.publicVM?.details?.slots = [.init(number: 2, state: .waitingForJob, guest: nil, error: nil)]
+        #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        var dedicated = try #require(runner.publicVM?.details)
+        dedicated.hosted = nil
+        dedicated.vmCount = 1
+        dedicated.slots = []
+        try await coordinator.managedMacs.answerPackageRequest(
+            .publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: dedicated, activity: []),
+            from: mac.pairing, reply: { _ in }, next: { .packageEnd })
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A disabled restored dedicated VM slot waited indefinitely")
+        } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+    }
+
     @Test func guestBookmarkCannotOpenAReplacementFolderAtTheSamePath() throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

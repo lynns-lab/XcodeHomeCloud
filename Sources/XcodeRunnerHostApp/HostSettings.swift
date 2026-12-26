@@ -390,6 +390,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
+    let savedPaused: Bool?
     /// Only a change reply carries the previous safe fields, observed by the Mac that applied the edit.
     var previousAuditValues: [String: String]?
     let runnerLabels: [String]
@@ -444,6 +445,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         } else { vmError = settings.vmError }
         hostState = settings.hostState
         isPaused = settings.isPaused
+        savedPaused = settings.installation.savedPaused
         runnerLabels = settings.runnerLabels
         runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels

@@ -187,7 +187,7 @@ private struct TakeJobsToggle: View {
                 .disabled(model.savingPublicStorage || model.changingVMCount || vm.state == .offline || model.changingVM)
             }
         } else if let report = model.report {
-            toggle(paused: report.isPaused, publicOnly: false, setPaused: model.setPaused)
+            toggle(paused: report.savedPaused ?? report.isPaused, publicOnly: false, setPaused: model.setPaused)
         }
     }
 
