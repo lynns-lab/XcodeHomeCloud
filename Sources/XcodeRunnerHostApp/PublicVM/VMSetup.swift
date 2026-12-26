@@ -178,7 +178,7 @@ extension VMDeployment {
         let image: VMImage
         private let files: [String: FileState]
 
-        private struct FileState: Equatable {
+        fileprivate struct FileState: Equatable {
             let device: dev_t
             let inode: ino_t
             let size: off_t
@@ -190,6 +190,7 @@ extension VMDeployment {
             init(_ path: String) throws {
                 var info = stat()
                 guard lstat(path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                guard info.st_mode & S_IFMT == S_IFREG else { throw HostSettingsError("The verified VM input is no longer a regular file: \(path)") }
                 device = info.st_dev
                 inode = info.st_ino
                 size = info.st_size
@@ -295,13 +296,13 @@ extension VMDeployment {
     /// Host-only preparation runs outside this scope, so native work can use shared capacity between guest boots.
     @discardableResult
     static func withGuestCapacity(in settings: HostSettingsModel, number: Int,
-                                  acceptsSlot: @MainActor () throws -> Bool = { true },
+                                  acceptsSlot: @escaping @MainActor () throws -> Bool = { true },
                                   memoryPressure: @MainActor () -> Int32? = VMDeployment.sampleMemoryPressure,
                                   operation: GuestOperation) async throws -> GuestCapacityOutcome {
         while true {
             try Task.checkCancellation()
             guard try acceptsSlot() else { return .slotChanged }
-            if let reservation = try await settings.pool.reserveVMForMaintenance(number) {
+            if let reservation = try await settings.pool.reserveVMForMaintenance(number, whileRequested: { try await acceptsSlot() }) {
                 defer { withExtendedLifetime(reservation) {} }
                 try Task.checkCancellation()
                 guard try acceptsSlot() else { return .slotChanged }
@@ -310,6 +311,7 @@ extension VMDeployment {
                     return .performed
                 }
             }
+            guard try acceptsSlot() else { return .slotChanged }
             try await Task.sleep(for: .seconds(1))
         }
     }
@@ -493,6 +495,7 @@ extension VMDeployment {
         try await VMImage.withCleanup {
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
+            let verifiedRunner = try PreparedImage.FileState(runner.path)
             settings.vmSetup?.step = "Preparing the app and iOS Simulator inputs for provisioning"
             try await run(.path("/usr/bin/env"), [
                 "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
@@ -525,12 +528,15 @@ extension VMDeployment {
             settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
             try await usingGuest {
                 try storage.checkActive()
+                guard verifiedRunner == (try PreparedImage.FileState(runner.path)) else {
+                    throw HostSettingsError("The Actions runner archive changed after verification. Prepare the image again.")
+                }
                 settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
                     : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
                 try await run(.path("/usr/bin/env"), [
                     "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                     scripts.appending(path: "provision-public-vm.sh").path,
-                    "--use-prepared", provisioning.path, directory.path, tools.path, "--accept-guest-xcode-license"
+                    "--use-prepared", provisioning.path, directory.path, tools.path, runner.path, "--accept-guest-xcode-license"
                 ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []))
             }
         } cleanup: {

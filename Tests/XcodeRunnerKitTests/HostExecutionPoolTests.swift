@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import XcodeRunnerKit
 
@@ -121,6 +122,30 @@ struct HostExecutionPoolTests {
         await #expect(throws: HostExecutionPool.ConfigurationError.self) { try await pool.reserveVMForMaintenance(1) }
         #expect(try pool.configuration()?.maximumConcurrentJobs == 0)
         #expect(try pool.configuration()?.vmCount == 2)
+
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let oldGuest = try #require(try await pool.reserveVM(1, forJob: false))
+        defer { withExtendedLifetime(oldGuest) {} }
+        let requested = Mutex((valid: true, checks: 0))
+        let protected = AsyncStream<Void>.makeStream()
+        defer { protected.continuation.finish() }
+        let waiting = Task {
+            try await pool.reserveVMForMaintenance(1, whileRequested: {
+                requested.withLock { state in
+                    state.checks += 1
+                    if state.checks == 2 { protected.continuation.yield() }
+                    return state.valid
+                }
+            })
+        }
+        defer { waiting.cancel() }
+        for await _ in protected.stream { break }
+        requested.withLock { $0.valid = false }
+        #expect(try await waiting.value == nil)
+        #expect(try await pool.status()?.sharedVMJobs == 0)
+        // The old guest still owns its lock. Invalidating the pending request must release only its job protection.
+        let next = try await pool.reserveVM(1, forJob: true)
+        #expect(next != nil)
     }
 
     @Test func protectedVMCapacityCannotBeTakenByAnotherWarmGuest() async throws {

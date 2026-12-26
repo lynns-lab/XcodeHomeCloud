@@ -608,7 +608,8 @@ public struct HostExecutionPool: Sendable {
     /// Verification uses the same guest and sharing locks even when public job admission is off.
     /// The job lock prevents a new Simulator reservation from reclaiming a verification guest.
     /// The caller has retired this slot before requesting capacity from other idle guests.
-    package func reserveVMForMaintenance(_ number: Int) async throws -> VMReservation? {
+    package func reserveVMForMaintenance(_ number: Int, whileRequested: @Sendable () async throws -> Bool = { true }) async throws -> VMReservation? {
+        guard try await whileRequested() else { return nil }
         let job = try await withCoordinator { () throws -> FileHandle? in
             let configuration = try configurationForVMMaintenance()
             if let jobs = try sharedVMJobs(configuration) {
@@ -624,6 +625,7 @@ public struct HostExecutionPool: Sendable {
         // Count that reservation in warm-guest admission so it cannot be repeatedly overtaken.
         while true {
             try Task.checkCancellation()
+            guard try await whileRequested() else { return nil }
             let reservation = try await withCoordinator { () throws -> VMReservation? in
                 let configuration = try configurationForVMMaintenance()
                 if let jobs = try sharedVMJobs(configuration) {

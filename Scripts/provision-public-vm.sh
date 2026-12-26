@@ -99,14 +99,15 @@ if [[ ${1:-} == --prepare-provision ]]; then
 fi
 app=
 if [[ ${1:-} == --use-prepared ]]; then
-    if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
-        echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif --accept-guest-xcode-license [--accept-guest-macos-license]" >&2
+    if [[ $# -lt 6 || $6 != --accept-guest-xcode-license ]]; then
+        echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif RUNNER.tar.gz --accept-guest-xcode-license [--accept-guest-macos-license]" >&2
         exit 2
     fi
     inputs=$2
     image=$(cd "$3" && pwd)
     tools=$4
-    shift 5
+    runner=$5
+    shift 6
 else
     if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
         echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
@@ -139,8 +140,10 @@ if [[ ${1:-} == --accept-guest-macos-license ]]; then
     macos_license=$1
     shift
 fi
-if [[ -n ${app:-} ]]; then prepare_inputs "$app" "$runner" "$@"; fi
-runner=$(cat "$inputs/runner")
+if [[ -n ${app:-} ]]; then
+    prepare_inputs "$app" "$runner" "$@"
+    runner=$(cat "$inputs/runner")
+fi
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
 cli="$inputs/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
