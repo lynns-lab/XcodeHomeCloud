@@ -715,7 +715,7 @@ struct HostControl: AsyncParsableCommand {
                 if let mac, mac.status != .online { vm?.state = .offline }
                 try container.encodeIfPresent(vm, forKey: .publicVM)
                 try container.encodeIfPresent(report.activeVMJobs, forKey: .activeVMJobs)
-                try container.encodeIfPresent(report.vmSetup, forKey: .vmSetup)
+                try container.encodeIfPresent(report.vmSetup ?? report.vmReplacement, forKey: .vmSetup)
                 try container.encodeIfPresent(report.vmError, forKey: .vmError)
                 try container.encodeIfPresent(report.maximumVMCount, forKey: .maximumVMCount)
                 try container.encode(report.runnerSlots, forKey: .runnerSlots)

@@ -2,7 +2,9 @@
 import CompilerCacheKit
 import Darwin
 import Foundation
+import Subprocess
 import XcodeRunnerHostProtocol
+import XcodeRunnerKit
 
 package enum VMGuest {
     package static let home = URL.homeDirectory
@@ -183,6 +185,7 @@ package enum VMGuest {
                     try await wire.send(VMReport(usage: try await probeCache(changed: true)))
                 } else {
                     for runtime in simulators { try verifySimulator(runtime) }
+                    try await verifySimulatorTemplates(simulators)
                     try await wire.send(VMReport(usage: try await probeCache(changed: false)))
                 }
             }
@@ -196,6 +199,7 @@ package enum VMGuest {
             let productFamily: String
             let identifier: String
         }
+        let identifier: String
         let bundlePath: String
         let version: String
         let buildversion: String
@@ -210,16 +214,12 @@ package enum VMGuest {
                 .split(whereSeparator: \.isNewline)
         } catch CocoaError.fileReadNoSuchFile { return [] }
 
-        struct Listing: Decodable { let runtimes: [Runtime] }
-        // Keep JSON separate from any diagnostics on the command's combined output pipe.
-        let output = URL.temporaryDirectory.appending(path: "ios-runtimes.json")
         // A cold boot can report a ready disk before CoreSimulator finishes mounting its runtime.
         let deadline = ContinuousClock.now + .seconds(300)
         while true {
-            try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json", "--json-output=\(output.path)"])
-            let listing = try JSONDecoder().decode(Listing.self, from: Data(contentsOf: output))
+            let listing = try listedSimulatorRuntimes()
             let installed = builds.compactMap { build in
-                listing.runtimes.first { $0.buildversion == build && $0.isAvailable }
+                listing.first { $0.buildversion == build && $0.isAvailable }
             }
             if installed.count == builds.count { return installed }
             guard ContinuousClock.now < deadline else {
@@ -228,6 +228,14 @@ package enum VMGuest {
             }
             try await Task.sleep(for: .seconds(2))
         }
+    }
+
+    private static func listedSimulatorRuntimes() throws -> [Runtime] {
+        struct Listing: Decodable { let runtimes: [Runtime] }
+        // Keep JSON separate from any diagnostics on the command's combined output pipe.
+        let output = URL.temporaryDirectory.appending(path: "ios-runtimes.json")
+        try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json", "--json-output=\(output.path)"])
+        return try JSONDecoder().decode(Listing.self, from: Data(contentsOf: output)).runtimes
     }
 
     // Test on a fresh machine identity after the provisioning network has been removed.
@@ -247,6 +255,118 @@ package enum VMGuest {
         } catch {
             throw HostSettingsError("iOS build \(runtime.buildversion) failed in the guest. \(error.localizedDescription)")
         }
+    }
+
+    private struct SimulatorDevices: Decodable {
+        struct Device: Decodable {
+            let udid: String
+            let deviceTypeIdentifier: String
+            let isAvailable: Bool
+        }
+        let devices: [String: [Device]]
+    }
+
+    private static func verifySimulatorTemplates(_ runtimes: [Runtime]) async throws {
+        let templates = SimulatorTemplates(directory: SimulatorTemplates.directory(in: home))
+        guard let entries = try templates.devices() else { return }
+        let installed = try listedSimulatorRuntimes()
+        let output = home.appending(path: "verified-simulators.json")
+        func requireDevice(_ identifier: String, type: String, runtime: Runtime) async throws {
+            try execute("/usr/bin/xcrun", ["simctl", "list", "devices", "--json", "--json-output=\(output.path)"])
+            let listing = try JSONDecoder().decode(SimulatorDevices.self, from: Data(contentsOf: output))
+            guard !listing.devices.values.joined().contains(where: { device in entries.contains { $0.udid == device.udid } }),
+                  listing.devices[runtime.identifier]?.contains(where: {
+                      $0.udid == identifier && $0.deviceTypeIdentifier == type && $0.isAvailable
+                  }) == true else { throw HostSettingsError("Simulator templates escaped their separate device set or a clone has the wrong device type.") }
+            let candidates = installed.filter { $0.identifier == runtime.identifier }
+            let actual: String
+            if candidates.count == 1, let unique = candidates.first {
+                actual = unique.buildversion
+            } else {
+                // The device list groups builds under one identifier. Read the running device when that identifier is ambiguous.
+                try execute("/usr/bin/xcrun", ["simctl", "bootstatus", identifier, "-b"])
+                actual = try await SimulatorTool(managingRuntimesAt: URL(filePath: "/Applications/Xcode.app/Contents/Developer"))
+                    .runtimeBuild(of: identifier)
+            }
+            guard actual == runtime.buildversion else {
+                throw HostSettingsError("Simulator \(identifier) resolves to iOS build \(actual), expected \(runtime.buildversion).")
+            }
+        }
+        func withDevice(_ identifier: String, operation: () async throws -> Void) async throws {
+            do { try await operation() }
+            catch {
+                let original = error
+                do { try execute("/usr/bin/xcrun", ["simctl", "delete", identifier]) }
+                catch { throw HostSettingsError("\(original.localizedDescription) Cleanup of \(identifier) also failed: \(error.localizedDescription)") }
+                throw original
+            }
+            try execute("/usr/bin/xcrun", ["simctl", "delete", identifier])
+        }
+        var verified = 0
+        var testedCLI = false
+        for runtime in runtimes {
+            let supported = runtime.supportedDeviceTypes.filter { $0.productFamily == "iPhone" }.map(\.identifier)
+            guard let first = supported.first else { throw HostSettingsError("No iPhone is available for iOS build \(runtime.buildversion).") }
+            let preferred = ["iPhone-17", "iPhone-16"].map { "com.apple.CoreSimulator.SimDeviceType." + $0 }.first(where: supported.contains)
+            var types = [first]
+            if let preferred, preferred != first { types.append(preferred) }
+            for type in types {
+                let created = try await SimulatorTool.createSimulator(
+                    name: "Template verification", deviceType: type, runtime: runtime.bundlePath,
+                    templates: templates.directory, home: home,
+                    developerDirectory: URL(filePath: "/Applications/Xcode.app/Contents/Developer")
+                )
+                try await withDevice(created.identifier) {
+                    guard case .cloned(let identifier, let source) = created, identifier != source else {
+                        throw HostSettingsError("No exact clean Simulator template for iOS \(runtime.buildversion), \(type).")
+                    }
+                    try await requireDevice(identifier, type: type, runtime: runtime)
+                }
+                verified += 1
+                if !testedCLI {
+                    let cli = try await createVerificationSimulator(type: type, runtime: runtime, templates: templates.directory)
+                    try await withDevice(cli.identifier) {
+                        guard cli.diagnostics.split(whereSeparator: \.isNewline).filter({ $0 == "Cloned a clean Simulator template." }).count == 1 else {
+                            throw HostSettingsError("pool create-simulator did not report cloning the prepared Simulator.")
+                        }
+                        try await requireDevice(cli.identifier, type: type, runtime: runtime)
+                        try execute(runner, [
+                            "test", "--local", "--package", home.appending(path: "BuildProbe").path, "--scheme", "BuildProbe",
+                            "--pool-directory", home.appending(path: "pool").path,
+                            "--destination", "platform=iOS Simulator,id=\(cli.identifier),arch=arm64",
+                            "--output-directory", home.appending(path: "SimulatorTemplateResults").path,
+                            "--", "-parallel-testing-enabled", "NO", "-jobs", "3", "ARCHS=arm64"
+                        ])
+                    }
+                    testedCLI = true
+                }
+            }
+        }
+        print("Verified \(verified) exact Simulator templates, separate device sets and the create-simulator CLI test.")
+    }
+
+    private static func createVerificationSimulator(
+        type: String, runtime: Runtime, templates: URL
+    ) async throws -> (identifier: String, diagnostics: String) {
+        var environment = executionEnvironment
+        environment[SimulatorTemplates.variable] = templates.path
+        var options = Subprocess.PlatformOptions()
+        options.createSession = true
+        options.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
+        let result = try await Subprocess.run(
+            .path(.init(runner)),
+            arguments: ["pool", "create-simulator", "Template CLI verification", type, runtime.bundlePath],
+            environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
+            platformOptions: options, output: .string(limit: 1024), error: .string(limit: 8192)
+        )
+        guard result.terminationStatus.isSuccess else {
+            throw HostSettingsError("pool create-simulator failed. \(result.standardError)")
+        }
+        let value = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let identifier = UUID(uuidString: value)?.uuidString else {
+            throw HostSettingsError("pool create-simulator did not return a device identifier: \(value)")
+        }
+        return (identifier, result.standardError)
     }
 
     private static func verifyNetwork() throws {
@@ -278,6 +398,10 @@ package enum VMGuest {
             "ACTIONS_RUNNER_HOOK_JOB_STARTED": hook.path,
             "XCODE_RUNNER_PUBLIC_CACHE": cache.appending(path: "CAS").path
         ]
+        let templates = SimulatorTemplates.directory(in: home)
+        if FileManager.default.fileExists(atPath: templates.appending(path: "templates.json").path) {
+            process.environment?[SimulatorTemplates.variable] = templates.path
+        }
         if let service {
             let config = home.appending(component: "CompilationCache.xcconfig")
             let contents = """
@@ -348,15 +472,19 @@ package enum VMGuest {
         return usage
     }
 
+    private static var executionEnvironment: [String: String] {
+        [
+            "HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
+            "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer"
+        ]
+    }
+
     @discardableResult
     private static func execute(_ command: String, _ arguments: [String]) throws -> Data {
         let process = Process()
         process.executableURL = URL(filePath: command)
         process.arguments = arguments
-        process.environment = [
-            "HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
-            "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer"
-        ]
+        process.environment = executionEnvironment
         process.currentDirectoryURL = home
         let pipe = Pipe()
         process.standardOutput = pipe

@@ -384,6 +384,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
     let vmSetup: VMSetupStatus?
+    let vmReplacement: VMSetupStatus?
     let maximumVMCount: Int?
     let vmError: String?
     let additionalPoolStatus: [String: HostExecutionPool.Status]
@@ -435,7 +436,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
         activeVMJobs = settings.vmControls?.activeSlots.count
-        vmSetup = settings.vmSetup
+        vmSetup = settings.vmControls == nil ? settings.vmSetup : nil
+        vmReplacement = settings.vmControls == nil ? nil : settings.vmSetup
         maximumVMCount = settings.maximumVMCount
         if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
             vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
@@ -767,7 +769,7 @@ final class HostSettingsModel {
     let runnerDraft = RunnerSettingsDraft()
     var publicVM: PublicRunnerStatus?
     var vmSetup: VMSetupStatus?
-    var vmSetupRequests: AsyncStream<VMSetupRequest>.Continuation?
+    var vmSetupRequests: AsyncStream<VMSetupSubmission>.Continuation?
 
     func prepareVM(_ setup: VMSetupRequest) throws {
         guard try !isUpdatingHost() else { throw HostAvailability.busy }
@@ -775,7 +777,7 @@ final class HostSettingsModel {
             throw HostSettingsError("VM setup is unavailable or already running. Refresh this Mac and try again.")
         }
         let setup = try setup.validated(xcodes: installedXcodes)
-        guard case .enqueued = vmSetupRequests.yield(setup) else {
+        guard case .enqueued = vmSetupRequests.yield(.init(request: setup, coordinator: management.coordinator)) else {
             throw HostSettingsError("VM setup stopped. Refresh this Mac and try again.")
         }
         vmSetup = VMSetupStatus(step: "Starting setup")
@@ -1666,14 +1668,15 @@ final class HostSettingsModel {
         }
         let saved: HostExecutionPool.Configuration
         do {
-            saved = try await pool.configureHosted(changes)
+            saved = try await pool.configureHosted(changes) { _, saved in
+                vmControls?.hostedCount = saved.vmCount ?? 0
+            }
             configurationCleanupError = nil
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
             saved = failure.savedConfiguration
             configurationCleanupError = failure.localizedDescription
         }
         defaultPoolError = nil
-        vmControls?.hostedCount = saved.vmCount ?? 0
         return saved
     }
 }

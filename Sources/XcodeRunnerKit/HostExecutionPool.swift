@@ -339,15 +339,17 @@ public struct HostExecutionPool: Sendable {
     @discardableResult
     package func configureHosted(
         _ update: ConfigurationUpdate = .init(), defaultMaximum: Int? = nil,
+        isolation: isolated (any Actor)? = #isolation,
         onSave: (Configuration?, Configuration) -> Void = { _, _ in }
     ) async throws -> Configuration {
-        try await configure(update, hosted: true, defaultMaximum: defaultMaximum, onSave: onSave)
+        try await configure(update, hosted: true, defaultMaximum: defaultMaximum, isolation: isolation, onSave: onSave)
     }
 
     @discardableResult
     package func configure(
         _ update: ConfigurationUpdate, executableURL: URL = URL(filePath: "/usr/bin/xcrun"),
         hosted: Bool = false, defaultMaximum: Int? = nil,
+        isolation: isolated (any Actor)? = #isolation,
         onSave: (Configuration?, Configuration) -> Void = { _, _ in }
     ) async throws -> Configuration {
         try Task.checkCancellation()
@@ -613,6 +615,7 @@ public struct HostExecutionPool: Sendable {
     // lock protects a GitHub handoff from preemption. Both survive a live change of sharing mode.
     package struct VMReservation: Sendable {
         fileprivate let handle: FileHandle
+        fileprivate var maintenance: FileHandle? = nil
     }
 
     private func sharedVMJobs(_ configuration: Configuration) throws -> [Int]? {
@@ -633,13 +636,61 @@ public struct HostExecutionPool: Sendable {
             guard let configuration = try configuration(), number <= (configuration.vmCount ?? 0) else { return nil }
             if let jobs = try sharedVMJobs(configuration) {
                 let native = try inspectSlots(in: entryNames()).activeJobCount
-                let occupied = try forJob ? jobs.count : guestNumbers().count
+                let occupied = try forJob ? jobs.count : Set(guestNumbers()).union(jobs).count
                 guard native + occupied < configuration.maximumConcurrentJobs else { return nil }
             }
             let name = forJob ? "vm-job-\(number).lock" : "vm-guest-\(number).lock"
             let handle = try Self.open(directory.appending(path: name))
             guard try Self.tryLock(handle) else { return nil }
             return VMReservation(handle: handle)
+        }
+    }
+
+    package func configurationForVMMaintenance() throws -> Configuration {
+        guard let configuration = try configuration() else {
+            throw ConfigurationError.notConfigured(directory: directory)
+        }
+        if workload == .simulator, configuration.shareSimulatorSlots == true,
+           configuration.maximumConcurrentJobs == 0 { throw ConfigurationError.disabled(directory) }
+        return configuration
+    }
+
+    /// Verification uses the same guest and sharing locks even when public job admission is off.
+    /// The job lock prevents a new Simulator reservation from reclaiming a verification guest.
+    /// The caller has retired this slot before requesting capacity from other idle guests.
+    package func reserveVMForMaintenance(_ number: Int, whileRequested: @Sendable () async throws -> Bool = { true }) async throws -> VMReservation? {
+        guard try await whileRequested() else { return nil }
+        let job = try await withCoordinator { () throws -> FileHandle? in
+            let configuration = try configurationForVMMaintenance()
+            if let jobs = try sharedVMJobs(configuration) {
+                let entries = try entryNames()
+                let native = try inspectSlots(in: entries).activeJobCount
+                let waiting = try inspectWaiters(in: entries, removingAbandoned: true).count
+                guard native + jobs.count + waiting < configuration.maximumConcurrentJobs else { return nil }
+            }
+            let job = try Self.open(directory.appending(path: "vm-job-\(number).lock"))
+            guard try Self.tryLock(job) else { return nil }
+            return job
+        }
+        guard let job else { return nil }
+        // A protected job requests the normal idle-guest handoff before its own VM starts.
+        // Count that reservation in warm-guest admission so it cannot be repeatedly overtaken.
+        while true {
+            try Task.checkCancellation()
+            guard try await whileRequested() else { return nil }
+            let reservation = try await withCoordinator { () throws -> VMReservation? in
+                let configuration = try configurationForVMMaintenance()
+                if let jobs = try sharedVMJobs(configuration) {
+                    let native = try inspectSlots(in: entryNames()).activeJobCount
+                    let occupied = try Set(guestNumbers()).union(jobs).subtracting([number]).count
+                    guard native + occupied < configuration.maximumConcurrentJobs else { return nil }
+                }
+                let guest = try Self.open(directory.appending(path: "vm-guest-\(number).lock"))
+                guard try Self.tryLock(guest) else { return nil }
+                return VMReservation(handle: guest, maintenance: job)
+            }
+            if let reservation { return reservation }
+            try await Task.sleep(for: .milliseconds(250))
         }
     }
 

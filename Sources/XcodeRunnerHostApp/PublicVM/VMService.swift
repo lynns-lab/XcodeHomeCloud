@@ -117,7 +117,8 @@ final class PublicRunnerControls {
         if repositories != eligible { repositories = eligible }
     }
 
-    let storage: VMStorage?
+    var storage: VMStorage?
+    let replacement = VMImageReplacement()
     let pairingID: UUID?
     var activeSlots: Set<Int> = []
     var activeGuestSlots: Set<Int> = []
@@ -131,6 +132,17 @@ final class PublicRunnerControls {
     var vmCount: Int {
         if let hostedCount, let host { return min(hostedCount, host.maximumVMCount) }
         return hostedCount ?? storage?.vmCount ?? 1
+    }
+    // Off disables public admission, while an explicit setup still needs one verification guest.
+    var replacementSlotCapacity: Int { max(1, vmCount) }
+    var slotForImageReplacement: Int {
+        slotForImageReplacement(upTo: replacementSlotCapacity)
+    }
+    func slotForImageReplacement(upTo capacity: Int) -> Int {
+        let count = max(1, min(replacementSlotCapacity, capacity))
+        let retained = replacement.reservedSlot.flatMap { $0 <= count ? $0 : nil }
+        if let retained, !activeSlots.contains(retained) { return retained }
+        return (1...count).first { !activeSlots.contains($0) } ?? retained ?? count
     }
     var vmPauseFile: URL { installation.hostRoot.appending(path: "public-vm-paused") }
     func attach(to settings: HostSettingsModel, count: Int) {
@@ -182,6 +194,7 @@ final class PublicRunnerControls {
             case .saveStorage(let path):
                 guard try !installation.isUpdatingHost() else { throw HostAvailability.busy }
                 guard let storage else { throw HostSettingsError("VM storage is unavailable.") }
+                guard !replacement.isPreparing, !replacement.isSwitching else { throw HostSettingsError("Finish replacing the VM image first.") }
                 try storage.request(path)
             }
             receipt = .init(id: change.id, error: nil, nativeRepositoryIDs: remaining)
@@ -216,7 +229,7 @@ final class PublicRunnerControls {
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
         if try installation.isUpdatingHost() { throw Paused() }
-        if shouldDrain || waitingForMemory || slot > vmCount { throw Paused() }
+        if shouldDrain || replacement.blocks(slot) || waitingForMemory || slot > vmCount { throw Paused() }
         // A saved reduction takes effect even while the service is cleaning up retired Simulators.
         if let host, slot > (try host.pool.configuration()?.vmCount ?? 0) { throw Paused() }
     }
@@ -432,7 +445,9 @@ final class PublicRunnerControls {
             try await HostLink.clock.sleep(for: PairedMacs.settingsInterval)
             return
         }
-        guard let pool = controls.host?.pool else { return try await withFreshGuest(operation) }
+        guard let pool = controls.host?.pool else {
+            return try await withFreshGuest { try await self.runAdmittedGuest(operation) }
+        }
         guard let guest = try await pool.reserveVM(number, forJob: false) else {
             state = .waitingForSlot
             try await Task.sleep(for: .seconds(1))
@@ -442,7 +457,7 @@ final class PublicRunnerControls {
         try controls.checkAdmission(slot: number)
         try await withFreshGuest {
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await operation() }
+                group.addTask { try await self.runAdmittedGuest(operation) }
                 group.addTask { try await self.waitForSimulator(in: pool) }
                 defer { group.cancelAll() }
                 _ = try await group.next()
@@ -451,6 +466,11 @@ final class PublicRunnerControls {
                 catch is CancellationError { try Task.checkCancellation() }
             }
         }
+    }
+
+    private func runAdmittedGuest(_ operation: @MainActor @Sendable () async throws -> Void) async throws {
+        try controls.checkAdmission(slot: number)
+        try await operation()
     }
 
     private func waitForSimulator(in pool: HostExecutionPool) async throws {
@@ -475,8 +495,13 @@ final class PublicRunnerControls {
         self.beginActivity = beginActivity
     }
 
+    func imageDidChange() {
+        failure = nil
+        state = finishRetry == nil ? .preparingVM : .finishing
+    }
+
     static func directoryName(_ slot: Int) -> String { VMGuestInfo.directoryName(slot) }
-    var draining: Bool { controls.shouldDrain || number > controls.vmCount }
+    var draining: Bool { controls.shouldDrain || controls.replacement.blocks(number) || number > controls.vmCount }
 
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
@@ -520,12 +545,15 @@ extension VMImage {
             delivery.cancel()
             await delivery.value
         }
-        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: coordinator.id, installation: installation)
-        let storage = try VMStorage(initial: initial, record: path)
+        let selected = try VMDeployment.load(in: installation)
+        let reference = selected?.storageReference(for: initial, repositoryID: repositoryID, pairing: coordinator.id)
+        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: coordinator.id, storageID: reference?.storageID, installation: installation)
+        let storage = try reference?.storage(in: installation) ?? VMStorage(initial: initial, record: path)
         try await serve(storage: storage, repositoryID: repositoryID, coordinator: coordinator, pairing: coordinator.id, settings: nil)
     }
 
-    static func serve(storage: VMStorage, repositoryID: Int?, coordinator: HostPairing?, pairing: UUID, settings: HostSettingsModel?) async throws {
+    static func serve(storage initialStorage: VMStorage, repositoryID: Int?, coordinator: HostPairing?, pairing: UUID,
+                      settings: HostSettingsModel?, deployment: VMDeployment? = nil) async throws {
         // The heartbeat retries transient failures, but cannot acquire a new pairing key.
         guard coordinator?.needsPairing != true else { throw HostLinkError.rejected }
         let installation = settings?.installation ?? HostInstallation()
@@ -538,6 +566,7 @@ extension VMImage {
                 SharedCompilerCache.log.notice("Runner storage unavailable. Serving public jobs from the coordinator cache.")
             }
         }
+        var storage = initialStorage
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID, pairingID: pairing, guestCleanup: settings?.vmGuestCleanup ?? .init())
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
@@ -552,12 +581,6 @@ extension VMImage {
             settings.vmControls = controls
             settings.vmError = nil
         }
-        defer {
-            settings?.maximumVMCount = 0
-            settings?.vmControls = nil
-            settings?.publicVM = nil
-        }
-
         var sampler = RunnerMetricSampler()
         var history = RunnerMetricHistory()
         history.append(sampler.sample())
@@ -586,36 +609,64 @@ extension VMImage {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        @MainActor func report() -> PublicRunnerStatus? {
+            guard let sample = history.samples.last else { return nil }
+            let usage = volumeSample?.folder == storage.directory ? volumeSample : nil
+            let disk = usage?.disk?.recent
+            let reports = slots.compactMap(\.report)
+            let states = reports.map(\.state)
+            let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForMemory, .waitingForSlot]
+            let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.repositoryIDs.isEmpty
+                ? .waitingForRepositories : .preparingVM)
+            let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
+                let active = slots.filter { $0.number <= controls.vmCount }
+                return .init(id: repository.id, fullName: repository.fullName,
+                             error: controls.plan?.errors[repository.id],
+                             readyCount: active.filter { $0.isReady(for: repository.id) }.count)
+            } : nil
+            let details = PublicRunnerStatus.Details(
+                cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
+                volumeUUID: disk?.volumeUUID,
+                guest: reports.compactMap(\.guest).first, hostSample: sample,
+                isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
+                vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
+            )
+            let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
+            return .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
+                         repository: repositoryID == nil ? PublicRunnerStatus.poolTitle(repositories ?? []) : name,
+                         state: controls.reportedState(current), details: details)
+        }
+        let replacement = Task {
+            guard let settings, let deployment else { return }
+            await VMDeployment.watchForReplacement(settings, deployment: deployment, coordinator: coordinator, controls: controls) { prepared in
+                storage = prepared.storage
+                image = prepared.image
+                controls.storage = prepared.storage
+                for slot in slots { slot.imageDidChange() }
+                settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
+                // Public image edits use this sample session. A new generation invalidates old edits.
+                sampler = RunnerMetricSampler()
+                history.append(sampler.sample())
+                controls.memoryPressure = history.samples.last?.memory?.pressure
+                volumeSample = nil
+                settings.publicVM = report()
+            }
+        }
+        defer {
+            replacement.cancel()
+            settings?.maximumVMCount = 0
+            settings?.vmControls = nil
+            settings?.publicVM = nil
+        }
+
         let updates = Task {
             var delivered: RunnerMetricSample.SampleClock?
-            while !Task.isCancelled, let sample = history.samples.last {
-                let usage = volumeSample?.folder == storage.directory ? volumeSample : nil
-                let disk = usage?.disk?.recent
-                let reports = slots.compactMap(\.report)
-                let states = reports.map(\.state)
-                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForMemory, .waitingForSlot]
-                let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.repositoryIDs.isEmpty
-                    ? .waitingForRepositories : .preparingVM)
-                let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
-                    let active = slots.filter { $0.number <= controls.vmCount }
-                    return .init(id: repository.id, fullName: repository.fullName,
-                                 error: controls.plan?.errors[repository.id],
-                                 readyCount: active.filter { $0.isReady(for: repository.id) }.count)
-                } : nil
-                let details = PublicRunnerStatus.Details(
-                    cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
-                    volumeUUID: disk?.volumeUUID,
-                    guest: reports.compactMap(\.guest).first, hostSample: sample,
-                    isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
-                )
-                let reported = controls.reportedState(current)
+            while !Task.isCancelled {
+                guard let status = report(), let details = status.details else { return }
+                let reported = status.state
                 do {
                     if let settings {
-                        let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
-                        settings.publicVM = .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
-                                                  repository: repositoryID == nil ? PublicRunnerStatus.poolTitle(repositories ?? []) : name,
-                                                  state: reported, details: details)
+                        settings.publicVM = status
                         try await Task.sleep(for: PairedMacs.settingsInterval)
                         continue
                     }
@@ -625,7 +676,7 @@ extension VMImage {
                     ))
                     guard case .publicRunnerPlan(let plan, let change) = reply else { throw HostLinkError.unexpectedReply }
                     controls.update(plan)
-                    delivered = sample.clock
+                    delivered = details.hostSample.clock
                     if let change {
                         let repeated = controls.receipt?.id == change.id
                         await controls.apply(change)
@@ -681,10 +732,22 @@ extension VMImage {
             sampling.cancel()
         }
 
-        @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
-            while !Task.isCancelled && !controls.incompatibleCoordinator && storage.pending == nil {
+        @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage, storage: VMStorage) async {
+            while !Task.isCancelled && !controls.incompatibleCoordinator && storage.pending == nil && !controls.replacement.isSwitching {
                 var discardedJob = false
                 do {
+                    if controls.replacement.reservedSlot == slot.number {
+                        do {
+                            try slot.discardInterruptedGuest(in: image, storage: storage)
+                        } catch {
+                            controls.replacement.failedToRetire(error)
+                            throw error
+                        }
+                        slot.failure = nil
+                        slot.state = .paused
+                        try await controls.replacement.park(slot.number)
+                        continue
+                    }
                     if slot.draining || controls.repositoryIDs.isEmpty {
                         if slot.failure != nil {
                             try slot.discardInterruptedGuest(in: image, storage: storage)
@@ -800,35 +863,42 @@ extension VMImage {
         }
 
         try await Self.withCleanup {
-            while !Task.isCancelled {
-                if controls.incompatibleCoordinator {
-                    throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
-                }
-                if storage.pending != nil {
-                    let verified = await storage.moveIfNeeded(prepare: {
-                        for slot in slots {
-                            try slot.discardInterruptedGuest(in: image, storage: storage)
+            try await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    if controls.incompatibleCoordinator {
+                        throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
+                    }
+                    controls.replacement.activateIfReady {
+                        for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }
+                    }
+                    if storage.pending != nil {
+                        let verified = await storage.moveIfNeeded(prepare: {
+                            for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }
+                        }, discardInterruptedGuest: { root, slot in
+                            try controls.guestCleanup.discardGuest(inOwnedImage: root, slot: slot)
+                        }) { url, lock in
+                            let copy = try VMImage(root: url, holding: lock)
+                            let recordCleanup = try controls.guestCleanup.observer(imageRoot: copy.root, slot: 1)
+                            try await VMWorker.verify(copy, cleanedUp: { recordCleanup($0.map { _ in () }) })
+                            return copy
                         }
-                    }, discardInterruptedGuest: { root, slot in
-                        try controls.guestCleanup.discardGuest(inOwnedImage: root, slot: slot)
-                    }) { url, lock in
-                        let copy = try VMImage(root: url, holding: lock)
-                        let recordCleanup = try controls.guestCleanup.observer(imageRoot: copy.root, slot: 1)
-                        try await VMWorker.verify(copy, cleanedUp: { recordCleanup($0.map { _ in () }) })
-                        return copy
+                        if let verified { image = verified }
+                        continue
                     }
-                    if let verified { image = verified }
-                    continue
-                }
-                // Both workers return after their last acquisition. Moving never cancels a guest.
-                let active = image
-                await withTaskGroup(of: Void.self) { group in
-                    for slot in slots {
-                        group.addTask { await run(slot, on: active) }
+                    // Both workers return after their last acquisition. Moving never cancels a guest.
+                    let active = image
+                    let activeStorage = storage
+                    await withTaskGroup(of: Void.self) { group in
+                        for slot in slots {
+                            group.addTask { await run(slot, on: active, storage: activeStorage) }
+                        }
                     }
                 }
-            }
+            } onCancel: { replacement.cancel() }
         } cleanup: {
+            replacement.cancel()
+            await replacement.value
+            controls.replacement.activateIfReady { throw CancellationError() }
             var failures = [String]()
             for slot in slots {
                 if let failure = slot.failure { failures.append("VM \(slot.number): \(failure)") }

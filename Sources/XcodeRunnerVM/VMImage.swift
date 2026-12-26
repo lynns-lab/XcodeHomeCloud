@@ -13,6 +13,8 @@ extension VZMacOSRestoreImage {
 /// A trusted template has one writer. A VM job can write only its own overlay and auxiliary storage.
 @available(macOS 27, *)
 @MainActor package final class VMImage {
+    package typealias GuestOperation = @MainActor () async throws -> Void
+    package typealias UsingGuest = @MainActor (@escaping GuestOperation) async throws -> Void
     package let root: URL
     package let cpuCount = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
     package let memoryBytes = min(12 * 1024 * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
@@ -23,6 +25,7 @@ extension VZMacOSRestoreImage {
     private let files = FileManager.default
 
     package init(root: URL, holding imageLock: FileHandle? = nil) throws {
+        let root = root.resolvingSymlinksInPath()
         self.root = root
         system = root.appending(path: "System.asif")
         cache = root.appending(path: "Cache.asif")
@@ -166,12 +169,21 @@ extension VZMacOSRestoreImage {
         }
     }
 
-    package func publishCache(cleanedUp: @escaping @MainActor (Result<Void, any Error>) -> Void = { _ in }) async throws {
+    package func publishCache(cleanedUp: @escaping @MainActor (Result<Void, any Error>) -> Void = { _ in },
+                              usingGuest: UsingGuest = { operation in try await operation() }) async throws {
         let staged = root.appending(path: "Pending-\(UUID()).asif")
         let mount = root.appending(path: "Empty-\(UUID())")
+        let owner = try VMFiles.GuestFolder(root)
+        var stagedFile: VMFiles.InputFileState?
+        @MainActor func checkStaging() throws {
+            try owner.check(root)
+            try stagedFile?.checkIdentity()
+        }
         do {
             // Only the blank volume is mounted by the physical Mac. Jobs can never modify it.
             try await Self.diskutil(["image", "create", "blank", "--format", "ASIF", "--size", "16G", "--volumeName", "XHRBuildSeed", staged.path])
+            try owner.check(root)
+            stagedFile = try VMFiles.InputFileState(staged.path)
             try await Task { try await Self.diskutil(["image", "attach", "--nobrowse", "--mountPoint", mount.path, staged.path]) }.value
             let cas = mount.appending(path: "CAS")
             try await Self.withCleanup {
@@ -183,21 +195,37 @@ extension VZMacOSRestoreImage {
                 try await Self.diskutil(["eject", mount.path])
             }
             try Task.checkCancellation()
-            try await withGuest(cacheSource: .building(staged), cleanedUp: cleanedUp) { wire, _ in
-                try await wire.send(VMTask.sealCache)
-                _ = try await wire.result()
+            try await usingGuest {
+                try checkStaging()
+                try await self.withGuest(cacheSource: .building(staged), cleanedUp: cleanedUp) { wire, _ in
+                    try await wire.send(VMTask.sealCache)
+                    _ = try await wire.result()
+                }
             }
+            try checkStaging()
             try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: staged.path)
             // Verify reuse through a new overlay before replacing a known working cache.
-            try await withGuest(cacheSource: .validating(staged), cleanedUp: cleanedUp) { _, _ in }
+            try await usingGuest {
+                try checkStaging()
+                try await self.withGuest(cacheSource: .validating(staged), cleanedUp: cleanedUp) { _, _ in }
+            }
             try Task.checkCancellation()
+            try checkStaging()
             guard rename(staged.path, cache.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         } catch {
             guard !files.fileExists(atPath: mount.path) else {
                 throw HostSettingsError("\(error.localizedDescription) Eject \(mount.path) before removing \(staged.path).")
             }
-            guard files.fileExists(atPath: staged.path) else { throw error }
-            try cleanup(staged, after: error)
+            do {
+                try owner.check(root)
+                if let stagedFile { try stagedFile.remove() }
+                else if files.fileExists(atPath: staged.path) {
+                    throw HostSettingsError("The partial cache disk has been preserved: \(staged.path)")
+                }
+            } catch let cleanup {
+                throw HostSettingsError("\(error.localizedDescription) Cleanup failed: \(cleanup.localizedDescription)")
+            }
+            throw error
         }
     }
 
@@ -213,15 +241,11 @@ extension VZMacOSRestoreImage {
         case building(URL), validating(URL), published
     }
 
-    private func checkTemplate() throws {
-        guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
-              files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
-    }
-
     package func discardInterruptedGuest(slot: Int, cleanedUp: (Result<Void, any Error>) -> Void = { _ in }) throws {
         let current = root.appending(path: VMGuestInfo.directoryName(slot))
         // Clean up an interrupted run only inside an initialized, locked image directory.
-        try checkTemplate()
+        guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
+              files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
         do { try VMFiles.discardGuest(at: current) }
         catch { cleanedUp(.failure(error)); throw error }
         cleanedUp(.success(()))

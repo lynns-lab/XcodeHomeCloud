@@ -136,9 +136,13 @@ private struct PublicVMSection: View {
 
     var body: some View {
         Section {
-            if let setup = report.vmSetup, report.vmSetupWarning == nil {
+            if let setup = report.vmReplacement ?? report.vmSetup {
                 VMSetupRow(model: model, status: setup)
-            } else if let maximum = report.maximumVMCount {
+                    .disabled(report.vmSetupWarning != nil)
+            }
+            if let maximum = report.maximumVMCount,
+               maximum > 0 || report.vmSetup == nil || (report.poolStatus?.configuration.vmCount ?? 0) > 0 ||
+               draft.pool.shareSimulatorSlots || draft.pool.base.shareSimulatorSlots == true {
                 Picker("Concurrent VMs", selection: $draft.pool.vmCount) {
                     ForEach(0...max(maximum, draft.pool.vmCount), id: \.self) { count in
                         Text(count == 0 ? "Off" : String(count)).tag(count)
@@ -162,7 +166,7 @@ private struct PublicVMSection: View {
             if report.vmError == nil {
                 if let warning = report.vmSetupWarning {
                     Text(warning)
-                } else if report.vmSetup == nil && report.maximumVMCount == 0 {
+                } else if report.vmSetup == nil && report.vmReplacement == nil && report.maximumVMCount == 0 {
                     Text("VM setup requires Apple silicon, macOS 27 or later and an updated runner app.")
                 }
             }

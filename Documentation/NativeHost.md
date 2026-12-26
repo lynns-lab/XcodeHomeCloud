@@ -359,9 +359,9 @@ xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app \
     --accept-guest-macos-license --accept-guest-xcode-license
 ```
 
-To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`.
+To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`. Selecting the already attached folder keeps it in place and reports that verification was not repeated.
 
-Setup continues after you disconnect. Check the selected Mac’s pane or `vmSetup` in `host status` with the same destination options. XcodeHomeRunner verifies isolation and compiler cache reuse before it makes the VM count editable. It keeps public jobs off and native limits unchanged. If creation fails, check the reported folder before retrying with a new one. If only verification failed, retry with **Use Existing**. Keep XcodeHomeRunner running throughout setup.
+Setup continues after you disconnect. Check the selected Mac’s pane or `vmSetup` in `host status` with the same destination options. XcodeHomeRunner verifies isolation and compiler cache reuse before enabling a new image. Initial setup keeps public jobs off. To replace an attached image, use the same setup commands while the service stays running. Setup borrows one public VM slot after its current guest and cleanup finish; other slots can continue serving jobs during verification. Once verification succeeds, all remaining public jobs and VM cleanup finish before the image changes. Native jobs keep running. The VM count, native limits and pause settings stay as configured, including changes made during setup. Failed or cancelled verification keeps the previous image. Shared Simulator slots must have a nonzero limit to run verification. If creation fails, check the reported folder before retrying with a new one. If only verification failed, retry with **Use Existing**. Keep XcodeHomeRunner running throughout setup.
 
 ### Prepare an image manually
 
@@ -397,7 +397,7 @@ With an updated guest agent, the service pauses each guest after preflight and r
 ### Accept public jobs
 
 1. Update the coordinator and paired Mac first. Pair additional runners before attaching their images. In **Repositories → Public**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
-2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, drain jobs, stop the service and run `"$runner" host vm attach --image "$image"` on that Mac. Restart the service.
+2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, run `"$runner" host vm setup --existing --image "$image"` through the running service, with `--mac NAME` for a managed runner. Setup verifies the candidate, waits for public jobs and cleanup, then switches the image without stopping native jobs. The local-only `attach` command still requires a stopped service and resets public admission to Off.
 3. Under **Runners**, select the Mac and set **Public VMs → Concurrent VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a public-only Mac, leave slot sharing off and set the three native limits to zero. Keep the coordinator running. Selecting **Off** keeps the image and lets running jobs finish.
 
 Use `runs-on: xcode-runnerkit-public`. The coordinator checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The runner receives only the single-job configuration and retires its guest after one job.

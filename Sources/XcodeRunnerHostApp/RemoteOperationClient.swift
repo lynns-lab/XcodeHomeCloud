@@ -958,7 +958,7 @@ enum RemoteOperationClient {
         let list = FileManager.default.temporaryDirectory.appending(path: "xcode-runner-files-\(UUID().uuidString)")
         try Data(files.joined(separator: "\0").utf8).write(to: list)
         defer { try? FileManager.default.removeItem(at: list) }
-        var arguments = ["-cf", "-", "--no-mac-metadata", "--no-xattrs", "-n", "--null"]
+        var arguments = ["-czf", "-", "--no-mac-metadata", "--no-xattrs", "-n", "--null"]
         let temporary = URL.temporaryDirectory.appending(path: "xcode-workflow-git-" + UUID().uuidString)
         defer { if workflow != nil { try? FileManager.default.removeItem(at: temporary) } }
         if let workflow {

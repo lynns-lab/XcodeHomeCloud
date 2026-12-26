@@ -856,6 +856,10 @@ extension HostPairingTests {
         // Both the retry and the attempt to reuse the slot wait for the same interval.
         try await clock.waitForTimer(after: PairedMacs.settingsInterval, count: 2)
         #expect(slot.state == .finishing)
+        slot.failure = "The retired image failed preflight."
+        slot.imageDidChange()
+        #expect(slot.failure == nil)
+        #expect(slot.state == .finishing)
         controls.hostedCount = 1
         #expect(slot.draining)
         let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
