@@ -175,15 +175,6 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     }
 }
 
-extension RunnerServiceState {
-    static let preparingVM = Self(rawValue: "Preparing VM")
-    static let waitingForSlot = Self(rawValue: "Waiting for a shared slot")
-    static let waitingForMemory = Self(rawValue: "Waiting for memory")
-    static let waitingForJob = Self(rawValue: "Waiting for a job")
-    static let startingJob = Self(rawValue: "Starting job")
-    static let offline = Self(rawValue: "Offline")
-}
-
 struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     var id: HostPairing.ID? = nil
     let name: String

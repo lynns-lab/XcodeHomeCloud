@@ -134,7 +134,7 @@ final class PublicRunnerControls {
     }
 
     func reportedState(_ state: RunnerServiceState) -> RunnerServiceState {
-        if storage?.isCopying == true { return .init(rawValue: "Moving storage") }
+        if storage?.isCopying == true { return .movingStorage }
         guard shouldDrain else { return state }
         return state == .running || state == .startingJob || state == .finishing ? .finishing : .paused
     }
@@ -383,7 +383,7 @@ final class PublicRunnerControls {
         let busy = current == .running || current == .startingJob
         if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { controls.plan?.errors[$0] != nil }
-        let status: RunnerServiceState = if failure != nil || (unavailable && !draining) { .init(rawValue: "Needs attention") }
+        let status: RunnerServiceState = if failure != nil || (unavailable && !draining) { .failed }
         else if draining { busy ? .finishing : .paused }
         else { current }
         let issues = [failure, controls.pinnedRepositoryID.flatMap { controls.plan?.errors[$0] }].compactMap { $0 }
@@ -493,9 +493,9 @@ extension VMImage {
                 let disk = usage?.disk?.recent
                 let reports = slots.compactMap(\.report)
                 let states = reports.map(\.state)
-                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory, .waitingForSlot]
-                let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
-                    ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
+                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForMemory, .waitingForSlot]
+                let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.repositoryIDs.isEmpty
+                    ? .waitingForRepositories : .preparingVM)
                 let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
                     let active = slots.filter { $0.number <= controls.vmCount }
                     return .init(id: repository.id, fullName: repository.fullName,

@@ -10,33 +10,130 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 /// The service state as shown in the app. Older clients display the name even for an unknown state.
-struct HostState: RawRepresentable, Codable, Hashable, Sendable {
-    let rawValue: String
+enum HostState: RawRepresentable, Codable, Hashable, Sendable {
+    case starting
+    case preparingStorage
+    case stillPreparingStorage
+    case waitingForStorage
+    case running
+    case needsAttention
+    case stopping
+    case unknown(String)
 
-    static let starting = Self(rawValue: "Starting")
-    static let preparingStorage = Self(rawValue: "Preparing storage")
-    static let stillPreparingStorage = Self(rawValue: "Still preparing storage")
-    static let waitingForStorage = Self(rawValue: "Waiting for storage")
-    static let running = Self(rawValue: "Running")
-    static let needsAttention = Self(rawValue: "Needs attention")
-    static let stopping = Self(rawValue: "Stopping")
+    init(rawValue: String) {
+        self = switch rawValue {
+        case "Starting": .starting
+        case "Preparing storage": .preparingStorage
+        case "Still preparing storage": .stillPreparingStorage
+        case "Waiting for storage": .waitingForStorage
+        case "Running": .running
+        case "Needs attention": .needsAttention
+        case "Stopping": .stopping
+        default: .unknown(rawValue)
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .starting: "Starting"
+        case .preparingStorage: "Preparing storage"
+        case .stillPreparingStorage: "Still preparing storage"
+        case .waitingForStorage: "Waiting for storage"
+        case .running: "Running"
+        case .needsAttention: "Needs attention"
+        case .stopping: "Stopping"
+        case .unknown(let value): value
+        }
+    }
+
+    init(from decoder: any Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 /// What a runner's service does, by the name that the Mac's pane shows. A Mac shows the state of a runner on a paired
 /// Mac that runs a newer version by that name when it does not know the state.
-struct RunnerServiceState: RawRepresentable, Codable, Hashable, Sendable {
-    let rawValue: String
-
-    static let starting = Self(rawValue: "Starting")
-    static let listening = Self(rawValue: "Listening for GitHub jobs")
-    static let running = Self(rawValue: "Running")
-    static let stopped = Self(rawValue: "Stopped")
-    static let failed = Self(rawValue: "Needs attention")
-    static let individualService = Self(rawValue: "Individual service")
+enum RunnerServiceState: RawRepresentable, Codable, Hashable, Sendable {
+    case starting
+    case listening
+    case running
+    case stopped
+    case failed
+    case individualService
     /// The Mac is paused, so XcodeHomeRunner stopped the runner service or left it stopped.
-    static let paused = Self(rawValue: "Paused")
+    case paused
     /// The Mac is paused, and the runner's service stops after the job that it runs.
-    static let finishing = Self(rawValue: "Finishing a job")
+    case finishing
+    case preparingVM
+    case waitingForSlot
+    case waitingForMemory
+    case waitingForJob
+    case startingJob
+    case offline
+    case movingStorage
+    case off
+    case waitingForRepositories
+    case unknown(String)
+
+    init(rawValue: String) {
+        self = switch rawValue {
+        case "Starting": .starting
+        case "Listening for GitHub jobs": .listening
+        case "Running": .running
+        case "Stopped": .stopped
+        case "Needs attention": .failed
+        case "Individual service": .individualService
+        case "Paused": .paused
+        case "Finishing a job": .finishing
+        case "Preparing VM": .preparingVM
+        case "Waiting for a shared slot": .waitingForSlot
+        case "Waiting for memory": .waitingForMemory
+        case "Waiting for a job": .waitingForJob
+        case "Starting job": .startingJob
+        case "Offline": .offline
+        case "Moving storage": .movingStorage
+        case "Off": .off
+        case "Waiting for repositories": .waitingForRepositories
+        default: .unknown(rawValue)
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .starting: "Starting"
+        case .listening: "Listening for GitHub jobs"
+        case .running: "Running"
+        case .stopped: "Stopped"
+        case .failed: "Needs attention"
+        case .individualService: "Individual service"
+        case .paused: "Paused"
+        case .finishing: "Finishing a job"
+        case .preparingVM: "Preparing VM"
+        case .waitingForSlot: "Waiting for a shared slot"
+        case .waitingForMemory: "Waiting for memory"
+        case .waitingForJob: "Waiting for a job"
+        case .startingJob: "Starting job"
+        case .offline: "Offline"
+        case .movingStorage: "Moving storage"
+        case .off: "Off"
+        case .waitingForRepositories: "Waiting for repositories"
+        case .unknown(let value): value
+        }
+    }
+
+    init(from decoder: any Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 struct RunnerSettingsRow: Codable, Equatable, Identifiable, Sendable {
