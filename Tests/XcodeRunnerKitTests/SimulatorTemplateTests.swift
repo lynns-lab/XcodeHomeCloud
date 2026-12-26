@@ -22,7 +22,7 @@ struct SimulatorTemplateTests {
     }
 
     enum Fallback: CaseIterable {
-        case noTemplates, missingManifest, differentBuild, unsupportedDevice, ambiguousRuntime, missingDevice, unavailableDevice, runningDevice
+        case noTemplates, missingManifest, missingDeviceSet, differentBuild, unsupportedDevice, ambiguousRuntime, missingDevice, unavailableDevice, runningDevice
     }
 
     @Test(arguments: Fallback.allCases)
@@ -34,6 +34,7 @@ struct SimulatorTemplateTests {
         switch reason {
         case .noTemplates: templates = nil
         case .missingManifest: try FileManager.default.removeItem(at: fixture.manifest)
+        case .missingDeviceSet: try FileManager.default.removeItem(at: fixture.templates.deviceSet)
         case .differentBuild: try fixture.writeRuntimes([fixture.runtime(build: "24C65")])
         case .unsupportedDevice: device = "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5"
         case .ambiguousRuntime: try fixture.writeRuntimes([fixture.runtime(), fixture.runtime(build: "24C65", path: "/Other.simruntime")])
@@ -103,6 +104,7 @@ struct SimulatorTemplateTests {
             if args[:2] == ['list', 'runtimes']:
                 print((root / 'runtimes.json').read_text())
             elif args[:2] == ['--set', str(root / 'Templates.noindex/Devices')]:
+                if not Path(args[1]).is_dir(): sys.exit('missing device set')
                 if args[2] == 'clone':
                     if (root / 'fail-clone').exists(): sys.exit('clone fixture failed')
                     print('\(Self.created)')

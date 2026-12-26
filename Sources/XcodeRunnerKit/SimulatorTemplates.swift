@@ -52,7 +52,9 @@ extension SimulatorTool {
     ) async throws -> SimulatorCreation {
         if let templates {
             let source = SimulatorTemplates(directory: templates)
-            if let devices = try source.devices() {
+            var isDirectory: ObjCBool = false
+            if let devices = try source.devices(),
+               FileManager.default.fileExists(atPath: source.deviceSet.path, isDirectory: &isDirectory), isDirectory.boolValue {
                 let matches = try await listRuntimes(TemplateRuntime.self).filter {
                     $0.identifier == runtime || $0.bundlePath == runtime
                 }
