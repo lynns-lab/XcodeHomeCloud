@@ -955,6 +955,7 @@ final class PairedMacs: MacList {
         }
         do { try await owner.github.servePackage(fetch, reply: reply, next: next) }
         catch {
+            if error is CancellationError { throw error }
             try await reply(.refused(error.localizedDescription))
             throw error
         }

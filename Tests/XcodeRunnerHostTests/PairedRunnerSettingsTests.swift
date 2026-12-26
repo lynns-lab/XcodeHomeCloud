@@ -1,5 +1,6 @@
 import AppKit
 import ComputeKit
+import Darwin
 import DistributionKit
 import Foundation
 import Network
@@ -625,8 +626,15 @@ extension HostPairingTests {
         try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: ["port": Int(port), "authorization": "Bearer test"]).write(to: config)
 
+        try Data(("A" + UUID().uuidString).utf8).write(to: host.installation.updateHandoffLock)
+        let handoff = open(host.installation.updateHandoffLock.path, O_RDWR | O_CLOEXEC)
+        try #require(handoff >= 0)
+        defer { close(handoff) }
+        try #require(flock(handoff, LOCK_EX | LOCK_NB) == 0)
+        let connections = Mutex(0)
         let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) {
             request, reply, next in
+            connections.withLock { $0 += 1 }
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
         defer { server.cancel() }
@@ -638,7 +646,18 @@ extension HostPairingTests {
         let output = try FileHandle(forWritingTo: result)
         defer { try? input.close(); try? output.close() }
         let fetch = PackageFetch(repository: name, operation: .uploadPack, protocolV2: true, gzip: false)
-        try await fetch.transfer(to: endpoint, coordinator: mac.pairing, input: input, output: output)
+        let clock = ManualClock()
+        let fetching = Task {
+            try await HostLink.$clock.withValue(clock) {
+                try await fetch.transfer(to: endpoint, coordinator: mac.pairing, input: input, output: output)
+            }
+        }
+        try await clock.waitForTimer(after: PackageFetch.connectionRetryDelay)
+        #expect(try await host.updateStatus().pending["packageTransfers"] == 0)
+        try #require(flock(handoff, LOCK_UN) == 0)
+        clock.advance(by: PackageFetch.connectionRetryDelay)
+        try await fetching.value
+        #expect(connections.withLock { $0 } == 2)
         let received = try Data(contentsOf: result)
         let newline = try #require(received.firstIndex(of: 10))
         let headers = try JSONDecoder().decode(PackageFetch.Response.self, from: received[..<newline])
@@ -656,7 +675,9 @@ extension HostPairingTests {
         #expect(String(decoding: denial.suffix(from: end + 1), as: UTF8.self) == reason)
 
         // An earlier coordinator refused the request instead. The fetch fails with its reason.
+        let refusals = Mutex(0)
         let (earlier, refusing) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) { _, reply, _ in
+            refusals.withLock { $0 += 1 }
             try await reply(.refused(reason))
         }
         defer { earlier.cancel() }
@@ -664,11 +685,100 @@ extension HostPairingTests {
             try await fetch.transfer(to: refusing, coordinator: mac.pairing, input: input, output: output)
         }
         #expect(refusal.message == reason)
+        #expect(refusals.withLock { $0 } == 1)
 
         await runner.github.shutDown()
         await runner.management.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
+    }
+
+    @Test(arguments: [false, true])
+    func packageTransferDoesNotReplayAfterAcknowledgment(afterResponse: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "request")
+        try Data().write(to: source)
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 7, count: 32))
+        let connections = Mutex(0)
+        let finish = AsyncStream<Void>.makeStream()
+        defer { finish.continuation.finish() }
+        let partial = Data("partial".utf8)
+        let (server, endpoint) = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { _, reply, next in
+            connections.withLock { $0 += 1 }
+            try await reply(.completed)
+            guard case .packageEnd = try await next() else { throw HostLinkError.unexpectedReply }
+            if afterResponse {
+                try await reply(.packageResponse(.init(status: 200, length: nil, contentType: nil)))
+                try await reply(.packageData(partial))
+                for await _ in finish.stream {}
+            }
+            throw CancellationError()
+        }
+        defer { server.cancel() }
+        let output = Pipe()
+        let deliveries = AsyncStream<Data>.makeStream()
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let bytes = handle.availableData
+            if !bytes.isEmpty { deliveries.continuation.yield(bytes) }
+        }
+        defer {
+            output.fileHandleForReading.readabilityHandler = nil
+            deliveries.continuation.finish()
+            try? output.fileHandleForWriting.close()
+        }
+        let fetch = PackageFetch(repository: "owner/Package", operation: .refs, protocolV2: true, gzip: false)
+        let transfer = Task { try await fetch.transfer(to: endpoint, coordinator: pairing, input: input, output: output.fileHandleForWriting) }
+        defer { transfer.cancel() }
+        if afterResponse {
+            var received = Data()
+            for await chunk in deliveries.stream {
+                received.append(chunk)
+                if received.suffix(partial.count) == partial { break }
+            }
+            #expect(received.filter { $0 == 10 }.count == 1)
+            finish.continuation.finish()
+        }
+        await #expect(throws: (any Error).self) { try await transfer.value }
+        #expect(connections.withLock { $0 } == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func packageConnectionRecoveryEndsAtCancellationOrItsExistingTimeout(cancelled: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "request")
+        try Data().write(to: source)
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 8, count: 32))
+        let connections = Mutex(0)
+        let (server, endpoint) = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { _, _, _ in
+            connections.withLock { $0 += 1 }
+            throw CancellationError()
+        }
+        defer { server.cancel() }
+        let clock = ManualClock()
+        let transfer = Task {
+            try await HostLink.$clock.withValue(clock) {
+                try await PackageFetch(repository: "owner/Package", operation: .refs, protocolV2: true, gzip: false)
+                    .transfer(to: endpoint, coordinator: pairing, input: input, output: .standardOutput)
+            }
+        }
+        defer { transfer.cancel() }
+        try await clock.waitForTimer(after: PackageFetch.connectionRetryDelay)
+        if cancelled {
+            transfer.cancel()
+            await #expect(throws: CancellationError.self) { try await transfer.value }
+        } else {
+            clock.advance(by: .seconds(PackageFetch.idleTimeout))
+            await #expect(throws: HostLinkError.timedOut) { try await transfer.value }
+        }
+        #expect(connections.withLock { $0 } == 1)
     }
 
     @Test func damagedJobDefaultsDoNotPreventEndingManagement() async throws {

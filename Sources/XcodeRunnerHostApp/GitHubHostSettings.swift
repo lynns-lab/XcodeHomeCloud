@@ -2003,7 +2003,8 @@ extension GitHubHostSettings {
         _ fetch: PackageFetch, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest
     ) async throws {
-        try requireConfigurationAdmission()
+        // Close before acknowledgment so the runner can reconnect without replaying a Git body.
+        if try management?.settings?.isUpdatingHost() == true { throw CancellationError() }
         activePackageTransfers += 1
         defer { activePackageTransfers -= 1 }
         if let packageAccess, !(await packageAccess.isRunning) { await preparePackageAccess() }

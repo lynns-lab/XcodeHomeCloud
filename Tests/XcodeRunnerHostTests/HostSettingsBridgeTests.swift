@@ -105,11 +105,10 @@ struct HostSettingsBridgeTests {
             _ = try await settings.repositoryEntries(.init(repository: .init(id: 1, fullName: "owner/Project"), kind: .variable, action: .set("REGION", "value", replacing: false)))
             Issue.record("Repository environment edits were admitted during handoff")
         } catch { #expect(error.localizedDescription.contains("updated")) }
-        do {
+        await #expect(throws: CancellationError.self) {
             try await settings.github.servePackage(.init(repository: "owner/Package", operation: .refs, protocolV2: false, gzip: false),
                                                   reply: { _ in Issue.record("A package transfer started during handoff") }, next: { .packageEnd })
-            Issue.record("A package transfer was admitted during handoff")
-        } catch { #expect(error.localizedDescription.contains("updated")) }
+        }
         settings.github.signIn(opensBrowser: false)
         #expect(!settings.github.isConnecting)
         #expect(settings.github.errorMessage?.contains("updated") == true)
