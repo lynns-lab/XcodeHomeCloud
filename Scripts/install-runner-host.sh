@@ -85,10 +85,12 @@ fi
 has_saved_storage=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("storageDirectory") is not None))' <<< "$layout")
 configuration=(host storage configure --json)
 if [[ $# -eq 2 ]]; then configuration+=(--directory "$2"); fi
-if [[ "$has_saved_storage" -eq 0 ]]; then
-    layout=$("$source_cli" "${configuration[@]}")
-elif [[ $# -eq 2 ]]; then
-    validate_storage "$2"
+if [[ "$mode" != stage ]]; then
+    if [[ "$has_saved_storage" -eq 0 ]]; then
+        layout=$("$source_cli" "${configuration[@]}")
+    elif [[ $# -eq 2 ]]; then
+        validate_storage "$2"
+    fi
 fi
 host_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hostRoot"])' <<< "$layout")
 applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicationsDirectory"])' <<< "$layout")

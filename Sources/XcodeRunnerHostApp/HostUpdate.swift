@@ -122,7 +122,7 @@ extension HostSettingsModel {
         let publicSlots = github.dispatch.assignedSlots(on: publicID)
         let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
         let unreconciledSlots = publicSlots.subtracting(reconcilingSlots)
-        if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil {
+        if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil || (vmSetup != nil && vmSetup?.isRunning != true) {
             let configuration = try pool.configuration()
             let idleGuests = (vmControls?.activeGuestSlots ?? []).subtracting(vmControls?.activeSlots ?? [])
             let capacity = VMReconciliation(count: min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0),
@@ -222,7 +222,8 @@ extension HostSettingsModel {
 
     func recoverVMGuestCleanupForUpdate() {
         guard canRecoverVMGuestCleanupForUpdate else { return }
-        vmGuestCleanup.recoverFailures()
+        if let recover = vmControls?.recoverGuestCleanup { recover() }
+        else { vmGuestCleanup.recoverFailures() }
     }
 
     func requireConfigurationAdmission() throws {

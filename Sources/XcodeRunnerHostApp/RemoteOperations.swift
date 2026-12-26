@@ -1594,10 +1594,6 @@ extension HostSettingsModel {
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
-        guard try !isUpdatingHost() else {
-            try await reply(.operation(operation.submissionHold != nil ? .dispatchInProgress : .busy))
-            return
-        }
         do {
             if includingManagedMacs, management.client(client) == nil {
                 throw HostSettingsError("The paired Mac pairing changed.")
@@ -1607,6 +1603,8 @@ extension HostSettingsModel {
             let (request, activity) = try operations.resumeDispatch(operation, from: client)
             defer { withExtendedLifetime(activity) {} }
             if request?.dispatching == true { return try await reply(deferred) }
+            try request?.checkWaiting()
+            guard try !isUpdatingHost() else { return try await reply(.operation(.busy)) }
             if let request {
                 request.dispatch = .offering(authorizedBy: operation.submissionHold == nil ? nil : request.hold)
             }
@@ -1614,7 +1612,6 @@ extension HostSettingsModel {
                 request?.dispatch = .waiting
                 if let request, case .ended = request.contact { operations.endDispatch(request, reason: "connectionLost") }
             }
-            try request?.checkWaiting()
             let run = includingManagedMacs ? management.client(client).map {
                 HostRun(operation: operation, client: $0)
             } : nil

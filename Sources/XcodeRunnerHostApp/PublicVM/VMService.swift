@@ -41,12 +41,23 @@ final class VMGuestCleanup {
         catch { record(.failure(error)); throw error }
     }
 
-    func recoverFailures() {
+    func recoverFailures() { recoverFailures(ownedRoot: nil) }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    func recoverFailures(holding image: VMImage, checking storage: () throws -> Void) {
+        recoverFailures(ownedRoot: image.root, checking: storage)
+    }
+    #endif
+
+    private func recoverFailures(ownedRoot: URL?, checking storage: () throws -> Void = {}) {
         for (guest, failure) in failures {
             do {
                 let root = try failure.image.resolve()
                 defer { root.stopAccessingSecurityScopedResource() }
-                let lock = try VMFiles.lock(root)
+                let owned = ownedRoot.map { (try? failure.image.check($0)) != nil } ?? false
+                if owned { try storage() }
+                let lock = try owned ? nil : VMFiles.lock(root)
                 defer { withExtendedLifetime(lock) {} }
                 try failure.image.check(root)
                 try VMFiles.discardGuest(at: root.appending(path: VMGuestInfo.directoryName(guest.slot)))
@@ -108,6 +119,7 @@ final class PublicRunnerControls {
     var activeGuestSlots: Set<Int> = []
     var finishingSlots: Set<Int> = []
     let guestCleanup: VMGuestCleanup
+    var recoverGuestCleanup: (@MainActor () -> Void)?
     var activeGuestWorkers: Int { activeGuestSlots.count }
     var pendingFinishReports: Int { finishingSlots.count }
     var memoryPressure: Int32?
@@ -490,9 +502,11 @@ final class PublicRunnerControls {
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil { return nil }
+        let finishing = controls.finishingSlots.contains(number)
+        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && !finishing && failure == nil { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { controls.plan?.errors[$0] != nil }
-        let status: RunnerServiceState = if failure != nil || (unavailable && !draining) { .failed }
+        let status: RunnerServiceState = if finishing { .finishing }
+        else if failure != nil || (unavailable && !draining) { .failed }
         else if draining { busy ? .finishing : .paused }
         else { current }
         let issues = [failure, controls.pinnedRepositoryID.flatMap { controls.plan?.errors[$0] }].compactMap { $0 }
@@ -554,6 +568,9 @@ extension VMImage {
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID, pairingID: pairing, guestCleanup: settings?.vmGuestCleanup ?? .init())
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
+        controls.recoverGuestCleanup = { [weak controls] in
+            controls?.guestCleanup.recoverFailures(holding: image, checking: storage.checkActive)
+        }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         // Status is independent of admission. Losing a paired Mac update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
@@ -638,6 +655,7 @@ extension VMImage {
         }
         defer {
             replacement.cancel()
+            controls.recoverGuestCleanup = nil
             settings?.maximumVMCount = 0
             settings?.vmControls = nil
             settings?.publicVM = nil

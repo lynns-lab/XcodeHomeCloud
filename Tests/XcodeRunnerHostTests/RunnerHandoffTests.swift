@@ -857,11 +857,13 @@ extension HostPairingTests {
         try await clock.waitForTimer(after: PairedMacs.settingsInterval, count: 2)
         #expect(slot.state == .finishing)
         slot.failure = "The retired image failed preflight."
+        #expect(slot.report?.state == .finishing)
         slot.imageDidChange()
         #expect(slot.failure == nil)
         #expect(slot.state == .finishing)
         controls.hostedCount = 1
         #expect(slot.draining)
+        #expect(slot.report?.state == .finishing)
         let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
         let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
         try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)

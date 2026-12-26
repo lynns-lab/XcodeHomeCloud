@@ -1619,6 +1619,10 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
+    staged_without_storage = subprocess.check_output(command[:2] + ["--stage-only", str(app)], env=env, text=True).removesuffix("\n")
+    assert not (host / "storage-directory").exists(), "Staging initialized the host's storage selection"
+    assert not launchctl_log.exists(), "Staging contacted launchd"
+    shutil.rmtree(Path(staged_without_storage).parent)
     subprocess.run(command, env=env, check=True, capture_output=True)
     plist = plistlib.loads((home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist").read_bytes())
     assert plist["AssociatedBundleIdentifiers"] == ["lynnpd.xcodehomerunner"]

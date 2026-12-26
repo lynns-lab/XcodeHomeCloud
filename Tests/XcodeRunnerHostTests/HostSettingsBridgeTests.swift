@@ -11,7 +11,7 @@ import XcodeRunnerVM
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
-private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, removed }
+private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, removed, attached }
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
@@ -160,11 +160,28 @@ struct HostSettingsBridgeTests {
         } catch HostAvailability.busy { }
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
         let busy = Mutex(false)
-        try await settings.dispatch(operation, from: UUID(), includingManagedMacs: true, allowRuntimeDownload: false,
+        try await settings.dispatch(operation, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
                                     next: { throw HostLinkError.unexpectedReply }, reply: { reply in
             if case .operation(.busy) = reply { busy.withLock { $0 = true } }
         })
         #expect(busy.withLock { $0 })
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = UUID()
+        let (confirmed, confirmation) = AsyncStream<Void>.makeStream()
+        let hold = Task {
+            try await settings.operations.holdSubmission(submission.id, from: settings.management.hostID, token: token,
+                next: { try await Task.sleep(for: .seconds(90)); return .operation(.keepalive) }, reply: { answer in
+                    if case .completed = answer { confirmation.finish() }
+                })
+        }
+        defer { hold.cancel(); _ = await hold.result }
+        for await _ in confirmed {}
+        let queuedOperation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                              submission: submission, submissionHold: token)
+        try await settings.dispatch(queuedOperation, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+            guard case .operation(.busy) = answer else { throw HostLinkError.unexpectedReply }
+        })
         let remote = PairedMac(pairing: .init(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
         let submitted = ClientJobs().submit(RunPlan(), to: remote, installation: settings.installation)
         #expect(submitted.task == nil)
@@ -315,6 +332,18 @@ struct HostSettingsBridgeTests {
         settings.recoverVMGuestCleanupForUpdate()
         #expect(settings.vmGuestCleanup.failures.count == 1)
         #expect(FileManager.default.fileExists(atPath: guest.path))
+        if change == .attached {
+            let attached = try #require(image)
+            let controls = PublicRunnerControls(installation: settings.installation)
+            controls.recoverGuestCleanup = { settings.vmGuestCleanup.recoverFailures(holding: attached, checking: {}) }
+            settings.vmControls = controls
+            settings.recoverVMGuestCleanupForUpdate()
+            #expect(settings.vmGuestCleanup.failures.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: guest.path))
+            #expect(throws: HostSettingsError.self) { _ = try VMFiles.lock(directory) }
+            controls.recoverGuestCleanup = nil
+            return
+        }
         image = nil
         let remainingGuest: URL
         switch change {
@@ -332,6 +361,7 @@ struct HostSettingsBridgeTests {
                 if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
             }
             remainingGuest = guest
+        case .attached: return
         }
         _ = try settings.pauseForUpdate(UUID())
         if change == .removed {
@@ -388,6 +418,11 @@ struct HostSettingsBridgeTests {
             try settings.github.dispatch.restore(in: root)
             settings.vmControls = nil
             #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+            settings.vmSetup = .init()
+            await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+            settings.vmSetup = .init(step: "Attaching image")
+            #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+            settings.vmSetup = nil
             settings.vmControls = controls
             await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
             let unrelated = PublicVMSlot(slot == 1 ? 2 : 1, controls: controls)
