@@ -71,6 +71,17 @@ extension HostPairingTests {
             _ = try await coordinator.updateStatus()
             Issue.record("An idle remote guest hid the shared capacity needed for reconciliation")
         } catch { #expect(error.localizedDescription.contains("shared Simulator capacity")) }
+        var pinned = try #require(runner.publicVM?.details)
+        pinned.isPaused = nil
+        pinned.repositories = nil
+        pinned.slots = []
+        for state in [RunnerServiceState.waitingForRepositories, .paused] {
+            runner.publicVM = .init(repositoryID: 17, repository: "owner/Public", state: state, details: pinned)
+            do {
+                _ = try await coordinator.updateStatus()
+                Issue.record("A pinned VM's unavailable state was treated as eligible")
+            } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+        }
         var dedicated = try #require(runner.publicVM?.details)
         dedicated.hosted = nil
         dedicated.isPaused = false

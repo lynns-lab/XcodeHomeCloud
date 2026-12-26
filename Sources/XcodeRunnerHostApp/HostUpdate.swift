@@ -99,8 +99,8 @@ extension HostSettingsModel {
             let idleGuests = (vm.details?.slots ?? []).filter {
                 $0.guest != nil && $0.state != .running && $0.state != .startingJob && $0.state != .finishing
             }.count
-            let capacity = VMReconciliation(count: count, paused: vm.details?.isPaused == true || sample.slots.state == "paused",
-                                            hasRepositories: vm.details?.repositories?.isEmpty != true,
+            let capacity = VMReconciliation(count: count, paused: vm.details?.isPaused == true || vm.state == .paused || sample.slots.state == "paused",
+                                            hasRepositories: vm.state != .waitingForRepositories && vm.details?.repositories?.isEmpty != true,
                                             sharedSimulatorLimit: sample.slots.sharedSimulatorLimit, idleGuests: idleGuests)
             let blocked = capacity.blockedSlots(github.dispatch.restoredSlots(on: mac), excluding: active)
             if !blocked.isEmpty {

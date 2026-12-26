@@ -76,7 +76,7 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    private func schedule(_ plan: ArchivePlan, tar: URL, file: URL,
+    func schedule(_ plan: ArchivePlan, tar: URL, file: URL,
                           progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
         let job = ArchiveJob(plan)
         let peers = settings.managedMacs
@@ -96,10 +96,14 @@ struct LocalDistributionService: DistributionService {
                         reasons.append("\(mac.name) is offline.")
                         continue
                     }
-                    do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
-                    catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
-                    try requireDispatch()
                     do {
+                        do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
+                        catch HostAvailability.busy { throw HostAvailability.busy }
+                        catch {
+                            try Task.checkCancellation()
+                            throw HostAvailability.unavailable(error.localizedDescription)
+                        }
+                        try requireDispatch()
                         return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
                             try requireDispatch()
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }

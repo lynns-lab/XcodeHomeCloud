@@ -608,6 +608,58 @@ struct DistributionTests {
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
     }
 
+    @Test func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helpers = HostPairingTests()
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Coordinator/Home"))
+        let repository = GitHubRepository(id: 17, fullName: "owner/Project", isPrivate: true, visibility: "private")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(clientID: "app", account: .init(id: 1, login: "owner"),
+            accessToken: "token", refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil)))
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: String(decoding: try JSONEncoder().encode(["repositories": [repository]]), as: UTF8.self))
+        ])
+        let client = await transport.client
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
+        await github.restore()
+        let coordinator = helpers.managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"), github: { _ in github })
+        let worker = helpers.managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await closeAuditLogs(coordinator, worker) }
+        defer {
+            await coordinator.managedMacs.shutDown()
+            await coordinator.management.shutDown()
+            await worker.management.shutDown()
+        }
+        coordinator.storageDidBecomeAvailable(try installation.initializeStorage())
+        coordinator.hostState = .running
+        try await coordinator.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        worker.hostState = .running
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let mac = try await helpers.pair(coordinator.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        try await coordinator.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
+        let id = UUID()
+        try Data(("A" + id.uuidString).utf8).write(to: worker.installation.updateHandoffLock)
+        let hold = try FileHandle(forUpdating: worker.installation.updateHandoffLock)
+        defer { try? hold.close() }
+        #expect(flock(hold.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        var waited = false
+        await #expect(throws: CancellationError.self) {
+            try await LocalDistributionService(settings: coordinator).schedule(run().plan,
+                tar: root.appending(path: "Source.tar.gz"), file: root.appending(path: "Result.zip")) { progress in
+                if case .waiting = progress { waited = true; throw CancellationError() }
+                Issue.record("An archive started while its job defaults were held by an update")
+            }
+        }
+        #expect(waited)
+    }
+
     private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String,
                                beforeFinish: @escaping @MainActor @Sendable (HostSettingsModel) -> Void = { _ in }) async throws
         -> (HostSettingsModel, URL, PairedMac, NWEndpoint, Task<Void, any Error>) {
