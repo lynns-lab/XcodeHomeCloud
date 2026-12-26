@@ -46,24 +46,38 @@ package enum VMGuest {
         let handle = try await openPort(VMWire.clock)
         defer { try? handle.close() }
         let wire = try VMWire(handle.fileDescriptor)
-        func setClock(_ seconds: Int) throws {
-            var time = timeval(tv_sec: seconds, tv_usec: 0)
+        let clock = GuestClock(notifications: .default, sample: { (.now, .now) }) { value in
+            var time = value
             guard settimeofday(&time, nil) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         }
-        try setClock(await wire.receive(Int.self, timeout: .seconds(10)))
-        try Data().write(to: URL(filePath: "/var/run/xhr-clock-ready"), options: .atomic)
+        let boot = try await wire.receive(Int.self, timeout: .seconds(10))
+        try await clock.maintain(boot) {
+            try Data().write(to: URL(filePath: "/var/run/xhr-clock-ready"), options: .atomic)
+            try await serveHost(on: wire, clock: clock)
+        }
+    }
 
-        // A paused guest has no network time source. Only the physical Mac can send on this socket.
-        let resumed = try await wire.receive(Int.self, timeout: nil)
-        try setClock(resumed)
-        try await wire.send(resumed)
-        // Only the VM supervisor can request native Apple connections. No paths,
-        // addresses or commands come from the workflow.
-        let services = try await wire.receive([VMEgress.Service].self, timeout: nil)
-        var hosts = "\n"
-        var addresses = [String: String]()
+    // Only the VM supervisor can send times and native Apple routes over this connection.
+    // Clock updates must also work while the job is using the routes.
+    private static func serveHost(on wire: VMWire, clock: GuestClock) async throws {
         var routes: [any DispatchSourceRead] = []
         defer { for route in routes { route.cancel() } }
+        while true {
+            switch try await wire.receive(VMClockCommand.self, timeout: nil) {
+            case .synchronize(let time):
+                try await clock.synchronize(to: time)
+                try await wire.send(time, clock: .suspending)
+            case .install(let services):
+                guard routes.isEmpty else { throw HostSettingsError("The guest already has native connections.") }
+                try install(services, routes: &routes)
+                try await wire.send(true, clock: .suspending)
+            }
+        }
+    }
+
+    private static func install(_ services: [VMEgress.Service], routes: inout [any DispatchSourceRead]) throws {
+        var hosts = "\n"
+        var addresses = [String: String]()
         for (index, service) in services.enumerated() {
             let address: String
             if let existing = addresses[service.host] {
@@ -81,9 +95,6 @@ package enum VMGuest {
         try file.seekToEnd()
         try file.write(contentsOf: Data(hosts.utf8))
         try file.close()
-        try await wire.send(true)
-        // Keep the loopback listeners alive until this guest is retired.
-        _ = try await wire.receive(Bool.self, timeout: nil)
     }
 
     package static func authorizeRelease(signing: Bool) async throws {
@@ -154,6 +165,7 @@ package enum VMGuest {
             let simulators = try await installedSimulators()
             var report = VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
                                          iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true)
+            report.supportsWakeClock = true
             report.supportsReleaseRoutes = true
             report.supportsSwiftBuild = true
             try await wire.send(report)

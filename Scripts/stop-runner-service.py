@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Unload a user service and wait for its processes and ownership lock."""
 import argparse
+import errno
 import fcntl
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -35,8 +37,10 @@ while True:
         break
     descendants.update(children)
 groups = {table[identifier][1] for identifier in descendants if identifier in table}
-if status.returncode == 0:
-    subprocess.run(['launchctl', 'bootout', arguments.service], check=True)
+removal = subprocess.run(['launchctl', 'bootout', arguments.service], capture_output=True, text=True)
+if removal.returncode not in (0, errno.ESRCH):
+    sys.stderr.write(removal.stderr)
+    removal.check_returncode()
 
 locks = []
 try:

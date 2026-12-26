@@ -290,7 +290,9 @@ extension VZMacOSRestoreImage {
                     }
                 }
                 try await perform(wire, listener)
+                await listener.stopClockUpdates()
             } catch {
+                await listener.stopClockUpdates()
                 do { if machine.canStop { try await machine.stop() } }
                 catch let stop {
                     let failure = HostSettingsError("\(error.localizedDescription) Failed to stop guest: \(stop.localizedDescription)")

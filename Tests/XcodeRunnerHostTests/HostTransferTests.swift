@@ -9,6 +9,65 @@ import XcodeRunnerHostSupport
 struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
 
+    @Test(arguments: [SIGINT, SIGTERM, SIGHUP])
+    func preparationCancellationStopsTheWholeProcessGroup(_ number: Int32) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lease = root.appending(path: "lease")
+        try Data().write(to: lease)
+        let held = try FileHandle(forUpdating: lease)
+        defer { try? held.close() }
+        let output = Pipe()
+        let signals = AsyncStream<Int32>.makeStream()
+        let observed = AsyncStream<Data>.makeStream()
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            observed.continuation.yield(data)
+            if data.isEmpty { observed.continuation.finish() }
+        }
+        defer {
+            output.fileHandleForReading.readabilityHandler = nil
+            observed.continuation.finish(); signals.continuation.finish()
+        }
+        let code = """
+        import fcntl,os,signal,sys
+        held=open(sys.argv[1],'r+')
+        fcntl.flock(held,fcntl.LOCK_EX)
+        child=os.fork()
+        if child:
+            os.waitpid(child,0)
+        else:
+            for number in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
+                signal.signal(number,signal.SIG_IGN)
+            print(os.getpid(),flush=True)
+            signal.pause()
+        """
+        let process = Task {
+            try await HostTransfer.run("/usr/bin/python3", ["-c", code, lease.path], output: output.fileHandleForWriting,
+                                       interrupts: signals.stream)
+        }
+        defer { process.cancel(); _ = await process.result }
+        var events = observed.stream.makeAsyncIterator()
+        var line = Data()
+        while let data = await events.next() {
+            line.append(data)
+            if line.contains(10) { break }
+        }
+        let child = try #require(Int32(String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let exited = AsyncStream<Void>.makeStream()
+        let monitor = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit,
+            queue: DispatchQueue(label: "host-update-preparation-exit"))
+        monitor.setEventHandler { exited.continuation.yield(); exited.continuation.finish() }
+        monitor.resume()
+        defer { monitor.cancel(); exited.continuation.finish() }
+        signals.continuation.yield(number)
+        await #expect(throws: CancellationError.self) { _ = try await process.value }
+        var stopped = exited.stream.makeAsyncIterator()
+        _ = await stopped.next()
+        #expect(flock(held.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+    }
+
     @Test(arguments: RunnerWorkload.allCases)
     func hostUpdateMustNotWaitForItsOwnLocalBuild(_ workload: RunnerWorkload) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

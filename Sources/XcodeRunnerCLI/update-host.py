@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
+from xml.parsers.expat import ExpatError
 
 
 IDENTIFIER = "lynnpd.xcodehomerunner"
@@ -26,6 +27,7 @@ class UpdatePhase(Enum):
     PREPARED = "prepared"
     INSTALLING = "installing"
     VERIFYING = "verifying"
+    FINALIZING = "finalizing"
     VERIFIED = "verified"
     RESTORING = "restoring"
     RESTORED = "restored"
@@ -37,7 +39,11 @@ class UpdatePhase(Enum):
 
     @property
     def may_release_pause(self):
-        return self in (self.PREPARED, self.VERIFIED, self.RESTORED)
+        return self in (self.PREPARED, self.FINALIZING, self.VERIFIED, self.RESTORED)
+
+    @property
+    def may_remove_stage(self):
+        return self not in (self.RECOVERY_REQUIRED, self.FINALIZING)
 
 
 class SSHConnectionState(Enum):
@@ -319,27 +325,12 @@ def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False, report
         time.sleep(0.25)
 
 
-def restore_file(path, contents):
-    if contents is None:
-        path.unlink(missing_ok=True)
-    else:
-        data, mode = contents
-        descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".host-update-")
-        try:
-            with os.fdopen(descriptor, "wb") as file:
-                file.write(data)
-                os.fchmod(file.fileno(), mode)
-            os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-
-
 def candidate_recovery_location(paths, inode):
     for path in paths:
         if path is None:
             continue
         try:
-            if path.stat().st_ino == inode:
+            if path.lstat().st_ino == inode:
                 return f"The selected candidate remains at {path}."
         except FileNotFoundError:
             continue
@@ -349,21 +340,26 @@ def candidate_recovery_location(paths, inode):
 
 
 @contextmanager
-def staged_app(installer, source, may_remove=lambda: True):
-    path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
+def staged_app(source, may_remove=lambda: True, pass_fds=()):
     applications = Path.home() / "Applications"
-    if (not path.is_absolute() or path.name != "XcodeHomeRunner.app"
-            or not path.parent.name.startswith(".runner-host.") or path.parent.name == ".runner-host."
-            or path.parent.parent.resolve() != applications.resolve()):
-        raise ValueError("The installer did not return an absolute staged app inside Applications/.runner-host.*.")
+    directory = Path(tempfile.mkdtemp(prefix=".runner-host.", dir=applications))
+    failure = None
     try:
+        path = directory / "XcodeHomeRunner.app"
+        run_update_process(["/usr/bin/ditto", source, path], pass_fds=pass_fds)
         yield path
+    except BaseException as error:
+        failure = error
+        if isinstance(error, UpdateProcessStillRunning):
+            raise UpdateProcessStillRunning(f"{error} Keep the update staging folder {directory} until its processes have stopped.") from error
+        raise
     finally:
         try:
-            if may_remove() and path.parent.exists():
-                shutil.rmtree(path.parent)
+            if may_remove() and not isinstance(failure, UpdateProcessStillRunning) and directory.exists():
+                shutil.rmtree(directory)
         except OSError as error:
-            print(f"Could not remove the update staging folder {path.parent}: {error}", file=sys.stderr)
+            original = f"Host update failed: {failure}. " if failure is not None else ""
+            raise RuntimeError(original + f"Could not remove the update staging folder {directory}: {error}") from error
 
 
 def agent_loaded(service):
@@ -372,6 +368,47 @@ def agent_loaded(service):
         return False
     result.check_returncode()
     return True
+
+
+def rollback_agent(plist, installed, contents):
+    try:
+        if contents is None:
+            raise ValueError("The installed host LaunchAgent is missing.")
+        contents, mode = contents
+        agent = plistlib.loads(contents)
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as error:
+        raise ValueError(f"Restore the installed host LaunchAgent at {plist} before updating: {error}") from error
+    if not isinstance(agent, dict) or agent.get("Label") != IDENTIFIER:
+        raise ValueError(f"Restore the {IDENTIFIER} LaunchAgent at {plist} before updating; rollback must bootstrap the same service.")
+    arguments = agent.get("ProgramArguments")
+    if not isinstance(arguments, list) or not arguments or not all(isinstance(value, str) for value in arguments):
+        raise ValueError(f"Restore the host and settings-service arguments in {plist} before updating.")
+    service_arguments = []
+    index = 1
+    while index < len(arguments):
+        argument = arguments[index]
+        # Match HostOptions.ownArguments: AppKit consumes single-dash default/value pairs.
+        if argument.startswith("-") and not argument.startswith("--"):
+            index += 2
+        else:
+            service_arguments.append(argument)
+            index += 1
+    # These are the service-mode arguments the installer writes; another mode cannot restore this host.
+    if sorted(service_arguments) != ["--host", "--settings-service"]:
+        raise ValueError(f"Restore the host and settings-service arguments in {plist} before updating.")
+    program = agent.get("Program", arguments[0])
+    if isinstance(program, str) and not Path(program).is_absolute():
+        program = None if "Program" in agent else shutil.which(program, path=os.confstr("CS_PATH"))
+    try:
+        if not isinstance(program, str) or Path(program).resolve(strict=True) != (installed / "Contents/MacOS/XcodeHomeRunner").resolve(strict=True):
+            raise ValueError(f"The rollback LaunchAgent must start the installed host app: {plist}")
+    except OSError as error:
+        raise ValueError(f"Restore the host executable in {plist} before updating: {error}") from error
+    services = agent.get("MachServices")
+    settings_service = services.get("lynnpd.xcodehomerunner.settings") if isinstance(services, dict) else None
+    if settings_service is not True and not isinstance(settings_service, dict):
+        raise ValueError(f"Restore the settings Mach service in {plist} before updating.")
+    return contents, mode
 
 
 def update(source, connection=None):
@@ -405,36 +442,41 @@ def update(source, connection=None):
         engine = root / "WorkflowEngine" / identity["workflowEngine"]
         if (root / "WorkflowEngine").exists() and not all(os.access(engine / name, os.X_OK) for name in ("xrk-act", "node")):
             raise ValueError("Install the workflow engine matching the candidate before updating the host.")
-        setup = source / "Contents/Resources/HostSetup"
-        installer = setup / "install-runner-host.sh"
         phase = UpdatePhase.PREPARED
-        with staged_app(installer, source, may_remove=lambda: phase != UpdatePhase.RECOVERY_REQUIRED) as stage:
+        with staged_app(source, may_remove=lambda: phase.may_remove_stage, pass_fds=(install_lock.fileno(),)) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
-            candidate_inode = stage.stat().st_ino
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
                 raise ValueError("The staged app changed during preparation.")
             setup = stage / "Contents/Resources/HostSetup"
             installer = setup / "install-runner-host.sh"
             stop_script = (setup / "stop-runner-service.py").read_text()
+            exchange_script = (setup / "host-app-exchange.py").read_text()
+            installation_tools = {"__name__": "host_installation"}
+            exec(exchange_script, installation_tools)
             previous = applications / "XcodeHomeRunner.previous.app"
             domain = f"gui/{os.getuid()}"
             plist = Path.home() / f"Library/LaunchAgents/{IDENTIFIER}.plist"
             awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
             awake_service = f"{domain}/dev.lynnswap.XcodeRunnerKit.awake"
             awake_was_loaded = agent_loaded(awake_service)
-            saved_files = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
-                           for path in (plist, awake_plist)}
-            link = root / "bin/xcode-runner"
-            old_link = os.readlink(link)
-            old_inode = installed.stat().st_ino
+            receipt = installation_tools["snapshot_installation"](installed, stage, root)
+            saved_files, link, old_link = installation_tools["configuration_from_receipt"](receipt)
+            rollback_agent(plist.resolve(), installed, saved_files[plist.resolve()])
+            original_entry, candidate_entry = receipt["original"], receipt["candidate"]
+            candidate_inode = candidate_entry[1]
+            original_target = Path(receipt["originalTarget"])
             hold = None
             phase = UpdatePhase.PREPARED
             update_id = str(uuid.uuid4())
             failure = None
-            failed_app = None
             with ExitStack() as recovery:
                 try:
+                    # Prepare real settings before pause. Failed or cancelled preparation never stops the host.
+                    run_update_process(["/bin/bash", installer, "--prepare-install", stage], pass_fds=(install_lock.fileno(),),
+                                       env={**os.environ, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(install_lock.fileno())})
+                    if connection is not None:
+                        connection.check()
                     print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
                     waiting_for_execution = False
                     while True:
@@ -463,12 +505,15 @@ def update(source, connection=None):
                     protected_fds = (install_lock.fileno(), hold.fileno())
                     phase = UpdatePhase.INSTALLING
                     # The mutating installer and its commands retain ownership if this receiver exits.
-                    run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds,
+                    run_update_process(["/bin/bash", installer, "--activate-staged", stage], pass_fds=protected_fds,
                                        env={**os.environ, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(install_lock.fileno())})
                     phase = UpdatePhase.VERIFYING
                     wait_for_host(cli(installed), identity, wait_while_preparing=True)
                     if connection is not None:
                         connection.check()
+                    phase = UpdatePhase.FINALIZING
+                    run_update_process(["/usr/bin/python3", "-c", exchange_script, "retain", str(stage), str(previous),
+                                        json.dumps(str(original_target))], capture_output=True, pass_fds=protected_fds)
                     phase = UpdatePhase.VERIFIED
                     print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
                 except BaseException as error:
@@ -476,47 +521,61 @@ def update(source, connection=None):
                     if connection is not None:
                         connection.cancel()
                     failure = error
+                    if phase == UpdatePhase.FINALIZING:
+                        raise RuntimeError(f"The replacement host is running and verified, but retaining its previous app failed: {error}. "
+                                           f"Keep {stage.parent} until its backup and cleanup are complete. The previous app path is {previous}.") from error
                     if isinstance(error, UpdateProcessStillRunning):
+                        status = ("Local execution remains paused; inspect the host installation before retrying. "
+                                  if phase.requires_rollback else
+                                  "The running host was not stopped, but settings preparation has not been confirmed stopped. Inspect it before retrying. ")
                         phase = UpdatePhase.RECOVERY_REQUIRED
-                        raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. "
+                        raise UpdateProcessStillRunning(f"{error} " + status
                                                        + candidate_recovery_location([stage, installed], candidate_inode)) from error
                     if phase.requires_rollback:
                         phase = UpdatePhase.RESTORING
                         try:
-                            run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
-                                                "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
-                            if previous.exists() and previous.stat().st_ino == old_inode:
-                                failed_app = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
-                                if installed.exists():
-                                    os.replace(installed, failed_app)
-                                os.replace(previous, installed)
-                            for path, contents in saved_files.items():
-                                restore_file(path, contents)
-                            if not awake_was_loaded:
+                            exchange_arguments = [str(stage), str(installed), json.dumps(original_entry),
+                                                  json.dumps(candidate_entry)]
+                            exchanged = json.loads(run_update_process(["/usr/bin/python3", "-c", exchange_script, "state", *exchange_arguments],
+                                                                      capture_output=True, pass_fds=protected_fds).stdout)
+                            if exchanged == "exchanged":
+                                run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
+                                                    "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
+                                run_update_process(["/usr/bin/python3", "-c", exchange_script, "restore", *exchange_arguments], pass_fds=protected_fds)
+                            elif exchanged != "prepared":
+                                raise ValueError("The app exchange returned an unknown recovery state.")
+                            installation_tools["restore_configuration"](saved_files, link, old_link)
+                            if exchanged == "exchanged" and not awake_was_loaded:
                                 result = run_update_process(["/bin/launchctl", "bootout", awake_service], check=False, pass_fds=protected_fds)
                                 if result.returncode != 0 and agent_loaded(awake_service):
                                     result.check_returncode()
-                            link.unlink(missing_ok=True)
-                            link.symlink_to(old_link)
-                            bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
-                            result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
-                            if result.returncode == 5:
-                                time.sleep(1)  # launchd can briefly retain a booted-out service.
+                            if not agent_loaded(f"{domain}/{IDENTIFIER}"):
+                                if exchanged == "prepared":
+                                    # bootout can remove the registration before the old process releases ownership.
+                                    run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
+                                                        "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
+                                bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
                                 result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
-                            result.check_returncode()
+                                if result.returncode == 5:
+                                    time.sleep(1)  # launchd can briefly retain a booted-out service.
+                                    result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
+                                result.check_returncode()
                             wait_for_host(cli(installed), current["identity"], report_progress=False)
                             phase = UpdatePhase.RESTORED
                         except BaseException as rollback:
                             phase = UpdatePhase.RECOVERY_REQUIRED
                             raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
-                                               f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed} and {previous}. "
-                                               + candidate_recovery_location([stage, failed_app, installed], candidate_inode)) from error
-                        if failed_app is not None and failed_app.exists():
-                            try:
-                                shutil.rmtree(failed_app)
-                            except OSError as cleanup:
-                                raise RuntimeError(f"Host update failed; the previous host was restored: {error}. Could not remove {failed_app}: {cleanup}") from error
+                                               f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Keep {installed} and {stage}. "
+                                               + candidate_recovery_location([stage, installed], candidate_inode)) from error
                         raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
+                    if phase == UpdatePhase.PREPARED:
+                        try:
+                            installation_tools["restore_configuration"](saved_files, link, old_link)
+                        except (OSError, RuntimeError) as restoration:
+                            phase = UpdatePhase.RECOVERY_REQUIRED
+                            raise RuntimeError(f"Preparing the host update failed: {error}. Restoring its settings also failed: {restoration}. "
+                                               "The running host was not stopped. Inspect its configuration before retrying. "
+                                               + candidate_recovery_location([stage, installed], candidate_inode)) from error
                     raise
                 finally:
                     with defer_update_signals():

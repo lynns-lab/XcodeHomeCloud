@@ -388,6 +388,15 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let vmReplacement: VMSetupStatus?
     let maximumVMCount: Int?
     let vmError: String?
+    /// Runtime availability for reconciling existing assignments; not an error on a native-only host.
+    let publicVMUnavailableReason: String?
+
+    var missingPublicVMDeploymentReason: String? {
+        guard publicVM == nil else { return nil }
+        if let publicVMUnavailableReason { return publicVMUnavailableReason }
+        guard vmSetup?.isRunning != true, vmReplacement?.isRunning != true else { return nil }
+        return vmError ?? (vmSetup == nil ? nil : "No public VM image is attached.")
+    }
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
@@ -445,6 +454,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         vmSetup = settings.vmControls == nil ? settings.vmSetup : nil
         vmReplacement = settings.vmControls == nil ? nil : settings.vmSetup
         maximumVMCount = settings.maximumVMCount
+        publicVMUnavailableReason = HostSettingsModel.publicVMUnavailableReason
         if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
             vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
         } else { vmError = settings.vmError }
@@ -709,7 +719,27 @@ final class HostSettingsModel {
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored private var finishedHostUpdates: Set<UUID> = []
     @ObservationIgnored private var nativeStorageTasks = 0
-    @ObservationIgnored var nativeFinishReports = 0
+    enum GitHubFinishReport {
+        case pending
+        case blocked(HostLinkError)
+
+        init(retrying error: any Error) {
+            if let error = error as? HostLinkError {
+                switch error {
+                case .rejected, .incompatible: self = .blocked(error); return
+                default: break
+                }
+            }
+            self = .pending
+        }
+
+        var failure: String? {
+            if case .blocked(let error) = self { return error.localizedDescription }
+            return nil
+        }
+    }
+    @ObservationIgnored var nativeFinishingJobs: [UUID: GitHubFinishReport] = [:]
+    var nativeFinishReports: Int { nativeFinishingJobs.count }
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
                                                           localStore: KeychainSecretStore.localKeys(hostRoot: installation.hostRoot))
@@ -1100,6 +1130,7 @@ final class HostSettingsModel {
     /// A restart waits for a save in progress, whose folder or limit the next launch would otherwise not have.
     var canRestart: Bool {
         restartHost != nil && vmSetup?.isRunning != true && hostState != .stopping && !hasAcceptedRestart && writes.isDisjoint(with: [.pool, .storage])
+            && (try? isUpdatingHost()) == false
     }
 
     /// Restarts the service, which applies a saved storage folder. Runner services stop until it has started again.
@@ -1818,10 +1849,11 @@ final class HostSettingsModel {
 
     /// Takes a paired Mac's request to restart. From here on this Mac takes no other change, so that none starts
     /// between the reply and the restart, which `finish(_:answeredWith:registersRunners:)` starts.
-    private func acceptRestart() throws(HostSettingsError) {
+    private func acceptRestart() throws {
         guard restartHost != nil else {
             throw HostSettingsError("\(HostPane.macName) cannot restart XcodeHomeRunner by itself. Restart it on that Mac.")
         }
+        try requireConfigurationAdmission()
         // The pane that asked may show settings from before a save started here.
         guard canRestart else {
             throw HostSettingsError("\(HostPane.macName) cannot restart now. Try again in a moment.")
