@@ -549,8 +549,17 @@ extension HostPairingTests {
         #expect(changed.withLock { $0 })
         let pool = workload.pool(in: host.pool)
         let status = try #require(try await pool.status())
-        #expect(status.waitingJobCount == 0 && status.activeJobCount == 0)
+        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.publishedWaitingJobCount == 0)
         #expect((await host.readRunnerSlots()).waiting == 1)
+        let laterHold = RemoteOperationClient.SubmissionHold()
+        defer { laterHold.close() }
+        let later = RemoteOperation.Submission(id: UUID(), requestedAt: submission.requestedAt.addingTimeInterval(1))
+        let laterToken = try await laterHold.connect(later.id, to: shown, at: endpoint)
+        let younger = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
+                                      submission: later, submissionHold: laterToken)
+        guard case .busy = try await admission(younger, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect((try await pool.status())?.waitingJobCount == 2)
+        #expect((await host.readRunnerSlots()).waiting == 2)
         let other: RunnerWorkload = workload == .simulator ? .macOS : .simulator
         let free = try #require(try await other.pool(in: host.pool).reserveAvailableSlot())
         try await free.withDescriptor { _ in }
@@ -564,6 +573,11 @@ extension HostPairingTests {
         host.setWorkloadPaused(false, workload: workload)
         guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
         host.setPaused(false)
+        #expect((try await pool.status())?.activeJobCount == 0)
+        guard case .busy = try await admission(younger, on: shown, at: endpoint) else {
+            Issue.record("A younger held submission overtook the older one after resume.")
+            return
+        }
         guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
     }
 
@@ -618,7 +632,7 @@ extension HostPairingTests {
         if action == .jobDefaultsDuringUpdate {
             try await host.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
             try runner.installation.pauseForUpdate(updateID)
-            runner.refreshPause()
+            try runner.refreshPause()
             try Data(("A" + updateID.uuidString).utf8).write(to: runner.installation.updateHandoffLock)
             handoff = try FileHandle(forUpdating: runner.installation.updateHandoffLock)
             #expect(flock(try #require(handoff).fileDescriptor, LOCK_EX | LOCK_NB) == 0)
@@ -664,7 +678,7 @@ extension HostPairingTests {
         #expect(queued.map(\.state) == [.queued])
         #expect(queued.first?.id.submission == id)
         let status = try #require(try await runner.pool.status())
-        #expect(status.activeJobCount == 0 && status.waitingJobCount == 0)
+        #expect(status.activeJobCount == 0 && status.waitingJobCount == (action == .jobDefaultsDuringUpdate ? 0 : 1))
         #expect((await runner.readRunnerSlots()).waiting == (action == .jobDefaultsDuringUpdate ? 0 : 1))
         let first = try #require(queued.first)
         if action == .resume {
@@ -678,17 +692,15 @@ extension HostPairingTests {
             let slot = try #require(try await pool.reserve(step))
             #expect(try await pool.reserve(local) == nil)
             try await slot.withDescriptor { _ in }
-            // A held request is replanned on retry; it does not block an older local reader in the meantime.
+            // Resume republishes the same older ticket before the next client retry.
             runner.setPaused(false)
-            let localSlot = try #require(try await pool.reserve(local))
-            try await localSlot.withDescriptor { _ in }
+            #expect(try await pool.reserve(local) == nil)
         }
         if action == .cancel {
             task.cancel()
             await #expect(throws: CancellationError.self) { try await task.value }
             try await waitForObservation { activities.active == 0 }
             #expect(host.operations.history.unfinishedRuns.isEmpty)
-            #expect(runner.operations.deferredWaitingCounts.isEmpty)
             #expect((await runner.readRunnerSlots()).waiting == 0)
             #expect(try await runner.pool.status()?.waitingJobCount == 0)
             #expect(!FileManager.default.fileExists(atPath: executionLog.path))
@@ -716,7 +728,7 @@ extension HostPairingTests {
                 try handoff?.close()
                 handoff = nil
                 try runner.installation.finishUpdate(updateID)
-                runner.refreshPause()
+                try runner.refreshPause()
             }
             if action == .restartWorker, let worker {
                 let paired = try #require(host.managedMacs.nativeMacs.first)
@@ -739,7 +751,6 @@ extension HostPairingTests {
             #expect(runs.map(\.id) == queued.map(\.id))
             #expect(runs.first?.requestedAt == queued.first?.requestedAt)
             #expect(try String(contentsOf: executionLog, encoding: .utf8).split(separator: "\n").count == 1)
-            #expect(host.operations.deferredWaitingCounts.isEmpty)
             if action == .anotherRunnerBecomesAvailable { #expect(runs.first?.runnerID == alternateID) }
             if action == .jobDefaultsDuringUpdate { #expect(runner.jobOptions == host.jobOptions?.enabledEntries) }
         }

@@ -1333,14 +1333,14 @@ struct HostSettingsTests {
         #expect(host.pauseEvent(true, workload: workload).details["workload"] == workload.commandName)
         let updateID = UUID()
         try host.installation.pauseForUpdate(updateID)
-        host.refreshPause()
+        try host.refreshPause()
         host.setWorkloadPaused(true, workload: workload)
         host.setPaused(false)
         #expect(host.isPaused && !host.savedPaused && host.pausedWorkloads == [workload])
         #expect((await host.readRunnerSlots()).available == 0)
         host.setPaused(true)
         try host.installation.finishUpdate(updateID)
-        host.refreshPause()
+        try host.refreshPause()
         #expect(host.savedPaused && host.isPaused)
         host.setPaused(false)
         #expect(!host.isPaused && host.pausedWorkloads == [workload])
@@ -2110,7 +2110,7 @@ struct HostSettingsTests {
         let slots = await host.readRunnerSlots()
         #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
             .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
-                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) })),
+                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), publishedWaiting: 1),
         ]))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")

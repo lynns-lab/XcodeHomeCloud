@@ -80,7 +80,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         public let id: String
         public let limit: Int
         public let active: Int
-        public package(set) var waiting: Int
+        public let waiting: Int
         /// Why the Mac cannot take some jobs even when this workload has free slots.
         public package(set) var reason: String?
         /// Missing in reports from older hosts. Pausing does not change the saved limit or running-job counts.
@@ -88,12 +88,11 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         package var sharedVMJobs: Int?
         /// Queues using this same capacity when separate workload limits are not configured.
         public package(set) var sharedWorkloads: [String: Admission]?
-        /// Requests retained by the host before they enter the physical pool's admission order.
-        package var deferredWaiting: Int?
+        package var publishedWaiting: Int?
 
         package init(id: String, limit: Int, active: Int, waiting: Int, reason: String? = nil,
                      admission: Admission? = nil, sharedVMJobs: Int? = nil,
-                     sharedWorkloads: [String: Admission]? = nil, deferredWaiting: Int? = nil) {
+                     sharedWorkloads: [String: Admission]? = nil, publishedWaiting: Int? = nil) {
             self.id = id
             self.limit = limit
             self.active = active
@@ -102,11 +101,11 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.admission = admission
             self.sharedVMJobs = sharedVMJobs
             self.sharedWorkloads = sharedWorkloads
-            self.deferredWaiting = deferredWaiting
+            self.publishedWaiting = publishedWaiting
         }
 
         package var available: Int {
-            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - max(0, waiting - (deferredWaiting ?? 0)))
+            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - (publishedWaiting ?? waiting))
         }
 
         public var name: String {
@@ -188,7 +187,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public let available: Int?
     public let limit: Int?
     public let active: Int?
-    public package(set) var waiting: Int?
+    public let waiting: Int?
     package var occupiedSlots: Int? {
         let shared = workloads?.first(where: { $0.id == RunnerWorkload.simulator.rawValue })?.sharedVMJobs ?? 0
         return active.map { $0 + shared }
@@ -215,7 +214,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.init(state: .unavailable, limit: limit, active: active, waiting: waiting, reason: storageError)
         } else if let workloads {
             let free = workloads.reduce(0) { count, status in
-                count + max(0, status.freeSlots - status.waitingJobCount)
+                count + status.availableSlots
             }
             self.init(state: free > 0 ? .available : .busy, available: free, limit: limit, active: active, waiting: waiting)
         } else {
@@ -228,7 +227,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
                 guard let status = kind == .simulator ? pool : additional[kind] else { return nil }
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
                                 active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs,
-                                sharedWorkloads: shared)
+                                sharedWorkloads: shared, publishedWaiting: status.publishedWaitingJobCount)
             }
         }
         if let pool, pool.configuration.shareSimulatorSlots == true {

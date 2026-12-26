@@ -54,20 +54,12 @@ final class RemoteOperations {
         struct LocalCandidate {
             enum State {
                 case preparingStorage
-                case deferred(requestedAt: Date)
                 case queued(HostExecutionPool.WaitingJob, requestedAt: Date)
-
-                var requestedAt: Date? {
-                    switch self {
-                    case .preparingStorage: nil
-                    case .deferred(let requestedAt), .queued(_, let requestedAt): requestedAt
-                    }
-                }
             }
 
             let directory: URL
             let workload: RunnerWorkload
-            var state: State
+            let state: State
             let eligibility: Eligibility
             let recheckAt: ContinuousClock.Instant
 
@@ -76,8 +68,7 @@ final class RemoteOperations {
             }
         }
 
-        var local: LocalCandidate? { didSet { localChanged() } }
-        private let localChanged: () -> Void
+        var local: LocalCandidate?
         var expires: Task<Void, Never>?
         enum Contact {
             case unmonitored
@@ -98,10 +89,7 @@ final class RemoteOperations {
         var environmentRepositoryID: Int?
         var valueRequest: UUID?
 
-        init(key: HostRun.ID, localChanged: @escaping () -> Void) {
-            self.key = key
-            self.localChanged = localChanged
-        }
+        init(key: HostRun.ID) { self.key = key }
 
         var hold: Hold? {
             if case .held(let hold) = contact { hold } else { nil }
@@ -148,27 +136,23 @@ final class RemoteOperations {
     }
     // A superseded connection can still reference the request after its last valid hold ends.
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
-    var deferredWaitingCounts: [RunnerWorkload: Int] {
-        var counts: [RunnerWorkload: Int] = [:]
+
+    func refreshWaiterPublication() throws(HostSettingsError) -> Bool {
+        var failures: [String] = []
+        var changed = false
         for entry in pending.values {
-            guard let local = entry.request.local, case .deferred = local.state else { continue }
-            counts[local.workload, default: 0] += 1
+            guard let local = entry.request.local, let waiter = local.waiter else { continue }
+            do { changed = try waiter.setPublication(publication(for: local.workload)) || changed }
+            catch { failures.append(error.localizedDescription) }
         }
-        return counts
+        if !failures.isEmpty {
+            throw HostSettingsError("The pause settings were saved, but \(failures.count) queue publication changes failed: " + failures.joined(separator: "; "))
+        }
+        return changed
     }
 
-    func deferPausedCandidates() {
-        for entry in pending.values {
-            guard let local = entry.request.local, installation.isPaused(for: local.workload) else { continue }
-            deferCandidate(entry.request)
-        }
-    }
-
-    private func deferCandidate(_ request: Pending) {
-        guard let local = request.local, case .queued(let waiter, let requestedAt) = local.state else { return }
-        request.local?.state = .deferred(requestedAt: requestedAt)
-        // Keep the logical request, but remove its physical queue head for older pool readers too.
-        withdraw(waiter)
+    private func publication(for workload: RunnerWorkload) -> HostExecutionPool.WaitingJob.Publication {
+        installation.isPaused(for: workload) ? .retained : .published
     }
     private(set) var updateActivityRevision: UInt64 = 0
     private(set) var activeOperations = 0 {
@@ -217,38 +201,30 @@ final class RemoteOperations {
     }
 
     fileprivate func enqueue(_ submission: RemoteOperation.Submission, eligibility: Eligibility, for request: Pending,
-                             in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.WaitingJob? {
+                             in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.WaitingJob {
         try request.checkWaiting()
-        let sameCandidate = request.local?.directory == pool.directory && request.local?.workload == workload
-        let wasQueued = sameCandidate && request.local?.state.requestedAt != nil
-        if !sameCandidate { clearLocalCandidate(request, reason: "poolChanged") }
-        if !wasQueued {
-            timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
-                                  prioritySource: "client", submissionID: submission.id, queueTime: submission.requestedAt))
-        }
-        if installation.isPaused(for: workload) {
-            deferCandidate(request)
-            request.local = .init(directory: pool.directory, workload: workload, state: .deferred(requestedAt: submission.requestedAt),
-                                  eligibility: eligibility, recheckAt: clock.now + PairedMacs.statusInterval)
-            return nil
-        }
         let waiter: HostExecutionPool.WaitingJob
+        var changed: Bool
         if let local = request.local, local.directory == pool.directory, local.workload == workload, let existing = local.waiter {
             waiter = existing
+            changed = try waiter.returnToQueue(publication(for: workload))
         } else {
-            waiter = try await pool.enqueue(requestedAt: submission.requestedAt, work: .paired(workload, intake: installation.intake))
+            clearLocalCandidate(request, reason: "poolChanged")
+            waiter = try await pool.enqueue(requestedAt: submission.requestedAt, work: .paired(workload, intake: installation.intake),
+                                            publication: publication(for: workload))
             do { try request.checkWaiting() }
             catch {
                 withdraw(waiter)
                 throw error
             }
+            timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
+                                  prioritySource: "client", submissionID: submission.id, queueTime: submission.requestedAt))
+            changed = true
         }
         request.local = .init(directory: pool.directory, workload: workload, state: .queued(waiter, requestedAt: submission.requestedAt),
                               eligibility: eligibility, recheckAt: clock.now + PairedMacs.statusInterval)
-        if installation.isPaused(for: workload) {
-            deferCandidate(request)
-            return nil
-        }
+        changed = try waiter.setPublication(publication(for: workload)) || changed
+        if changed { host?.admissionQueueDidChange() }
         return waiter
     }
 
@@ -261,10 +237,6 @@ final class RemoteOperations {
     /// A device can disconnect without a settings change. Recheck on the next status interval.
     fileprivate func checkedCandidate(_ request: Pending?, matching eligibility: Eligibility) -> Pending.LocalCandidate? {
         guard let local = request?.local, local.eligibility == eligibility, clock.now < local.recheckAt else { return nil }
-        if let request, installation.isPaused(for: local.workload) {
-            deferCandidate(request)
-            return request.local
-        }
         return local
     }
 
@@ -274,15 +246,19 @@ final class RemoteOperations {
             guard !installation.isPaused(for: workload) else { return nil }
             return try await pool.reserveAvailableSlot()
         }
-        guard let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload) else { return nil }
-        let reserved = try await pool.reserve(waiter)
+        // Preserve the waiter's place across a pause without taking a slot.
+        let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload)
+        guard !installation.isPaused(for: workload) else { return nil }
+        let reserved = try await pool.reserve(waiter, preservingWaiter: true)
         try request.checkWaiting()
         if installation.isPaused(for: workload) {
-            deferCandidate(request)
+            try waiter.returnToQueue(.retained)
+            if let reserved { try await reserved.withDescriptor { _ in } }
+            host?.admissionQueueDidChange()
             return nil
         }
         if let reserved {
-            request.local = nil
+            host?.admissionQueueDidChange()
             timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
                                   prioritySource: "client", submissionID: submission.id, queueTime: submission.requestedAt))
             return reserved
@@ -292,7 +268,7 @@ final class RemoteOperations {
 
     private func pendingSubmission(_ key: HostRun.ID) -> (request: Pending, activity: RunActivity) {
         if let entry = pending[key] { return entry }
-        let entry = (Pending(key: key) { [weak self] in self?.host?.localAdmissionDidChange() }, RunActivity(beginActivity))
+        let entry = (Pending(key: key), RunActivity(beginActivity))
         pending[key] = entry
         return entry
     }
@@ -316,8 +292,9 @@ final class RemoteOperations {
     fileprivate func clearLocalCandidate(_ request: Pending?, reason: String? = nil) {
         guard let request, let local = request.local else { return }
         request.local = nil
-        if let waiter = local.waiter { withdraw(waiter) }
-        guard let requestedAt = local.state.requestedAt else { return }
+        guard case .queued(let waiter, let requestedAt) = local.state else { return }
+        withdraw(waiter)
+        host?.admissionQueueDidChange()
         if let reason {
             timeline.record(.init(event: .admissionEnded, workload: local.workload.rawValue, requestedAt: requestedAt,
                                   prioritySource: "client", submissionID: request.key.submission,
@@ -328,7 +305,17 @@ final class RemoteOperations {
     fileprivate func endDispatch(_ request: Pending?, expectsRetry: Bool = false, reason: String? = nil) {
         guard let request, pending[request.key]?.request === request else { return }
         request.expires?.cancel()
-        if expectsRetry, case .held = request.contact { return }
+        if expectsRetry, case .held = request.contact {
+            if let local = request.local, let waiter = local.waiter {
+                do {
+                    if try waiter.returnToQueue(publication(for: local.workload)) {
+                        Task { @MainActor [weak host] in host?.admissionQueueDidChange() }
+                    }
+                }
+                catch { Self.logger.error("Could not return a paired Mac waiter to its queue: \(error.localizedDescription, privacy: .private)") }
+            }
+            return
+        }
         if expectsRetry, case .unmonitored = request.contact {
             // A client that did not establish a hold only has the busy response and the next retry.
             let deadline = clock.now + .seconds(5)
@@ -339,7 +326,7 @@ final class RemoteOperations {
         } else {
             // A separate connection may still be sending acceptance. Let that attempt finish first.
             if reason != nil, !request.dispatching { history.interrupt(request.key, queuedOnly: true, reason: reason ?? "connectionLost") }
-            if let reason, request.local?.state.requestedAt == nil, !request.peers.isEmpty {
+            if let reason, request.local?.waiter == nil, !request.peers.isEmpty {
                 let accepted = reason == "dispatchedElsewhere"
                 timeline.record(.init(event: .admissionEnded, workload: "all", prioritySource: "client",
                                       submissionID: request.key.submission,
@@ -360,13 +347,14 @@ final class RemoteOperations {
 
     fileprivate struct HostStopping: Error {}
 
-    fileprivate func sendAcceptance(_ answer: HostLinkReply, for request: Pending?,
+    fileprivate func sendAcceptance(_ answer: HostLinkReply, for request: Pending?, consumingLocalWaiter: Bool = false,
                                     reply: @Sendable (HostLinkReply) async throws -> Void) async throws {
         try request?.checkWaiting()
         // Storage preparation or a worker's offer may have suspended across beginShutdown().
         guard host?.hostState != .stopping else { throw HostStopping() }
         guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
         try await reply(answer)
+        if consumingLocalWaiter { clearLocalCandidate(request) }
         endDispatch(request, reason: "dispatchedElsewhere")
     }
 
@@ -1967,12 +1955,10 @@ extension HostSettingsModel {
                             decision("preparingStorage", local.workload, limit)
                             admission.consider(.initializing)
                             continue
-                        case .queued, .deferred:
-                            if !waitingForStorage, installation.isPaused(for: local.workload), limit != nil {
-                                decision("runnerPaused", local.workload, limit)
-                                admission.consider(.busy)
-                                continue
-                            }
+                        case .queued where !waitingForStorage && installation.isPaused(for: local.workload) && limit != nil:
+                            decision("runnerPaused", local.workload, limit)
+                            admission.consider(.busy)
+                            continue
                         default: break
                         }
                     }
@@ -2061,7 +2047,7 @@ extension HostSettingsModel {
                             if case .operation(.accepted) = answer {
                                 guard await !self.installation.isPaused(for: selected.workload) else { throw HostAvailability.busy }
                                 await decision("selected", selected.workload, selected.limit)
-                                try await self.operations.sendAcceptance(answer, for: request, reply: reply)
+                                try await self.operations.sendAcceptance(answer, for: request, consumingLocalWaiter: true, reply: reply)
                             } else {
                                 try await reply(answer)
                             }

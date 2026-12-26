@@ -5,6 +5,67 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostExecutionPoolTests {
+    @Test func retainedWaitersKeepTheirIdentityAndOrderAcrossReservations() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let older = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100))
+        let younger = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 200))
+        defer { try? older.withdraw(); try? younger.withdraw() }
+        let identity = older.identifier
+        try older.setPublication(.retained)
+        let paused = try #require(try await pool.status())
+        #expect(paused.waitingJobCount == 2 && paused.publishedWaitingJobCount == 1)
+        let first = try #require(try await pool.reserve(younger, preservingWaiter: true))
+        try younger.withdraw()
+        try await first.withDescriptor { _ in }
+        try older.setPublication(.published)
+        let local = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 300))
+        defer { try? local.withdraw() }
+        #expect(try await pool.reserve(local) == nil)
+        let reserved = try #require(try await pool.reserve(older, preservingWaiter: true))
+        #expect(try older.setPublication(.retained) == false)
+        #expect((try await pool.status())?.waitingJobCount == 1)
+        try older.returnToQueue(.retained)
+        try await reserved.withDescriptor { _ in }
+        #expect(older.identifier == identity)
+        #expect((try await pool.status())?.waitingJobCount == 2)
+        try older.setPublication(.published)
+        #expect(try await pool.reserve(local) == nil)
+        let resumed = try #require(try await pool.reserve(older))
+        try await resumed.withDescriptor { _ in }
+        let last = try #require(try await pool.reserve(local))
+        try await last.withDescriptor { _ in }
+        #expect((try await pool.status())?.waitingJobCount == 0)
+    }
+
+    @Test func waiterPublicationFailuresPreserveBothFilesAndCanBeRetried() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let waiter = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100))
+        defer { try? waiter.withdraw() }
+        let published = root.appending(path: waiter.identifier)
+        let retained = root.appending(path: "retained-" + waiter.identifier)
+        let contents = Data("do not replace".utf8)
+        try contents.write(to: retained)
+        #expect(throws: (any Error).self) { try waiter.setPublication(.retained) }
+        #expect(try Data(contentsOf: retained) == contents && FileManager.default.fileExists(atPath: published.path))
+        try FileManager.default.removeItem(at: retained)
+        try waiter.setPublication(.retained)
+        let time = try retained.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        #expect(time == Date(timeIntervalSince1970: 100))
+        try contents.write(to: published)
+        #expect(throws: (any Error).self) { try waiter.setPublication(.published) }
+        #expect(try Data(contentsOf: published) == contents && FileManager.default.fileExists(atPath: retained.path))
+        try FileManager.default.removeItem(at: published)
+        try waiter.setPublication(.published)
+        let slot = try #require(try await pool.reserve(waiter))
+        try await slot.withDescriptor { _ in }
+    }
+
     @Test(arguments: RunnerWorkload.allCases, [false, true])
     func hostUpdateKeepsStandaloneWaitersAndLetsExistingJobsContinue(_ workload: RunnerWorkload, symlinkedPool: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

@@ -264,9 +264,11 @@ public struct HostExecutionPool: Sendable {
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
+        package var publishedWaitingJobCount: Int?
         package var sharedVMJobs: Int?
         package var usedSlots: Int { activeJobCount + (sharedVMJobs ?? 0) }
         package var freeSlots: Int { max(0, configuration.maximumConcurrentJobs - usedSlots) }
+        package var availableSlots: Int { max(0, freeSlots - (publishedWaitingJobCount ?? waitingJobCount)) }
     }
 
     /// Reads the pool without initializing an unconfigured directory.
@@ -282,6 +284,11 @@ public struct HostExecutionPool: Sendable {
     /// Read all workload limits from the same saved configuration.
     @concurrent
     package func workloadStatuses() async throws -> [RunnerWorkload: Status] {
+        try currentWorkloadStatuses()
+    }
+
+    /// Reads without admission locks so the owner can sample after changing waiter publication.
+    package func currentWorkloadStatuses() throws -> [RunnerWorkload: Status] {
         guard let configuration = try configurationForStatus() else { return [:] }
         return try readWorkloadStatuses(configuration)
     }
@@ -314,10 +321,10 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func readStatus(_ configuration: Configuration) throws -> Status {
-        let waitingJobCount: Int
+        let waiting: [String]
         do {
-            waitingJobCount = try entryNames().count { name in
-                guard Self.isWaiterName(name) else { return false }
+            waiting = try entryNames().filter { name in
+                guard let location = WaiterLocation(name: name), location != .claimed else { return false }
                 let entry = directory.appending(path: name)
                 guard try Self.isLocked(entry) else { return false }
                 _ = try Self.waiterSequence(in: name, at: entry)
@@ -329,7 +336,8 @@ public struct HostExecutionPool: Sendable {
         // Observe waiters first. A job that takes a slot during the sample can
         // be counted twice, but does not disappear from both counts.
         let slots = try inspectSlots(in: entryNames())
-        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waitingJobCount,
+        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waiting.count,
+                      publishedWaitingJobCount: waiting.count { WaiterLocation(name: $0) == .published },
                       sharedVMJobs: try sharedVMJobs(configuration)?.count)
     }
 
@@ -352,6 +360,33 @@ public struct HostExecutionPool: Sendable {
 
     private static func isWaiterName(_ name: String) -> Bool {
         name.hasPrefix("waiter-") && name.hasSuffix(".lock")
+    }
+
+    private enum WaiterLocation {
+        case published, retained, claimed
+
+        init?(name: String) {
+            if HostExecutionPool.isWaiterName(name) { self = .published }
+            else if name.hasPrefix("retained-"), HostExecutionPool.isWaiterName(String(name.dropFirst(9))) { self = .retained }
+            else if name.hasPrefix("claimed-"), HostExecutionPool.isWaiterName(String(name.dropFirst(8))) { self = .claimed }
+            else { return nil }
+        }
+
+        func name(_ canonical: String) -> String {
+            switch self {
+            case .published: canonical
+            case .retained: "retained-" + canonical
+            case .claimed: "claimed-" + canonical
+            }
+        }
+
+        func canonical(_ name: String) -> String {
+            switch self {
+            case .published: name
+            case .retained: String(name.dropFirst(9))
+            case .claimed: String(name.dropFirst(8))
+            }
+        }
     }
 
     /// Reads saved settings without creating the pool.
@@ -590,24 +625,63 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// Keeps a request visible between client retries.
+    /// Keeps a request and its queue order between client retries, including while unpublished.
     /// Dropping the handle releases ownership. Admission and registration remove abandoned records.
     package struct WaitingJob: Sendable {
+        package enum Publication: Sendable { case published, retained }
         fileprivate let waiter: Waiter
         fileprivate let ownership: FileHandle
         package var identifier: String { waiter.url.lastPathComponent }
 
         /// Withdraw this waiter even if an admission attempt still holds a copy of its handle.
-        package func withdraw() throws { try HostExecutionPool.removeWaiter(waiter.url) }
+        package func withdraw() throws {
+            guard let file = try currentFile() else { return }
+            try HostExecutionPool.removeWaiter(file)
+        }
+
+        /// Older pool readers only see published names. A claimed waiter belongs to the ongoing
+        /// acceptance attempt and is returned to the queue only if that attempt does not finish.
+        @discardableResult package func setPublication(_ publication: Publication) throws -> Bool {
+            try relocate(publication, includingClaimed: false)
+        }
+
+        @discardableResult package func returnToQueue(_ publication: Publication) throws -> Bool {
+            try relocate(publication, includingClaimed: true)
+        }
+
+        private func currentFile() throws -> URL? {
+            var info = stat()
+            guard fstat(ownership.fileDescriptor, &info) == 0 else { throw HostExecutionPool.posixError() }
+            guard info.st_nlink != 0 else { return nil }
+            do { return try HostExecutionPool.slotFile(ownership.fileDescriptor) }
+            catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
+        }
+
+        private func relocate(_ publication: Publication, includingClaimed: Bool) throws -> Bool {
+            guard let current = try currentFile() else { return false }
+            guard let location = WaiterLocation(name: current.lastPathComponent) else {
+                throw ConfigurationError.invalidStoredWaiter(current)
+            }
+            if location == .claimed, !includingClaimed { return false }
+            let desired: WaiterLocation = publication == .published ? .published : .retained
+            let target = current.deletingLastPathComponent().appending(path: desired.name(waiter.url.lastPathComponent))
+            guard current != target else { return false }
+            if renamex_np(current.path, target.path, UInt32(RENAME_EXCL)) == 0 { return true }
+            if errno == ENOENT { return false }
+            throw HostExecutionPool.posixError()
+        }
     }
 
-    package func enqueue(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> WaitingJob {
-        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, work: work)
+    package func enqueue(requestedAt: Date, work: RunnerIntake.Work = .continuingWork,
+                         publication: WaitingJob.Publication = .published) async throws -> WaitingJob {
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, work: work, publication: publication)
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
-    package func reserve(_ job: WaitingJob) async throws -> Reservation? {
-        try await claimSlot(for: job.waiter)
+    /// Paired acceptance keeps ownership until the client receives its receipt, so a failed
+    /// attempt can return the original waiter to its original place.
+    package func reserve(_ job: WaitingJob, preservingWaiter: Bool = false) async throws -> Reservation? {
+        try await claimSlot(for: job.waiter, preservingWaiter: preservingWaiter)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.
@@ -810,7 +884,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func claimSlot(for waiter: Waiter?) async throws -> Reservation? {
+    private func claimSlot(for waiter: Waiter?, preservingWaiter: Bool = false) async throws -> Reservation? {
         // A full pool or an earlier waiter does not need another turn at the
         // coordinator. Repeat the admission decision under the lock before claiming.
         if let waiter {
@@ -839,7 +913,14 @@ public struct HostExecutionPool: Sendable {
             do {
                 if try Self.tryLock(handle) {
                     if let waiter {
-                        try Self.removeWaiter(waiter.url)
+                        if preservingWaiter {
+                            let claimed = waiter.url.deletingLastPathComponent().appending(path: WaiterLocation.claimed.name(waiter.url.lastPathComponent))
+                            if renamex_np(waiter.url.path, claimed.path, UInt32(RENAME_EXCL)) != 0 {
+                                if errno != ENOENT { throw Self.posixError() }
+                                try handle.close()
+                                return nil
+                            }
+                        } else { try Self.removeWaiter(waiter.url) }
                         recordSlot(for: waiter, index: slots.availableIndex)
                     }
                     let shared = workload == .simulator && configuration.shareSimulatorSlots == true
@@ -911,7 +992,8 @@ public struct HostExecutionPool: Sendable {
         let url: URL
     }
 
-    private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> (waiter: Waiter, ownership: FileHandle) {
+    private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork,
+                                publication: WaitingJob.Publication = .published) async throws -> (waiter: Waiter, ownership: FileHandle) {
         let admission: RunnerIntake.Work
         if case .continuingWork = work, let updateIntake { admission = .standalone(updateIntake) }
         else { admission = work }
@@ -923,7 +1005,9 @@ public struct HostExecutionPool: Sendable {
             let (sequence, overflow) = previousSequence.addingReportingOverflow(1)
             guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
             let url = directory.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
-            let handle = try Self.open(url)
+            let location: WaiterLocation = publication == .published ? .published : .retained
+            let stored = directory.appending(path: location.name(url.lastPathComponent))
+            let handle = try Self.open(stored)
             do {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
@@ -931,7 +1015,7 @@ public struct HostExecutionPool: Sendable {
                 if case .continuingWork = admission {} else {
                     try handle.write(contentsOf: JSONEncoder().encode(admission))
                 }
-                try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
+                try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: stored.path)
                 return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
                 return try Self.withHandle(handle) { throw error }
@@ -941,7 +1025,8 @@ public struct HostExecutionPool: Sendable {
 
     private func inspectWaiters(in entries: [String], removingAbandoned: Bool, includingPaused: Bool = false) throws -> [Waiter] {
         var waiters: [Waiter] = []
-        for name in entries where Self.isWaiterName(name) {
+        for name in entries {
+            guard let location = WaiterLocation(name: name) else { continue }
             let entry = directory.appending(path: name)
             // Cancellation can remove a record after the directory listing.
             guard let handle = try Self.openIfPresent(entry) else { continue }
@@ -949,6 +1034,7 @@ public struct HostExecutionPool: Sendable {
                 if try !Self.isLocked(handle) {
                     if removingAbandoned { try Self.removeWaiter(entry) }
                 } else {
+                    if !includingPaused, location != .published { return }
                     let sequence = try Self.waiterSequence(in: name, at: entry)
                     var info = stat()
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
@@ -968,7 +1054,8 @@ public struct HostExecutionPool: Sendable {
     }
 
     private static func waiterSequence(in name: String, at url: URL) throws -> Int {
-        let parts = name.dropFirst(7).dropLast(5).split(separator: "-", maxSplits: 1)
+        let canonical = WaiterLocation(name: name)?.canonical(name) ?? name
+        let parts = canonical.dropFirst(7).dropLast(5).split(separator: "-", maxSplits: 1)
         guard parts.count == 2, let sequence = Int(parts[0]), sequence >= 0,
               UUID(uuidString: String(parts[1])) != nil else {
             throw ConfigurationError.invalidStoredWaiter(url)

@@ -45,14 +45,9 @@ enum ManagedMacsRequest: Codable, Sendable {
 extension RunnerSlots {
     @MainActor func forHost(_ host: HostSettingsModel) -> Self {
         var slots = self
-        let deferred = host.operations.deferredWaitingCounts
-        slots.waiting = waiting.map { $0 + deferred.values.reduce(0, +) }
         if let workloads = slots.workloads {
             for (index, workload) in workloads.enumerated() {
                 let members = workload.sharedWorkloads.map { Array($0.keys) } ?? [workload.id]
-                let deferredCount = members.compactMap(RunnerWorkload.init(rawValue:)).reduce(0) { $0 + (deferred[$1] ?? 0) }
-                slots.workloads?[index].waiting += deferredCount
-                if deferredCount > 0 { slots.workloads?[index].deferredWaiting = deferredCount }
                 let admissions = Dictionary(uniqueKeysWithValues: members.map { id -> (String, Workload.Admission) in
                     let paused = host.isPaused || RunnerWorkload(rawValue: id).map(host.pausedWorkloads.contains) == true
                     return (id, paused ? .paused : .accepting)
@@ -69,14 +64,14 @@ extension RunnerSlots {
         if host.isPaused || host.hostState != .running || host.activeStorageDirectory == nil {
             let reason = host.isPaused ? nil : (host.storageError ?? host.hostState.rawValue)
             return Self(state: host.isPaused ? .paused : .unavailable, limit: limit, active: active,
-                              waiting: slots.waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
+                              waiting: waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
         if (status == .available || status == .busy || status == .paused), let workloads = slots.workloads {
             let free = workloads.reduce(0) { $0 + $1.available }
             let enabled = workloads.filter { $0.limit > 0 }
             let allPaused = !enabled.isEmpty && enabled.allSatisfy { $0.admission == .paused }
             return Self(state: allPaused ? .nativePaused : free > 0 ? .available : .busy, available: free, limit: limit, active: active,
-                        waiting: slots.waiting, reason: reason, workloads: workloads, sharedSimulatorLimit: sharedSimulatorLimit)
+                        waiting: waiting, reason: reason, workloads: workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
         return slots
     }

@@ -105,7 +105,8 @@ private struct JobsSection: View {
 
     var body: some View {
         Section {
-            limit("Simulator jobs", $draft.pool.capacityInput, report.poolStatus)
+            limit(report.poolStatus.map { $0.configuration.macOSJobs == nil && $0.configuration.checkJobs == nil } == true ? "Shared native jobs" : "Simulator jobs",
+                  $draft.pool.capacityInput, report.poolStatus)
                 .accessibilityIdentifier("execution-limit")
             takeJobsToggle(.simulator, title: "Take new Simulator jobs")
             limit("macOS builds and tests", $draft.pool.macOSInput, report.workloadStatuses[RunnerWorkload.macOS.rawValue])

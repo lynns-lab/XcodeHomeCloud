@@ -551,7 +551,7 @@ extension NativeReport {
     static func choices(_ folders: [NativeRunnerFolder], status: HostExecutionPool.Status?,
                         failures: [URL: NativeRunnerFolder.Failure], now: ContinuousClock.Instant = .now) -> [[Int: NativeRunnerFolder]] {
         guard let status else { return [] }
-        let free = max(0, status.freeSlots - status.waitingJobCount)
+        let free = status.availableSlots
         let eligible = folders.filter { folder in
             guard let failedAt = failures[folder.directory.url]?.failedAt else { return true }
             return now >= failedAt.advanced(by: .seconds(60))
@@ -1228,7 +1228,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func reconcile() async throws {
-        settings.refreshPause()
+        try settings.refreshPause()
         guard let root else { return }
         try await requireJobStorage()
         let scan = try RunnerDirectory.scan(root)
