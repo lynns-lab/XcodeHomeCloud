@@ -64,6 +64,7 @@ final class PairedMacSettings {
     // Keep the draft's comparison baseline while the public service hides native settings.
     private var nativeReport: HostSettingsReport?
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
+    var runnerInventory: [RunnerSettingsRow]? { nativeReport?.runners }
     func updateAccess(_ report: AccessReport) {
         changeCount += 1
         nativeReport?.accessReport = report
@@ -946,10 +947,13 @@ final class PairedMacs: MacList {
         if case .compilerCache(let operation) = request {
             do {
                 guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
+                if case .offer(let scope, _) = operation, !scope.isPublic, settings[pairing.id]?.runnerInventory == nil {
+                    throw HostAvailability.busy
+                }
                 try await owner.sharedCompilerCache.respond(to: operation, paired: {
                     self.allowsCompilerCache(operation, from: pairing)
                 }, ownsRunner: { job, scope in
-                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.report?.runners ?? [])
+                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.runnerInventory ?? [])
                 }, reply: reply, next: next)
             } catch HostAvailability.busy {
                 // Close before the missing-key acknowledgment, so an uploading runner can

@@ -16,6 +16,37 @@ import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
+    @Test func aPrivateCompilerOfferWaitsForItsFirstRunnerInventory() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let management = MemorySecretStore()
+        try management.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID)))
+        let workerID = UUID()
+        let mac = PairedMac(pairing: .init(id: workerID, name: "Worker", key: Data(repeating: 1, count: 32)), hostID: UUID(),
+            clientGrant: .init(managementID: workerID, coordinatorID: hostID, generation: UUID(), id: UUID(), key: Data(repeating: 2, count: 32)))
+        let peers = MemorySecretStore()
+        try peers.write(JSONEncoder().encode([mac]))
+        let host = managedMac(store: management, at: root, managedStore: peers, github: { installation in
+            let client = GitHubClient { _ in throw URLError(.badURL) }
+            return GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()))
+        })
+        defer { await closeAuditLogs(host) }
+        await host.github.restore()
+        let offer = HostLinkRequest.compilerCache(.offer(.init(repository: 1, owner: 2, isPublic: false), []))
+        #expect(host.managedMacs.allowsCompilerCache(.offer(.init(repository: 1, owner: 2, isPublic: false), []), from: mac.pairing))
+        await #expect(throws: CancellationError.self) {
+            try await host.managedMacs.answerPackageRequest(offer, from: mac.pairing,
+                reply: { _ in Issue.record("An unknown runner inventory acknowledged a private contribution") }, next: { .packageEnd })
+        }
+        let state = try #require(host.managedMacs.settings(of: mac.id))
+        state.show(HostSettingsReport(host))
+        try await host.managedMacs.answerPackageRequest(offer, from: mac.pairing, reply: { answer in
+            guard case .refused = answer else { throw HostLinkError.unexpectedReply }
+        }, next: { .packageEnd })
+    }
+
     enum CompilerHandoff: CaseIterable { case recover, repositoryRestoration, refusal, acknowledgedDisconnect, cancel, timeout }
 
     @Test(arguments: CompilerHandoff.allCases)
