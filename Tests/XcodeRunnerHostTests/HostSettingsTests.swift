@@ -941,43 +941,80 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
-    @Test func replacementReselectsTheFirstFinishedJobBeforeItsOriginalSlotRetires() async throws {
+    @Test func oldImageGuestRechecksReplacementAfterWaitingForPoolAdmission() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 1
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 1)
+        let slot = PublicVMSlot(1, controls: controls)
+        let coordinator = try FileHandle(forUpdating: host.pool.directory.appending(path: "pool.lock"))
+        defer { try? coordinator.close() }
+        #expect(flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let started = AsyncStream<Void>.makeStream()
+        defer { started.continuation.finish() }
+        let starting = Task {
+            started.continuation.yield()
+            try await slot.runIfAvailable { Issue.record("A reserved replacement slot launched an old-image guest.") }
+        }
+        defer { starting.cancel() }
+        for await _ in started.stream { break }
+        controls.replacement.begin(slot: 1)
+        defer { controls.replacement.end() }
+        #expect(flock(coordinator.fileDescriptor, LOCK_UN) == 0)
+        try await coordinator.close()
+        await withTaskCancellationHandler {
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await starting.value }
+        } onCancel: { starting.cancel() }
+    }
+
+    @available(macOS 27, *)
+    @Test(arguments: [false, true])
+    func replacementReselectsAnIdleSlotWhileWaiting(_ increasesCapacity: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
         defer { await closeAuditLogs(host) }
         host.maximumVMCount = 2
-        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let initialCount = increasesCapacity ? 1 : 2
+        let selected = increasesCapacity ? 2 : 1
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: initialCount))
         let controls = PublicRunnerControls(installation: host.installation)
-        controls.attach(to: host, count: 2)
+        controls.attach(to: host, count: initialCount)
         controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
         let first = PublicVMSlot(1, controls: controls)
         let second = PublicVMSlot(2, controls: controls)
         try await first.claim(7, name: "owner/App")
-        try await second.claim(7, name: "owner/App")
+        if !increasesCapacity { try await second.claim(7, name: "owner/App") }
         defer { first.release(); second.release() }
         controls.replacement.begin()
         defer { controls.replacement.end() }
         let worker = Task {
-            for await selected in Observations({ controls.replacement.reservedSlot }) where selected == 1 {
-                try await controls.replacement.park(1)
+            for await candidate in Observations({ controls.replacement.reservedSlot }) where candidate == selected {
+                try await controls.replacement.park(selected)
             }
         }
         defer { worker.cancel() }
         let verification = Task {
             try await VMDeployment.withReplacementGuest(in: host, controls: controls, coordinator: nil, memoryPressure: { 0 }) {
-                #expect(controls.replacement.reservedSlot == 1)
-                #expect(controls.activeSlots == [2])
+                #expect(controls.replacement.reservedSlot == selected)
+                #expect(controls.activeSlots == [increasesCapacity ? 1 : 2])
             }
         }
         defer { verification.cancel() }
-        try await waitForObservation { controls.replacement.reservedSlot == 2 }
-        first.release()
+        try await waitForObservation { controls.replacement.reservedSlot == initialCount }
+        if increasesCapacity {
+            try await host.pool.configureHosted(.init(vmCount: 2))
+            controls.hostedCount = 2
+        } else { first.release() }
         try await withTaskCancellationHandler {
             try await verification.value
         } onCancel: { verification.cancel() }
-        // Slot 2 still owns its running assignment and never acknowledged parking.
-        #expect(controls.activeSlots == [2])
+        // The original slot still owns its running assignment and never acknowledged parking.
+        #expect(controls.activeSlots == [increasesCapacity ? 1 : 2])
         controls.replacement.end()
         worker.cancel()
         _ = await worker.result

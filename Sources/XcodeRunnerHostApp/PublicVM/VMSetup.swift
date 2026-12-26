@@ -403,7 +403,8 @@ extension VMDeployment {
             controls.replacement.reserve(number)
             try await controls.replacement.waitForParkedSlot {
                 settings.management.coordinator == coordinator && !controls.incompatibleCoordinator &&
-                    number <= controls.replacementSlotCapacity && number == controls.slotForImageReplacement(upTo: capacity)
+                    number <= controls.replacementSlotCapacity &&
+                    number == controls.slotForImageReplacement(upTo: controls.replacementSlotCapacity)
             }
             let outcome = try await withGuestCapacity(in: settings, number: number,
                                                       acceptsSlot: {

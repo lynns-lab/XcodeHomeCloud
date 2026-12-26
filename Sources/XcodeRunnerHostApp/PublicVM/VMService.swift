@@ -346,7 +346,9 @@ final class PublicRunnerControls {
             try await HostLink.clock.sleep(for: PairedMacs.settingsInterval)
             return
         }
-        guard let pool = controls.host?.pool else { return try await withFreshGuest(operation) }
+        guard let pool = controls.host?.pool else {
+            return try await withFreshGuest { try await self.runAdmittedGuest(operation) }
+        }
         guard let guest = try await pool.reserveVM(number, forJob: false) else {
             state = .waitingForSlot
             try await Task.sleep(for: .seconds(1))
@@ -355,7 +357,7 @@ final class PublicRunnerControls {
         defer { withExtendedLifetime(guest) {} }
         try await withFreshGuest {
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await operation() }
+                group.addTask { try await self.runAdmittedGuest(operation) }
                 group.addTask { try await self.waitForSimulator(in: pool) }
                 defer { group.cancelAll() }
                 _ = try await group.next()
@@ -364,6 +366,11 @@ final class PublicRunnerControls {
                 catch is CancellationError { try Task.checkCancellation() }
             }
         }
+    }
+
+    private func runAdmittedGuest(_ operation: @MainActor @Sendable () async throws -> Void) async throws {
+        try controls.checkAdmission(slot: number)
+        try await operation()
     }
 
     private func waitForSimulator(in pool: HostExecutionPool) async throws {
