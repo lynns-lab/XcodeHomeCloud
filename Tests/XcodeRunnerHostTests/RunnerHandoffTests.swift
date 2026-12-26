@@ -34,14 +34,26 @@ extension HostPairingTests {
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         defer { for fd in sockets { close(fd) } }
         let wire = try VMWire(sockets[0])
-        let idle = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+        let clock = ManualClock()
+        let idle = try await HostLink.$clock.withValue(clock) {
+            try await slot.backOff(discardedJob: true)
+            clock.advance(by: .seconds(10))
+            return Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+        }
         defer { idle.cancel() }
+        try await clock.waitForTimer(after: .seconds(5))
+        #expect(dispatch.capacity(for: 1) == 0)
+        clock.advance(by: .seconds(5))
         try await waitUntil { dispatch.capacity(for: 1) == 1 }
         await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
         #expect(try await idle.value == nil)
         #expect(dispatch.capacity(for: 1) == 0)
         await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
-        let pressured = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+        let pressured = try await HostLink.$clock.withValue(clock) {
+            try await slot.backOff(discardedJob: true)
+            clock.advance(by: .seconds(45))
+            return Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
+        }
         defer { pressured.cancel() }
         try await waitUntil { dispatch.capacity(for: 1) == 1 }
         controls.update(dispatch.plan(controls.repositories, for: host.management.hostID))
@@ -763,6 +775,22 @@ extension HostPairingTests {
         #expect(dispatch.plan([], for: mac.id).errors[1] == error)
         #expect(dispatch.plan([], for: UUID()).errors[1] == nil)
         #expect(await transport.requests.last?.url?.path.hasSuffix("agents/10") == true)
+    }
+
+    @available(macOS 27, *)
+    @Test func publicVMBacksOffBeforeBootWhenCleanupIsUnconfirmed() async throws {
+        let controls = PublicRunnerControls(installation: .init(homeDirectory: .temporaryDirectory))
+        let slot = PublicVMSlot(1, controls: controls)
+        let clock = ManualClock()
+        let retry = Task {
+            try await HostLink.$clock.withValue(clock) {
+                try await slot.backOff(discardedJob: false)
+            }
+        }
+        defer { retry.cancel() }
+        try await clock.waitForTimer(after: .seconds(15))
+        retry.cancel()
+        await #expect(throws: CancellationError.self) { try await retry.value }
     }
 
     @available(macOS 27, *)
