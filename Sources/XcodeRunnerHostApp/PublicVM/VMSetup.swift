@@ -195,6 +195,31 @@ extension VMDeployment {
         }
     }
 
+    @MainActor struct PreparedProvisioning {
+        private let files: [URL: InputFileState]
+
+        init(directory: URL, tools: URL, runner: URL, builds: [String]) throws {
+            var inputs = [tools, runner]
+            if !builds.isEmpty {
+                let manifest = directory.appending(path: "runtimes")
+                let rows = try String(contentsOf: manifest, encoding: .utf8).split(whereSeparator: \.isNewline)
+                    .map { $0.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false) }
+                guard rows.allSatisfy({ $0.count == 2 && !$0[1].isEmpty }), rows.count == Set(builds).count,
+                      Set(rows.map { String($0[0]) }) == Set(builds) else {
+                    throw HostSettingsError("The prepared iOS Simulator builds do not match the requested builds.")
+                }
+                inputs += [manifest] + rows.map { URL(filePath: String($0[1])).resolvingSymlinksInPath() }
+            }
+            files = try Dictionary(uniqueKeysWithValues: Set(inputs).map { ($0, try InputFileState($0.path)) })
+        }
+
+        func check() throws {
+            for (url, verified) in files where verified != (try InputFileState(url.path)) {
+                throw HostSettingsError("A provisioning input changed after preparation: \(url.path). Prepare the image again.")
+            }
+        }
+    }
+
     @MainActor struct PreparedImage {
         let deployment: VMDeployment
         let storage: VMStorage
@@ -449,7 +474,6 @@ extension VMDeployment {
         let preparation = directory.appending(path: "Preparation-\(UUID())")
         let tools = preparation.appending(path: "Tools.asif")
         let runner = preparation.appending(path: "ActionsRunner.tar.gz")
-        let provisioning = preparation.appending(path: "Inputs")
         let app = Bundle.main.bundleURL
         let scripts = app.appending(path: "Contents/Resources/HostSetup")
         func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
@@ -471,15 +495,6 @@ extension VMDeployment {
                 throw HostSettingsError(reason.isEmpty ? "Command failed (\(result.terminationStatus))." : reason)
             }
         }
-        func install(_ image: VZMacOSRestoreImage, runtimeBytes: Int) async throws {
-            try storage.checkActive()
-            settings.vmSetup?.step = "Waiting for one VM slot to install macOS"
-            try await usingGuest {
-                try storage.checkActive()
-                settings.vmSetup?.step = "Installing macOS"
-                try await VMImage(root: directory).install(from: image, runtimeBytes: runtimeBytes)
-            }
-        }
         try await run(.path("/usr/bin/codesign"), ["--verify", "--strict", "-R=anchor apple and identifier \"com.apple.dt.Xcode\"", xcode])
         try await run(.path("/usr/bin/env"), [
             "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/usr/bin/xcrun", "swift", "package",
@@ -499,64 +514,66 @@ extension VMDeployment {
             try ownedPreparation.check()
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
-            let verifiedRunner = try InputFileState(runner.path)
-            settings.vmSetup?.step = "Preparing the app and iOS Simulator inputs for provisioning"
-            try await run(.path("/usr/bin/env"), [
-                "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
-                scripts.appending(path: "provision-public-vm.sh").path,
-                "--prepare-provision", provisioning.path, app.path, runner.path
-            ] + builds)
-            let runtimes = provisioning.appending(path: "runtimes")
-            let verifiedRuntimes: InputFileState?
-            if builds.isEmpty { verifiedRuntimes = nil }
-            else {
-                verifiedRuntimes = try InputFileState(runtimes.path)
-                let listed = try String(contentsOf: runtimes, encoding: .utf8).split(whereSeparator: \.isNewline)
-                    .map { String($0.split(separator: "\t", maxSplits: 1).first ?? "") }
-                guard listed.count == Set(builds).count, Set(listed) == Set(builds) else {
-                    throw HostSettingsError("The prepared iOS Simulator builds do not match the requested builds.")
-                }
-            }
-            if let restore {
-                try await install(restore, runtimeBytes: bytes)
-            } else {
-                settings.vmSetup?.step = "Downloading macOS from Apple"
-                let latest = try await VZMacOSRestoreImage.latestSupported
-                let (url, response) = try await URLSession.shared.download(from: latest.url)
-                let ipsw = directory.appending(path: "Restore.ipsw")
-                var download = url
-                try await VMImage.withCleanup {
-                    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                        throw HostSettingsError("Could not download the macOS restore image.")
-                    }
-                    try storage.checkActive()
-                    try await stageDownload(url, at: ipsw)
-                    download = ipsw
-                    try storage.checkActive()
-                    let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
-                    try await install(image, runtimeBytes: bytes)
-                } cleanup: {
-                    if download == ipsw { try storage.checkActive() }
-                    try FileManager.default.removeItem(at: download)
-                }
-            }
-            settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
-            try await usingGuest {
-                try storage.checkActive()
-                try ownedPreparation.check()
-                guard verifiedRunner == (try InputFileState(runner.path)) else {
-                    throw HostSettingsError("The Actions runner archive changed after verification. Prepare the image again.")
-                }
-                if let verifiedRuntimes, verifiedRuntimes != (try InputFileState(runtimes.path)) {
-                    throw HostSettingsError("The iOS Simulator inputs changed after preparation. Prepare the image again.")
-                }
-                settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
-                    : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
+            let hostPreparation = try VMStorage.createTemporaryDirectory()
+            try await VMImage.withCleanup {
+                let provisioning = hostPreparation.directory.appending(path: "Inputs")
+                settings.vmSetup?.step = "Preparing the app and iOS Simulator inputs for provisioning"
                 try await run(.path("/usr/bin/env"), [
                     "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                     scripts.appending(path: "provision-public-vm.sh").path,
-                    "--use-prepared", provisioning.path, directory.path, tools.path, runner.path, "--accept-guest-xcode-license"
-                ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
+                    "--prepare-provision", provisioning.path, app.path, runner.path
+                ] + builds)
+                let verified = try PreparedProvisioning(directory: provisioning, tools: tools, runner: runner, builds: builds)
+                @MainActor func checkInputs() throws {
+                    try storage.checkActive()
+                    try ownedPreparation.check()
+                    try hostPreparation.check()
+                    try verified.check()
+                }
+                @MainActor func install(_ image: VZMacOSRestoreImage) async throws {
+                    settings.vmSetup?.step = "Waiting for one VM slot to install macOS"
+                    try await usingGuest {
+                        try checkInputs()
+                        settings.vmSetup?.step = "Installing macOS"
+                        try await VMImage(root: directory).install(from: image, runtimeBytes: bytes)
+                    }
+                }
+                if let restore {
+                    try await install(restore)
+                } else {
+                    settings.vmSetup?.step = "Downloading macOS from Apple"
+                    let latest = try await VZMacOSRestoreImage.latestSupported
+                    let (url, response) = try await URLSession.shared.download(from: latest.url)
+                    let ipsw = directory.appending(path: "Restore.ipsw")
+                    var download = url
+                    try await VMImage.withCleanup {
+                        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                            throw HostSettingsError("Could not download the macOS restore image.")
+                        }
+                        try storage.checkActive()
+                        try await stageDownload(url, at: ipsw)
+                        download = ipsw
+                        try storage.checkActive()
+                        let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
+                        try await install(image)
+                    } cleanup: {
+                        if download == ipsw { try storage.checkActive() }
+                        try FileManager.default.removeItem(at: download)
+                    }
+                }
+                settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
+                try await usingGuest {
+                    try checkInputs()
+                    settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
+                        : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
+                    try await run(.path("/usr/bin/env"), [
+                        "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
+                        scripts.appending(path: "provision-public-vm.sh").path,
+                        "--use-prepared", provisioning.path, directory.path, tools.path, runner.path, "--accept-guest-xcode-license"
+                    ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
+                }
+            } cleanup: {
+                try hostPreparation.removeDirectory()
             }
         } cleanup: {
             try storage.checkActive()

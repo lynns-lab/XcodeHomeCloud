@@ -104,6 +104,11 @@ final class VMStorage {
         return destination.directory
     }
 
+    static func createTemporaryDirectory() throws -> Location {
+        let directory = URL.temporaryDirectory.appending(path: "XHRProvision-\(UUID()).noindex")
+        return try Location(createImageDirectory(directory))
+    }
+
     func request(_ path: String) throws {
         guard pending == nil else { throw HostSettingsError("A VM storage change is already in progress.") }
         guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw HostSettingsError("Enter an absolute folder path on the runner.") }

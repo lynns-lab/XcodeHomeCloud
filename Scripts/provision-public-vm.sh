@@ -61,6 +61,7 @@ for build in dict.fromkeys(sys.argv[2:]):
                 continue
             path = candidates[0]
         if path.is_file() and path.suffix == ".dmg":
+            path = path.resolve()
             size += path.stat().st_size
             if sys.argv[1] == "--paths":
                 print(build, path, sep="\t")
@@ -76,7 +77,8 @@ if [[ ${1:-} == --check-runtimes ]]; then
     exit
 fi
 prepare_inputs() {
-    local app=$1 runner=$2
+    local app=$1
+    runner=$2
     shift 2
     if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
     if [[ $runner == --download-runner ]]; then
@@ -86,7 +88,6 @@ prepare_inputs() {
     require_runner "$runner"
     ditto "$app" "$temporary/XcodeHomeRunner.app"
     codesign --verify --strict "$temporary/XcodeHomeRunner.app"
-    printf '%s\n' "$runner" >"$temporary/runner"
 }
 if [[ ${1:-} == --prepare-provision ]]; then
     if [[ $# -lt 4 ]]; then echo "Usage: $0 --prepare-provision NEW_STAGING APP RUNNER [IOS_BUILD ...]" >&2; exit 2; fi
@@ -142,10 +143,15 @@ if [[ ${1:-} == --accept-guest-macos-license ]]; then
 fi
 if [[ -n ${app:-} ]]; then
     prepare_inputs "$app" "$runner" "$@"
-    runner=$(cat "$inputs/runner")
-elif (( $# )); then
-    cp "$inputs/runtimes" "$temporary/runtimes"
-    if [[ ! -s "$temporary/runtimes" ]]; then echo "The requested iOS Simulator inputs are missing." >&2; exit 1; fi
+else
+    require_runner "$runner"
+    if (( $# )); then
+        cp "$inputs/runtimes" "$temporary/runtimes"
+        if [[ ! -s "$temporary/runtimes" ]] || ! cmp -s <(cut -f1 "$temporary/runtimes" | sort -u) <(printf '%s\n' "$@" | sort -u); then
+            echo "The prepared iOS Simulator builds do not match the requested builds." >&2
+            exit 1
+        fi
+    fi
 fi
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi

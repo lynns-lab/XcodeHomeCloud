@@ -299,6 +299,55 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
+    @Test func provisioningValidatesTheRuntimeDisksAndArchive() throws {
+        let files = FileManager.default
+        let owned = try VMStorage.createTemporaryDirectory()
+        defer { try? owned.removeDirectory() }
+        let directory = owned.directory
+        let tools = directory.appending(path: "Tools.asif")
+        let runner = directory.appending(path: "Runner.tar.gz")
+        let runtime = directory.appending(path: "Runtime.dmg")
+        let manifest = directory.appending(path: "runtimes")
+        // File fixtures exercise the admission receipts without installing or booting a VM.
+        for file in [tools, runner, runtime] { try Data([1]).write(to: file) }
+        try Data("BUILD\t\(runtime.path)\n".utf8).write(to: manifest)
+        let prepared = try VMDeployment.PreparedProvisioning(directory: directory, tools: tools, runner: runner, builds: ["BUILD", "BUILD"])
+        try prepared.check()
+        try files.moveItem(at: runtime, to: directory.appending(path: "Original.dmg"))
+        try Data([2]).write(to: runtime)
+        #expect(throws: HostSettingsError.self) { try prepared.check() }
+        try files.removeItem(at: runtime)
+        #expect(throws: (any Error).self) { try prepared.check() }
+        try Data([1]).write(to: runtime)
+        let retried = try VMDeployment.PreparedProvisioning(directory: directory, tools: tools, runner: runner, builds: ["BUILD"])
+        try retried.check()
+        try Data([1, 2]).write(to: runner)
+        #expect(throws: HostSettingsError.self) { try retried.check() }
+        #expect(throws: HostSettingsError.self) {
+            try VMDeployment.PreparedProvisioning(directory: directory, tools: tools, runner: runner, builds: ["OTHER"])
+        }
+        try files.removeItem(at: manifest)
+        let withoutRuntimes = try VMDeployment.PreparedProvisioning(directory: directory, tools: tools, runner: runner, builds: [])
+        try withoutRuntimes.check()
+    }
+
+    @available(macOS 27, *)
+    @Test func hostPreparationUsesExecutableTemporaryStorage() async throws {
+        let owned = try VMStorage.createTemporaryDirectory()
+        defer { try? owned.removeDirectory() }
+        #expect(owned.directory.deletingLastPathComponent().path == URL.temporaryDirectory.resolvingSymlinksInPath().path)
+        let executable = owned.directory.appending(path: "Probe")
+        try FileManager.default.copyItem(at: URL(filePath: "/usr/bin/true"), to: executable)
+        let process = Process()
+        process.executableURL = executable
+        let status = try await withCheckedThrowingContinuation { (exit: CheckedContinuation<Int32, any Error>) in
+            process.terminationHandler = { _ in exit.resume(returning: process.terminationStatus) }
+            do { try process.run() } catch { exit.resume(throwing: error) }
+        }
+        #expect(status == 0)
+    }
+
+    @available(macOS 27, *)
     @Test func preparationCleanupPreservesAReplacedDirectory() throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
