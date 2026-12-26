@@ -9,25 +9,78 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 import XcodeRunnerVM
 
-/// The pairing and original image locate an existing, possibly moved, VM storage record.
+/// Each image generation keeps its storage identity even when a retired path is reused.
 @available(macOS 27, *)
 @MainActor struct VMDeployment: Codable {
     private enum CodingKeys: String, CodingKey {
-        case initial, repositoryID, pairing
+        case initial, repositoryID, pairing, storageID, otherImages
         case coordinator = "manager"
     }
     let initial: URL
     let repositoryID: Int?
     let coordinator: UUID?
     let pairing: UUID
+    let storageID: UUID?
+    private let otherImages: [ImageReference]?
+
+    struct ImageReference: Codable, Sendable {
+        let initial: URL
+        let repositoryID: Int?
+        let pairing: UUID
+        let storageID: UUID?
+
+        func matches(_ initial: URL, repositoryID: Int?, pairing: UUID) -> Bool {
+            self.initial.path == initial.path && self.repositoryID == repositoryID && self.pairing == pairing
+        }
+
+        @MainActor func storage(in installation: HostInstallation) throws -> VMStorage {
+            let file = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: pairing,
+                                                  storageID: storageID, installation: installation)
+            return try VMStorage(record: file)
+        }
+    }
+
+    private var imageReference: ImageReference {
+        .init(initial: initial, repositoryID: repositoryID, pairing: pairing, storageID: storageID)
+    }
+
+    init(initial: URL, repositoryID: Int?, coordinator: UUID?, pairing: UUID, storageID: UUID? = nil, retiring previous: Self? = nil) {
+        self.initial = initial
+        self.repositoryID = repositoryID
+        self.coordinator = coordinator
+        self.pairing = pairing
+        self.storageID = storageID
+        if let previous {
+            var references = previous.otherImages ?? []
+            references.removeAll {
+                $0.matches(initial, repositoryID: repositoryID, pairing: pairing) ||
+                    $0.matches(previous.initial, repositoryID: previous.repositoryID, pairing: previous.pairing)
+            }
+            if !previous.imageReference.matches(initial, repositoryID: repositoryID, pairing: pairing) {
+                references.append(previous.imageReference)
+            }
+            otherImages = references.isEmpty ? nil : references
+        } else { otherImages = nil }
+    }
+
+    func storageReference(for initial: URL, repositoryID: Int?, pairing: UUID) -> ImageReference? {
+        if imageReference.matches(initial, repositoryID: repositoryID, pairing: pairing) { return imageReference }
+        return otherImages?.last { $0.matches(initial, repositoryID: repositoryID, pairing: pairing) }
+    }
+
+    static func load(in installation: HostInstallation) throws -> Self? {
+        do {
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: installation.hostRoot.appending(path: "public-vm.json")))
+        } catch CocoaError.fileReadNoSuchFile { return nil }
+    }
 
     static func capacity(memory: UInt64) -> Int {
         guard memory > 0 else { return 0 }
         return Int(min(2, ProcessInfo.processInfo.physicalMemory / memory))
     }
 
-    static func storageRecord(_ initial: URL, repositoryID: Int?, pairing: UUID, installation: HostInstallation) -> URL {
-        let key = SHA256.hash(data: Data(initial.path.utf8)).map { String(format: "%02x", $0) }.joined()
+    static func storageRecord(_ initial: URL, repositoryID: Int?, pairing: UUID, storageID: UUID? = nil, installation: HostInstallation) -> URL {
+        let key = storageID?.uuidString ?? SHA256.hash(data: Data(initial.path.utf8)).map { String(format: "%02x", $0) }.joined()
         let mode = repositoryID.map(String.init) ?? "pool"
         return installation.hostRoot.appending(path: "vm-\(pairing)-\(mode)-\(key).json")
     }
@@ -53,15 +106,13 @@ import XcodeRunnerVM
         guard record?.coordinator?.needsPairing != true else { throw HostLinkError.rejected }
         let coordinator = record?.coordinator?.id
         let pool = HostExecutionPool(directory: installation.poolDirectory)
-        let previous: Self?
-        do { previous = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
-        catch CocoaError.fileReadNoSuchFile { previous = nil }
+        let previous = try load(in: installation)
+        let pairing = identity(for: coordinator, localID: record?.hostID, previous: previous)
+        let reference = previous?.storageReference(for: initial, repositoryID: repositoryID, pairing: pairing)
         let deployment = Self(initial: initial, repositoryID: repositoryID, coordinator: coordinator,
-                              pairing: identity(for: coordinator, localID: record?.hostID, previous: previous))
-        let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, installation: installation)
-        let reattaching = previous?.initial.path == initial.path && previous?.repositoryID == repositoryID &&
-            previous?.pairing == deployment.pairing
-        let storage = try VMStorage(initial: reattaching ? nil : initial, record: path)
+                              pairing: pairing, storageID: reference?.storageID, retiring: previous)
+        let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, storageID: deployment.storageID, installation: installation)
+        let storage = try reference?.storage(in: installation) ?? VMStorage(initial: initial, record: path)
         try storage.checkActive()
         guard storage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
         let image = try VMImage(root: storage.directory)
@@ -81,22 +132,18 @@ import XcodeRunnerVM
         let file = installation.hostRoot.appending(path: "public-vm.json")
         while !Task.isCancelled {
             do {
-                let data: Data
-                do { data = try Data(contentsOf: file) }
-                catch CocoaError.fileReadNoSuchFile {
+                guard let saved = try load(in: installation) else {
                     await waitForSetup(settings, file: file)
                     continue
                 }
-                let saved = try JSONDecoder().decode(Self.self, from: data)
                 try settings.management.restorePairingsIfNeeded()
                 let coordinator = settings.management.coordinator
                 guard coordinator?.id == saved.coordinator else {
                     throw HostSettingsError("The coordinator changed. Reattach the VM image to confirm the new pairing.")
                 }
-                let path = storageRecord(saved.initial, repositoryID: saved.repositoryID, pairing: saved.pairing, installation: installation)
-                let storage = try VMStorage(record: path)
+                let storage = try saved.imageReference.storage(in: installation)
                 try await VMImage.serve(storage: storage, repositoryID: saved.repositoryID, coordinator: coordinator,
-                                        pairing: saved.pairing, settings: settings)
+                                        pairing: saved.pairing, settings: settings, deployment: saved)
             } catch {
                 if Task.isCancelled { return }
                 settings.vmError = error.localizedDescription

@@ -165,20 +165,22 @@ import XcodeRunnerVM
         }
     }
 
-    package static func verify(_ image: VMImage) async throws {
+    package static func verify(_ image: VMImage, usingGuest: VMImage.UsingGuest = { operation in try await operation() }) async throws {
         for task in [VMTask.writeMarkers, .checkIsolation] {
-            try await withGuest(image: image, slot: 1) { wire, worker in
-                guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
-                try await worker.resumeForJob()
-                try await wire.send(task)
-                let runtimes: [String]
-                if case .checkIsolation = task { runtimes = worker.guest?.iOSRuntimes ?? [] }
-                else { runtimes = [] }
-                let usage = try await wire.result(simulatorCount: runtimes.count + (runtimes.isEmpty ? 0 : 1))
-                if !runtimes.isEmpty {
-                    print("Simulator tests passed on iOS \(runtimes.joined(separator: ", ")).")
+            try await usingGuest {
+                try await withGuest(image: image, slot: 1) { wire, worker in
+                    guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
+                    try await worker.resumeForJob()
+                    try await wire.send(task)
+                    let runtimes: [String]
+                    if case .checkIsolation = task { runtimes = worker.guest?.iOSRuntimes ?? [] }
+                    else { runtimes = [] }
+                    let usage = try await wire.result(simulatorCount: runtimes.count + (runtimes.isEmpty ? 0 : 1))
+                    if !runtimes.isEmpty {
+                        print("Simulator tests passed on iOS \(runtimes.joined(separator: ", ")).")
+                    }
+                    print("\(task) passed with \(usage.summary) cache hits.")
                 }
-                print("\(task) passed with \(usage.summary) cache hits.")
             }
         }
         print("Verified two sandboxed workers with no shared directories, default routes or inherited markers.")

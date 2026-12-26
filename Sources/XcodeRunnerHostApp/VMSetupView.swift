@@ -25,6 +25,7 @@ struct VMSetupRow: View {
                 LabeledContent("Image folder") { Text(directory).textSelection(.enabled) }
             }
         }
+        if let notice = status.notice { Text(notice).foregroundStyle(.secondary) }
     }
 }
 
@@ -145,7 +146,11 @@ private struct VMSetupSheet: View {
                             .toggleStyle(.checkbox)
                     }
                 } footer: {
-                    Text("Setup runs on \(model.mac.object) and verifies two isolated guests. Public jobs stay off until you choose a VM count and save.")
+                    if model.report?.vmReplacement != nil {
+                        Text("Setup runs on \(model.mac.object) and verifies two isolated guests using one VM slot. Other public jobs can continue until the image switches. Native jobs keep running, and the VM count and pause settings stay as configured.")
+                    } else {
+                        Text("Setup runs on \(model.mac.object) and verifies two isolated guests. Public jobs stay off until you choose a VM count and save.")
+                    }
                 }
             }
             .formStyle(.grouped)

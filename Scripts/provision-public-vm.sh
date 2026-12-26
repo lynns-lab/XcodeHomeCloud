@@ -2,6 +2,34 @@
 # Provision a fresh macOS installation. No account, source checkout or credential from the physical Mac is copied.
 set -euo pipefail
 umask 077
+
+# The checksum is from the actions/runner v2.339.0 release for macOS arm64.
+matches_release() {
+    [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
+}
+download_runner() {
+    local runner=$1 archive=actions-runner-osx-arm64-2.339.0.tar.gz
+    local cached="$HOME/Library/Application Support/XcodeRunnerKit.noindex/Downloads/$archive"
+    if [[ ! -f "$cached" ]] || ! cp "$cached" "$runner" || ! matches_release "$runner"; then
+        curl -q --connect-timeout 30 --max-time 900 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$runner" "https://github.com/actions/runner/releases/download/v2.339.0/$archive"
+    fi
+}
+require_runner() {
+    matches_release "$1" || {
+        echo "The Actions runner archive does not match the pinned release." >&2
+        return 1
+    }
+}
+# The host can download and verify this input before borrowing a shared VM slot.
+if [[ ${1:-} == --prepare-runner ]]; then
+    if [[ $# -ne 2 ]]; then echo "Usage: $0 --prepare-runner NEW_ARCHIVE" >&2; exit 2; fi
+    if [[ -e $2 || -L $2 ]]; then echo "Choose a new runner archive file." >&2; exit 2; fi
+    download_runner "$2"
+    require_runner "$2"
+    exit
+fi
+
 # Resolve only CoreSimulator's installed images on this Mac. The paired Mac supplies build IDs, never file paths.
 runtime_images() {
     python3 - "$@" <<'PYTHON'
@@ -33,6 +61,7 @@ for build in dict.fromkeys(sys.argv[2:]):
                 continue
             path = candidates[0]
         if path.is_file() and path.suffix == ".dmg":
+            path = path.resolve()
             size += path.stat().st_size
             if sys.argv[1] == "--paths":
                 print(build, path, sep="\t")
@@ -47,16 +76,55 @@ if [[ ${1:-} == --check-runtimes ]]; then
     runtime_images "$@"
     exit
 fi
-if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
-    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
-    exit 2
+prepare_inputs() {
+    local app=$1
+    runner=$2
+    shift 2
+    if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
+    if [[ $runner == --download-runner ]]; then
+        runner="$temporary/actions-runner-osx-arm64-2.339.0.tar.gz"
+        download_runner "$runner"
+    fi
+    require_runner "$runner"
+    ditto "$app" "$temporary/XcodeHomeRunner.app"
+    codesign --verify --strict "$temporary/XcodeHomeRunner.app"
+}
+if [[ ${1:-} == --prepare-provision ]]; then
+    if [[ $# -lt 4 ]]; then echo "Usage: $0 --prepare-provision NEW_STAGING APP RUNNER [IOS_BUILD ...]" >&2; exit 2; fi
+    temporary=$2
+    if [[ -e "$temporary" || -L "$temporary" ]]; then echo "Choose a new provisioning directory." >&2; exit 2; fi
+    mkdir -m 700 "$temporary"
+    shift 2
+    prepare_inputs "$@"
+    exit
 fi
-scripts=$(cd "$(dirname "$0")" && pwd)
-image=$(cd "$1" && pwd)
-tools=$2
-app=$(cd "$3" && pwd)
-runner=$4
+app=
+if [[ ${1:-} == --use-prepared ]]; then
+    if [[ $# -lt 6 || $6 != --accept-guest-xcode-license ]]; then
+        echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif RUNNER.tar.gz --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
+        exit 2
+    fi
+    inputs=$2
+    image=$(cd "$3" && pwd)
+    tools=$4
+    runner=$5
+    shift 6
+else
+    if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
+        echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
+        exit 2
+    fi
+    image=$(cd "$1" && pwd)
+    tools=$2
+    app=$(cd "$3" && pwd)
+    runner=$4
+    shift 5
+    # The positional interface prepares inputs and launches the guest in the same invocation.
+    # Hosted setup invokes these phases separately so only the latter holds shared guest capacity.
+fi
 temporary=$(mktemp -d)
+if [[ -n "$app" ]]; then inputs=$temporary; fi
+scripts=$(cd "$(dirname "$0")" && pwd)
 guest_pid=
 cleanup() {
     trap '' TERM
@@ -68,35 +136,27 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
-shift 5
 macos_license=
 if [[ ${1:-} == --accept-guest-macos-license ]]; then
     macos_license=$1
     shift
 fi
-if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
-# The checksum is from the actions/runner v2.339.0 release for macOS arm64.
-matches_release() {
-    [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
-}
-if [[ $runner == --download-runner ]]; then
-    archive=actions-runner-osx-arm64-2.339.0.tar.gz
-    runner="$temporary/$archive"
-    cached="$HOME/Library/Application Support/XcodeRunnerKit.noindex/Downloads/$archive"
-    if [[ ! -f "$cached" ]] || ! cp "$cached" "$runner" || ! matches_release "$runner"; then
-        curl -q --connect-timeout 30 --max-time 900 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --output "$runner" "https://github.com/actions/runner/releases/download/v2.339.0/$archive"
+if [[ -n ${app:-} ]]; then
+    prepare_inputs "$app" "$runner" "$@"
+else
+    require_runner "$runner"
+    codesign --verify --strict "$inputs/XcodeHomeRunner.app"
+    if (( $# )); then
+        cp "$inputs/runtimes" "$temporary/runtimes"
+        if [[ ! -s "$temporary/runtimes" ]] || ! cmp -s <(cut -f1 "$temporary/runtimes" | sort -u) <(printf '%s\n' "$@" | sort -u); then
+            echo "The prepared iOS Simulator builds do not match the requested builds." >&2
+            exit 1
+        fi
     fi
 fi
-matches_release "$runner" || {
-    echo "The Actions runner archive does not match the pinned release." >&2
-    exit 1
-}
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
-ditto "$app" "$temporary/XcodeHomeRunner.app"
-codesign --verify --strict "$temporary/XcodeHomeRunner.app"
-cli="$temporary/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
+cli="$inputs/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
 openssl rand -hex 24 >"$temporary/password"
 cat >"$temporary/ask" <<'ASK'
 #!/bin/bash
@@ -119,7 +179,7 @@ address=$(python3 "$scripts/public-guest-address.py" "$image/BootstrapMAC")
 guest() {
     SSH_ASKPASS="$temporary/ask" SSH_ASKPASS_REQUIRE=force DISPLAY=local \
         ssh -F /dev/null -T -o IdentityAgent=none -o PubkeyAuthentication=no -o ForwardAgent=no \
-        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$temporary/known_hosts" \
+        -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=\"$temporary/known_hosts\"" \
         -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 -o ServerAliveInterval=30 -o LogLevel=ERROR "builder@$address" "$@"
 }
 guest 'test "$(id -un)" = builder && test "$(sysctl -n kern.hv_vmm_present)" = 1 && test -d /Volumes/XHRTrustedTools/Xcode.app' </dev/null
@@ -154,7 +214,7 @@ guest 'mkdir actions-runner && tar -xzf - -C actions-runner' <"$runner"
 COPYFILE_DISABLE=1 tar -cf - -C "$temporary" agent.plist clock.plist \
     -C "$scripts" setup-public-guest.sh \
     -C "$fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
-    -C "$temporary" XcodeHomeRunner.app | guest 'tar -xf -'
+    -C "$inputs" XcodeHomeRunner.app | guest 'tar -xf -'
 guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
 if [[ -s "$temporary/runtimes" ]]; then
     while IFS=$'\t' read -r build dmg; do

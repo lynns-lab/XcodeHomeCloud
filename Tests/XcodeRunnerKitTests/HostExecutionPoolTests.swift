@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import XcodeRunnerKit
 
@@ -75,6 +76,115 @@ struct HostExecutionPoolTests {
         let native = try #require(try await pool.reserve(waiter))
         try await native.withDescriptor { _ in }
         #expect(try await pool.excessVMs().isEmpty)
+    }
+
+    @Test func imageVerificationKeepsNativeJobsAndProtectsItsGuestWhilePublicJobsAreOff() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 0, shareSimulatorSlots: true))
+        let native = try #require(try await pool.reserveAvailableSlot())
+        let before = try pool.configuration()
+        var verification = try await pool.reserveVMForMaintenance(1)
+        #expect(verification != nil)
+        #expect(try await pool.reserveVMForMaintenance(1) == nil)
+        #expect(try await pool.reserveVMForMaintenance(2) == nil)
+        #expect(try await pool.reserveVM(1, forJob: false) == nil)
+        #expect(try await pool.reserveAvailableSlot() == nil)
+        #expect(try await pool.excessVMs().isEmpty)
+        try await native.withDescriptor { _ in
+            let status = try await pool.status()
+            #expect(status?.activeJobCount == 1)
+            #expect(status?.sharedVMJobs == 1)
+        }
+        #expect(try pool.configuration() == before)
+        verification = nil
+        try await pool.withSlot {
+            try await pool.withSlot {}
+        }
+        #expect(try pool.configuration()?.vmCount == 0)
+    }
+
+    @Test func imageVerificationLeavesSharedCapacityForAlreadyQueuedSimulatorJobs() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 0, shareSimulatorSlots: true))
+        var verification = try await pool.reserveVMForMaintenance(1)
+        #expect(verification != nil)
+        let waiting = try await pool.enqueue(requestedAt: .now)
+        #expect(try await pool.reserve(waiting) == nil)
+        verification = nil
+        // A second physical guest must not take the free capacity before this existing request can poll.
+        #expect(try await pool.reserveVMForMaintenance(1) == nil)
+        try await pool.withSlotDescriptor(waiting: waiting) { _ in
+            let competing = try await pool.reserveVMForMaintenance(1)
+            #expect(competing == nil)
+        }
+        // An eligible waiter uses only its share; it does not disable spare maintenance capacity.
+        try await pool.configure(maximumConcurrentJobs: 3)
+        let next = try await pool.enqueue(requestedAt: .now)
+        defer { withExtendedLifetime(next) {} }
+        let spare = try await pool.reserveVMForMaintenance(1)
+        #expect(spare != nil)
+    }
+
+    @Test func imageVerificationRefusesDisabledSharingAndObservesLiveLimitChanges() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 2, shareSimulatorSlots: true))
+        #expect(throws: HostExecutionPool.ConfigurationError.self) { try pool.configurationForVMMaintenance() }
+        await #expect(throws: HostExecutionPool.ConfigurationError.self) { try await pool.reserveVMForMaintenance(1) }
+        try await pool.configure(maximumConcurrentJobs: 1)
+        #expect(try pool.configurationForVMMaintenance().maximumConcurrentJobs == 1)
+        var verification = try await pool.reserveVMForMaintenance(1)
+        #expect(verification != nil)
+        try await pool.configure(maximumConcurrentJobs: 0)
+        #expect(try await pool.reserveAvailableSlot() == nil)
+        verification = nil
+        await #expect(throws: HostExecutionPool.ConfigurationError.self) { try await pool.reserveVMForMaintenance(1) }
+        #expect(try pool.configuration()?.maximumConcurrentJobs == 0)
+        #expect(try pool.configuration()?.vmCount == 2)
+
+        try await pool.configure(maximumConcurrentJobs: 1)
+        var oldGuest = try await pool.reserveVM(1, forJob: false)
+        #expect(oldGuest != nil)
+        defer { withExtendedLifetime(oldGuest) {} }
+        let requested = Mutex((valid: true, checks: 0))
+        let protected = AsyncStream<Void>.makeStream()
+        defer { protected.continuation.finish() }
+        let waiting = Task {
+            try await pool.reserveVMForMaintenance(1, whileRequested: {
+                requested.withLock { state in
+                    state.checks += 1
+                    if state.checks == 2 { protected.continuation.yield() }
+                    return state.valid
+                }
+            })
+        }
+        defer { waiting.cancel() }
+        for await _ in protected.stream { break }
+        requested.withLock { $0.valid = false }
+        #expect(try await waiting.value == nil)
+        #expect(oldGuest != nil)
+        // Invalidation returns without retiring the old guest. Normal admission waits for actual kernel lock release.
+        oldGuest = nil
+        try await pool.withSlot {
+            let status = try await pool.status()
+            #expect(status?.sharedVMJobs == 0)
+        }
+    }
+
+    @Test func protectedVMCapacityCannotBeTakenByAnotherWarmGuest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2, shareSimulatorSlots: true))
+        let pending = try #require(try await pool.reserveVM(2, forJob: true))
+        defer { withExtendedLifetime(pending) {} }
+        #expect(try await pool.reserveVM(1, forJob: false) == nil)
+        #expect(try await pool.reserveAvailableSlot() == nil)
     }
 
     @Test func concurrentPartialUpdatesPreserveBothSettings() async throws {
