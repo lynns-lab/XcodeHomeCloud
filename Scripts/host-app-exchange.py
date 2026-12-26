@@ -1,4 +1,5 @@
-"""Keep the original app entry in its staging slot until the replacement is verified."""
+"""Exchange staged host apps and preserve their original installation configuration."""
+import base64
 import ctypes
 from enum import Enum
 import json
@@ -8,9 +9,124 @@ import sys
 import uuid
 
 
+def snapshot_file(path, required=False):
+    try:
+        with path.open("rb") as file:
+            contents = file.read(), os.fstat(file.fileno()).st_mode & 0o777
+    except FileNotFoundError:
+        if required:
+            raise
+        return None
+    return contents
+
+
+def restore_file(path, contents):
+    if contents is None:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return
+        path.unlink()
+    else:
+        data, mode = contents
+        try:
+            if path.read_bytes() == data and path.stat().st_mode & 0o777 == mode:
+                return
+        except FileNotFoundError:
+            pass
+        # The installer writes existing plists in place. Keep their ownership, ACLs and hard links too.
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, mode)
+        with os.fdopen(descriptor, "wb") as file:
+            if os.fstat(file.fileno()).st_mode & 0o777 != mode:
+                os.fchmod(file.fileno(), mode)
+            file.write(data)
+            file.truncate()
+
+
+def restore_link(path, target):
+    if target is None:
+        path.unlink(missing_ok=True)
+        return
+    if path.is_symlink() and os.readlink(path) == target:
+        return
+    pending = path.with_name(".host-update-cli-" + str(uuid.uuid4()))
+    pending.symlink_to(target)
+    try:
+        os.replace(pending, path)
+    except BaseException as error:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError as cleanup:
+            raise RuntimeError(f"Restoring {path} failed: {error}. Removing {pending} also failed: {cleanup}") from error
+        raise
+
+
+def restore_configuration(saved_files, link, old_link):
+    failures = []
+    for path, contents in saved_files.items():
+        try:
+            restore_file(path, contents)
+        except OSError as error:
+            failures.append(f"{path}: {error}")
+    try:
+        restore_link(link, old_link)
+    except (OSError, RuntimeError) as error:
+        failures.append(f"{link}: {error}")
+    if failures:
+        raise RuntimeError("Could not restore host configuration: " + "; ".join(failures))
+
+
 def identity(path):
     entry = path.lstat()
     return entry.st_dev, entry.st_ino
+
+
+def snapshot_installation(installed, stage, root):
+    agents = Path.home() / "Library/LaunchAgents"
+    paths = [agents / "lynnpd.xcodehomerunner.plist", agents / "dev.lynnswap.XcodeRunnerKit.awake.plist"]
+    files = {}
+    for path in paths:
+        path = path.resolve()
+        saved = snapshot_file(path)
+        files[str(path)] = [base64.b64encode(saved[0]).decode(), saved[1]] if saved is not None else None
+    link = root / "bin/xcode-runner"
+    try:
+        target = os.readlink(link)
+    except FileNotFoundError:
+        target = None
+    record = {"installed": str(installed), "original": identity(installed) if os.path.lexists(installed) else None,
+              "candidate": identity(stage), "originalTarget": str(installed.resolve()) if installed.exists() else None,
+              "files": files, "link": str(link), "target": target}
+    receipt = stage.parent / "installation.json"
+    descriptor = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            json.dump(record, file)
+    except BaseException as error:
+        try:
+            receipt.unlink(missing_ok=True)
+        except OSError as cleanup:
+            raise RuntimeError(f"Saving the installation receipt failed: {error}. Removing {receipt} also failed: {cleanup}") from error
+        raise
+    return record
+
+
+def configuration_from_receipt(record):
+    files = {Path(path): (base64.b64decode(saved[0]), saved[1]) if saved is not None else None
+             for path, saved in record["files"].items()}
+    return files, Path(record["link"]), record["target"]
+
+
+def restore_prepared_configuration(record):
+    installed = Path(record["installed"])
+    current = identity(installed) if os.path.lexists(installed) else None
+    if current == tuple(record["candidate"]):
+        return ExchangeState.EXCHANGED
+    original = tuple(record["original"]) if record["original"] is not None else None
+    if current != original:
+        raise RuntimeError("The installed app entry changed; keep its installation receipt for recovery.")
+    restore_configuration(*configuration_from_receipt(record))
+    return ExchangeState.PREPARED
 
 
 def exchange(left, right):
@@ -67,7 +183,13 @@ def retain_previous(stage, previous, original_target):
 
 
 def main(operation, *arguments):
-    if operation == "exchange":
+    if operation == "snapshot":
+        snapshot_installation(*map(Path, arguments))
+    elif operation == "restore-prepared-configuration":
+        print(restore_prepared_configuration(json.loads(Path(arguments[0]).read_text())).value)
+    elif operation == "restore-configuration":
+        restore_configuration(*configuration_from_receipt(json.loads(Path(arguments[0]).read_text())))
+    elif operation == "exchange":
         stage, installed = map(Path, arguments)
         if os.path.lexists(installed):
             exchange(stage, installed)

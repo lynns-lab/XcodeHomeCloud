@@ -325,62 +325,6 @@ def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False, report
         time.sleep(0.25)
 
 
-def restore_file(path, contents):
-    if contents is None:
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return
-        path.unlink()
-    else:
-        data, mode = contents
-        try:
-            if path.read_bytes() == data and path.stat().st_mode & 0o777 == mode:
-                return
-        except FileNotFoundError:
-            pass
-        # The installer writes existing plists in place. Keep their ownership, ACLs and hard links too.
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, mode)
-        with os.fdopen(descriptor, "wb") as file:
-            if os.fstat(file.fileno()).st_mode & 0o777 != mode:
-                os.fchmod(file.fileno(), mode)
-            file.write(data)
-            file.truncate()
-
-
-def restore_link(path, target):
-    if target is None:
-        path.unlink(missing_ok=True)
-        return
-    if path.is_symlink() and os.readlink(path) == target:
-        return
-    pending = path.with_name(".host-update-cli-" + str(uuid.uuid4()))
-    pending.symlink_to(target)
-    try:
-        os.replace(pending, path)
-    except BaseException as error:
-        try:
-            pending.unlink(missing_ok=True)
-        except OSError as cleanup:
-            raise RuntimeError(f"Restoring {path} failed: {error}. Removing {pending} also failed: {cleanup}") from error
-        raise
-
-
-def restore_configuration(saved_files, link, old_link):
-    failures = []
-    for path, contents in saved_files.items():
-        try:
-            restore_file(path, contents)
-        except OSError as error:
-            failures.append(f"{path}: {error}")
-    try:
-        restore_link(link, old_link)
-    except (OSError, RuntimeError) as error:
-        failures.append(f"{link}: {error}")
-    if failures:
-        raise RuntimeError("Could not restore host configuration: " + "; ".join(failures))
-
-
 def candidate_recovery_location(paths, inode):
     for path in paths:
         if path is None:
@@ -426,20 +370,11 @@ def agent_loaded(service):
     return True
 
 
-def snapshot_file(path, required=False):
+def rollback_agent(plist, installed, contents):
     try:
-        with path.open("rb") as file:
-            contents = file.read(), os.fstat(file.fileno()).st_mode & 0o777
-    except FileNotFoundError:
-        if required:
-            raise
-        return None
-    return contents
-
-
-def rollback_agent(plist, installed):
-    try:
-        contents, mode = snapshot_file(plist, required=True)
+        if contents is None:
+            raise ValueError("The installed host LaunchAgent is missing.")
+        contents, mode = contents
         agent = plistlib.loads(contents)
     except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as error:
         raise ValueError(f"Restore the installed host LaunchAgent at {plist} before updating: {error}") from error
@@ -513,31 +448,26 @@ def update(source, connection=None):
         with staged_app(installer, source, may_remove=lambda: phase.may_remove_stage) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
-            candidate_entry = stage.lstat()
-            candidate_inode = candidate_entry.st_ino
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
                 raise ValueError("The staged app changed during preparation.")
             setup = stage / "Contents/Resources/HostSetup"
             installer = setup / "install-runner-host.sh"
             stop_script = (setup / "stop-runner-service.py").read_text()
             exchange_script = (setup / "host-app-exchange.py").read_text()
+            installation_tools = {"__name__": "host_installation"}
+            exec(exchange_script, installation_tools)
             previous = applications / "XcodeHomeRunner.previous.app"
             domain = f"gui/{os.getuid()}"
             plist = Path.home() / f"Library/LaunchAgents/{IDENTIFIER}.plist"
             awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
             awake_service = f"{domain}/dev.lynnswap.XcodeRunnerKit.awake"
             awake_was_loaded = agent_loaded(awake_service)
-            rollback_plist = plist.resolve()
-            rollback_awake_plist = awake_plist.resolve()
-            saved_files = {rollback_plist: rollback_agent(rollback_plist, installed),
-                           rollback_awake_plist: snapshot_file(rollback_awake_plist)}
-            link = root / "bin/xcode-runner"
-            try:
-                old_link = os.readlink(link)
-            except FileNotFoundError:
-                old_link = None
-            original_entry = installed.lstat()
-            original_target = installed.resolve(strict=True)
+            receipt = installation_tools["snapshot_installation"](installed, stage, root)
+            saved_files, link, old_link = installation_tools["configuration_from_receipt"](receipt)
+            rollback_agent(plist.resolve(), installed, saved_files[plist.resolve()])
+            original_entry, candidate_entry = receipt["original"], receipt["candidate"]
+            candidate_inode = candidate_entry[1]
+            original_target = Path(receipt["originalTarget"])
             hold = None
             phase = UpdatePhase.PREPARED
             update_id = str(uuid.uuid4())
@@ -606,8 +536,8 @@ def update(source, connection=None):
                     if phase.requires_rollback:
                         phase = UpdatePhase.RESTORING
                         try:
-                            exchange_arguments = [str(stage), str(installed), json.dumps([original_entry.st_dev, original_entry.st_ino]),
-                                                  json.dumps([candidate_entry.st_dev, candidate_entry.st_ino])]
+                            exchange_arguments = [str(stage), str(installed), json.dumps(original_entry),
+                                                  json.dumps(candidate_entry)]
                             exchanged = json.loads(run_update_process(["/usr/bin/python3", "-c", exchange_script, "state", *exchange_arguments],
                                                                       capture_output=True, pass_fds=protected_fds).stdout)
                             if exchanged == "exchanged":
@@ -616,7 +546,7 @@ def update(source, connection=None):
                                 run_update_process(["/usr/bin/python3", "-c", exchange_script, "restore", *exchange_arguments], pass_fds=protected_fds)
                             elif exchanged != "prepared":
                                 raise ValueError("The app exchange returned an unknown recovery state.")
-                            restore_configuration(saved_files, link, old_link)
+                            installation_tools["restore_configuration"](saved_files, link, old_link)
                             if exchanged == "exchanged" and not awake_was_loaded:
                                 result = run_update_process(["/bin/launchctl", "bootout", awake_service], check=False, pass_fds=protected_fds)
                                 if result.returncode != 0 and agent_loaded(awake_service):
@@ -642,7 +572,7 @@ def update(source, connection=None):
                         raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
                     if phase == UpdatePhase.PREPARED:
                         try:
-                            restore_configuration(saved_files, link, old_link)
+                            installation_tools["restore_configuration"](saved_files, link, old_link)
                         except (OSError, RuntimeError) as restoration:
                             phase = UpdatePhase.RECOVERY_REQUIRED
                             raise RuntimeError(f"Preparing the host update failed: {error}. Restoring its settings also failed: {restoration}. "

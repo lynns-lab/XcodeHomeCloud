@@ -425,6 +425,11 @@ def check_host_update():
                 if scenario == "prepareRestoreFailure":
                     assert "Restoring its settings also failed" in str(failure)
                     assert os.readlink(link) == old_link and not awake_plist.exists()
+                    receipt = stage.parent / "installation.json"
+                    saved_files, saved_link, saved_target = app_exchange["configuration_from_receipt"](json.loads(receipt.read_text()))
+                    assert saved_files[plist.resolve()][0] == old_plist
+                    assert saved_link == link and saved_target == old_link
+                    assert receipt.stat().st_mode & 0o777 == 0o600
 
             elif scenario == "activationBeforeExchange":
                 assert "stop" not in events and "bootstrap" not in events and service_loaded
@@ -500,7 +505,7 @@ def check_host_update():
         path = Path(temporary) / "agent.plist"
         path.write_bytes(b"unchanged")
         path.chmod(0o400)
-        receiver["restore_file"](path, (b"unchanged", 0o400))
+        app_exchange["restore_file"](path, (b"unchanged", 0o400))
         assert path.read_bytes() == b"unchanged" and path.stat().st_mode & 0o777 == 0o400
 
     with tempfile.TemporaryDirectory(prefix="Invalid host staging ") as temporary:
@@ -1846,9 +1851,11 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     tools.mkdir()
     launchctl_log = root / "launchctl.log"
     fake_launchctl = ('echo "$*" >> "$LAUNCHCTL_LOG"\n'
+                      'if [[ "$1" == bootout ]]; then printf "%s" "$2" > "$LAUNCHCTL_STATE"; fi\n'
+                      'if [[ "$1" == bootstrap ]]; then rm -f "$LAUNCHCTL_STATE"; fi\n'
                       'if [[ "$1" == bootstrap && -n "${FREEZE_STAGE:-}" ]]; then chmod 500 "$FREEZE_STAGE"; fi\n'
                       'if [[ "$1" == bootout && -n "$NEXT_STORAGE" ]]; then printf "%s" "$NEXT_STORAGE" > "$STORAGE_RECORD"; fi\n'
-                      'if [[ "$1" == print ]]; then [[ "$2" == */"${ACTIVE_SERVICE:-}" ]]; fi')
+                      'if [[ "$1" == print ]]; then stopped=; if [[ -f "$LAUNCHCTL_STATE" ]]; then read -r stopped < "$LAUNCHCTL_STATE"; fi; [[ "$2" == */"${ACTIVE_SERVICE:-}" && "$stopped" != "$2" ]]; fi')
     for name, body in {"codesign": "exit 0", "launchctl": fake_launchctl}.items():
         tool = tools / name
         tool.write_text("#!/bin/bash\n" + body + "\n")
@@ -1858,7 +1865,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     setup.mkdir(parents=True)
     (setup / "install-github-runner.sh").write_text("first setup script")
     env = {**os.environ, "HOME": str(home), "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-           "LAUNCHCTL_LOG": str(launchctl_log)}
+           "LAUNCHCTL_LOG": str(launchctl_log), "LAUNCHCTL_STATE": str(root / "launchctl.state")}
     runners = home / "Library/XcodeRunnerKit.noindex/runners"
     host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
@@ -2000,7 +2007,6 @@ exit 0
             assert launchctl_log.read_bytes() == before_prepare
     finally:
         codesign.write_bytes(saved_codesign)
-    receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     for failing_target in ("host", "link"):
         changed_host = plistlib.loads(stable_host)
         changed_host["ThrottleInterval"] = 99
@@ -2014,7 +2020,7 @@ exit 0
             cli_link.unlink()
             cli_link.symlink_to(root / "old-cli")
             cli_link.parent.chmod(0o500)
-        saved_files = {path: receiver["snapshot_file"](path) for path in (host_plist, awake_plist)}
+        saved_files = {path: app_exchange["snapshot_file"](path) for path in (host_plist, awake_plist)}
         old_link = os.readlink(cli_link)
         try:
             failure = subprocess.run(prepare, env=env, capture_output=True, text=True, timeout=HANG_LIMIT)
@@ -2022,7 +2028,7 @@ exit 0
             assert launchctl_log.read_bytes() == before_prepare, "Failed preparation stopped the live service"
             assert Path(staged).exists(), "Failed preparation removed the candidate before recovery"
             assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
-            receiver["restore_configuration"](saved_files, cli_link, old_link)
+            app_exchange["restore_configuration"](saved_files, cli_link, old_link)
             assert all(path.read_bytes() == saved[0] for path, saved in saved_files.items())
             assert os.readlink(cli_link) == old_link
         finally:
@@ -2086,11 +2092,27 @@ exit 0
     nearly_matching.mkdir()
     new_storage = root / "Migrated storage\n"
     new_storage.mkdir()
+    original_host = plistlib.loads(host_plist.read_bytes())
+    original_host["EnvironmentVariables"] = {"INSTALLER_TEST_MARKER": "original"}
+    host_plist.write_bytes(plistlib.dumps(original_host))
+    host_plist.chmod(0o640)
+    original_awake = plistlib.loads(awake_plist.read_bytes())
+    original_awake["RunAtLoad"] = False
+    awake_plist.write_bytes(plistlib.dumps(original_awake))
+    awake_plist.chmod(0o604)
+    cli_link.unlink()
+    cli_link.symlink_to(root / "original CLI")
+    original_configuration = {path: app_exchange["snapshot_file"](path) for path in (host_plist, awake_plist)}
+    original_cli = os.readlink(cli_link)
+    stages_before = set(applications.glob(".runner-host.*"))
     failure = subprocess.run(command + [old_storage], capture_output=True, timeout=HANG_LIMIT,
                              env={**env, "ACTIVE_SERVICE": "lynnpd.xcodehomerunner",
                                   "STORAGE_RECORD": str(record), "NEXT_STORAGE": str(new_storage.resolve())})
     assert failure.returncode != 0
     assert record.read_text() == str(new_storage.resolve())
+    assert all(app_exchange["snapshot_file"](path) == saved for path, saved in original_configuration.items())
+    assert os.readlink(cli_link) == original_cli
+    assert set(applications.glob(".runner-host.*")) == stages_before
     calls = launchctl_log.read_text().splitlines()
     assert f"bootout gui/{os.getuid()}/lynnpd.xcodehomerunner" in calls
     assert calls[-1] == f"bootstrap gui/{os.getuid()} {home}/Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
@@ -2113,6 +2135,11 @@ exit 0
         assert app_exchange["identity"](installed_app) == candidate_entry
         assert app_exchange["identity"](Path(staged)) == original_entry
         assert app_exchange["identity"](previous_app) == previous_entry
+        receipt = Path(staged).parent / "installation.json"
+        saved_files, saved_link, saved_target = app_exchange["configuration_from_receipt"](json.loads(receipt.read_text()))
+        assert saved_files == {path.resolve(): saved for path, saved in original_configuration.items()}
+        assert saved_link.parent.samefile(cli_link.parent) and saved_link.name == cli_link.name
+        assert saved_target == original_cli and receipt.stat().st_mode & 0o777 == 0o600
         assert f"bootstrap gui/{os.getuid()} {host_plist}" in launchctl_log.read_text().splitlines()
     finally:
         Path(staged).parent.chmod(0o700)

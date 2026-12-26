@@ -144,6 +144,49 @@ fi
 # Prepare actual settings while the current service and app are still in place.
 # --stage-only and the existing --install-staged retain their initial-rollout behavior.
 app_exchange_script=$(cat "$script_directory/host-app-exchange.py")
+if [[ "$mode" == install || "$mode" == prepared ]]; then
+    receipt="$staging/installation.json"
+    python3 -c "$app_exchange_script" snapshot "$app" "$staging/XcodeHomeRunner.app" "$host_root"
+    finish_installation() {
+        local status=$? outcome
+        trap - EXIT
+        trap '' INT TERM HUP
+        if [[ "$status" -ne 0 ]]; then
+            if outcome=$(python3 -c "$app_exchange_script" restore-prepared-configuration "$receipt"); then
+                case "$outcome" in
+                    prepared)
+                        if [[ "$reloaded" -eq 1 ]]; then
+                            if ! launchctl print "$domain/$identifier" >/dev/null 2>&1; then
+                                if python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" "${ownership_locks[@]}" &&
+                                   bootstrap_host "$HOME/Library/LaunchAgents/$identifier.plist" 1; then :; else
+                                    echo "Installation failed (exit $status), and the original service could not restart. Keep $staging and $receipt for recovery." >&2
+                                    exit 1
+                                fi
+                            fi
+                        fi
+                        if ! rm "$receipt"; then
+                            echo "The original configuration was restored, but $receipt could not be removed." >&2
+                            exit 1
+                        fi
+                        if [[ "$mode" == install ]]; then rm -rf "$staging"; fi
+                        ;;
+                    exchanged)
+                        echo "The replacement app is selected; keep $staging and its original configuration at $receipt. Inspect the service before retrying." >&2
+                        ;;
+                    *)
+                        echo "Installation recovery returned an unknown state. Keep $staging and $receipt." >&2
+                        exit 1
+                        ;;
+                esac
+            else
+                echo "Installation failed (exit $status), and configuration recovery also failed. Keep $staging and $receipt." >&2
+                exit 1
+            fi
+        fi
+        exit "$status"
+    }
+    trap finish_installation EXIT
+fi
 if [[ "$mode" != activate ]]; then
 python3 - "$app" "$host_root" <<'PY'
 from pathlib import Path
@@ -214,8 +257,8 @@ PY
 fi
 if [[ "$mode" == prepare ]]; then exit 0; fi
 if launchctl print "$domain/$identifier" >/dev/null 2>&1; then
-    python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" "${ownership_locks[@]}"
     reloaded=1
+    python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" "${ownership_locks[@]}"
 fi
 if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
     # A migration may have committed right before the old service stopped.
@@ -223,15 +266,10 @@ if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
         :
     else
         status=$?
-        if [[ "$reloaded" -eq 1 ]]; then
-            bootstrap_host "$HOME/Library/LaunchAgents/$identifier.plist" 1 ||
-                echo "Storage validation failed and the previous service could not be restarted." >&2
-        fi
         exit "$status"
     fi
 fi
 # Keep both entries until startup is verified. In update mode the receiver owns this staging slot.
-trap - EXIT
 python3 -c "$app_exchange_script" exchange "$staging/XcodeHomeRunner.app" "$app"
 
 awake="$domain/dev.lynnswap.XcodeRunnerKit.awake"
@@ -255,4 +293,5 @@ if [[ "$mode" != activate ]]; then
     fi
     rm -rf "$staging"
 fi
+trap - EXIT
 printf 'Installed %s; service %s/%s\n'  "$app" "$domain" "$identifier"
