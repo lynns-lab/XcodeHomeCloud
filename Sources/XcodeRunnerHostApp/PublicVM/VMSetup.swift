@@ -334,9 +334,14 @@ extension VMDeployment {
             let retained = controls.replacement.reservedSlot.flatMap { $0 <= capacity ? $0 : nil }
             let number = retained ?? controls.slotForImageReplacement(upTo: capacity)
             controls.replacement.reserve(number)
-            try await controls.replacement.waitForParkedSlot { number <= controls.replacementSlotCapacity }
+            try await controls.replacement.waitForParkedSlot {
+                settings.management.coordinator == coordinator && !controls.incompatibleCoordinator && number <= controls.replacementSlotCapacity
+            }
             let outcome = try await withGuestCapacity(in: settings, number: number,
-                                                      acceptsSlot: { number <= (try replacementSlotCapacity(in: settings, controls: controls)) },
+                                                      acceptsSlot: {
+                                                          guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
+                                                          return number <= (try replacementSlotCapacity(in: settings, controls: controls))
+                                                      },
                                                       memoryPressure: memoryPressure, operation: operation)
             if outcome == .performed { return }
         }
@@ -442,6 +447,7 @@ extension VMDeployment {
         let directory = storage.directory
         let tools = directory.appending(path: "Tools.asif")
         let runner = directory.appending(path: "ActionsRunner.tar.gz")
+        let provisioning = directory.appending(path: "Provision-\(UUID())")
         let app = Bundle.main.bundleURL
         let scripts = app.appending(path: "Contents/Resources/HostSetup")
         func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
@@ -487,6 +493,12 @@ extension VMDeployment {
         try await VMImage.withCleanup {
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
+            settings.vmSetup?.step = "Preparing the app and iOS Simulator inputs for provisioning"
+            try await run(.path("/usr/bin/env"), [
+                "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
+                scripts.appending(path: "provision-public-vm.sh").path,
+                "--prepare-provision", provisioning.path, app.path, runner.path
+            ] + builds)
             if let restore {
                 try await install(restore, runtimeBytes: bytes)
             } else {
@@ -518,13 +530,13 @@ extension VMDeployment {
                 try await run(.path("/usr/bin/env"), [
                     "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                     scripts.appending(path: "provision-public-vm.sh").path,
-                    directory.path, tools.path, app.path, runner.path, "--accept-guest-xcode-license"
-                ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
+                    "--use-prepared", provisioning.path, directory.path, tools.path, "--accept-guest-xcode-license"
+                ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []))
             }
         } cleanup: {
             try storage.checkActive()
             var errors = [String]()
-            for file in [tools, runner] {
+            for file in [tools, runner, provisioning] {
                 do { try FileManager.default.removeItem(at: file) }
                 catch CocoaError.fileNoSuchFile {}
                 catch { errors.append("\(file.lastPathComponent): \(error.localizedDescription)") }

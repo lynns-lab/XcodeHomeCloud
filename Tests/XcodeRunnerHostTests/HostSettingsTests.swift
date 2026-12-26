@@ -583,6 +583,53 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
+    @Test(arguments: [false, true])
+    func imageReplacementRejectsUnpairingWhileWaitingForGuestAdmission(_ parked: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), coordinator: pairing)))
+        let management = HostManagement(store: store, name: "Runner", advertises: false)
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root), management: management)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 1
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
+        let native = try #require(try await host.pool.reserveAvailableSlot())
+        defer { withExtendedLifetime(native) {} }
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 1)
+        controls.replacement.begin()
+        defer { controls.replacement.end() }
+        let worker = Task {
+            if parked {
+                try await waitForObservation { controls.replacement.reservedSlot == 1 }
+                try await controls.replacement.park(1)
+            }
+        }
+        defer { worker.cancel() }
+        var pressureChecked = false
+        var admitted = false
+        let verification = Task {
+            try await VMDeployment.withReplacementGuest(in: host, controls: controls, coordinator: pairing,
+                                                         memoryPressure: { pressureChecked = true; return 0 }) {
+                admitted = true
+            }
+        }
+        defer { verification.cancel() }
+        try await waitForObservation { controls.replacement.reservedSlot == 1 }
+        await management.stopManagement()
+        #expect(management.coordinator == nil)
+        await #expect(throws: HostLinkError.self) { try await verification.value }
+        #expect(!admitted)
+        #expect(!pressureChecked)
+        #expect(try host.pool.configuration()?.vmCount == 1)
+        controls.replacement.end()
+        worker.cancel()
+        _ = await worker.result
+    }
+
+    @available(macOS 27, *)
     @Test func guestCapacityReturnsSharedSlotsBetweenOperationsAndAfterFailure() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

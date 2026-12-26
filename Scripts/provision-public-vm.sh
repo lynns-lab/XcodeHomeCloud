@@ -75,16 +75,53 @@ if [[ ${1:-} == --check-runtimes ]]; then
     runtime_images "$@"
     exit
 fi
-if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
-    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
-    exit 2
+prepare_inputs() {
+    local app=$1 runner=$2
+    shift 2
+    if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
+    if [[ $runner == --download-runner ]]; then
+        runner="$temporary/actions-runner-osx-arm64-2.339.0.tar.gz"
+        download_runner "$runner"
+    fi
+    require_runner "$runner"
+    ditto "$app" "$temporary/XcodeHomeRunner.app"
+    codesign --verify --strict "$temporary/XcodeHomeRunner.app"
+    printf '%s\n' "$runner" >"$temporary/runner"
+}
+if [[ ${1:-} == --prepare-provision ]]; then
+    if [[ $# -lt 4 ]]; then echo "Usage: $0 --prepare-provision NEW_STAGING APP RUNNER [IOS_BUILD ...]" >&2; exit 2; fi
+    temporary=$2
+    if [[ -e "$temporary" || -L "$temporary" ]]; then echo "Choose a new provisioning directory." >&2; exit 2; fi
+    mkdir -m 700 "$temporary"
+    shift 2
+    prepare_inputs "$@"
+    exit
+fi
+app=
+if [[ ${1:-} == --use-prepared ]]; then
+    if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
+        echo "Usage: $0 --use-prepared STAGING IMAGE_DIR TOOLS.asif --accept-guest-xcode-license [--accept-guest-macos-license]" >&2
+        exit 2
+    fi
+    temporary=$2
+    image=$(cd "$3" && pwd)
+    tools=$4
+    shift 5
+else
+    if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
+        echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
+        exit 2
+    fi
+    image=$(cd "$1" && pwd)
+    tools=$2
+    app=$(cd "$3" && pwd)
+    runner=$4
+    temporary=$(mktemp -d)
+    shift 5
+    # The positional interface prepares inputs and launches the guest in the same invocation.
+    # Hosted setup invokes these phases separately so only the latter holds shared guest capacity.
 fi
 scripts=$(cd "$(dirname "$0")" && pwd)
-image=$(cd "$1" && pwd)
-tools=$2
-app=$(cd "$3" && pwd)
-runner=$4
-temporary=$(mktemp -d)
 guest_pid=
 cleanup() {
     trap '' TERM
@@ -96,23 +133,15 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
-shift 5
 macos_license=
 if [[ ${1:-} == --accept-guest-macos-license ]]; then
     macos_license=$1
     shift
 fi
-if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
-if [[ $runner == --download-runner ]]; then
-    archive=actions-runner-osx-arm64-2.339.0.tar.gz
-    runner="$temporary/$archive"
-    download_runner "$runner"
-fi
-require_runner "$runner"
+if [[ -n ${app:-} ]]; then prepare_inputs "$app" "$runner" "$@"; fi
+runner=$(cat "$temporary/runner")
 fixtures="$scripts/../Tests/Fixtures"
 if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
-ditto "$app" "$temporary/XcodeHomeRunner.app"
-codesign --verify --strict "$temporary/XcodeHomeRunner.app"
 cli="$temporary/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
 openssl rand -hex 24 >"$temporary/password"
 cat >"$temporary/ask" <<'ASK'
