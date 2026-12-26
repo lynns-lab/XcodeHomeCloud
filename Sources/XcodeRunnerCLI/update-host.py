@@ -322,9 +322,18 @@ def wait_for_host(tool, expected, timeout=60, wait_while_preparing=False, report
 
 def restore_file(path, contents):
     if contents is None:
-        path.unlink(missing_ok=True)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return
+        path.unlink()
     else:
         data, mode = contents
+        try:
+            if path.read_bytes() == data and path.stat().st_mode & 0o777 == mode:
+                return
+        except FileNotFoundError:
+            pass
         # The installer writes existing plists in place. Keep their ownership, ACLs and hard links too.
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, mode)
         with os.fdopen(descriptor, "wb") as file:
@@ -332,6 +341,36 @@ def restore_file(path, contents):
                 os.fchmod(file.fileno(), mode)
             file.write(data)
             file.truncate()
+
+
+def restore_link(path, target):
+    if path.is_symlink() and os.readlink(path) == target:
+        return
+    pending = path.with_name(".host-update-cli-" + str(uuid.uuid4()))
+    pending.symlink_to(target)
+    try:
+        os.replace(pending, path)
+    except BaseException as error:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError as cleanup:
+            raise RuntimeError(f"Restoring {path} failed: {error}. Removing {pending} also failed: {cleanup}") from error
+        raise
+
+
+def restore_configuration(saved_files, link, old_link):
+    failures = []
+    for path, contents in saved_files.items():
+        try:
+            restore_file(path, contents)
+        except OSError as error:
+            failures.append(f"{path}: {error}")
+    try:
+        restore_link(link, old_link)
+    except (OSError, RuntimeError) as error:
+        failures.append(f"{link}: {error}")
+    if failures:
+        raise RuntimeError("Could not restore host configuration: " + "; ".join(failures))
 
 
 def candidate_recovery_location(paths, inode):
@@ -374,9 +413,20 @@ def agent_loaded(service):
     return True
 
 
+def snapshot_file(path, required=False):
+    try:
+        with path.open("rb") as file:
+            contents = file.read(), os.fstat(file.fileno()).st_mode & 0o777
+    except FileNotFoundError:
+        if required:
+            raise
+        return None
+    return contents
+
+
 def rollback_agent(plist, installed):
     try:
-        contents = plist.read_bytes()
+        contents, mode = snapshot_file(plist, required=True)
         agent = plistlib.loads(contents)
     except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as error:
         raise ValueError(f"Restore the installed host LaunchAgent at {plist} before updating: {error}") from error
@@ -397,7 +447,7 @@ def rollback_agent(plist, installed):
     settings_service = services.get("lynnpd.xcodehomerunner.settings") if isinstance(services, dict) else None
     if settings_service is not True and not isinstance(settings_service, dict):
         raise ValueError(f"Restore the settings Mach service in {plist} before updating.")
-    return contents, plist.stat().st_mode & 0o777
+    return contents, mode
 
 
 def update(source, connection=None):
@@ -452,7 +502,7 @@ def update(source, connection=None):
             rollback_plist = plist.resolve()
             rollback_awake_plist = awake_plist.resolve()
             saved_files = {rollback_plist: rollback_agent(rollback_plist, installed),
-                           rollback_awake_plist: (rollback_awake_plist.read_bytes(), rollback_awake_plist.stat().st_mode & 0o777) if rollback_awake_plist.exists() else None}
+                           rollback_awake_plist: snapshot_file(rollback_awake_plist)}
             link = root / "bin/xcode-runner"
             old_link = os.readlink(link)
             old_inode = installed.stat().st_ino
@@ -463,6 +513,11 @@ def update(source, connection=None):
             failed_app = None
             with ExitStack() as recovery:
                 try:
+                    # Prepare real settings before pause. Failed or cancelled preparation never stops the host.
+                    run_update_process(["/bin/bash", installer, "--prepare-install", stage], pass_fds=(install_lock.fileno(),),
+                                       env={**os.environ, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(install_lock.fileno())})
+                    if connection is not None:
+                        connection.check()
                     print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
                     waiting_for_execution = False
                     while True:
@@ -491,7 +546,7 @@ def update(source, connection=None):
                     protected_fds = (install_lock.fileno(), hold.fileno())
                     phase = UpdatePhase.INSTALLING
                     # The mutating installer and its commands retain ownership if this receiver exits.
-                    run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds,
+                    run_update_process(["/bin/bash", installer, "--activate-staged", stage], pass_fds=protected_fds,
                                        env={**os.environ, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(install_lock.fileno())})
                     phase = UpdatePhase.VERIFYING
                     wait_for_host(cli(installed), identity, wait_while_preparing=True)
@@ -505,8 +560,11 @@ def update(source, connection=None):
                         connection.cancel()
                     failure = error
                     if isinstance(error, UpdateProcessStillRunning):
+                        status = ("Local execution remains paused; inspect the host installation before retrying. "
+                                  if phase.requires_rollback else
+                                  "The running host was not stopped, but settings preparation has not been confirmed stopped. Inspect it before retrying. ")
                         phase = UpdatePhase.RECOVERY_REQUIRED
-                        raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. "
+                        raise UpdateProcessStillRunning(f"{error} " + status
                                                        + candidate_recovery_location([stage, installed], candidate_inode)) from error
                     if phase.requires_rollback:
                         phase = UpdatePhase.RESTORING
@@ -518,14 +576,11 @@ def update(source, connection=None):
                                 if installed.exists():
                                     os.replace(installed, failed_app)
                                 os.replace(previous, installed)
-                            for path, contents in saved_files.items():
-                                restore_file(path, contents)
+                            restore_configuration(saved_files, link, old_link)
                             if not awake_was_loaded:
                                 result = run_update_process(["/bin/launchctl", "bootout", awake_service], check=False, pass_fds=protected_fds)
                                 if result.returncode != 0 and agent_loaded(awake_service):
                                     result.check_returncode()
-                            link.unlink(missing_ok=True)
-                            link.symlink_to(old_link)
                             bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
                             result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
                             if result.returncode == 5:
@@ -545,6 +600,14 @@ def update(source, connection=None):
                             except OSError as cleanup:
                                 raise RuntimeError(f"Host update failed; the previous host was restored: {error}. Could not remove {failed_app}: {cleanup}") from error
                         raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
+                    if phase == UpdatePhase.PREPARED:
+                        try:
+                            restore_configuration(saved_files, link, old_link)
+                        except (OSError, RuntimeError) as restoration:
+                            phase = UpdatePhase.RECOVERY_REQUIRED
+                            raise RuntimeError(f"Preparing the host update failed: {error}. Restoring its settings also failed: {restoration}. "
+                                               "The running host was not stopped. Inspect its configuration before retrying. "
+                                               + candidate_recovery_location([stage, installed], candidate_inode)) from error
                     raise
                 finally:
                     with defer_update_signals():
