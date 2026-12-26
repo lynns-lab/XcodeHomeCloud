@@ -94,6 +94,15 @@ if [[ "$mode" == prepared || "$mode" == prepare || "$mode" == activate ]]; then
         exit 1
     fi
 fi
+resolved_app=$(python3 - "$applications/XcodeHomeRunner.app" "$mode" <<'PYTARGET'
+from pathlib import Path
+import json, os, sys
+app = Path(sys.argv[1])
+if sys.argv[2] != "stage" and app.is_symlink() and not app.exists() and os.path.lexists(app.with_name("XcodeHomeRunner.previous.app")):
+    sys.exit(f"Repair or remove the dangling installed app alias before installing; keep the existing previous bundle: {app}")
+print(json.dumps(str(app.resolve()) if app.exists() else None))
+PYTARGET
+)
 configuration=(host storage configure --json)
 if [[ $# -eq 2 ]]; then configuration+=(--directory "$2"); fi
 if [[ "$mode" == install || "$mode" == prepared ]]; then
@@ -121,17 +130,10 @@ bootstrap_host() {
 }
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
-resolved_app=$(python3 - "$app" <<'PYTARGET'
-from pathlib import Path
-import json, sys
-app = Path(sys.argv[1])
-print(json.dumps(str(app.resolve()) if app.exists() else None))
-PYTARGET
-)
 if [[ "$mode" == install || "$mode" == stage ]]; then
     staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
+    trap 'rm -rf "$staging"' EXIT
 fi
-trap 'rm -rf "$staging"' EXIT
 if [[ "$mode" == install || "$mode" == stage ]]; then ditto "$source_app" "$staging/XcodeHomeRunner.app"; fi
 codesign --verify --strict "$staging/XcodeHomeRunner.app"
 if [[ "$mode" == stage ]]; then
@@ -141,7 +143,6 @@ if [[ "$mode" == stage ]]; then
 fi
 # Prepare actual settings while the current service and app are still in place.
 # --stage-only and the existing --install-staged retain their initial-rollout behavior.
-if [[ "$mode" == prepare || "$mode" == activate ]]; then trap - EXIT; fi
 app_exchange_script=$(cat "$script_directory/host-app-exchange.py")
 if [[ "$mode" != activate ]]; then
 python3 - "$app" "$host_root" <<'PY'

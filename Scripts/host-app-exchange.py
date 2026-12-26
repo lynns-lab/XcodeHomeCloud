@@ -1,5 +1,6 @@
 """Keep the original app entry in its staging slot until the replacement is verified."""
 import ctypes
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -20,16 +21,27 @@ def exchange(left, right):
         raise OSError(code, os.strerror(code), str(right))
 
 
-def restore(stage, installed, original, candidate):
+class ExchangeState(Enum):
+    PREPARED = "prepared"
+    EXCHANGED = "exchanged"
+
+
+def state(stage, installed, original, candidate):
     entries = identity(installed), identity(stage)
     if entries == (tuple(candidate), tuple(original)):
+        return ExchangeState.EXCHANGED
+    if entries == (tuple(original), tuple(candidate)):
+        return ExchangeState.PREPARED
+    raise RuntimeError("The original and replacement app entries changed; keep both locations for recovery.")
+
+
+def restore(stage, installed, original, candidate):
+    if state(stage, installed, original, candidate) == ExchangeState.EXCHANGED:
         exchange(stage, installed)
-    elif entries != (tuple(original), tuple(candidate)):
-        raise RuntimeError("The original and replacement app entries changed; keep both locations for recovery.")
 
 
 def retain_previous(stage, previous, original_target):
-    if stage.is_symlink():
+    if stage.is_symlink() and original_target is not None:
         # The opaque original link was moved with RENAME_SWAP; resolve its target from before that move.
         original_target.stat()
         if previous.is_dir() and not previous.is_symlink() and original_target.is_relative_to(previous.resolve()):
@@ -59,10 +71,17 @@ def main(operation, *arguments):
             exchange(stage, installed)
         else:
             os.replace(stage, installed)
-    elif operation == "restore":
-        restore(Path(arguments[0]), Path(arguments[1]), json.loads(arguments[2]), json.loads(arguments[3]))
+    elif operation in ("state", "restore"):
+        inputs = Path(arguments[0]), Path(arguments[1]), json.loads(arguments[2]), json.loads(arguments[3])
+        if operation == "state":
+            print(json.dumps(state(*inputs).value))
+        else:
+            restore(*inputs)
     elif operation == "retain":
-        target = retain_previous(Path(arguments[0]), Path(arguments[1]), Path(json.loads(arguments[2])))
+        original_target = json.loads(arguments[2])
+        target = retain_previous(Path(arguments[0]), Path(arguments[1]), Path(original_target) if original_target is not None else None)
+        if original_target is None and target.is_symlink():
+            print(f"The original app alias was dangling; its unchanged entry is retained at {target}.", file=sys.stderr)
         print(json.dumps(str(target)))
     else:
         raise ValueError("Unknown app exchange operation: " + operation)

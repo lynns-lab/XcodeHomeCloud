@@ -606,22 +606,28 @@ def update(source, connection=None):
                     if phase.requires_rollback:
                         phase = UpdatePhase.RESTORING
                         try:
-                            run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
-                                                "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
-                            run_update_process(["/usr/bin/python3", "-c", exchange_script, "restore", str(stage), str(installed),
-                                                json.dumps([original_entry.st_dev, original_entry.st_ino]),
-                                                json.dumps([candidate_entry.st_dev, candidate_entry.st_ino])], pass_fds=protected_fds)
+                            exchange_arguments = [str(stage), str(installed), json.dumps([original_entry.st_dev, original_entry.st_ino]),
+                                                  json.dumps([candidate_entry.st_dev, candidate_entry.st_ino])]
+                            exchanged = json.loads(run_update_process(["/usr/bin/python3", "-c", exchange_script, "state", *exchange_arguments],
+                                                                      capture_output=True, pass_fds=protected_fds).stdout)
+                            if exchanged == "exchanged":
+                                run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
+                                                    "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
+                                run_update_process(["/usr/bin/python3", "-c", exchange_script, "restore", *exchange_arguments], pass_fds=protected_fds)
+                            elif exchanged != "prepared":
+                                raise ValueError("The app exchange returned an unknown recovery state.")
                             restore_configuration(saved_files, link, old_link)
-                            if not awake_was_loaded:
+                            if exchanged == "exchanged" and not awake_was_loaded:
                                 result = run_update_process(["/bin/launchctl", "bootout", awake_service], check=False, pass_fds=protected_fds)
                                 if result.returncode != 0 and agent_loaded(awake_service):
                                     result.check_returncode()
-                            bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
-                            result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
-                            if result.returncode == 5:
-                                time.sleep(1)  # launchd can briefly retain a booted-out service.
+                            if not agent_loaded(f"{domain}/{IDENTIFIER}"):
+                                bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
                                 result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
-                            result.check_returncode()
+                                if result.returncode == 5:
+                                    time.sleep(1)  # launchd can briefly retain a booted-out service.
+                                    result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
+                                result.check_returncode()
                             wait_for_host(cli(installed), current["identity"], report_progress=False)
                             phase = UpdatePhase.RESTORED
                         except BaseException as rollback:
