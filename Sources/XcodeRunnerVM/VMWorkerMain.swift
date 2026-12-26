@@ -49,11 +49,11 @@ import XcodeRunnerHostProtocol
                         guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                         try await Task.sleep(for: .milliseconds(250))
                     }
-                    guard try await control.receive(Bool.self, timeout: .seconds(10)) else { return }
+                    guard try await control.receive(Bool.self, timeout: .seconds(10), clock: .suspending) else { return }
                     guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                     try await listener.resumeForJob()
-                    try await control.send(VMReport(exitStatus: 0))
-                    let task = try await control.receive(VMTask.self, timeout: .seconds(180), limit: VMWire.jobLimit)
+                    try await control.send(VMReport(exitStatus: 0), clock: .suspending)
+                    let task = try await control.receive(VMTask.self, timeout: .seconds(180), limit: VMWire.jobLimit, clock: .suspending)
                     let relay: VMWire?
                     switch task {
                     case .sealCache:
@@ -66,8 +66,8 @@ import XcodeRunnerHostProtocol
                             try await listener.configure(repository: repository, policy: policy)
                         }
                         relay = cache == true ? cacheWire : nil
-                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches, swiftBuild: service),
-                                            limit: VMWire.jobLimit)
+                        let job = VMTask.run(jit: jit, cache: relay != nil, swiftBatchCount: batches, swiftBuild: service)
+                        try await listener.sendJob(job, on: wire, limit: VMWire.jobLimit)
                         awaitingGuestReport = true
                         // The control stream expects one response per request. Wait for
                         // the receipt before writing a potentially immediate exit report.
@@ -77,7 +77,7 @@ import XcodeRunnerHostProtocol
                         guard try await control.receive(Bool.self, timeout: nil) else { return }
                     case .writeMarkers, .checkIsolation:
                         relay = nil
-                        try await wire.send(task)
+                        try await listener.sendJob(task, on: wire)
                     }
                     async let _: Void = {
                         if let relay { await listener.relayCompiler(to: relay) }

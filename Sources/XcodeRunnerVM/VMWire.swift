@@ -98,6 +98,7 @@ package struct VMReport: Codable, Sendable {
     package var lostGuestReport: Bool?
     package var forwarded: Bool?
     package var supportsClockResync: Bool?
+    var supportsWakeClock: Bool?
     package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?
     package var supportsSwiftBuild: Bool?
@@ -152,14 +153,29 @@ package struct VMWire: Sendable {
 
     struct UnsentTimeout: Error {}
 
-    package func send(_ message: some Encodable, limit: Int = messageLimit,
-                      deadline: ContinuousClock.Instant = .now + .seconds(10)) async throws {
-        var bytes = try Self.encoded(message, limit: limit)
-        let length = bytes.count
+    package func send<C: Clock<Duration>>(_ message: some Encodable, limit: Int = messageLimit,
+                                          clock: C = ContinuousClock(), deadline: C.Instant? = nil) async throws {
+        let deadline = deadline ?? clock.now.advanced(by: .seconds(10))
+        let frame = try Self.encoded(message, limit: limit)
+        try await write(frame, limit: limit, clock: clock, deadline: deadline)
+    }
+
+    private func write<C: Clock<Duration>>(_ frame: Data, limit: Int, clock: C, deadline: C.Instant,
+                                           isolation: isolated (any Actor)? = nil,
+                                           beforeWrite: (() async throws -> Void)? = nil) async throws {
+        var bytes = frame
+        var writeDeadline = deadline
         while !bytes.isEmpty {
+            if let beforeWrite {
+                let start = clock.now
+                try await beforeWrite()
+                // Clock exchanges have their own deadlines. Keep the remaining
+                // socket budget across them, including after a partial write.
+                writeDeadline = writeDeadline.advanced(by: start.duration(to: clock.now))
+            }
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else {
-                if limit == Self.cacheLimit, bytes.count == length { throw UnsentTimeout() }
+            guard clock.now < writeDeadline else {
+                if limit == Self.cacheLimit, bytes.count == frame.count { throw UnsentTimeout() }
                 throw HostSettingsError("Timed out writing to the VM.")
             }
             let n = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
@@ -180,12 +196,13 @@ package struct VMWire: Sendable {
         }
     }
 
-    package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?, limit: Int = messageLimit) async throws -> T {
+    package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?, limit: Int = messageLimit,
+                                       clock: some Clock<Duration> = ContinuousClock()) async throws -> T {
         var bytes = Data()
         var buffer = [UInt8](repeating: 0, count: limit >= Self.cacheLimit ? 65536 : 4096)
-        let deadline = timeout.map { ContinuousClock.now + $0 }
+        let deadline = timeout.map { clock.now.advanced(by: $0) }
         while bytes.count < limit {
-            if let deadline, ContinuousClock.now >= deadline { break }
+            if let deadline, clock.now >= deadline { break }
             try Task.checkCancellation()
             let n = recv(fd, &buffer, min(buffer.count, limit - bytes.count), MSG_DONTWAIT)
             if n > 0 {
@@ -205,6 +222,24 @@ package struct VMWire: Sendable {
 }
 
 #if arch(arm64)
+extension VMWire {
+    @concurrent private static func jobFrame(_ task: VMTask, limit: Int) async throws -> Data {
+        try encoded(task, limit: limit)
+    }
+
+    @MainActor func sendJob(_ task: VMTask, limit: Int, synchronizing clock: VMClockConnection?,
+                            timer: some Clock<Duration> = SuspendingClock()) async throws {
+        // Encoding the Swift Build archive and waiting for socket space can both span
+        // a wake. The guest can decode the job only after the final newline arrives.
+        let frame = try await Self.jobFrame(task, limit: limit)
+        try await write(frame, limit: limit, clock: timer, deadline: timer.now.advanced(by: .seconds(10)),
+                        isolation: MainActor.shared) {
+            try await clock?.confirmClock()
+        }
+        clock?.jobSent()
+    }
+}
+
 @MainActor package final class VMListener: NSObject, @MainActor VZVirtioSocketListenerDelegate {
     private let listener = VZVirtioSocketListener()
     package private(set) var guest: VMGuestInfo?
@@ -308,10 +343,7 @@ package struct VMWire: Sendable {
         for index in routes.indices {
             device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
         }
-        try await resumeClock.send(routes)
-        guard try await resumeClock.receive(Bool.self, timeout: .seconds(15)) else {
-            throw HostSettingsError("The guest did not confirm its native connections.")
-        }
+        try await resumeClock.install(routes)
         services = routes
     }
 
@@ -421,7 +453,7 @@ package struct VMWire: Sendable {
 
     private weak var machine: VZVirtualMachine?
 
-    private var resumeClock: VMWire?
+    private var resumeClock: VMClockConnection?
 
     package func pauseWhileWaiting() async throws {
         // Images with a one-shot clock daemon must keep running between preflight and dispatch.
@@ -434,15 +466,21 @@ package struct VMWire: Sendable {
         guard let resumeClock else { return }
         guard let machine else { throw HostSettingsError("The VM is no longer available.") }
         try await machine.resume()
-        let now = Int(Date().timeIntervalSince1970)
-        try await resumeClock.send(now)
-        guard try await resumeClock.receive(Int.self, timeout: .seconds(10)) == now else {
-            throw HostSettingsError("The guest did not confirm the updated clock.")
-        }
+        try await resumeClock.resume()
+    }
 
+    func sendJob(_ task: VMTask, on wire: VMWire, limit: Int = VMWire.messageLimit) async throws {
+        try await wire.sendJob(task, limit: limit, synchronizing: resumeClock)
+    }
+
+    func stopClockUpdates() async {
+        let connection = resumeClock
+        resumeClock = nil
+        await connection?.stop()
     }
 
     package func retire() async throws {
+        await stopClockUpdates()
         if let machine, machine.canStop { try await machine.stop() }
     }
 
@@ -460,7 +498,8 @@ package struct VMWire: Sendable {
         supportsSwiftBuild = report.supportsSwiftBuild == true
         if report.supportsClockResync == true {
             guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
-            resumeClock = try VMWire(clock.fileDescriptor)
+            resumeClock = try VMClockConnection(wire: VMWire(clock.fileDescriptor),
+                                                supportsWakeClock: report.supportsWakeClock == true)
             supportsReleaseRoutes = report.supportsReleaseRoutes == true
             supportsPublishing = supportsReleaseRoutes || report.supportsRelease == true
         }
