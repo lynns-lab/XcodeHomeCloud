@@ -1,4 +1,5 @@
 import ArgumentParser
+import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -8,7 +9,7 @@ extension Host {
     struct Update: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Install a signed XcodeHomeRunner app locally or on SSH destinations, one Mac at a time.",
-            discussion: "Connect as the runner account from an independent management terminal, outside a running GitHub job. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
+            discussion: "Connect as the runner account from an independent management terminal, outside a running hosted job or submitted workflow. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
         )
         @Argument(help: "The administrator-selected, signed XcodeHomeRunner.app.") var application: String?
         @Argument(help: "SSH destinations. Omit to update this Mac.") var destinations: [String] = []
@@ -118,9 +119,22 @@ extension Host {
 
         static func requireIndependentCaller(environment: [String: String] = ProcessInfo.processInfo.environment,
                                              installation: HostInstallation = .init()) throws {
+            let message = "Run the host update from an independent management terminal, outside a hosted job or submitted workflow. The updated runner or coordinator may need this execution to finish first."
             if let job = environment["XCODE_RUNNER_GITHUB_JOB"],
-               try HostExecutionPool(directory: installation.poolDirectory).workloadForGitHubJob(job) != nil {
-                throw ValidationError("Run the host update from an independent management terminal, outside this Mac's GitHub job. The updated runner or coordinator may need this job's reservation to finish first.")
+               try HostExecutionPool(directory: HostInstallation.hostedPoolDirectory(environment: environment) ?? installation.poolDirectory)
+                .workloadForGitHubJob(job) != nil {
+                throw ValidationError(message)
+            }
+            if let path = environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {
+                let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+                if descriptor < 0 {
+                    if errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                } else {
+                    defer { close(descriptor) }
+                    var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+                    guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                    if query.l_type != F_UNLCK { throw ValidationError(message) }
+                }
             }
         }
     }

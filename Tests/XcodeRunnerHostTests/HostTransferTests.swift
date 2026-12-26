@@ -24,11 +24,34 @@ struct HostTransferTests {
                 try Host.Update.requireIndependentCaller(environment: ["GITHUB_ACTIONS": "true", "RUNNER_NAME": "runner",
                     "XCODE_RUNNER_GITHUB_JOB": "slot-0:" + UUID().uuidString], installation: installation)
                 try Host.Update.requireIndependentCaller(environment: environment, installation: other)
+                let inherited = environment.merging(["HOME": other.homeDirectory.path,
+                    "XCODE_RUNNER_HOST_ROOT": installation.hostRoot.path,
+                    "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": root.appending(path: "Storage").path]) { _, value in value }
+                #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: inherited, installation: other) }
                 return token
             }
         }
         try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
         try Host.Update.requireIndependentCaller(environment: [:], installation: installation)
+        #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test func hostUpdateMustNotWaitForItsSubmittedOperationLease() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let installation = HostInstallation(homeDirectory: root)
+        let file = root.appending(path: "lease")
+        let environment = ["XCODE_RUNNER_REMOTE_OPERATION_LEASE": file.path]
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        try Data().write(to: file)
+        let lease = try FileHandle(forUpdating: file)
+        defer { try? lease.close() }
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        #expect(flock(lease.fileDescriptor, LOCK_SH | LOCK_NB) == 0)
+        #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+        #expect(flock(lease.fileDescriptor, LOCK_UN) == 0)
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
         #expect(try installation.updatePauseID() == nil)
     }
 

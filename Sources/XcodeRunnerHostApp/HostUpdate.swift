@@ -101,6 +101,9 @@ extension HostSettingsModel {
             throw HostSettingsError("Public VM cleanup needs recovery before updating. Retry the guest cleanup or inspect its files. " + details)
         }
         let vmStorage = vmControls?.storage
+        if let controls = vmControls, controls.coordinatorChanged, controls.pendingFinishReports > 0 {
+            throw HostSettingsError("VM completion reports still belong to the previous coordinator. Restore that pairing and reattach the VM image to reconcile its runner registrations before updating.")
+        }
         if let error = vmStorage?.saveFailure {
             throw HostSettingsError("Resolve the unsaved VM storage request before updating: " + error)
         }

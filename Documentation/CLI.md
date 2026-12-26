@@ -240,4 +240,4 @@ Run `"$runner" init --client claude` or `"$runner" init --client agents`. Use `-
 
 ## Update the installed host
 
-Run `xcode-runner host update /path/to/XcodeHomeRunner.app [SSH_DESTINATIONS...]` from the selected signed app's bundled CLI in an independent management terminal, outside a running XcodeHomeRunner GitHub job. Omit destinations, or use `--local`, to update this Mac. Destinations update sequentially after their existing work and cleanup finish. See [host replacement and recovery](HostOperations.md#replace-the-host-app-from-the-cli) for signature, compatibility and first-rollout requirements.
+Run `xcode-runner host update /path/to/XcodeHomeRunner.app [SSH_DESTINATIONS...]` from the selected signed app's bundled CLI in an independent management terminal, outside a running hosted job or submitted workflow. Omit destinations, or use `--local`, to update this Mac. Destinations update sequentially after their existing work and cleanup finish. See [host replacement and recovery](HostOperations.md#replace-the-host-app-from-the-cli) for signature, compatibility and first-rollout requirements.

@@ -833,6 +833,7 @@ extension HostPairingTests {
         dispatch.open(intake)
         let controls = PublicRunnerControls(installation: runner.installation)
         controls.hostedCount = 2
+        runner.vmControls = controls
         let slot = PublicVMSlot(2, controls: controls)
         defer { await slot.stopFinishRetry() }
         let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
@@ -850,6 +851,12 @@ extension HostPairingTests {
                 }
             }
         }
+        #expect(try await runner.updateStatus().pending["vmFinishReports"] == 1)
+        controls.coordinatorChanged = true
+        do {
+            _ = try await runner.updateStatus()
+            Issue.record("An old coordinator completion report was treated as a transient retry after pairing removal")
+        } catch { #expect(error.localizedDescription.contains("previous coordinator")) }
         async let reuse: Void = HostLink.$clock.withValue(clock) {
             try await slot.runIfAvailable { Issue.record("A new VM would retire the outstanding cache report") }
         }
@@ -874,6 +881,8 @@ extension HostPairingTests {
         let next = try await waiting
         try await reuse
         #expect(attempts == 2)
+        try await waitForObservation { controls.pendingFinishReports == 0 }
+        #expect(try await runner.updateStatus().pending["vmFinishReports"] == 0)
         let action = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 9)
         #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[1] == usage)
         #expect(next.repositoryID == 1 && next.runnerID == 10)
