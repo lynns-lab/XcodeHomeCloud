@@ -97,6 +97,14 @@ struct HostSettingsBridgeTests {
             _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
             Issue.record("A local upload was admitted during handoff")
         } catch { #expect(error.localizedDescription.contains("updated")) }
+        settings.github.storageIsReady = true
+        let download = GitHubRunnerDownload(filename: "runner.tar.gz", downloadURL: URL(string: "https://example.invalid/runner.tar.gz")!, sha256Checksum: "checksum")
+        guard case .refused(let runnerChange) = await settings.github.answer(.prepareArchive(download)) else { throw HostLinkError.unexpectedReply }
+        #expect(runnerChange.contains("updated"))
+        do {
+            _ = try await settings.repositoryEntries(.init(repository: .init(id: 1, fullName: "owner/Project"), kind: .variable, action: .set("REGION", "value", replacing: false)))
+            Issue.record("Repository environment edits were admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
         settings.github.signIn(opensBrowser: false)
         #expect(!settings.github.isConnecting)
         #expect(settings.github.errorMessage?.contains("updated") == true)

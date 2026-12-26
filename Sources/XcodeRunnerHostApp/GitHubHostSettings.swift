@@ -933,6 +933,13 @@ final class GitHubHostSettings {
             }
         }
         do {
+            let changes: Bool
+            switch request {
+            case .hostName, .inventory: changes = false
+            default: changes = true
+            }
+            if changes { try requireConfigurationAdmission(); configurationOperations += 1 }
+            defer { if changes { configurationOperations -= 1 } }
             return try await provisioner.perform { mac in
                 switch request {
                 case .hostName: return .hostName(try await mac.hostName())

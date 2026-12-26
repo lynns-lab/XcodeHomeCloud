@@ -66,14 +66,17 @@ struct HostTransferTests {
         #expect(status == 41)
         #expect(try String(contentsOf: restored, encoding: .utf8) == "restored")
     }
-    @Test func outputFailureKeepsReceiverAlive() async throws {
+    @Test(arguments: [false, true])
+    func outputFailureKeepsReceiverAlive(closedPipe: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let restored = root.appending(path: "restored")
         let sink = root.appending(path: "read-only-output")
         try Data().write(to: sink)
-        let output = try FileHandle(forReadingFrom: sink)
+        let pipe = Pipe()
+        try pipe.fileHandleForReading.close()
+        let output = try closedPipe ? pipe.fileHandleForWriting : FileHandle(forReadingFrom: sink)
         defer { try? output.close() }
         let signals = AsyncStream<Int32>.makeStream()
         defer { signals.continuation.finish() }

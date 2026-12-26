@@ -421,6 +421,14 @@ struct BuildOptions: ParsableArguments {
                 runner.executionPool = try selected.configuration() == nil ? base : selected
             }
         }
+        if local, host == nil, let execution = runner.executionPool {
+            let installation = HostInstallation()
+            let base = HostExecutionPool(directory: installation.poolDirectory)
+            let hostedPools = [base] + RunnerWorkload.allCases.map { $0.pool(in: base) }
+            if hostedPools.contains(where: { $0.directory == execution.directory }) {
+                runner.executionPool = execution.respectingHostUpdates(in: installation.hostRoot)
+            }
+        }
         // The Git adapter may start after xcodebuild has already been reaped.
         request.environment["XCODE_RUNNER_BUILD_SUPERVISOR_PID"] = String(getpid())
         let configuredRunner = runner

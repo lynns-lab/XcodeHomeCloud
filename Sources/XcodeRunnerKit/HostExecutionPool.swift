@@ -41,6 +41,47 @@ package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
 
 }
 
+/// The service and local pool users must see the same pause when deciding whose turn it is.
+package struct RunnerIntake: Sendable {
+    private let hostRoot: URL
+
+    package init(hostRoot: URL) { self.hostRoot = hostRoot }
+
+    package var pausedRecord: URL { hostRoot.appending(path: "paused") }
+    package var updatePauseRecord: URL { hostRoot.appending(path: "host-update-pause") }
+    package var isUpdating: Bool { FileManager.default.fileExists(atPath: updatePauseRecord.path) }
+    package var isPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) || isUpdating }
+
+    package enum Work: Equatable, Sendable {
+        case continuingWork
+        case paired(RunnerWorkload)
+        case standalone
+
+        init(record: Data) {
+            let value = String(decoding: record, as: UTF8.self)
+            if value == "host-update-local" { self = .standalone }
+            else if let workload = RunnerWorkload(rawValue: value) { self = .paired(workload) }
+            else { self = .continuingWork }
+        }
+
+        var record: Data {
+            switch self {
+            case .continuingWork: Data()
+            case .paired(let workload): Data(workload.rawValue.utf8)
+            case .standalone: Data("host-update-local".utf8)
+            }
+        }
+    }
+
+    func isPaused(for work: Work) -> Bool {
+        switch work {
+        case .continuingWork: false
+        case .paired: isPaused
+        case .standalone: isUpdating
+        }
+    }
+}
+
 /// Shares an execution limit between cooperating processes on one Mac.
 ///
 /// Repository runners share one local directory. Its saved maximum limits new
@@ -50,6 +91,13 @@ public struct HostExecutionPool: Sendable {
     public let directory: URL
     private let root: URL
     private let workload: RunnerWorkload
+    private var updateIntake: RunnerIntake?
+
+    package func respectingHostUpdates(in hostRoot: URL) -> Self {
+        var result = self
+        result.updateIntake = RunnerIntake(hostRoot: hostRoot)
+        return result
+    }
 
     fileprivate init(root: URL, workload: RunnerWorkload) {
         self.root = root
@@ -199,6 +247,19 @@ public struct HostExecutionPool: Sendable {
     @concurrent
     package func workloadStatuses() async throws -> [RunnerWorkload: Status] {
         guard let configuration = try configurationForStatus() else { return [:] }
+        return try readWorkloadStatuses(configuration)
+    }
+
+    /// An update pause is saved before this read. Serialize with any admission that started before it.
+    package func workloadStatusesForUpdate() async throws -> [RunnerWorkload: Status] {
+        guard try configurationForStatus() != nil else { return [:] }
+        return try await withCoordinator {
+            guard let configuration = try configuration() else { return [:] }
+            return try readWorkloadStatuses(configuration)
+        }
+    }
+
+    private func readWorkloadStatuses(_ configuration: Configuration) throws -> [RunnerWorkload: Status] {
         var statuses: [RunnerWorkload: Status] = [.simulator: try readStatus(configuration)]
         if configuration.macOSJobs != nil || configuration.checkJobs != nil {
             for kind in RunnerWorkload.allCases where kind != .simulator {
@@ -483,8 +544,8 @@ public struct HostExecutionPool: Sendable {
         package func withdraw() throws { try HostExecutionPool.removeWaiter(waiter.url) }
     }
 
-    package func enqueue(requestedAt: Date) async throws -> WaitingJob {
-        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt)
+    package func enqueue(requestedAt: Date, pairedWorkload: RunnerWorkload? = nil) async throws -> WaitingJob {
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, pairedWorkload: pairedWorkload)
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
@@ -613,6 +674,7 @@ public struct HostExecutionPool: Sendable {
             guard try mayClaimSlot(for: waiter) else { return nil }
         }
         return try await withCoordinator {
+            guard updateIntake?.isUpdating != true else { return nil }
             guard let configuration = try configuration() else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
@@ -705,11 +767,12 @@ public struct HostExecutionPool: Sendable {
         let url: URL
     }
 
-    private func registerWaiter(requestedAt: Date) async throws -> (waiter: Waiter, ownership: FileHandle) {
+    private func registerWaiter(requestedAt: Date, pairedWorkload: RunnerWorkload? = nil) async throws -> (waiter: Waiter, ownership: FileHandle) {
         try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true).map(\.sequence).max() ?? -1
+            let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
+                .map(\.sequence).max() ?? -1
             let (sequence, overflow) = previousSequence.addingReportingOverflow(1)
             guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
             let url = directory.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
@@ -718,6 +781,9 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
+                let work = pairedWorkload.map(RunnerIntake.Work.paired)
+                    ?? (updateIntake == nil ? .continuingWork : .standalone)
+                try handle.write(contentsOf: work.record)
                 try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
                 return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
@@ -726,8 +792,9 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func inspectWaiters(in entries: [String], removingAbandoned: Bool) throws -> [Waiter] {
+    private func inspectWaiters(in entries: [String], removingAbandoned: Bool, includingPaused: Bool = false) throws -> [Waiter] {
         var waiters: [Waiter] = []
+        let intake = RunnerIntake(hostRoot: root.deletingLastPathComponent())
         for name in entries where Self.isWaiterName(name) {
             let entry = directory.appending(path: name)
             // Cancellation can remove a record after the directory listing.
@@ -739,6 +806,10 @@ public struct HostExecutionPool: Sendable {
                     let sequence = try Self.waiterSequence(in: name, at: entry)
                     var info = stat()
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
+                    if !includingPaused, info.st_size > 0 {
+                        let work = RunnerIntake.Work(record: try handle.readToEnd() ?? Data())
+                        if intake.isPaused(for: work) { return }
+                    }
                     let modified = info.st_mtimespec
                     let date = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
                     waiters.append(Waiter(requestedAt: date, sequence: sequence, url: entry))

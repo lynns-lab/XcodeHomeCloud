@@ -234,6 +234,8 @@ extension HostSettingsModel {
     }
 
     func repositoryEntries(_ request: RepositoryEnvironmentRequest, from client: UUID? = nil) async throws -> [RepositoryEntry] {
+        if request.isChange { try requireConfigurationAdmission(); configurationOperations += 1 }
+        defer { if request.isChange { configurationOperations -= 1 } }
         var outcome = "refused"
         defer {
             if let fields = request.action.audit(kind: request.kind, store: "coordinator") {

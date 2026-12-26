@@ -232,46 +232,6 @@ package struct HostInstallation: Sendable {
         try Data(labels.joined(separator: "\n").utf8).write(to: record, options: .atomic)
     }
 
-    private var pausedRecord: URL { hostRoot.appending(path: "paused") }
-
-    /// Whether the service takes no new jobs: it stops its runner services once their jobs finish, and starts none.
-    package func isPaused() -> Bool {
-        FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) ||
-            FileManager.default.fileExists(atPath: updatePauseRecord.path)
-    }
-
-    private var updatePauseRecord: URL { hostRoot.appending(path: "host-update-pause") }
-
-    package func updatePauseID() throws -> UUID? {
-        let data: Data
-        do { data = try Data(contentsOf: updatePauseRecord) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
-        guard let value = String(data: data, encoding: .utf8), let id = UUID(uuidString: value) else {
-            throw ConfigurationError.hostUpdate("The host update pause record is unreadable. Inspect \(updatePauseRecord.path).")
-        }
-        return id
-    }
-
-    package func pauseForUpdate(_ id: UUID) throws {
-        try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
-        try Data(id.uuidString.utf8).write(to: updatePauseRecord, options: .atomic)
-    }
-
-    package func finishUpdate(_ id: UUID) throws {
-        guard try updatePauseID() == id else { return }
-        try FileManager.default.removeItem(at: updatePauseRecord)
-    }
-
-    package func savePaused(_ isPaused: Bool) throws {
-        guard isPaused else {
-            do { try FileManager.default.removeItem(at: pausedRecord) }
-            catch let error as CocoaError where error.code == .fileNoSuchFile { }
-            return
-        }
-        try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
-        try Data().write(to: pausedRecord)
-    }
-
     package func buildServiceExecutableURL() throws -> URL? {
         try Self.buildServiceExecutableURL(hostRoot: hostRoot)
     }

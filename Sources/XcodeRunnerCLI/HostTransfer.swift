@@ -37,6 +37,12 @@ enum HostTransfer {
         _ executable: String, _ arguments: [String], archive: FileHandle? = nil,
         output: FileHandle? = nil, interrupts: AsyncStream<Int32>
     ) async throws -> Int32 {
+        let sink = output ?? .standardOutput
+        let previousSIGPIPE = fcntl(sink.fileDescriptor, F_GETNOSIGPIPE)
+        guard previousSIGPIPE >= 0, fcntl(sink.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = fcntl(sink.fileDescriptor, F_SETNOSIGPIPE, previousSIGPIPE) }
         let (events, continuation) = AsyncStream<UpdateEvent>.makeStream()
         let uploadFinished = AsyncStream<Void>.makeStream()
         let outputFailure = Mutex<(any Error)?>(nil)
@@ -60,7 +66,6 @@ enum HostTransfer {
             return try await withThrowingTaskGroup(of: Void.self, returning: Bool.self) { group in
                 var phase: UpdatePhase = archive == nil ? .awaitingReceiver : .transferring
                 var receivedArchive = archive == nil
-                let sink = output ?? .standardOutput
                 let emit: @Sendable (Data) -> Void = { bytes in
                     outputFailure.withLock { failure in
                         guard failure == nil else { return }

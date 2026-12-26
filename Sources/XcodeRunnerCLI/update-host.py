@@ -358,6 +358,14 @@ def staged_app(installer, source, may_remove=lambda: True):
             print(f"Could not remove the update staging folder {path.parent}: {error}", file=sys.stderr)
 
 
+def agent_loaded(service):
+    result = subprocess.run(["/bin/launchctl", "print", service], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if result.returncode == 113:  # launchctl's service-not-found result.
+        return False
+    result.check_returncode()
+    return True
+
+
 def update(source, connection=None):
     applications = Path.home() / "Applications"
     installed = applications / "XcodeHomeRunner.app"
@@ -402,6 +410,8 @@ def update(source, connection=None):
             domain = f"gui/{os.getuid()}"
             plist = Path.home() / f"Library/LaunchAgents/{IDENTIFIER}.plist"
             awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
+            awake_service = f"{domain}/dev.lynnswap.XcodeRunnerKit.awake"
+            awake_was_loaded = agent_loaded(awake_service)
             saved_files = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
                            for path in (plist, awake_plist)}
             link = root / "bin/xcode-runner"
@@ -470,6 +480,10 @@ def update(source, connection=None):
                                 os.replace(previous, installed)
                             for path, contents in saved_files.items():
                                 restore_file(path, contents)
+                            if not awake_was_loaded:
+                                result = run_update_process(["/bin/launchctl", "bootout", awake_service], check=False, pass_fds=protected_fds)
+                                if result.returncode != 0 and agent_loaded(awake_service):
+                                    result.check_returncode()
                             link.unlink(missing_ok=True)
                             link.symlink_to(old_link)
                             bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]

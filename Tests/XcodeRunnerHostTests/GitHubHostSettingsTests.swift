@@ -40,6 +40,33 @@ struct GitHubHostSettingsTests {
         #expect(try await host.updateStatus().pending["configuration"] == 0)
     }
 
+    @Test func hostUpdateWaitsForIncomingRunnerPreparation() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); release.continuation.finish() }
+        let prepared = root.appending(path: "runner.tar.gz")
+        let provisioner = RunnerProvisioner(installation: installation, installerURL: root.appending(path: "unused"), prepareArchive: { _ in
+            entered.continuation.finish()
+            for await _ in release.stream {}
+            return prepared
+        })
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), provisioner: provisioner)
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        github.storageIsReady = true
+        let download = GitHubRunnerDownload(filename: "runner.tar.gz", downloadURL: URL(string: "https://example.invalid/runner.tar.gz")!, sha256Checksum: "checksum")
+        let request = Task { await github.answer(.prepareArchive(download)) }
+        for await _ in entered.stream {}
+        #expect(try await host.updateStatus().pending["configuration"] == 1)
+        release.continuation.finish()
+        guard case .archive(let url) = await request.value else { throw HostLinkError.unexpectedReply }
+        #expect(url == prepared)
+        #expect(try await host.updateStatus().pending["configuration"] == 0)
+    }
+
     @Test func packageRelayStartsWithoutRepositorySettings() async throws {
         struct RelaySettings: Decodable {
             let origin: URL

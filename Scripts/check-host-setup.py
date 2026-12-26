@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -114,6 +114,7 @@ def check_host_update():
             paused = scenario == "paused"
             events = []
             recovered = False
+            awake_loaded = scenario == "awakeInitiallyLoaded"
             tokens = []
 
             def read(command):
@@ -176,11 +177,18 @@ def check_host_update():
                 return types.SimpleNamespace(fileno=lambda: 101)
 
             def run(command, **kwargs):
+                nonlocal awake_loaded
+                if command[:2] == ["/bin/launchctl", "print"]:
+                    return subprocess.CompletedProcess(command, 0 if awake_loaded else 113)
+                if command[:2] == ["/bin/launchctl", "bootout"]:
+                    awake_loaded = False
+                    return subprocess.CompletedProcess(command, 0)
                 if command[0] == "/bin/bash":
                     assert Path(command[1]) == stage / "Contents/Resources/HostSetup/install-runner-host.sh"
                     assert Path(command[1]).exists()
                     assert events[-1] == "handoff"
                     events.append("install")
+                    awake_loaded = True
                     previous = installed.with_name("XcodeHomeRunner.previous.app")
                     os.replace(installed, previous)
                     os.replace(stage, installed)
@@ -206,7 +214,7 @@ def check_host_update():
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected, **kwargs):
-                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
                 events.append("healthy")
@@ -231,6 +239,8 @@ def check_host_update():
                     failure = error
             assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted") or failure is None and scenario not in ("current", "recover") else "old")
+            if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted"):
+                assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
             assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed")), (scenario, events)
             if scenario == "stage":
                 assert events == ["stage"]

@@ -44,7 +44,7 @@ extension HostSettingsModel {
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
-        let pools = try await pool.workloadStatuses()
+        let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
         } ?? .busy

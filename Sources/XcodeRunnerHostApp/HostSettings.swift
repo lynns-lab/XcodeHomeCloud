@@ -817,7 +817,7 @@ final class HostSettingsModel {
     }
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
-    private var configurationOperations = 0
+    var configurationOperations = 0
     var configurationWorkForUpdate: Int { configurationOperations + writes.count }
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []
