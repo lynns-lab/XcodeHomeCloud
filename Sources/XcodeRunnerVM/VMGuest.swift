@@ -2,6 +2,7 @@
 import CompilerCacheKit
 import Darwin
 import Foundation
+import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 
@@ -305,12 +306,7 @@ package enum VMGuest {
                 }
                 verified += 1
                 if !testedCLI {
-                    let data = try execute(runner, ["pool", "create-simulator", "Template CLI verification", type, runtime.bundlePath],
-                                           environment: [SimulatorTemplates.variable: templates.directory.path])
-                    let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard let identifier = UUID(uuidString: value)?.uuidString else {
-                        throw HostSettingsError("pool create-simulator did not return a device identifier: \(value)")
-                    }
+                    let identifier = try await createVerificationSimulator(type: type, runtime: runtime, templates: templates.directory)
                     try withDevice(identifier) {
                         try requireDevice(identifier, type: type, runtime: runtime)
                         try execute(runner, [
@@ -326,6 +322,28 @@ package enum VMGuest {
             }
         }
         print("Verified \(verified) exact Simulator templates, separate device sets and the create-simulator CLI test.")
+    }
+
+    private static func createVerificationSimulator(type: String, runtime: Runtime, templates: URL) async throws -> String {
+        var environment = executionEnvironment
+        environment[SimulatorTemplates.variable] = templates.path
+        var options = Subprocess.PlatformOptions()
+        options.createSession = true
+        options.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
+        let result = try await Subprocess.run(
+            .path(.init(runner)),
+            arguments: ["pool", "create-simulator", "Template CLI verification", type, runtime.bundlePath],
+            environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
+            platformOptions: options, output: .string(limit: 1024), error: .string(limit: 8192)
+        )
+        guard result.terminationStatus.isSuccess else {
+            throw HostSettingsError("pool create-simulator failed. \(result.standardError)")
+        }
+        let value = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let identifier = UUID(uuidString: value)?.uuidString else {
+            throw HostSettingsError("pool create-simulator did not return a device identifier: \(value)")
+        }
+        return identifier
     }
 
     private static func verifyNetwork() throws {
@@ -431,16 +449,19 @@ package enum VMGuest {
         return usage
     }
 
-    @discardableResult
-    private static func execute(_ command: String, _ arguments: [String], environment: [String: String] = [:]) throws -> Data {
-        let process = Process()
-        process.executableURL = URL(filePath: command)
-        process.arguments = arguments
-        process.environment = [
+    private static var executionEnvironment: [String: String] {
+        [
             "HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
             "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer"
         ]
-        process.environment?.merge(environment) { _, value in value }
+    }
+
+    @discardableResult
+    private static func execute(_ command: String, _ arguments: [String]) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(filePath: command)
+        process.arguments = arguments
+        process.environment = executionEnvironment
         process.currentDirectoryURL = home
         let pipe = Pipe()
         process.standardOutput = pipe

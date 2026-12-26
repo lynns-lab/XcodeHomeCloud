@@ -86,6 +86,9 @@ struct Pool: AsyncParsableCommand {
             let created = try await SimulatorTool.createSimulator(
                 name: name, deviceType: deviceType, runtime: runtime, templates: templates
             )
+            if case .cloned = created {
+                try? FileHandle.standardError.write(contentsOf: Data("Cloned a clean Simulator template.\n".utf8))
+            }
             print(created.identifier)
         }
     }
