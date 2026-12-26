@@ -418,7 +418,7 @@ struct SimulatorPoolTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "exceeded-device-limit").path))
     }
 
-    @Test func configurationFailureReportsTheSavedLimitAndAllowsCleanupRetry() async throws {
+    @MainActor @Test func configurationFailureReportsTheSavedLimitAndAllowsCleanupRetry() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
@@ -434,13 +434,19 @@ struct SimulatorPoolTests {
         }
         try Data().write(to: fixture.root.appending(path: "fail-delete"))
 
+        var reportedLimit: Int?
         do {
-            try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: simctl)
+            try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: simctl) { _, saved in
+                MainActor.assertIsolated()
+                reportedLimit = saved.maximumConcurrentJobs
+                #expect((try? fixture.devices().count) == 3)
+            }
             Issue.record("Configuring the limit hid a Simulator deletion failure.")
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
             #expect(failure.savedConfiguration.maximumConcurrentJobs == 1)
             #expect(failure.underlyingError.localizedDescription.contains("delete-failed"))
         }
+        #expect(reportedLimit == 1)
         #expect(try await pool.status()?.configuration.maximumConcurrentJobs == 1)
         #expect(try fixture.devices().count == 3)
 

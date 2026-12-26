@@ -322,7 +322,6 @@ extension VMDeployment {
     }
 
     static func replacementSlotCapacity(in settings: HostSettingsModel, controls: PublicRunnerControls) throws -> Int {
-        // Saving limits can finish Simulator cleanup after the pool's new count is already in force.
         max(1, min(controls.vmCount, try settings.pool.configuration()?.vmCount ?? 0))
     }
 

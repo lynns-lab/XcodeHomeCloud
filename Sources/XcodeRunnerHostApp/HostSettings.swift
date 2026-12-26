@@ -1518,14 +1518,15 @@ final class HostSettingsModel {
         }
         let saved: HostExecutionPool.Configuration
         do {
-            saved = try await pool.configureHosted(changes)
+            saved = try await pool.configureHosted(changes) { _, saved in
+                vmControls?.hostedCount = saved.vmCount ?? 0
+            }
             configurationCleanupError = nil
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
             saved = failure.savedConfiguration
             configurationCleanupError = failure.localizedDescription
         }
         defaultPoolError = nil
-        vmControls?.hostedCount = saved.vmCount ?? 0
         return saved
     }
 }

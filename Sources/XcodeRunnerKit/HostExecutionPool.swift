@@ -291,15 +291,17 @@ public struct HostExecutionPool: Sendable {
     @discardableResult
     package func configureHosted(
         _ update: ConfigurationUpdate = .init(), defaultMaximum: Int? = nil,
+        isolation: isolated (any Actor)? = #isolation,
         onSave: (Configuration?, Configuration) -> Void = { _, _ in }
     ) async throws -> Configuration {
-        try await configure(update, hosted: true, defaultMaximum: defaultMaximum, onSave: onSave)
+        try await configure(update, hosted: true, defaultMaximum: defaultMaximum, isolation: isolation, onSave: onSave)
     }
 
     @discardableResult
     package func configure(
         _ update: ConfigurationUpdate, executableURL: URL = URL(filePath: "/usr/bin/xcrun"),
         hosted: Bool = false, defaultMaximum: Int? = nil,
+        isolation: isolated (any Actor)? = #isolation,
         onSave: (Configuration?, Configuration) -> Void = { _, _ in }
     ) async throws -> Configuration {
         try Task.checkCancellation()
