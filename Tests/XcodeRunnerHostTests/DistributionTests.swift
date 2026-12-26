@@ -692,6 +692,11 @@ struct DistributionTests {
         """) { runner in
             confirmation = runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs())
             #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
+            do {
+                #expect(try runner.updateNeedsExecution())
+                #expect(try runner.pauseForUpdate(UUID()) == .waiting)
+                #expect(try runner.installation.updatePauseID() == nil)
+            } catch { Issue.record(error) }
         }
         defer {
             listener.cancel()
@@ -712,6 +717,11 @@ struct DistributionTests {
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
         try await waitForObservation { activities.active == 0 }
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
+        #expect(try !runner.updateNeedsExecution())
+        let updateID = UUID()
+        #expect(try runner.pauseForUpdate(updateID) == .acquired)
+        try runner.finishUpdate(updateID)
+        #expect(runner.installation.savedPaused)
     }
 
     @Test(arguments: [(false, false), (true, false), (true, true)])
