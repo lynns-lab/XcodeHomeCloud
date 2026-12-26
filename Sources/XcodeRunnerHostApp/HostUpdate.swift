@@ -31,14 +31,31 @@ extension HostUpdateIdentity {
 }
 
 extension HostSettingsModel {
+    func updateHealth() throws -> HostUpdateHealth {
+        .init(identity: try HostUpdateIdentity.current(), hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
+    }
+
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus() async throws -> HostUpdateStatus {
         let pools = try await pool.workloadStatuses()
+        if hasPendingNativeStorageChange {
+            throw HostSettingsError("Apply the saved native storage selection by restarting this Mac’s host before updating its app.")
+        }
         let vmStorage = vmControls?.storage
         if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
         let updatePauseID = try installation.updatePauseID()
+        if pools.values.allSatisfy({ $0.activeJobCount == 0 }),
+           (vmControls?.activeGuestWorkers ?? 0) == 0, (vmControls?.pendingFinishReports ?? 0) == 0 {
+            let publicSlots = github.dispatch.restoredSlots(on: management.hostID)
+            if !publicSlots.isEmpty {
+                let limit = min(vmControls?.vmCount ?? 0, try pool.configuration()?.vmCount ?? 0)
+                if vmControls?.isPaused != false || publicSlots.contains(where: { $0 > limit }) {
+                    throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs and enable their previous slots before updating.")
+                }
+            }
+        }
         let restoredLocalAssignments = github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
         if isPaused, updatePauseID == nil, restoredLocalAssignments,
            pools.values.allSatisfy({ $0.activeJobCount == 0 }), (vmControls?.activeGuestWorkers ?? 0) == 0,
@@ -70,6 +87,7 @@ extension HostSettingsModel {
             "vmSetup": vmSetup?.isRunning == true ? 1 : 0,
             "vmStorageMove": vmStorage?.pending != nil || vmStorage?.isCopying == true ? 1 : 0,
             "runtimeInstallations": simulatorRuntimes.activeCount,
+            "nativeStorage": nativeStorageWorkForUpdate,
         ]
         let readiness: HostUpdateReadiness = updateNeedsExecution ? .waitingForExecution
             : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining
@@ -78,6 +96,7 @@ extension HostSettingsModel {
 
     var updateNeedsExecution: Bool {
         management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
+            distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
             github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
     }
 

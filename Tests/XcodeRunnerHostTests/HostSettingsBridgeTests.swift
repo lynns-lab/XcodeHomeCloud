@@ -33,6 +33,8 @@ struct HostSettingsBridgeTests {
         }
         #expect(waiting.ready)
         #expect(waiting.hostState == "Running")
+        guard case .updateHealth(let health) = try await bridge.request(.getUpdateHealth) else { throw HostLinkError.unexpectedReply }
+        #expect(health.hostState == "Running" && health.updatePauseID == updateID)
         guard case .updatePause(let changed) = try await bridge.request(.pauseForUpdate(updateID)) else {
             throw HostLinkError.unexpectedReply
         }
@@ -42,6 +44,15 @@ struct HostSettingsBridgeTests {
         defer { close(descriptor) }
         #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
         #expect(try settings.isUpdatingHost())
+        try settings.management.prepareLocalSubmission()
+        let operatorID = CoordinatorSource.local(settings).submitterID
+        if case .refused(let reason) = settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) {
+            #expect(reason.contains("updated"))
+        } else { Issue.record("A new distribution request was admitted during handoff") }
+        settings.runnerDraft.storageDirectory = root.appending(path: "New native storage").path
+        await settings.saveStorageSelection()
+        #expect(settings.runnerDraft.errors[.storage] != nil)
+        #expect(try settings.installation.requestedStorageDirectory() == nil)
         settings.setPaused(false)
         #expect(settings.isPaused)
         #expect(throws: PublicRunnerControls.Paused.self) { try vm.checkAdmission() }
@@ -70,6 +81,9 @@ struct HostSettingsBridgeTests {
         await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(updateID)) }
         _ = try await bridge.request(.setPaused(false))
         #expect(!settings.isPaused)
+        settings.storagePreparationIsTakingLonger()
+        #expect(try await settings.updateStatus().pending["nativeStorage"] == 1)
+        #expect(try await settings.updateStatus().readiness == .draining)
     }
 
     @Test func updateReadinessProtectsManagedRunnerTransfersAndExecutionLeases() async throws {
@@ -123,6 +137,33 @@ struct HostSettingsBridgeTests {
         await controls.apply(.init(id: UUID(), operation: .saveStorage(directory: root.appending(path: "Another image").path)))
         #expect(controls.receipt?.error != nil)
         #expect(storage.pending == nil)
+    }
+
+    @Test func updateReportsRestoredVMsWhoseSlotsCannotReconcile() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.maximumVMCount = 2
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let controls = PublicRunnerControls(installation: settings.installation)
+        controls.attach(to: settings, count: 2)
+        settings.vmControls = controls
+        for (slot, paused) in [(1, true), (2, false)] {
+            let saved = """
+            {"running":[{"mac":"\(settings.management.hostID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
+             "removals":{},"scaleSets":{"1":"coordinator"}}
+            """
+            try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+            try settings.github.dispatch.restore(in: root)
+            await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
+            do {
+                _ = try await settings.updateStatus()
+                Issue.record("An unavailable VM slot was assumed to reconcile automatically")
+            } catch { #expect(error.localizedDescription.contains("public VM")) }
+            #expect(try settings.updateHealth().hostState == "Running")
+        }
     }
 
     @Test func updateReportsCleanupThatCannotFinishWithoutIntervention() async throws {

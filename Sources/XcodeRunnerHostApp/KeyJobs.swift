@@ -47,6 +47,9 @@ final class KeyJobs {
             return current.result ?? .pendingKeyRequest(id)
         }
         guard let request else { return .refused("Request expired. Refresh Runs before trying again.") }
+        do {
+            guard try !host.isUpdatingHost() else { return .refused("The coordinator is being updated. Retry when it returns.") }
+        } catch { return .refused(error.localizedDescription) }
         let requiresAdministrator: Bool = switch request {
         case .keys, .distribution(.save), .distribution(.remove): true
         default: false

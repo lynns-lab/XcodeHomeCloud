@@ -85,14 +85,14 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
             host = home / "Library/Application Support/XcodeRunnerKit.noindex"
             installed = home / "Applications/XcodeHomeRunner.app"
             source = root / "input/XcodeHomeRunner.app"
-            for app, text in ((source, "old" if scenario in ("current", "recover") else "new"), (installed, "old")):
+            for app, text in ((source, "old" if scenario in ("current", "recover", "currentUnhealthy") else "new"), (installed, "old")):
                 (app / "Contents/Helpers").mkdir(parents=True)
                 (app / "Contents/Helpers/xcode-runner").write_text(text)
                 setup = app / "Contents/Resources/HostSetup"
@@ -108,7 +108,7 @@ def check_host_update():
             stage = installed.parent / ".runner-host.fixture/XcodeHomeRunner.app"
             identity = {"protocolVersion": 76, "executableIdentity": "new", "workflowEngine": "engine"}
             old_identity = {**identity, "executableIdentity": "old"}
-            if scenario in ("current", "recover"):
+            if scenario in ("current", "recover", "currentUnhealthy"):
                 identity = old_identity
             paused = scenario == "paused"
             events = []
@@ -118,6 +118,9 @@ def check_host_update():
             def read(command):
                 if "--pause-for-update" in command:
                     tokens.append(command[-1])
+                    if scenario == "waitingNeedsRecovery":
+                        assert len(tokens) == 1, "Waited again without checking recovery requirements"
+                        return "waiting"
                     if scenario == "outbound" and "outbound waited" not in events:
                         events.append("outbound waited")
                         return "waiting"
@@ -129,8 +132,10 @@ def check_host_update():
                     return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
                 if command[-1] == "--identity":
                     return identity
-                assert command[-1] == "--status", command
-                return {"identity": old_identity, "paused": paused, **({"updatePauseID": "stale"} if scenario == "recover" and not recovered else {})}
+                assert command[-1] in ("--status", "--health"), command
+                if scenario == "waitingNeedsRecovery" and command[-1] == "--status":
+                    raise ValueError("Restore the disabled public VM slot before updating")
+                return {"identity": old_identity, "paused": paused, "pending": {}, **({"updatePauseID": "stale"} if scenario == "recover" and not recovered else {})}
 
             def stage_app(command, **kwargs):
                 nonlocal paused
@@ -194,7 +199,7 @@ def check_host_update():
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected):
-                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
                 events.append("healthy")
@@ -220,17 +225,19 @@ def check_host_update():
             if scenario == "stage":
                 assert events == ["stage"]
             elif scenario == "current":
+                assert events == ["healthy"]
+            elif scenario == "currentUnhealthy":
                 assert events == []
             elif scenario == "recover":
-                assert events == ["healthy", ("pause", False)]
-            elif scenario in ("output", "outputAndPauseRelease"):
+                assert events == ["healthy", ("pause", False), "healthy"]
+            elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
                 assert "bootstrap" not in events
                 if scenario == "outputAndPauseRelease":
                     assert "status output failed" in str(failure) and "pause release failed" in str(failure)
                     assert ("pause", False) not in events
                 else:
                     assert events[-2:] == [("pause", False), "released"]
-            elif scenario in ("cleanup", "pauseReplyLost"):
+            elif scenario in ("cleanup", "pauseReplyLost", "waitingNeedsRecovery"):
                 assert "install" not in events
                 assert events[-2:] == [("pause", False), "released"]
             else:

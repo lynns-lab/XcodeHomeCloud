@@ -600,6 +600,7 @@ final class HostSettingsModel {
     var archivesFromCoordinator = 0
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored private var finishedHostUpdates: Set<UUID> = []
+    @ObservationIgnored private var nativeStorageTasks = 0
     @ObservationIgnored var nativeFinishReports = 0
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
@@ -1030,6 +1031,14 @@ final class HostSettingsModel {
         }
     }
 
+    var nativeStorageWorkForUpdate: Int {
+        nativeStorageTasks + (hostState == .running ? 0 : 1) + (writes.contains(.storage) ? 1 : 0)
+    }
+
+    var hasPendingNativeStorageChange: Bool {
+        hostState == .running && !writes.contains(.storage) && savedStorageDirectory != activeStorageDirectory
+    }
+
     /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
     func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
         guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
@@ -1085,6 +1094,7 @@ final class HostSettingsModel {
         writes.insert(.storage)
         defer { writes.remove(.storage) }
         do {
+            guard try !isUpdatingHost() else { throw HostAvailability.busy }
             let directory = try await installation.requestStorageDirectory(URL(filePath: path))
             savedStorageDirectory = directory
             storageReadError = nil
@@ -1174,6 +1184,14 @@ final class HostSettingsModel {
         run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo,
         isExternal: @Sendable (URL) throws -> Bool = XcodeJobImage.isExternal
     ) async {
+        do {
+            if hostState == .running, try isUpdatingHost() { return }
+        } catch {
+            xcodeStoragePreparationError = error.localizedDescription
+            return
+        }
+        nativeStorageTasks += 1
+        defer { nativeStorageTasks -= 1 }
         let image = XcodeJobImage(storage: storage, installation: installation)
         var mounted = mountedJobStorage
         if let current = mounted {

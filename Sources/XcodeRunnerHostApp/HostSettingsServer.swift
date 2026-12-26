@@ -131,6 +131,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         case .mcp(let edit): return try await handle(edit)
         case .pauseForUpdate(let id): return (.updatePause(try settings.pauseForUpdate(id)), nil)
         case .finishUpdate(let id): try settings.finishUpdate(id); return (.saved, nil)
+        case .getUpdateHealth: return (.updateHealth(try settings.updateHealth()), nil)
         case .getUpdateStatus: return (.updateStatus(try await settings.updateStatus()), nil)
         case .updateRunnerLabels(let labels):
             return try await change(.saveRunnerLabels(labels))

@@ -3,14 +3,12 @@ set -euo pipefail
 umask 077
 
 usage="Usage: install-runner-host.sh APP [STORAGE_DIRECTORY]; drain jobs before updating"
-verify_only=0
-stage_only=0
-prepared=0
+mode=install
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        --verify-app) verify_only=1; shift ;;
-        --stage-only) stage_only=1; shift ;;
-        --install-staged) prepared=1; shift ;;
+        --verify-app) mode=verify; shift ;;
+        --stage-only) mode=stage; shift ;;
+        --install-staged) mode=prepared; shift ;;
     esac
 fi
 source_app=${1:?$usage}
@@ -30,7 +28,7 @@ d=plistlib.loads((Path(sys.argv[1])/"Contents/Info.plist").read_bytes())
 if d["CFBundleIdentifier"] != "lynnpd.xcodehomerunner" or d["CFBundleExecutable"] != "XcodeHomeRunner":
     raise RuntimeError("The app is not an XcodeHomeRunner bundle")
 PY
-if [[ "$verify_only" -eq 1 ]]; then exit 0; fi
+if [[ "$mode" == verify ]]; then exit 0; fi
 validate_storage() {
     python3 - "$source_cli" "$1" <<'PYTHON'
 import subprocess
@@ -75,7 +73,7 @@ bootstrap_host() {
 }
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
-if [[ "$prepared" -eq 1 ]]; then
+if [[ "$mode" == prepared ]]; then
     staging="$(cd "$(dirname "$source_app")" && pwd -P)"
     if [[ "$(dirname "$staging")" != "$applications" || "$(basename "$staging")" != .runner-host.* || "$(basename "$source_app")" != XcodeHomeRunner.app ]]; then
         echo "Install a staged bundle created by --stage-only in $applications." >&2
@@ -85,9 +83,9 @@ else
     staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
 fi
 trap 'rm -rf "$staging"' EXIT
-if [[ "$prepared" -ne 1 ]]; then ditto "$source_app" "$staging/XcodeHomeRunner.app"; fi
+if [[ "$mode" != prepared ]]; then ditto "$source_app" "$staging/XcodeHomeRunner.app"; fi
 codesign --verify --strict "$staging/XcodeHomeRunner.app"
-if [[ "$stage_only" -eq 1 ]]; then
+if [[ "$mode" == stage ]]; then
     trap - EXIT
     printf '%s\n' "$staging/XcodeHomeRunner.app"
     exit 0

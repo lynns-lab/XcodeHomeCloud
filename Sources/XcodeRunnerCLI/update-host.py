@@ -111,7 +111,7 @@ def wait_for_host(tool, expected, timeout=60):
     failure = None
     while True:
         try:
-            status = read_json([tool, "host", "update", "--status"])
+            status = read_json([tool, "host", "update", "--health"])
             if status["identity"] != expected:
                 raise ValueError("The running host does not match the selected signed app.")
             if status["hostState"] == "Needs attention":
@@ -170,14 +170,15 @@ def update(source):
     # Serialize installers, without changing admission while the candidate is prepared.
     with (root / "host-update-install.lock").open("a+b") as install_lock:
         fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = read_json([tool, "host", "update", "--status"])
+        current = read_json([tool, "host", "update", "--health"])
         if current["identity"]["protocolVersion"] != identity["protocolVersion"]:
             raise ValueError("Update the host with the existing rollout procedure before changing its protocol.")
         if current.get("updatePauseID"):
             wait_for_host(tool, current["identity"])
             finish_update(tool, current["updatePauseID"])
-            current = read_json([tool, "host", "update", "--status"])
+            current = read_json([tool, "host", "update", "--health"])
         if current["identity"] == identity:
+            wait_for_host(tool, identity)
             print("The selected signed app is already running; execution was not paused.", flush=True)
             return
         engine = root / "WorkflowEngine" / identity["workflowEngine"]
@@ -208,18 +209,21 @@ def update(source):
             failure = None
             try:
                 print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
-                waiting_submissions = False
+                waiting_for_execution = False
                 while True:
                     acquired = read_json([staged_tool, "host", "update", "--pause-for-update", "--update-id", update_id])
                     if acquired == "waiting":
-                        if not waiting_submissions:
-                            print("Waiting for window submissions and signing authorizations that need this Mac…", flush=True)
-                            waiting_submissions = True
+                        # Surface recovery requirements even when execution must remain available.
+                        status = read_json([staged_tool, "host", "update", "--status"])
+                        if not waiting_for_execution:
+                            pending = {name: count for name, count in status["pending"].items() if count}
+                            print("Waiting for existing work that needs execution: " + json.dumps(pending, sort_keys=True), flush=True)
+                            waiting_for_execution = True
                         time.sleep(0.25)
                         continue
                     if acquired != "acquired":
                         raise ValueError("The host returned an unknown update pause result.")
-                    waiting_submissions = False
+                    waiting_for_execution = False
                     try:
                         hold = wait_for_handoff(staged_tool, root)
                         break

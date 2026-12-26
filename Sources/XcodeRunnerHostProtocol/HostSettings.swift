@@ -51,6 +51,7 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case updateRunnerLabels([String])
     case setPaused(Bool)
     case getUpdateStatus
+    case getUpdateHealth
     case pauseForUpdate(UUID)
     case finishUpdate(UUID)
 }
@@ -62,6 +63,7 @@ package enum HostSettingsBridgeResponse: Codable, Sendable {
     case cleanupFailed(String)
     case vmCapacity(Int)
     case updateStatus(HostUpdateStatus)
+    case updateHealth(HostUpdateHealth)
     case updatePause(HostUpdatePause)
 }
 
@@ -81,6 +83,19 @@ package struct HostUpdateIdentity: Codable, Sendable, Equatable {
         self.sourceCommit = sourceCommit
         self.builtAt = builtAt
         self.hasUncommittedChanges = hasUncommittedChanges
+    }
+}
+
+/// Startup verification is independent of whether jobs or recovery receipts still need draining.
+package struct HostUpdateHealth: Codable, Sendable {
+    package let identity: HostUpdateIdentity
+    package let hostState: String
+    package let updatePauseID: UUID?
+
+    package init(identity: HostUpdateIdentity, hostState: String, updatePauseID: UUID?) {
+        self.identity = identity
+        self.hostState = hostState
+        self.updatePauseID = updatePauseID
     }
 }
 

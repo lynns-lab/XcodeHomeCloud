@@ -485,6 +485,8 @@ struct DistributionTests {
         let start = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         let retry = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         try await waitForObservation { host.activities.active == 2 }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        #expect(!settings.isPaused)
         let quitting = "1 archive will stop. Quitting stops runner services and public VMs on this Mac."
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 archive will stop. Laptop"))
@@ -495,6 +497,8 @@ struct DistributionTests {
         host.holdCommit = false
         _ = try await start.value
         try await waitUntil { service.paused }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        #expect(!settings.isPaused)
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 TestFlight upload will stop. Laptop"))
         await coordinator.shutdown()
