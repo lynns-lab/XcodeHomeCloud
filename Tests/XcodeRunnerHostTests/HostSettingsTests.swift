@@ -1396,7 +1396,7 @@ struct HostSettingsTests {
         }
     }
 
-    @Test(arguments: ["available", "busy", "paused", "unavailable", "unknown", "waitingForMaintenance", ""])
+    @Test(arguments: ["available", "busy", "paused", "unavailable", "unknown", "refreshing", "waitingForMaintenance", ""])
     func runnerCapacityKeepsKnownAndFutureStateStrings(_ value: String) throws {
         let data = try JSONSerialization.data(withJSONObject: ["state": value, "available": 0])
         let decoded = try JSONDecoder().decode(RunnerSlots.self, from: data)
@@ -1406,6 +1406,8 @@ struct HostSettingsTests {
         let fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any])
         #expect(fields["state"] as? String == value)
         #expect(fields["status"] == nil)
+        struct PreviousSlots: Decodable { let state: String }
+        #expect(try JSONDecoder().decode(PreviousSlots.self, from: JSONEncoder().encode(decoded)).state == value)
     }
 
     @Test func publicPauseAndCapacityAreIndependentOfNativeAdmission() async throws {

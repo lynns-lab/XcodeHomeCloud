@@ -330,19 +330,19 @@ extension HostSettingsReport {
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
     var jobCounts: (active: Int, waiting: Int, limit: Int)? {
-        poolStatus?.jobCounts(including: workloadStatuses)
+        guard runnerSlots.active != nil, runnerSlots.waiting != nil else { return nil }
+        return poolStatus?.jobCounts(including: workloadStatuses)
     }
 
     /// VM reservations and native execution leases are separate, but restarting ends both.
     var activeJobsForRestart: Int? {
-        guard let poolStatus else { return nil }
-        let native = workloadStatuses.values.reduce(poolStatus.activeJobCount) { $0 + $1.activeJobCount }
-        return native + (activeVMJobs ?? 0)
+        guard let jobCounts else { return nil }
+        return jobCounts.active + (activeVMJobs ?? 0)
     }
 
     var jobSummary: String {
         guard let counts = jobCounts else {
-            if !hasLoadedPoolStatus { return "Checking…" }
+            if !hasLoadedPoolStatus || poolStatus != nil { return "Checking…" }
             return poolError == nil ? "Not configured" : "Unavailable"
         }
         return "\(counts.active) running · \(counts.waiting) waiting · Limit \(counts.limit)"
@@ -852,7 +852,7 @@ final class HostSettingsModel {
     private(set) var defaultPoolError: String?
     private(set) var simulatorPoolError: String?
     private(set) var configurationCleanupError: String?
-    private(set) var hasLoadedPoolStatus = false
+    var hasLoadedPoolStatus: Bool { poolAppliedGeneration != nil }
     let hostDraft = HostSettingsDraft()
     private(set) var activeStorageDirectory: URL?
     var jobStorage: RunnerStorageSample?
@@ -1500,20 +1500,20 @@ final class HostSettingsModel {
         if poolError == nil { runnerDraft.pool.update(from: poolStatus?.configuration) }
     }
 
-    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status]) {
+    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status], generation: UInt64) {
         var statuses = statuses
         let status = statuses.removeValue(forKey: .simulator)
         additionalPoolStatus = Dictionary(uniqueKeysWithValues: statuses.map { ($0.key.rawValue, $0.value) })
         poolStatus = status
         poolError = nil
-        hasLoadedPoolStatus = true
+        poolAppliedGeneration = generation
     }
 
-    private func admissionSnapshotFailed(_ error: any Error) {
+    private func admissionSnapshotFailed(_ error: any Error, generation: UInt64? = nil) {
         additionalPoolStatus = [:]
         poolStatus = nil
         poolError = "Could not read the execution pool: \(error.localizedDescription)"
-        hasLoadedPoolStatus = true
+        poolAppliedGeneration = generation ?? poolSampleGeneration
     }
 
     func admissionQueueDidChange() {
@@ -1522,21 +1522,28 @@ final class HostSettingsModel {
     }
 
     private var sampledSlots: RunnerSlots {
-        guard hasLoadedPoolStatus else { return RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.") }
+        guard poolAppliedGeneration == poolSampleGeneration else {
+            if let error = runnerStorageStatus.error ?? storageError {
+                return RunnerSlots(state: .unavailable, available: 0, reason: error)
+            }
+            return RunnerSlots(state: .refreshing, available: nil,
+                               reason: "Refreshing execution capacity. Read status for current counts.")
+        }
         let additional = Dictionary(uniqueKeysWithValues: additionalPoolStatus.compactMap { key, value in
             RunnerWorkload(rawValue: key).map { ($0, value) }
         })
         return RunnerSlots(pool: poolStatus, additional: additional, poolError: poolError,
                            storageError: runnerStorageStatus.error ?? storageError)
     }
-    @ObservationIgnored private var poolSampleGeneration: UInt64 = 0
+    private var poolSampleGeneration: UInt64 = 0
+    private var poolAppliedGeneration: UInt64?
     @ObservationIgnored private var poolRead: Task<Void, Never>?
-    @ObservationIgnored private var poolReaders: [UUID: AsyncStream<Void>.Continuation] = [:]
+    @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, continuation: AsyncStream<Void>.Continuation)] = [:]
 
     private func readPoolSnapshot() async {
         let id = UUID()
         let (events, continuation) = AsyncStream<Void>.makeStream()
-        poolReaders[id] = continuation
+        poolReaders[id] = (poolSampleGeneration, continuation)
         defer { poolReaders[id] = nil }
         startPoolSample()
         var iterator = events.makeAsyncIterator()
@@ -1551,20 +1558,21 @@ final class HostSettingsModel {
                 let result: Result<[RunnerWorkload: HostExecutionPool.Status], any Error>
                 do { result = .success(try await pool.workloadStatuses()) }
                 catch { result = .failure(error) }
-                // Publication changed during the read. Only a sample of the current queue can
-                // replace the shared cache; an invalidated read is sampled again, not combined.
-                guard generation == poolSampleGeneration else { continue }
                 switch result {
-                case .success(let statuses): applyAdmissionSnapshot(statuses)
-                case .failure(let error): admissionSnapshotFailed(error)
+                case .success(let statuses): applyAdmissionSnapshot(statuses, generation: generation)
+                case .failure(let error): admissionSnapshotFailed(error, generation: generation)
                 }
-                break
+                // Each reader needs a sample begun after its request, not a quiet queue. Newer
+                // changes keep capacity refreshing while the same background sampler continues.
+                let completed = poolReaders.filter { $0.value.generation <= generation }
+                for (id, reader) in completed {
+                    reader.continuation.yield(())
+                    reader.continuation.finish()
+                    poolReaders[id] = nil
+                }
+                if generation == poolSampleGeneration { break }
             }
             poolRead = nil
-            for reader in poolReaders.values {
-                reader.yield(())
-                reader.finish()
-            }
         }
     }
     private enum RunnerStorageStatus {
@@ -1716,10 +1724,6 @@ final class HostSettingsModel {
                 }
                 try acceptRestart()
             case .restartStoppingVMs: try acceptRestart()
-            }
-            switch request {
-            case .setPaused, .setWorkloadPaused: await readPoolSnapshot()
-            default: break
             }
             var report = HostSettingsReport(self)
             if let requester, let pairing = management.client(requester) {

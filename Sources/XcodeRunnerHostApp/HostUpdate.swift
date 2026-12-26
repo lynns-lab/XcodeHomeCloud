@@ -124,7 +124,7 @@ extension HostSettingsModel {
             if !nativeQueues.isEmpty, sample.isDedicatedVM {
                 throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
             }
-            if !nativeQueues.isEmpty, (sample.slots.active ?? 0) == 0, let report {
+            if !nativeQueues.isEmpty, sample.slots.active == 0, let report {
                 if let error = Self.nativeReconciliationFailure(hostState: report.hostState, storageError: report.storageError,
                                                                runnerScanError: report.runnerScanError, poolError: report.poolError) {
                     throw HostSettingsError("Native GitHub assignments on \(sample.name) need reconciliation (\(nativeQueues.joined(separator: ", "))): \(error) Restore its native service before updating.")

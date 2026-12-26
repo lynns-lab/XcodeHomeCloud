@@ -3,7 +3,7 @@ import XcodeRunnerKit
 /// A Mac's reported capacity for a new Xcode job. A job's Xcode and destination are checked at dispatch.
 public struct RunnerSlots: Codable, Equatable, Sendable {
     package enum State: RawRepresentable, Codable, Equatable, Sendable {
-        case available, busy, paused, nativePaused, unavailable, unknown
+        case available, busy, paused, nativePaused, unavailable, unknown, refreshing
         case unrecognized(String)
 
         package init(rawValue: String) {
@@ -14,6 +14,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             case "nativePaused": .nativePaused
             case "unavailable": .unavailable
             case "unknown": .unknown
+            case "refreshing": .refreshing
             default: .unrecognized(rawValue)
             }
         }
@@ -26,6 +27,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             case .nativePaused: "nativePaused"
             case .unavailable: "unavailable"
             case .unknown: "unknown"
+            case .refreshing: "refreshing"
             case .unrecognized(let value): value
             }
         }
@@ -174,7 +176,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             if let available { return "\(available) free" }
         case .busy:
             if limit == 0 { return "Disabled" }
-        case .unavailable, .unknown:
+        case .unavailable, .unknown, .refreshing:
             if let reason { return reason }
         case .paused: break
         case .nativePaused: return "Native queues paused"

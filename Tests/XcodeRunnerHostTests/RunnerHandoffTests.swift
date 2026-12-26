@@ -143,7 +143,8 @@ extension HostPairingTests {
             to: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString)
         guard case .settings(let saved) = answer else { throw HostSettingsError("Pause reply: \(answer)") }
         #expect(saved.pausedWorkloads == [.macOS] && saved.pausePublicationWarning?.contains("saved") == true)
-        #expect(saved.runnerSlots.available == 1 && saved.runnerSlots.waiting == 1)
+        #expect(saved.runnerSlots.status == .refreshing && saved.runnerSlots.available == nil && saved.runnerSlots.active == nil)
+        #expect(saved.jobCounts == nil && saved.activeJobsForRestart == nil)
         let output = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostControl.Status.Output(saved))) as? [String: Any])
         #expect(output["pausePublicationWarning"] as? String == saved.pausePublicationWarning)
         let listener = NSXPCListener.anonymous()
@@ -168,7 +169,7 @@ extension HostPairingTests {
         #expect(try Data(contentsOf: collision) == Data("keep".utf8))
         try FileManager.default.removeItem(at: collision)
         host.setWorkloadPaused(true, workload: .macOS)
-        try await waitForObservation { host.poolStatus?.availableSlots == 1 }
+        try await waitForObservation { host.runnerSlots.status == .available && host.runnerSlots.available == 1 }
         #expect(host.workloadPauseErrors[.macOS] == nil)
         #expect(host.pauseError == nil)
         #expect(host.runnerSlots.waiting == 1 && host.runnerSlots.available == 1)
@@ -221,7 +222,9 @@ extension HostPairingTests {
         guard case .settings(let resumed) = await host.answer(.setWorkloadPaused(false, workload: .macOS)) else {
             throw HostLinkError.unexpectedReply
         }
-        #expect(resumed.runnerSlots.available == 0 && resumed.runnerSlots.waiting == 1 && resumed.pausePublicationWarning == nil)
+        #expect(resumed.runnerSlots.status == .refreshing && resumed.runnerSlots.available == nil && resumed.pausePublicationWarning == nil)
+        let current = await host.readRunnerSlots()
+        #expect(current.available == 0 && current.waiting == 1)
         #expect((try await pool.status())?.waitingJobCount == 1)
         guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
         #expect(try pool.configuration() == configuration)

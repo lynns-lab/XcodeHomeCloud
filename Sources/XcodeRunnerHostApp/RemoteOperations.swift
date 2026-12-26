@@ -142,7 +142,11 @@ final class RemoteOperations {
         var changed = false
         for entry in pending.values {
             guard let local = entry.request.local, let waiter = local.waiter else { continue }
-            do { changed = try waiter.setPublication(publication(for: local.workload)) || changed }
+            do {
+                let publication = publication(for: local.workload)
+                if entry.request.dispatching { changed = try waiter.setPublication(publication) || changed }
+                else { changed = try waiter.returnToQueue(publication) || changed }
+            }
             catch { failures.append("\(local.workload.commandName) (\(waiter.identifier)): \(error.localizedDescription)") }
         }
         if !failures.isEmpty {
@@ -264,7 +268,8 @@ final class RemoteOperations {
         let reserved = try await pool.reserve(waiter, preservingWaiter: true)
         try request.checkWaiting()
         if installation.isPaused(for: workload) {
-            try waiter.returnToQueue(.retained)
+            do { try waiter.returnToQueue(.retained) }
+            catch { publicationFailed(error, waiter: waiter, workload: workload) }
             if let reserved { try await reserved.withDescriptor { _ in } }
             host?.admissionQueueDidChange()
             return nil
@@ -362,14 +367,15 @@ final class RemoteOperations {
 
     fileprivate struct HostStopping: Error {}
 
-    fileprivate func sendAcceptance(_ answer: HostLinkReply, for request: Pending?, consumingLocalWaiter: Bool = false,
+    fileprivate func sendAcceptance(_ answer: HostLinkReply, for request: Pending?, localWorkload: RunnerWorkload? = nil,
                                     reply: @Sendable (HostLinkReply) async throws -> Void) async throws {
         try request?.checkWaiting()
         // Storage preparation or a worker's offer may have suspended across beginShutdown().
         guard host?.hostState != .stopping else { throw HostStopping() }
         guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
+        if let localWorkload, installation.isPaused(for: localWorkload) { throw HostAvailability.busy }
         try await reply(answer)
-        if consumingLocalWaiter { clearLocalCandidate(request) }
+        if localWorkload != nil { clearLocalCandidate(request) }
         endDispatch(request, reason: "dispatchedElsewhere")
     }
 
@@ -2062,9 +2068,8 @@ extension HostSettingsModel {
                                 }
                             }
                             if case .operation(.accepted) = answer {
-                                guard await !self.installation.isPaused(for: selected.workload) else { throw HostAvailability.busy }
                                 await decision("selected", selected.workload, selected.limit)
-                                try await self.operations.sendAcceptance(answer, for: request, consumingLocalWaiter: true, reply: reply)
+                                try await self.operations.sendAcceptance(answer, for: request, localWorkload: selected.workload, reply: reply)
                             } else {
                                 try await reply(answer)
                             }

@@ -584,10 +584,16 @@ extension HostPairingTests {
                 guard case .operation(.accepted) = answer else { throw HostLinkError.unexpectedReply }
                 attempted.withLock { $0 = true }
                 #expect(FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+                try Data("keep".utf8).write(to: directory.appending(path: "retained-" + original))
                 await host.setWorkloadPaused(true, workload: .simulator)
                 throw HostAvailability.busy
             })
         #expect(attempted.withLock { $0 })
+        #expect(host.pauseError != nil)
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+        try FileManager.default.removeItem(at: directory.appending(path: "retained-" + original))
+        host.setWorkloadPaused(true, workload: .simulator)
+        #expect(host.pauseError == nil)
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "retained-" + original).path))
         #expect((try await host.pool.status())?.waitingJobCount == 2)
         host.setWorkloadPaused(false, workload: .simulator)

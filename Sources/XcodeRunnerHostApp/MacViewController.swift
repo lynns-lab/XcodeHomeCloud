@@ -145,7 +145,10 @@ private struct JobsSection: View {
     private func limit(_ name: LocalizedStringKey, _ input: Binding<String>, _ status: HostExecutionPool.Status?) -> some View {
         TextField(text: input) {
             Text(name)
-            if let status { Text(status.usage).monospacedDigit() }
+            if let status {
+                if report.runnerSlots.active == nil { Text("Refreshing capacity…") }
+                else { Text(status.usage).monospacedDigit() }
+            }
         }
         .disabled(model.isSaving(.pool))
     }
