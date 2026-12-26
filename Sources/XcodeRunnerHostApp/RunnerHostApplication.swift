@@ -551,7 +551,7 @@ extension NativeReport {
     static func choices(_ folders: [NativeRunnerFolder], status: HostExecutionPool.Status?,
                         failures: [URL: NativeRunnerFolder.Failure], now: ContinuousClock.Instant = .now) -> [[Int: NativeRunnerFolder]] {
         guard let status else { return [] }
-        let free = status.availableSlots
+        let free = max(0, status.freeSlots - status.waitingJobCount)
         let eligible = folders.filter { folder in
             guard let failedAt = failures[folder.directory.url]?.failedAt else { return true }
             return now >= failedAt.advanced(by: .seconds(60))

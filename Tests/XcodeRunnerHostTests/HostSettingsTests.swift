@@ -1360,44 +1360,6 @@ struct HostSettingsTests {
         }
     }
 
-    @Test(arguments: RunnerWorkload.allCases)
-    func pausedNativeWaitersLeaveLocalCommandsAndSharedVMSlotsAvailable(_ workload: RunnerWorkload) async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installation = HostInstallation(homeDirectory: root)
-        let base = HostExecutionPool(directory: installation.poolDirectory)
-        try await base.configureHosted(.init(maximumConcurrentJobs: 2, macOSJobs: 2, checkJobs: 2, vmCount: 1, shareSimulatorSlots: true))
-        let pool = workload.pool(in: base)
-        let paired = try await pool.enqueue(requestedAt: Date(), work: .paired(workload, intake: installation.intake))
-        try installation.saveWorkloadPaused(true, workload: workload)
-        #expect(try await pool.reserve(paired) == nil)
-        let standalone = pool.respectingHostUpdates(in: installation.hostRoot)
-        let local = try await standalone.enqueue(requestedAt: Date().addingTimeInterval(1))
-        let updateID = UUID()
-        try installation.pauseForUpdate(updateID)
-        #expect(try await pool.reserve(paired) == nil)
-        #expect(try await standalone.reserve(local) == nil)
-        let continuing = try await pool.enqueue(requestedAt: Date().addingTimeInterval(2))
-        let finishing = try #require(try await pool.reserve(continuing))
-        try await finishing.withDescriptor { _ in }
-        try installation.finishUpdate(updateID)
-        let localSlot = try #require(try await standalone.reserve(local))
-        try await localSlot.withDescriptor { _ in }
-        let vm = try #require(try await base.reserveVM(1, forJob: true))
-        #expect(try await base.status()?.sharedVMJobs == 1)
-        #expect(try await pool.reserve(paired) == nil)
-        withExtendedLifetime(vm) {}
-
-        try installation.savePaused(true)
-        try installation.saveWorkloadPaused(false, workload: workload)
-        #expect(try await pool.reserve(paired) == nil)
-        try await pool.withSlot {}
-        try installation.savePaused(false)
-        let resumed = try #require(try await pool.reserve(paired))
-        try await resumed.withDescriptor { _ in }
-        #expect(try await pool.status()?.waitingJobCount == 0)
-    }
-
     @Test func nativePauseWireFieldsAreAdditiveAndCLIScopesMatchTheirQueue() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2148,7 +2110,7 @@ struct HostSettingsTests {
         let slots = await host.readRunnerSlots()
         #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
             .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
-                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), readyWaiting: 1),
+                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) })),
         ]))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")

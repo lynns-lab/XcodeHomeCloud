@@ -3,6 +3,7 @@ import DistributionKit
 import Darwin
 import Foundation
 import Network
+import Observation
 import RunnerBuildKit
 import Synchronization
 import Testing
@@ -542,10 +543,14 @@ extension HostPairingTests {
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
                                         submission: submission, submissionHold: token)
         host.setWorkloadPaused(true, workload: workload)
+        let changed = Mutex(false)
+        withObservationTracking { _ = host.runnerSlots } onChange: { changed.withLock { $0 = true } }
         guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(changed.withLock { $0 })
         let pool = workload.pool(in: host.pool)
         let status = try #require(try await pool.status())
-        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0)
+        #expect(status.waitingJobCount == 0 && status.activeJobCount == 0)
+        #expect((await host.readRunnerSlots()).waiting == 1)
         let other: RunnerWorkload = workload == .simulator ? .macOS : .simulator
         let free = try #require(try await other.pool(in: host.pool).reserveAvailableSlot())
         try await free.withDescriptor { _ in }
@@ -562,7 +567,7 @@ extension HostPairingTests {
         guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
     }
 
-    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator, jobDefaultsDuringUpdate }
+    enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator, jobDefaultsDuringUpdate, anotherRunnerBecomesAvailable }
 
     @Test(arguments: QueuedAction.allCases)
     func aPausedRunnerKeepsTheSubmissionQueuedWithoutTakingASlot(action: QueuedAction) async throws {
@@ -579,6 +584,7 @@ extension HostPairingTests {
         let activities = RunActivityCounter()
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: activities)
         var worker: HostSettingsModel?
+        var alternateID: UUID?
         var handoff: FileHandle?
         let updateID = UUID()
         defer { try? handoff?.close() }
@@ -604,6 +610,11 @@ extension HostPairingTests {
         let runner = worker ?? host
         try await runner.pool.configure(maximumConcurrentJobs: 1)
         runner.setPaused(true)
+        let executionLog = root.appending(path: "executions")
+        let tool = root.appending(path: "xcode-runner")
+        let script = try String(contentsOf: tool, encoding: .utf8)
+        try script.replacingOccurrences(of: "#!/bin/bash\n", with: "#!/bin/bash\nprintf 'start\\n' >> \"\(executionLog.path)\"\n")
+            .write(to: tool, atomically: false, encoding: .utf8)
         if action == .jobDefaultsDuringUpdate {
             try await host.saveJobOptions(.init([.environment: [.init(name: "LANG", value: "fr")]]))
             try runner.installation.pauseForUpdate(updateID)
@@ -653,7 +664,8 @@ extension HostPairingTests {
         #expect(queued.map(\.state) == [.queued])
         #expect(queued.first?.id.submission == id)
         let status = try #require(try await runner.pool.status())
-        #expect(status.activeJobCount == 0 && status.waitingJobCount == (action == .jobDefaultsDuringUpdate ? 0 : 1))
+        #expect(status.activeJobCount == 0 && status.waitingJobCount == 0)
+        #expect((await runner.readRunnerSlots()).waiting == (action == .jobDefaultsDuringUpdate ? 0 : 1))
         let first = try #require(queued.first)
         if action == .resume {
             // A command using --pool-directory can open the same pool by its physical path.
@@ -666,17 +678,32 @@ extension HostPairingTests {
             let slot = try #require(try await pool.reserve(step))
             #expect(try await pool.reserve(local) == nil)
             try await slot.withDescriptor { _ in }
-            // The original submission is eligible immediately on resume, before its next retry.
+            // A held request is replanned on retry; it does not block an older local reader in the meantime.
             runner.setPaused(false)
-            #expect(try await pool.reserve(local) == nil)
+            let localSlot = try #require(try await pool.reserve(local))
+            try await localSlot.withDescriptor { _ in }
         }
         if action == .cancel {
             task.cancel()
             await #expect(throws: CancellationError.self) { try await task.value }
             try await waitForObservation { activities.active == 0 }
             #expect(host.operations.history.unfinishedRuns.isEmpty)
+            #expect(runner.operations.deferredWaitingCounts.isEmpty)
+            #expect((await runner.readRunnerSlots()).waiting == 0)
             #expect(try await runner.pool.status()?.waitingJobCount == 0)
+            #expect(!FileManager.default.fileExists(atPath: executionLog.path))
         } else {
+            if action == .anotherRunnerBecomesAvailable {
+                let available = managedMac(named: "Worker", at: root.appending(path: "Worker"), operationTool: tool)
+                worker = available
+                available.storageDidBecomeAvailable(try available.installation.initializeStorage())
+                available.hostState = .running
+                try await available.pool.configure(maximumConcurrentJobs: 1)
+                let paired = try await pair(host.managedMacs, with: available.management)
+                alternateID = paired.id
+                try await waitForObservation { available.management.managementPort != nil }
+                await host.managedMacs.checkStatus(of: paired.id, at: try local(available.management.managementPort))
+            }
             if action == .restartCoordinator {
                 await host.management.shutDown()
                 try await waitForObservation { activities.active == 0 }
@@ -698,7 +725,7 @@ extension HostPairingTests {
                 try await waitForObservation { worker.management.managementPort != nil }
                 await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
             }
-            runner.setPaused(false)
+            if action != .anotherRunnerBecomesAvailable { runner.setPaused(false) }
             // A restart can close the monitor either before or after the first retry.
             let retries = Task {
                 while !Task.isCancelled {
@@ -711,6 +738,9 @@ extension HostPairingTests {
             let runs = await host.operations.history.report().runs
             #expect(runs.map(\.id) == queued.map(\.id))
             #expect(runs.first?.requestedAt == queued.first?.requestedAt)
+            #expect(try String(contentsOf: executionLog, encoding: .utf8).split(separator: "\n").count == 1)
+            #expect(host.operations.deferredWaitingCounts.isEmpty)
+            if action == .anotherRunnerBecomesAvailable { #expect(runs.first?.runnerID == alternateID) }
             if action == .jobDefaultsDuringUpdate { #expect(runner.jobOptions == host.jobOptions?.enabledEntries) }
         }
     }

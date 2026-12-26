@@ -115,36 +115,49 @@ extension HostPairingTests {
     @Test func sharedPoolPausedWaitersLeaveNativeOffersAndVMSlotsAvailable() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(at: root)
-        defer { await closeAuditLogs(host) }
-        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer { await host.management.shutDown(); await closeAuditLogs(host) }
         host.hostState = .running
         let pool = host.pool
         let configuration = try await pool.configure(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
         #expect(configuration.macOSJobs == nil && configuration.checkJobs == nil)
         let folder = try nativeFolder(at: root, repository: 1)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+            command: .xcode(.init(.build, arguments: ["--destination=platform=macOS"])), submission: submission, submissionHold: token)
+        var occupiedSlot = try await pool.reserveAvailableSlot()
+        try #require(occupiedSlot != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect((try await pool.status())?.waitingJobCount == 1)
         host.setWorkloadPaused(true, workload: .macOS)
-        let mac = try await pool.enqueue(requestedAt: .now, work: .paired(.macOS, intake: host.installation.intake))
-        defer { try? mac.withdraw() }
+        occupiedSlot = nil
+        let queued = await host.operations.history.report().runs
+        #expect(queued.map(\.state) == [.queued] && queued.first?.id.submission == submission.id)
+        #expect(queued.first?.requestedAt == submission.requestedAt)
         let status = try #require(try await pool.status())
-        #expect(status.waitingJobCount == 1 && status.readyWaitingJobCount == 0 && status.availableSlots == 1)
+        #expect(status.waitingJobCount == 0 && status.activeJobCount == 0)
         #expect(NativeRunnerSlot.choices([folder], status: status, failures: [:]) == [[1: folder]])
         let report = await host.readRunnerSlots()
         #expect(report.available == 1 && report.waiting == 1 && report.limit == 1)
         #expect(report.workloads?.count == 1)
         let shared = try #require(report.workloads?.first)
-        #expect(shared.name == "Shared native jobs" && shared.reason == nil)
+        #expect(shared.name == "Shared native jobs" && shared.reason == nil && shared.deferredWaiting == 1)
         let sharedWorkloads = try #require(shared.sharedWorkloads)
         #expect(sharedWorkloads[RunnerWorkload.macOS.rawValue] == .paused)
         #expect(Set(sharedWorkloads.keys) == Set(RunnerWorkload.allCases.map(\.rawValue)))
-        #expect(shared.capacity.contains("Paused queues: macOS"))
-        #expect(shared.available == 1)
+        #expect(shared.capacity.contains("Paused queues: macOS") && shared.available == 1)
         #expect(try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(report)) == report)
         var guest = try await pool.reserveVM(1, forJob: true)
         #expect(guest != nil)
-        #expect((try await pool.status())?.sharedVMJobs == 1)
+        let occupied = await host.readRunnerSlots()
+        #expect(occupied.active == 0 && occupied.occupiedSlots == 1)
+        #expect(occupied.workloads?.first?.capacity.hasPrefix("1 of 1") == true)
+        #expect(RunnerActivity(sample: .init(name: "Runner", slots: occupied), report: nil).runnerDetail == "1 of 1 in use · 1 waiting")
         guest = nil
-        let checks = try await pool.enqueue(requestedAt: .now, work: .paired(.checks, intake: host.installation.intake))
+        let checks = try await pool.enqueue(requestedAt: .now)
         defer { try? checks.withdraw() }
         let checkSlot = try #require(try await pool.reserve(checks))
         try await checkSlot.withDescriptor { _ in }
@@ -154,10 +167,9 @@ extension HostPairingTests {
         let paused = await host.readRunnerSlots()
         #expect(paused.status == .nativePaused && paused.available == 0 && paused.waiting == 1)
         host.setWorkloadPaused(false, workload: .macOS)
-        let resumed = try #require(try await pool.status())
-        #expect(resumed.waitingJobCount == 1 && resumed.readyWaitingJobCount == 1 && resumed.availableSlots == 0)
-        let macSlot = try #require(try await pool.reserve(mac))
-        try await macSlot.withDescriptor { _ in }
+        #expect((try await pool.status())?.waitingJobCount == 0)
+        guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(host.operations.deferredWaitingCounts.isEmpty)
         #expect(try pool.configuration() == configuration)
     }
 

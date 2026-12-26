@@ -1148,6 +1148,7 @@ final class HostSettingsModel {
     func refreshPause() {
         pause = Pause(installation)
         pausedWorkloads = installation.pausedWorkloads()
+        operations.deferPausedCandidates()
     }
 
     /// Pauses or resumes this Mac from its own window.
@@ -1495,7 +1496,14 @@ final class HostSettingsModel {
     @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
-    var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
+    var runnerSlots: RunnerSlots {
+        access(keyPath: \.runnerSlots)
+        return sampledSlots.forHost(self)
+    }
+
+    func localAdmissionDidChange() {
+        withMutation(keyPath: \.runnerSlots) { }
+    }
 
     private func readRunnerStorageError() async -> String? {
         guard let storage = operations.storage else { return "Storage unavailable." }

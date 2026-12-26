@@ -110,7 +110,7 @@ package struct RunnerIntake: Codable, Sendable {
         var isPaused: Bool {
             switch self {
             case .continuingWork: false
-            case .paired(let workload, let intake): intake.isPaused(for: workload)
+            case .paired(_, let intake): intake.isPaused
             case .standalone(let intake): intake.isUpdating
             }
         }
@@ -264,12 +264,9 @@ public struct HostExecutionPool: Sendable {
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
-        /// Paused waiters remain visible but do not precede new work in admission order.
-        package var readyWaitingJobCount: Int?
         package var sharedVMJobs: Int?
         package var usedSlots: Int { activeJobCount + (sharedVMJobs ?? 0) }
         package var freeSlots: Int { max(0, configuration.maximumConcurrentJobs - usedSlots) }
-        package var availableSlots: Int { max(0, freeSlots - (readyWaitingJobCount ?? waitingJobCount)) }
     }
 
     /// Reads the pool without initializing an unconfigured directory.
@@ -317,17 +314,22 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func readStatus(_ configuration: Configuration) throws -> Status {
-        let waiters: [Waiter]
+        let waitingJobCount: Int
         do {
-            waiters = try inspectWaiters(in: entryNames(), removingAbandoned: false, inspection: .status)
+            waitingJobCount = try entryNames().count { name in
+                guard Self.isWaiterName(name) else { return false }
+                let entry = directory.appending(path: name)
+                guard try Self.isLocked(entry) else { return false }
+                _ = try Self.waiterSequence(in: name, at: entry)
+                return true
+            }
         } catch let error as CocoaError where workload != .simulator && error.code == .fileReadNoSuchFile {
             return Status(configuration: configuration, activeJobCount: 0, waitingJobCount: 0)
         }
         // Observe waiters first. A job that takes a slot during the sample can
         // be counted twice, but does not disappear from both counts.
         let slots = try inspectSlots(in: entryNames())
-        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waiters.count,
-                      readyWaitingJobCount: waiters.count { !$0.isPaused },
+        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waitingJobCount,
                       sharedVMJobs: try sharedVMJobs(configuration)?.count)
     }
 
@@ -907,10 +909,7 @@ public struct HostExecutionPool: Sendable {
         let requestedAt: Date
         let sequence: Int
         let url: URL
-        let isPaused: Bool
     }
-
-    private enum WaiterInspection { case admission, sequence, status }
 
     private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> (waiter: Waiter, ownership: FileHandle) {
         let admission: RunnerIntake.Work
@@ -919,29 +918,28 @@ public struct HostExecutionPool: Sendable {
         return try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, inspection: .sequence)
+            let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
                 .map(\.sequence).max() ?? -1
             let (sequence, overflow) = previousSequence.addingReportingOverflow(1)
             guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
             let url = directory.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
             let handle = try Self.open(url)
             do {
+                guard try Self.tryLock(handle) else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
+                }
                 if case .continuingWork = admission {} else {
                     try handle.write(contentsOf: JSONEncoder().encode(admission))
                 }
                 try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
-                // Status samples do not take the coordinator lock. Publish ownership only after the record is complete.
-                guard try Self.tryLock(handle) else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
-                }
-                return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url, isPaused: false), handle)
+                return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
                 return try Self.withHandle(handle) { throw error }
             }
         }
     }
 
-    private func inspectWaiters(in entries: [String], removingAbandoned: Bool, inspection: WaiterInspection = .admission) throws -> [Waiter] {
+    private func inspectWaiters(in entries: [String], removingAbandoned: Bool, includingPaused: Bool = false) throws -> [Waiter] {
         var waiters: [Waiter] = []
         for name in entries where Self.isWaiterName(name) {
             let entry = directory.appending(path: name)
@@ -954,20 +952,13 @@ public struct HostExecutionPool: Sendable {
                     let sequence = try Self.waiterSequence(in: name, at: entry)
                     var info = stat()
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
-                    let isPaused: Bool
-                    if info.st_size > 0, inspection != .sequence {
-                        let data = try handle.readToEnd() ?? Data()
-                        do { isPaused = try JSONDecoder().decode(RunnerIntake.Work.self, from: data).isPaused }
-                        catch is DecodingError where inspection == .status {
-                            // Installed older writers lock before writing JSON. Keep an incomplete sample in the total
-                            // and admission counts; actual reservation still reports malformed records.
-                            isPaused = false
-                        }
-                    } else { isPaused = false }
-                    if inspection == .admission, isPaused { return }
+                    if !includingPaused, info.st_size > 0 {
+                        let work = try JSONDecoder().decode(RunnerIntake.Work.self, from: handle.readToEnd() ?? Data())
+                        if work.isPaused { return }
+                    }
                     let modified = info.st_mtimespec
                     let date = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
-                    waiters.append(Waiter(requestedAt: date, sequence: sequence, url: entry, isPaused: isPaused))
+                    waiters.append(Waiter(requestedAt: date, sequence: sequence, url: entry))
                 }
             }
         }
