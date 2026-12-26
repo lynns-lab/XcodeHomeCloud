@@ -85,6 +85,15 @@ PYLOCK
 fi
 
 has_saved_storage=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("storageDirectory") is not None))' <<< "$layout")
+applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicationsDirectory"])' <<< "$layout")
+if [[ "$mode" == prepared || "$mode" == prepare || "$mode" == activate ]]; then
+    staging="$(cd "$(dirname "$source_app")" && pwd -P)"
+    staged_applications=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$applications")
+    if [[ "$(dirname "$staging")" != "$staged_applications" || "$(basename "$staging")" != .runner-host.* || "$(basename "$source_app")" != XcodeHomeRunner.app ]]; then
+        echo "Install a staged bundle created by --stage-only in $staged_applications." >&2
+        exit 1
+    fi
+fi
 configuration=(host storage configure --json)
 if [[ $# -eq 2 ]]; then configuration+=(--directory "$2"); fi
 if [[ "$mode" == install || "$mode" == prepared ]]; then
@@ -113,24 +122,20 @@ bootstrap_host() {
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
 if [[ "$mode" != stage ]]; then
-    python3 - "$app" <<'PY'
+    resolved_app=$(python3 - "$app" <<'PY'
 from pathlib import Path
-import sys
+import json, sys
 
 app = Path(sys.argv[1])
 previous = app.with_name("XcodeHomeRunner.previous.app")
 # The replacement removes this directory. A symlinked running app must not live inside it.
 if app.exists() and previous.is_dir() and not previous.is_symlink() and app.resolve().is_relative_to(previous.resolve()):
     sys.exit(f"Move the installed app out of the rollback bundle before installing: {app} -> {app.resolve()}")
+print(json.dumps(str(app.resolve()) if app.exists() else None))
 PY
+)
 fi
-if [[ "$mode" == prepared || "$mode" == prepare || "$mode" == activate ]]; then
-    staging="$(cd "$(dirname "$source_app")" && pwd -P)"
-    if [[ "$(dirname "$staging")" != "$applications" || "$(basename "$staging")" != .runner-host.* || "$(basename "$source_app")" != XcodeHomeRunner.app ]]; then
-        echo "Install a staged bundle created by --stage-only in $applications." >&2
-        exit 1
-    fi
-else
+if [[ "$mode" == install || "$mode" == stage ]]; then
     staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
 fi
 trap 'rm -rf "$staging"' EXIT
@@ -232,7 +237,18 @@ if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
 fi
 if [[ -d "$app" ]]; then
     rm -rf "$applications/XcodeHomeRunner.previous.app"
-    mv "$app" "$applications/XcodeHomeRunner.previous.app"
+    python3 - "$app" "$applications/XcodeHomeRunner.previous.app" "$resolved_app" <<'PY'
+from pathlib import Path
+import json, os, sys
+
+app, previous = map(Path, sys.argv[1:3])
+if app.is_symlink():
+    # The original alias can traverse previous itself, which the replacement has just removed.
+    previous.symlink_to(json.loads(sys.argv[3]), target_is_directory=True)
+    app.unlink()
+else:
+    os.replace(app, previous)
+PY
 fi
 mv "$staging/XcodeHomeRunner.app" "$app"
 

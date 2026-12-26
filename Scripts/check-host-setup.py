@@ -1783,6 +1783,11 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
+    invalid_stage = subprocess.run(command[:2] + ["--install-staged", str(app)], env=env,
+                                   capture_output=True, text=True, timeout=HANG_LIMIT)
+    assert invalid_stage.returncode != 0 and "staged bundle created by --stage-only" in invalid_stage.stderr
+    assert not (host / "storage-directory").exists(), "Invalid staging initialized the storage selection"
+    assert not launchctl_log.exists(), "Invalid staging contacted launchd"
     staged_without_storage = subprocess.check_output(command[:2] + ["--stage-only", str(app)], env=env, text=True).removesuffix("\n")
     assert not (host / "storage-directory").exists(), "Staging initialized the host's storage selection"
     assert not launchctl_log.exists(), "Staging contacted launchd"
@@ -1887,7 +1892,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
             awake_plist.write_bytes(stable_awake)
             cli_link.unlink()
             cli_link.symlink_to(installed_cli)
-    versioned_app = root / "versioned app"
+    versioned_app = root / "versioned app\n"
     installed_app.rename(versioned_app)
     installed_app.symlink_to(versioned_app, target_is_directory=True)
     cli_link.unlink()
@@ -1895,6 +1900,12 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
     assert os.readlink(cli_link) == str(installed_cli), "Preparation kept a link tied to the old version"
     assert installed_app.is_symlink() and launchctl_log.read_bytes() == before_prepare
+    previous_app.rename(preserved_previous)
+    previous_app.symlink_to(versioned_app, target_is_directory=True)
+    intermediate_alias = root / "intermediate app"
+    intermediate_alias.symlink_to(previous_app, target_is_directory=True)
+    installed_app.unlink()
+    installed_app.symlink_to(intermediate_alias, target_is_directory=True)
     cli_link.unlink()
     subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
     assert cli_link.resolve() == installed_cli.resolve()
@@ -1912,6 +1923,14 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
         awake_plist.chmod(0o600)
     assert not Path(staged).parent.exists()
     assert not installed_app.is_symlink() and versioned_app.exists()
+    assert previous_app.is_symlink() and previous_app.samefile(versioned_app)
+    # Use the receiver's rollback moves to confirm the old executable survives the original alias chain.
+    failed_app = root / "failed replacement.app"
+    os.replace(installed_app, failed_app)
+    os.replace(previous_app, installed_app)
+    assert installed_app.samefile(versioned_app)
+    assert (installed_app / "Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+    assert cli_link.resolve() == (versioned_app / "Contents/Helpers/xcode-runner").resolve()
     launchctl_log.write_text("")
     record = host / "storage-directory"
     old_storage = record.read_text()
