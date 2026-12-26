@@ -2121,7 +2121,7 @@ final class PairedMacs: MacList {
 
     /// The coordinator window and client requests share each live slot probe. A settings read
     /// can contain an older pool snapshot and cannot replace the probe.
-    func readRunnerSlots(for selected: Set<UUID>? = nil, diagnosingVMs: Set<UUID> = []) async -> [RunnerMacStatus] {
+    func readRunnerSlots(for selected: Set<UUID>? = nil) async -> [RunnerMacStatus] {
         let reads = nativeMacs.filter { selected?.contains($0.id) ?? true }.map { mac in
             if let read = slotReads[mac.id] { return read }
             let read = Task { [endpoint = endpoints[mac.id]] in
@@ -2147,33 +2147,23 @@ final class PairedMacs: MacList {
         if let selected {
             // Dedicated services push reports with their existing expiry instead of answering native probes.
             samples += macs.filter { selected.contains($0.id) && settings[$0.id]?.publicVM != nil }.map { runnerStatus(of: $0.listed) }
-            // Only an update checking assigned jobs needs deployment diagnostics. Keep the shared
-            // slot probe independent of settings reads used for this recovery decision.
-            let diagnostics = samples.map { sample in Task {
-                guard let id = sample.id, diagnosingVMs.contains(id) else { return sample }
-                return await diagnoseVMForUpdate(sample)
-            } }
-            defer { for task in diagnostics { task.cancel() } }
-            samples = []
-            for task in diagnostics { samples.append(await task.value) }
         }
         return samples
     }
 
-    private func diagnoseVMForUpdate(_ sample: RunnerMacStatus) async -> RunnerMacStatus {
-        guard sample.publicVM == nil, let id = sample.id, let mac = mac(id),
-              let endpoint = endpoints[id], status(of: id) == .online else { return sample }
-        do {
-            let report = try await requestSettings(.read, from: mac, at: endpoint)
-            guard report.publicVM == nil, report.vmSetup?.isRunning != true, report.vmReplacement?.isRunning != true else { return sample }
-            var diagnosed = sample
-            if let error = report.vmError {
-                diagnosed.publicVMError = error
-            } else if report.vmSetup != nil {
-                diagnosed.publicVMError = "No public VM image is attached."
-            }
-            return diagnosed
-        } catch { return sample }
+    /// Only updating an assigned Mac needs recovery diagnostics from a full settings read.
+    /// Keep those reports local to this decision, separate from the normal shared slot probe.
+    func readRunnerSlotsForUpdate(native: Set<UUID>, publicVM: Set<UUID>) async -> [(sample: RunnerMacStatus, report: HostSettingsReport?)] {
+        let samples = await readRunnerSlots(for: native.union(publicVM))
+        let reads = samples.map { sample in Task { () -> (sample: RunnerMacStatus, report: HostSettingsReport?) in
+            guard let id = sample.id, let mac = mac(id), let endpoint = endpoints[id], status(of: id) == .online,
+                  !sample.isDedicatedVM, native.contains(id) || (publicVM.contains(id) && sample.publicVM == nil) else { return (sample, nil) }
+            return (sample, try? await requestSettings(.read, from: mac, at: endpoint))
+        } }
+        defer { for read in reads { read.cancel() } }
+        var reports: [(sample: RunnerMacStatus, report: HostSettingsReport?)] = []
+        for read in reads { reports.append(await read.value) }
+        return reports
     }
 
     private func checkFoundMacs() {

@@ -2,6 +2,7 @@ import ArgumentParser
 import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 extension Host {
     struct Update: AsyncParsableCommand {
@@ -68,6 +69,7 @@ extension Host {
                 return
             }
             guard let application else { throw ValidationError("Choose an app.") }
+            if destinations.isEmpty { try Self.requireIndependentCaller() }
             let app = URL(filePath: application, relativeTo: .currentDirectory()).standardizedFileURL
             guard Bundle(url: app)?.bundleIdentifier == "lynnpd.xcodehomerunner" else {
                 throw ValidationError("Choose an XcodeHomeRunner app bundle.")
@@ -112,6 +114,14 @@ extension Host {
 
         private func write(_ value: some Encodable) throws {
             try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(value) + Data("\n".utf8))
+        }
+
+        static func requireIndependentCaller(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                             installation: HostInstallation = .init()) throws {
+            if let job = environment["XCODE_RUNNER_GITHUB_JOB"],
+               try HostExecutionPool(directory: installation.poolDirectory).workloadForGitHubJob(job) != nil {
+                throw ValidationError("Run the host update outside this Mac's GitHub job. Its execution reservation cannot finish while this command is running.")
+            }
         }
     }
 }

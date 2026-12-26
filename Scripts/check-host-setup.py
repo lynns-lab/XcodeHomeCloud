@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -133,6 +133,8 @@ def check_host_update():
                 if command[2:4] == ["storage", "status"]:
                     return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
                 if command[-1] == "--identity":
+                    if Path(command[0]) == installed / "Contents/Helpers/xcode-runner":
+                        return {**old_identity, "executableIdentity": "unexpected"} if scenario == "installedMismatch" else old_identity
                     return identity
                 assert command[-1] in ("--status", "--health"), command
                 if scenario == "waitingNeedsRecovery" and command[-1] == "--status":
@@ -258,7 +260,7 @@ def check_host_update():
                 assert events == ["stage"]
             elif scenario == "current":
                 assert events == ["healthy"]
-            elif scenario in ("currentUnhealthy", "teamChanged"):
+            elif scenario in ("currentUnhealthy", "teamChanged", "installedMismatch"):
                 assert events == []
             elif scenario == "recover":
                 assert events == ["healthy", ("pause", False), "healthy"]

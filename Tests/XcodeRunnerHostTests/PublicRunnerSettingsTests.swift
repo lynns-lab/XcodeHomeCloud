@@ -12,6 +12,48 @@ import XcodeRunnerVM
 
 extension HostPairingTests {
     @Test(arguments: [false, true])
+    func coordinatorUpdateReportsConfirmedNativeWorkerFailures(storageFailure: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        try await worker.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let storage = try worker.installation.initializeStorage()
+        worker.storageDidBecomeAvailable(storage)
+        worker.hostState = .running
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        let saved = """
+        {"running":[{"mac":"\(mac.id)","number":0},{"id":"\(UUID())","repository":1,"runner":11,"service":"\(UUID())"}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
+        try Data(saved.utf8).write(to: host.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
+        worker.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
+        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
+        if storageFailure { worker.storagePreparationFailed(CocoaError(.fileReadCorruptFile)) }
+        else {
+            worker.storageDidBecomeAvailable(storage)
+            worker.hostState = .running
+            worker.runnerScanError = "Could not scan native runner folders."
+        }
+        do {
+            _ = try await host.updateStatus()
+            Issue.record("A confirmed native worker failure left its assignments waiting indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Native GitHub assignments on Worker"))
+            #expect(error.localizedDescription.contains(storageFailure ? "Could not prepare storage" : "Could not scan native runner folders"))
+        }
+        worker.storageDidBecomeAvailable(storage)
+        worker.hostState = .running
+        worker.runnerScanError = nil
+        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
+    }
+
+    @Test(arguments: [false, true])
     func hostUpdateWaitsForManagedPublicEdits(relayed: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

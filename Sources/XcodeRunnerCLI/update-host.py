@@ -390,6 +390,8 @@ def update(source, connection=None):
         fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         signature(installed, team)
         current = read_json([tool, "host", "update", "--health"])
+        if read_json([cli(installed), "host", "update", "--identity"]) != current["identity"]:
+            raise ValueError("The installed app differs from the running host. Reconcile it with the existing installer before updating, so rollback can restore the running app.")
         if current["identity"]["protocolVersion"] != identity["protocolVersion"]:
             raise ValueError("Update the host with the existing rollout procedure before changing its protocol.")
         if current.get("updatePauseID"):

@@ -1,11 +1,34 @@
 import Darwin
 import Foundation
 import Testing
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
 @testable import XcodeRunnerCLI
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
+
+    @Test(arguments: RunnerWorkload.allCases)
+    func localUpdateMustNotWaitForItsOwnGitHubReservation(_ workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let base = HostExecutionPool(directory: installation.poolDirectory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let other = HostInstallation(homeDirectory: root.appending(path: "Other"))
+        let token = try await workload.pool(in: base).withSlotDescriptor { slot in
+            try await HostExecutionPool.withGitHubJob(slot: slot) { token in
+                let environment = ["XCODE_RUNNER_GITHUB_JOB": token]
+                #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+                try Host.Update.requireIndependentCaller(environment: environment, installation: other)
+                return token
+            }
+        }
+        try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
+        try Host.Update.requireIndependentCaller(environment: [:], installation: installation)
+        #expect(try installation.updatePauseID() == nil)
+    }
 
     @Test(arguments: Route.allCases)
     func cancellationWaitsForReceiverRecovery(_ route: Route) async throws {

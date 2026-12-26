@@ -180,7 +180,6 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let slots: RunnerSlots
     var publicVM: PublicRunnerStatus?
-    var publicVMError: String?
 
     var isDedicatedVM: Bool { publicVM != nil && publicVM?.details?.hosted != true }
 
@@ -196,7 +195,7 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
            current.session == next.session, current.elapsed < next.elapsed {
             latest = fresh
         }
-        return Self(id: id, name: name, slots: sample.slots, publicVM: latest, publicVMError: sample.publicVMError)
+        return Self(id: id, name: name, slots: sample.slots, publicVM: latest)
     }
 }
 

@@ -67,8 +67,9 @@ extension HostSettingsModel {
         let localIDs: Set<UUID> = [publicID, management.hostID]
         let assignedMacs = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
         let remoteAssignments = assignedMacs.subtracting(localIDs)
-        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlots(for: remoteAssignments,
-            diagnosingVMs: github.dispatch.assignedMacs.subtracting(localIDs))
+        let nativeAssignments = github.native.values.reduce(into: Set<UUID>()) { $0.formUnion($1.assignedMacs) }.subtracting(localIDs)
+        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlotsForUpdate(native: nativeAssignments,
+            publicVM: github.dispatch.assignedMacs.subtracting(localIDs))
         let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
@@ -94,7 +95,7 @@ extension HostSettingsModel {
         if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
-        for sample in remoteCapacity {
+        for (sample, report) in remoteCapacity {
             guard let mac = sample.id else { continue }
             switch managedMacs.status(of: mac) {
             case .rejected:
@@ -108,9 +109,17 @@ extension HostSettingsModel {
             if !nativeQueues.isEmpty, sample.isDedicatedVM {
                 throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
             }
+            if !nativeQueues.isEmpty, (sample.slots.active ?? 0) == 0, let report {
+                let storageFailure = report.hostState == .needsAttention ? (report.storageError ?? "Storage preparation failed.") : nil
+                if let error = storageFailure ?? report.runnerScanError ?? report.poolError {
+                    throw HostSettingsError("Native GitHub assignments on \(sample.name) need reconciliation (\(nativeQueues.joined(separator: ", "))): \(error) Restore its native service before updating.")
+                }
+            }
             let assigned = github.dispatch.assignedSlots(on: mac)
             guard !assigned.isEmpty else { continue }
-            if let error = sample.publicVMError {
+            if sample.publicVM == nil, let report, report.publicVM == nil,
+               report.vmSetup?.isRunning != true, report.vmReplacement?.isRunning != true,
+               let error = report.vmError ?? (report.vmSetup == nil ? nil : "No public VM image is attached.") {
                 throw HostSettingsError("Public VM assignments on \(sample.name), slots \(assigned.sorted().map(String.init).joined(separator: ", ")), cannot finish without their deployment: \(error) Restore its image or storage and reconcile its GitHub registrations before updating the coordinator.")
             }
             guard
