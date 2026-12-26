@@ -117,8 +117,7 @@ struct HostExecutionPoolTests {
         verification = nil
         // A second physical guest must not take the free capacity before this existing request can poll.
         #expect(try await pool.reserveVMForMaintenance(1) == nil)
-        let native = try #require(try await pool.reserve(waiting))
-        try await native.withDescriptor { _ in
+        try await pool.withSlotDescriptor(waiting: waiting) { _ in
             let competing = try await pool.reserveVMForMaintenance(1)
             #expect(competing == nil)
         }
@@ -149,7 +148,8 @@ struct HostExecutionPoolTests {
         #expect(try pool.configuration()?.vmCount == 2)
 
         try await pool.configure(maximumConcurrentJobs: 1)
-        let oldGuest = try #require(try await pool.reserveVM(1, forJob: false))
+        var oldGuest = try await pool.reserveVM(1, forJob: false)
+        #expect(oldGuest != nil)
         defer { withExtendedLifetime(oldGuest) {} }
         let requested = Mutex((valid: true, checks: 0))
         let protected = AsyncStream<Void>.makeStream()
@@ -167,10 +167,13 @@ struct HostExecutionPoolTests {
         for await _ in protected.stream { break }
         requested.withLock { $0.valid = false }
         #expect(try await waiting.value == nil)
-        #expect(try await pool.status()?.sharedVMJobs == 0)
-        // The old guest still owns its lock. Invalidating the pending request must release only its job protection.
-        let next = try await pool.reserveVM(1, forJob: true)
-        #expect(next != nil)
+        #expect(oldGuest != nil)
+        // Invalidation returns without retiring the old guest. Normal admission waits for actual kernel lock release.
+        oldGuest = nil
+        try await pool.withSlot {
+            let status = try await pool.status()
+            #expect(status?.sharedVMJobs == 0)
+        }
     }
 
     @Test func protectedVMCapacityCannotBeTakenByAnotherWarmGuest() async throws {
