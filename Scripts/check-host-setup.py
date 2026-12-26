@@ -86,16 +86,23 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
             host = home / "Library/Application Support/XcodeRunnerKit.noindex"
             installed = home / "Applications/XcodeHomeRunner.app"
             source = root / "input/XcodeHomeRunner.app"
+            if scenario == "hostPlistSymlink":
+                home.mkdir()
+                physical_applications = root / "physical Applications"
+                physical_applications.mkdir()
+                (home / "Applications").symlink_to(physical_applications, target_is_directory=True)
             for app, text in ((source, "old" if scenario in ("current", "recover", "currentUnhealthy") else "new"), (installed, "old")):
                 (app / "Contents/Helpers").mkdir(parents=True)
                 (app / "Contents/Helpers/xcode-runner").write_text(text)
+                (app / "Contents/MacOS").mkdir()
+                (app / "Contents/MacOS/XcodeHomeRunner").write_text(text)
                 setup = app / "Contents/Resources/HostSetup"
                 setup.mkdir(parents=True)
                 (setup / "install-runner-host.sh").write_text("installer")
@@ -105,8 +112,23 @@ def check_host_update():
             link.symlink_to(installed / "Contents/Helpers/xcode-runner")
             plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
             plist.parent.mkdir(parents=True)
-            old_plist = plistlib.dumps({"Label": "lynnpd.xcodehomerunner",
-                "ProgramArguments": [str(installed / "Contents/MacOS/XcodeHomeRunner"), "--host", "--settings-service"]})
+            agent = {"Label": "lynnpd.xcodehomerunner",
+                "ProgramArguments": [str(installed / "Contents/MacOS/XcodeHomeRunner"), "--host", "--settings-service"],
+                "MachServices": {"lynnpd.xcodehomerunner.settings": True}}
+            if scenario == "hostPlistExecutable":
+                agent["ProgramArguments"][0] = str(source / "Contents/MacOS/XcodeHomeRunner")
+            elif scenario == "hostPlistArguments":
+                agent["ProgramArguments"].remove("--settings-service")
+            elif scenario == "hostPlistMachService":
+                agent["MachServices"] = {}
+            elif scenario == "hostPlistSymlink":
+                agent["ProgramArguments"][0] = str((installed / "Contents/MacOS/XcodeHomeRunner").resolve())
+            elif scenario == "hostPlistProgramKey":
+                agent["Program"] = agent["ProgramArguments"][0]
+                agent["ProgramArguments"][0] = "XcodeHomeRunner"
+            elif scenario == "hostPlistMachDictionary":
+                agent["MachServices"] = {"lynnpd.xcodehomerunner.settings": {}}
+            old_plist = plistlib.dumps(agent)
             plist.write_bytes(old_plist)
             if scenario == "hostPlistMissing":
                 plist.unlink()
@@ -259,12 +281,12 @@ def check_host_update():
                     update(source, types.SimpleNamespace(check=disconnect, cancel=lambda: None) if scenario == "disconnected" else None)
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
-            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted") or failure is None and scenario not in ("current", "recover") else "old")
             if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted"):
                 assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
             assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed")), (scenario, events)
-            if scenario in ("stage", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService"):
+            if scenario in ("stage", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService"):
                 assert events == ["stage"]
             elif scenario == "current":
                 assert events == ["healthy"]

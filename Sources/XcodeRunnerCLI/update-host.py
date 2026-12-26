@@ -375,6 +375,32 @@ def agent_loaded(service):
     return True
 
 
+def rollback_agent(plist, installed):
+    try:
+        contents = plist.read_bytes()
+        agent = plistlib.loads(contents)
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as error:
+        raise ValueError(f"Restore the installed host LaunchAgent at {plist} before updating: {error}") from error
+    if not isinstance(agent, dict) or agent.get("Label") != IDENTIFIER:
+        raise ValueError(f"Restore the {IDENTIFIER} LaunchAgent at {plist} before updating; rollback must bootstrap the same service.")
+    arguments = agent.get("ProgramArguments")
+    if not isinstance(arguments, list) or not all(isinstance(value, str) for value in arguments) or not {"--host", "--settings-service"}.issubset(arguments[1:]):
+        raise ValueError(f"Restore the host and settings-service arguments in {plist} before updating.")
+    program = agent.get("Program", arguments[0])
+    if isinstance(program, str) and not Path(program).is_absolute():
+        program = None if "Program" in agent else shutil.which(program, path=os.confstr("CS_PATH"))
+    try:
+        if not isinstance(program, str) or Path(program).resolve(strict=True) != (installed / "Contents/MacOS/XcodeHomeRunner").resolve(strict=True):
+            raise ValueError(f"The rollback LaunchAgent must start the installed host app: {plist}")
+    except OSError as error:
+        raise ValueError(f"Restore the host executable in {plist} before updating: {error}") from error
+    services = agent.get("MachServices")
+    settings_service = services.get("lynnpd.xcodehomerunner.settings") if isinstance(services, dict) else None
+    if settings_service is not True and not isinstance(settings_service, dict):
+        raise ValueError(f"Restore the settings Mach service in {plist} before updating.")
+    return contents, plist.stat().st_mode & 0o777
+
+
 def update(source, connection=None):
     applications = Path.home() / "Applications"
     installed = applications / "XcodeHomeRunner.app"
@@ -424,16 +450,8 @@ def update(source, connection=None):
             awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
             awake_service = f"{domain}/dev.lynnswap.XcodeRunnerKit.awake"
             awake_was_loaded = agent_loaded(awake_service)
-            saved_files = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
-                           for path in (plist, awake_plist)}
-            if saved_files[plist] is None:
-                raise ValueError(f"Restore the installed host LaunchAgent at {plist} before updating; rollback must be able to bootstrap it.")
-            try:
-                previous_agent = plistlib.loads(saved_files[plist][0])
-            except (ValueError, plistlib.InvalidFileException, ExpatError) as error:
-                raise ValueError(f"Repair the installed host LaunchAgent at {plist} before updating: {error}") from error
-            if not isinstance(previous_agent, dict) or previous_agent.get("Label") != IDENTIFIER:
-                raise ValueError(f"Restore the {IDENTIFIER} LaunchAgent at {plist} before updating; rollback must bootstrap the same service.")
+            saved_files = {plist: rollback_agent(plist, installed),
+                           awake_plist: (awake_plist.read_bytes(), awake_plist.stat().st_mode & 0o777) if awake_plist.exists() else None}
             link = root / "bin/xcode-runner"
             old_link = os.readlink(link)
             old_inode = installed.stat().st_ino

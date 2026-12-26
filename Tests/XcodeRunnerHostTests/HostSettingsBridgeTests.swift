@@ -138,7 +138,14 @@ struct HostSettingsBridgeTests {
         """
         try Data(saved.utf8).write(to: record)
         settings.vmSetup = .init(step: "Attaching image")
-        #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        if let reason = HostSettingsModel.publicVMUnavailableReason {
+            do {
+                _ = try await settings.updateStatus()
+                Issue.record("An unavailable VM runtime was treated as preparation")
+            } catch { #expect(error.localizedDescription.contains(reason)) }
+        } else {
+            #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        }
         #expect(try settings.pauseForUpdate(UUID()) == .waiting)
     }
 

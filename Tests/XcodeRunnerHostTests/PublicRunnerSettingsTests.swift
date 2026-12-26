@@ -222,15 +222,22 @@ extension HostPairingTests {
         do {
             _ = try await coordinator.updateStatus()
             Issue.record("A confirmed image failure hid the worker's pending assignments")
-        } catch { #expect(error.localizedDescription.contains("Template volume unavailable")) }
+        } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "Template volume unavailable")) }
         runner.vmSetup = .init(step: "Attaching image")
-        #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        if let reason = HostSettingsModel.publicVMUnavailableReason {
+            do {
+                _ = try await coordinator.updateStatus()
+                Issue.record("An unsupported remote VM runtime was treated as preparation")
+            } catch { #expect(error.localizedDescription.contains(reason)) }
+        } else {
+            #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        }
         runner.vmSetup = .init()
         runner.vmError = nil
         do {
             _ = try await coordinator.updateStatus()
             Issue.record("An unattached image hid the worker's pending assignments")
-        } catch { #expect(error.localizedDescription.contains("No public VM image is attached")) }
+        } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "No public VM image is attached")) }
         runner.vmSetup = nil
         dedicated.hosted = nil
         dedicated.isPaused = false
