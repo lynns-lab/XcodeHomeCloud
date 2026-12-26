@@ -635,6 +635,13 @@ public struct HostExecutionPool: Sendable {
         package func withDescriptor(_ operation: @Sendable (Int32) async throws -> Void) async throws {
             try await HostExecutionPool.withHandle(handle) { try await operation(handle.fileDescriptor) }
         }
+
+        /// Keep preparation private to the host until the worker is about to inherit its slot.
+        package func prepareForWorkerInheritance() throws -> Int32 {
+            let descriptor = handle.fileDescriptor
+            guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else { throw HostExecutionPool.posixError() }
+            return descriptor
+        }
     }
 
     /// Keeps a request and its queue order between client retries, including while unpublished.
@@ -692,8 +699,8 @@ public struct HostExecutionPool: Sendable {
 
     /// Paired acceptance keeps ownership until the client receives its receipt, so a failed
     /// attempt can return the original waiter to its original place.
-    package func reserve(_ job: WaitingJob, for owner: SlotOwner = .local, preservingWaiter: Bool = false) async throws -> Reservation? {
-        try await claimSlot(for: job.waiter, owner: owner, preservingWaiter: preservingWaiter)
+    package func reserve(_ job: WaitingJob, preservingWaiter: Bool = false) async throws -> Reservation? {
+        try await claimSlot(for: job.waiter, owner: .local, preservingWaiter: preservingWaiter)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.

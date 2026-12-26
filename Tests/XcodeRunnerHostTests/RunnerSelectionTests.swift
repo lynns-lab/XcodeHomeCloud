@@ -596,6 +596,7 @@ extension HostPairingTests {
         #expect(host.pauseError == nil)
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "retained-" + original).path))
         #expect((try await host.pool.status())?.waitingJobCount == 2)
+        #expect((try await host.pool.status())?.activeJobCount == 0)
         host.setWorkloadPaused(false, workload: .simulator)
         #expect(try await host.pool.reserve(younger) == nil)
         guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }

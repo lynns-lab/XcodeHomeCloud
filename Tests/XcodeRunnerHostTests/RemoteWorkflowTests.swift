@@ -627,6 +627,7 @@ extension HostPairingTests {
             with open(__file__ + '.plans', 'a') as log:
                 log.write('plan')
         else:
+            os.fstat(int(os.environ['XCODE_RUNNER_WORKFLOW_SLOT_FD']))
             for note in ['note: 0 hits / 3 cacheable tasks (0%)', 'note: 2 hits / 2 cacheable tasks (100%)']:
                 print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'raw_output': True, 'msg': note}))
             print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'jobResult': 'success'}))

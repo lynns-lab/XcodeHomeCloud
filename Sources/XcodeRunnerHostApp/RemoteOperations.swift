@@ -260,12 +260,12 @@ final class RemoteOperations {
                              in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
         guard let request, let submission = operation.submission else {
             guard !installation.isPaused(for: workload) else { return nil }
-            return try await pool.reserveAvailableSlot(for: .worker)
+            return try await pool.reserveAvailableSlot()
         }
         // Preserve the waiter's place across a pause without taking a slot.
         guard let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload) else { return nil }
         guard !installation.isPaused(for: workload) else { return nil }
-        let reserved = try await pool.reserve(waiter, for: .worker, preservingWaiter: true)
+        let reserved = try await pool.reserve(waiter, preservingWaiter: true)
         try request.checkWaiting()
         if installation.isPaused(for: workload) {
             do { try waiter.returnToQueue(.retained) }
@@ -669,7 +669,7 @@ final class RemoteOperations {
                     try Task.checkCancellation()
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: jobEnvironment,
-                        values: values, slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
+                        values: values, slot: slot?.reservation, lease: descriptor, runner: runner, processes: processes, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
@@ -961,7 +961,7 @@ final class RemoteOperations {
 
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String],
-        values: RepositoryValues?, slot: Int32?,
+        values: RepositoryValues?, slot: HostExecutionPool.Reservation?,
         lease: Int32, runner: String, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
@@ -969,7 +969,6 @@ final class RemoteOperations {
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(30))]
         // The runner's folders come first, so that they are options even when the operation passes arguments to
         // xcodebuild after "--".
-        options.inheritRemoteOperation(lease, slot: slot)
         let directory = operation.directory.isEmpty ? checkout : checkout.appending(path: operation.directory)
         // The archive has no folders without files, and the paired Mac's current directory can be one.
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -982,6 +981,7 @@ final class RemoteOperations {
             var environment = environment
             if values != nil { environment["XCODE_RUNNER_REPOSITORY_INPUT"] = "1" }
             let input = try values.map { Array(try JSONEncoder().encode($0)) } ?? []
+            options.inheritRemoteOperation(lease, slot: try slot?.prepareForWorkerInheritance())
             command = try await Subprocess.run(
                 .path(.init(tool.path(percentEncoded: false))), arguments: .init(arguments),
                 environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map {
