@@ -299,6 +299,52 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
+    @Test func replacementRejectsOverlappingImageTreesBeforeCreatingFiles() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let active = try VMStorage.createImageDirectory(root.appending(path: "Active"))
+        let disposable = try VMStorage.createImageDirectory(active.appending(path: VMGuestInfo.directoryName(1)))
+        let nested = try VMStorage.createImageDirectory(disposable.appending(path: "Candidate"))
+        let marker = nested.appending(path: "template")
+        try Data([1]).write(to: marker)
+        #expect(throws: HostSettingsError.self) { try VMStorage.checkImageLocation(nested, against: active) }
+        #expect(throws: HostSettingsError.self) { try VMStorage.checkImageLocation(active, against: nested) }
+        let requested = disposable.appending(path: "New Candidate")
+        #expect(throws: HostSettingsError.self) { try VMStorage.createImageDirectory(requested, excluding: active) }
+        #expect(!files.fileExists(atPath: requested.path))
+        #expect(try Data(contentsOf: marker) == Data([1]))
+        #expect(try VMStorage.checkImageLocation(active, against: active) == .same)
+        let other = try VMStorage.createImageDirectory(root.appending(path: "Other"), excluding: active)
+        #expect(try VMStorage.checkImageLocation(other, against: active) == .other)
+    }
+
+    @available(macOS 27, *)
+    @Test func inspectedRestoreFileRejectsReplacementAndPreservesUnownedCleanupTargets() throws {
+        let files = FileManager.default
+        let owned = try VMStorage.createTemporaryDirectory()
+        defer { try? owned.removeDirectory() }
+        let url = owned.directory.appending(path: "Restore.ipsw")
+        try Data([1]).write(to: url)
+        let inspected = try VMDeployment.InputFileState(url.path)
+        try inspected.check()
+        let original = owned.directory.appending(path: "Original.ipsw")
+        try files.moveItem(at: url, to: original)
+        try Data([2]).write(to: url)
+        #expect(throws: HostSettingsError.self) { try inspected.check() }
+        #expect(throws: HostSettingsError.self) { try inspected.remove() }
+        #expect(try Data(contentsOf: url) == Data([2]))
+        #expect(try Data(contentsOf: original) == Data([1]))
+        let replacement = try VMDeployment.InputFileState(url.path)
+        try Data([2, 3]).write(to: url)
+        #expect(throws: HostSettingsError.self) { try replacement.check() }
+        try replacement.remove()
+        try replacement.remove()
+        #expect(!files.fileExists(atPath: url.path))
+    }
+
+    @available(macOS 27, *)
     @Test func provisioningValidatesTheRuntimeDisksAndArchive() throws {
         let files = FileManager.default
         let owned = try VMStorage.createTemporaryDirectory()
@@ -308,6 +354,13 @@ struct HostSettingsTests {
         let runner = directory.appending(path: "Runner.tar.gz")
         let runtime = directory.appending(path: "Runtime.dmg")
         let manifest = directory.appending(path: "runtimes")
+        let app = directory.appending(path: "XcodeHomeRunner.app/Contents")
+        let main = app.appending(path: "MacOS/XcodeHomeRunner")
+        let signature = app.appending(path: "_CodeSignature/CodeResources")
+        for file in [main, signature] {
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: file)
+        }
         // File fixtures exercise the admission receipts without installing or booting a VM.
         for file in [tools, runner, runtime] { try Data([1]).write(to: file) }
         try Data("BUILD\t\(runtime.path)\n".utf8).write(to: manifest)
@@ -323,6 +376,9 @@ struct HostSettingsTests {
         try retried.check()
         try Data([1, 2]).write(to: runner)
         #expect(throws: HostSettingsError.self) { try retried.check() }
+        let verifiedApp = try VMDeployment.PreparedProvisioning(directory: directory, tools: tools, runner: runner, builds: ["BUILD"])
+        try Data([1, 2]).write(to: signature)
+        #expect(throws: HostSettingsError.self) { try verifiedApp.check() }
         #expect(throws: HostSettingsError.self) {
             try VMDeployment.PreparedProvisioning(directory: directory, tools: tools, runner: runner, builds: ["OTHER"])
         }

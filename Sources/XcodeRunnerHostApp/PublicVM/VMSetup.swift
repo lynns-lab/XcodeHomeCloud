@@ -172,7 +172,8 @@ extension VMDeployment {
     typealias UsingGuest = VMImage.UsingGuest
     enum GuestCapacityOutcome: Equatable, Sendable { case performed, slotChanged }
 
-    private struct InputFileState: Equatable {
+    struct InputFileState: Equatable {
+        let url: URL
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -182,6 +183,7 @@ extension VMDeployment {
         let modifiedNanoseconds: Int
 
         init(_ path: String) throws {
+            url = URL(filePath: path)
             var info = stat()
             guard lstat(path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             guard info.st_mode & S_IFMT == S_IFREG else { throw HostSettingsError("The verified VM input is no longer a regular file: \(path)") }
@@ -193,13 +195,35 @@ extension VMDeployment {
             modifiedSeconds = info.st_mtimespec.tv_sec
             modifiedNanoseconds = info.st_mtimespec.tv_nsec
         }
+
+        func check() throws {
+            guard self == (try Self(url.path)) else {
+                throw HostSettingsError("A verified VM input changed: \(url.path). Prepare or verify the image again.")
+            }
+        }
+
+        func remove() throws {
+            let current: Self
+            do { current = try Self(url.path) }
+            catch let error as POSIXError where error.code == .ENOENT { return }
+            guard device == current.device, inode == current.inode else {
+                throw HostSettingsError("The owned VM input was replaced. Its current file has been preserved: \(url.path)")
+            }
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    @MainActor private struct PreparedRestore {
+        let image: VZMacOSRestoreImage
+        let file: InputFileState
     }
 
     @MainActor struct PreparedProvisioning {
         private let files: [URL: InputFileState]
 
         init(directory: URL, tools: URL, runner: URL, builds: [String]) throws {
-            var inputs = [tools, runner]
+            let app = directory.appending(path: "XcodeHomeRunner.app/Contents")
+            var inputs = [tools, runner, app.appending(path: "MacOS/XcodeHomeRunner"), app.appending(path: "_CodeSignature/CodeResources")]
             if !builds.isEmpty {
                 let manifest = directory.appending(path: "runtimes")
                 let rows = try String(contentsOf: manifest, encoding: .utf8).split(whereSeparator: \.isNewline)
@@ -214,9 +238,7 @@ extension VMDeployment {
         }
 
         func check() throws {
-            for (url, verified) in files where verified != (try InputFileState(url.path)) {
-                throw HostSettingsError("A provisioning input changed after preparation: \(url.path). Prepare the image again.")
-            }
+            for verified in files.values { try verified.check() }
         }
     }
 
@@ -257,14 +279,14 @@ extension VMDeployment {
             throw HostSettingsError("The coordinator changed. Reattach the VM image to confirm the new pairing.")
         }
         let pairing = identity(for: coordinator, localID: settings.management.hostID, previous: previous)
-        if case .existing(let path) = request, let currentDirectory,
-           URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath().path == currentDirectory.path {
-            return nil
+        if case .existing(let path) = request, let currentDirectory {
+            let candidate = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
+            if try VMStorage.checkImageLocation(candidate, against: currentDirectory) == .same { return nil }
         }
         _ = try settings.pool.configurationForVMMaintenance()
         _ = try VMWorker.executable()
         let directory: URL
-        let localRestore: VZMacOSRestoreImage?
+        let localRestore: PreparedRestore?
         switch request {
         case .existing(let path):
             localRestore = nil
@@ -276,7 +298,7 @@ extension VMDeployment {
             } else { localRestore = nil }
             settings.vmSetup?.step = "Checking Xcode and Swift package support"
             if path == nil { try settings.installation.storage()?.requireAvailableParent() }
-            directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory)
+            directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory, excluding: currentDirectory)
         }
         settings.vmSetup?.directory = directory.path
         let deployment = Self(initial: directory, repositoryID: previous?.repositoryID, coordinator: coordinator, pairing: pairing, storageID: UUID())
@@ -457,17 +479,19 @@ extension VMDeployment {
         return bytes
     }
 
-    private static func restoreImage(at url: URL, acceptGuestMacOSLicense: Bool) async throws -> VZMacOSRestoreImage {
-        let image = try await VZMacOSRestoreImage.image(from: url)
+    private static func restoreImage(at url: URL, acceptGuestMacOSLicense: Bool) async throws -> PreparedRestore {
+        let file = try InputFileState(url.resolvingSymlinksInPath().path)
+        let image = try await VZMacOSRestoreImage.image(from: file.url)
+        try file.check()
         if image.needsSetupAssistant { try VMSetupAssistant.requireConsent(acceptGuestMacOSLicense) }
-        return image
+        return PreparedRestore(image: image, file: file)
     }
 
     @concurrent private static func stageDownload(_ source: URL, at destination: URL) async throws {
         try FileManager.default.moveItem(at: source, to: destination)
     }
 
-    private static func createImage(_ storage: VMStorage, xcode: String, restore: VZMacOSRestoreImage?, acceptGuestMacOSLicense: Bool,
+    private static func createImage(_ storage: VMStorage, xcode: String, restore: PreparedRestore?, acceptGuestMacOSLicense: Bool,
                                     builds: [String], settings: HostSettingsModel,
                                     usingGuest: UsingGuest) async throws {
         let directory = storage.directory
@@ -530,12 +554,13 @@ extension VMDeployment {
                     try hostPreparation.check()
                     try verified.check()
                 }
-                @MainActor func install(_ image: VZMacOSRestoreImage) async throws {
+                @MainActor func install(_ image: PreparedRestore) async throws {
                     settings.vmSetup?.step = "Waiting for one VM slot to install macOS"
                     try await usingGuest {
                         try checkInputs()
+                        try image.file.check()
                         settings.vmSetup?.step = "Installing macOS"
-                        try await VMImage(root: directory).install(from: image, runtimeBytes: bytes)
+                        try await VMImage(root: directory).install(from: image.image, runtimeBytes: bytes)
                     }
                 }
                 if let restore {
@@ -545,20 +570,21 @@ extension VMDeployment {
                     let latest = try await VZMacOSRestoreImage.latestSupported
                     let (url, response) = try await URLSession.shared.download(from: latest.url)
                     let ipsw = directory.appending(path: "Restore.ipsw")
-                    var download = url
+                    var download = try InputFileState(url.path)
                     try await VMImage.withCleanup {
                         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                             throw HostSettingsError("Could not download the macOS restore image.")
                         }
                         try storage.checkActive()
-                        try await stageDownload(url, at: ipsw)
-                        download = ipsw
+                        try download.check()
+                        try await stageDownload(download.url, at: ipsw)
+                        download = try InputFileState(ipsw.path)
                         try storage.checkActive()
                         let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
                         try await install(image)
                     } cleanup: {
-                        if download == ipsw { try storage.checkActive() }
-                        try FileManager.default.removeItem(at: download)
+                        if download.url.path == ipsw.path { try storage.checkActive() }
+                        try download.remove()
                     }
                 }
                 settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"

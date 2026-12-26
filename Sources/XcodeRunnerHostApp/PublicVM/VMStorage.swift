@@ -88,20 +88,41 @@ final class VMStorage {
         return parent.appending(component: requested.lastPathComponent, directoryHint: .isDirectory)
     }
 
-    static func createImageDirectory(at path: String?, storage: URL?) throws -> URL {
-        if let path { return try createImageDirectory(URL(filePath: path, directoryHint: .isDirectory)) }
+    static func createImageDirectory(at path: String?, storage: URL?, excluding active: URL? = nil) throws -> URL {
+        if let path { return try createImageDirectory(URL(filePath: path, directoryHint: .isDirectory), excluding: active) }
         guard let storage else { throw HostSettingsError("Wait for runner storage or choose an image folder.") }
-        return try createImageDirectory(storage.appending(path: "PublicVM-\(UUID()).noindex"))
+        return try createImageDirectory(storage.appending(path: "PublicVM-\(UUID()).noindex"), excluding: active)
     }
 
     @discardableResult
-    static func createImageDirectory(_ url: URL) throws -> URL {
+    static func createImageDirectory(_ url: URL, excluding active: URL? = nil) throws -> URL {
         let destination = try Location(newDirectory(url), new: true)
+        if let active {
+            var relationship: FileManager.URLRelationship = .other
+            try FileManager.default.getRelationship(&relationship, ofDirectoryAt: active,
+                                                    toItemAt: destination.directory.deletingLastPathComponent())
+            guard relationship == .other else { throw overlappingImages() }
+        }
         guard mkdir(destination.directory.path, 0o700) == 0 else {
             if errno == EEXIST { throw HostSettingsError("Choose a new folder. The runner keeps existing files intact.") }
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
         return destination.directory
+    }
+
+    // Images own their trees, including disposable guests and eventual removal after retirement.
+    static func checkImageLocation(_ directory: URL, against active: URL) throws -> FileManager.URLRelationship {
+        var relationship: FileManager.URLRelationship = .other
+        try FileManager.default.getRelationship(&relationship, ofDirectoryAt: active, toItemAt: directory)
+        if relationship == .same { return .same }
+        guard relationship == .other else { throw overlappingImages() }
+        try FileManager.default.getRelationship(&relationship, ofDirectoryAt: directory, toItemAt: active)
+        guard relationship == .other else { throw overlappingImages() }
+        return .other
+    }
+
+    private static func overlappingImages() -> HostSettingsError {
+        HostSettingsError("Choose an image folder that does not contain, or lie inside, the active image.")
     }
 
     static func createTemporaryDirectory() throws -> Location {

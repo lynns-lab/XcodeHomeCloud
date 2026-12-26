@@ -145,6 +145,7 @@ if [[ -n ${app:-} ]]; then
     prepare_inputs "$app" "$runner" "$@"
 else
     require_runner "$runner"
+    codesign --verify --strict "$inputs/XcodeHomeRunner.app"
     if (( $# )); then
         cp "$inputs/runtimes" "$temporary/runtimes"
         if [[ ! -s "$temporary/runtimes" ]] || ! cmp -s <(cut -f1 "$temporary/runtimes" | sort -u) <(printf '%s\n' "$@" | sort -u); then
