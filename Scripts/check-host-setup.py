@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -162,6 +162,8 @@ def check_host_update():
                     raise OSError("pause release failed")
                 assert token == (tokens[-1] if tokens else "stale")
                 pause(tool, False)
+                if scenario == "releaseInterrupted":
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
 
             def handoff(tool, root, update_id):
                 assert stage.exists()
@@ -191,6 +193,8 @@ def check_host_update():
                         raise receiver["UpdateProcessStillRunning"]("Installer children could not be confirmed stopped")
                 elif command[0] == "/usr/bin/python3":
                     events.append("stop")
+                    if scenario == "rollbackInterrupted":
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
                 else:
                     assert command[:2] == ["/bin/launchctl", "bootstrap"], command
                     if scenario == "bootstrapRetry" and "bootstrap" not in events:
@@ -202,7 +206,7 @@ def check_host_update():
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected, **kwargs):
-                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
                 events.append("healthy")
@@ -226,7 +230,7 @@ def check_host_update():
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
             assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
-            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed") or failure is None and scenario not in ("current", "recover") else "old")
+            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted") or failure is None and scenario not in ("current", "recover") else "old")
             assert stage.parent.exists() == (scenario in ("rollback", "unconfirmed")), (scenario, events)
             if scenario == "stage":
                 assert events == ["stage"]
@@ -242,7 +246,7 @@ def check_host_update():
                 assert "Local execution remains paused" in str(failure)
                 assert str(installed) in str(failure)
                 assert (installed / "Contents/Helpers/xcode-runner").read_text() == "new"
-            elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
+            elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "releaseInterrupted"):
                 assert "bootstrap" not in events
                 if scenario == "outputAndPauseRelease":
                     assert "status output failed" in str(failure) and "pause release failed" in str(failure)

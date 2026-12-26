@@ -88,8 +88,13 @@ final class RemoteOperations {
     }
     // A superseded connection can still reference the request after its last valid hold ends.
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
-    private(set) var activeOperations = 0
-    private(set) var activeCleanup = 0
+    private(set) var updateActivityRevision: UInt64 = 0
+    private(set) var activeOperations = 0 {
+        didSet { updateActivityRevision &+= 1 }
+    }
+    private(set) var activeCleanup = 0 {
+        didSet { updateActivityRevision &+= 1 }
+    }
     var activeForwardings = 0
     private var nextRunnerIndex = 0
     private var nextGitHubRunnerIndex = 0

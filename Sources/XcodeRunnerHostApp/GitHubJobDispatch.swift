@@ -246,8 +246,9 @@ final class GitHubJobDispatch {
 
     private var waiting: [Waiting] = []
     var activeAssignmentCount: Int { active.count }
+    var restoredMacs: Set<UUID> { Set(active.compactMap { $0.value.intake == nil && $0.value.removal == nil ? $0.key.mac : nil }) }
     func restoredSlots(on mac: UUID) -> Set<Int> {
-        Set(active.compactMap { $0.key.mac == mac && $0.value.intake == nil ? $0.key.number : nil })
+        Set(active.compactMap { $0.key.mac == mac && $0.value.intake == nil && $0.value.removal == nil ? $0.key.number : nil })
     }
     func hasRestoredAssignments(on mac: UUID) -> Bool { !restoredSlots(on: mac).isEmpty }
 

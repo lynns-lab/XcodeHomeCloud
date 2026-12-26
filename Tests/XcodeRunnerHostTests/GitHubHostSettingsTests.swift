@@ -15,6 +15,31 @@ struct GitHubHostSettingsTests {
         await model.shutDown()
     }
 
+    @Test func hostUpdateWaitsForGitHubAuthorization() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let blocked = AsyncStream<Void>.makeStream()
+        defer { blocked.continuation.finish() }
+        let client = GitHubClient { _ in
+            for await _ in blocked.stream {}
+            throw CancellationError()
+        }
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
+                                      authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()))
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        host.setPaused(true)
+        github.signIn(opensBrowser: false)
+        let pending = try await host.updateStatus()
+        #expect(pending.pending["configuration"] == 1)
+        #expect(!pending.ready)
+        github.cancelConnection()
+        blocked.continuation.finish()
+        await github.shutDown()
+        #expect(try await host.updateStatus().pending["configuration"] == 0)
+    }
+
     @Test func packageRelayStartsWithoutRepositorySettings() async throws {
         struct RelaySettings: Decodable {
             let origin: URL

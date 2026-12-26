@@ -42,6 +42,8 @@ extension HostSettingsModel {
 
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
+        let operationRevision = operations.updateActivityRevision
+        let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         let pools = try await pool.workloadStatuses()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
@@ -66,11 +68,23 @@ extension HostSettingsModel {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
         let updatePauseID = try installation.updatePauseID()
-        let publicSlots = github.dispatch.restoredSlots(on: try publicVMPairingForUpdate())
+        let publicID = try publicVMPairingForUpdate()
+        if managedMacs.pairingMessage == nil, management.errorMessage == nil {
+            let members = Set(managedMacs.macs.map(\.id) + [publicID])
+            if !github.dispatch.restoredMacs.subtracting(members).isEmpty {
+                throw HostSettingsError("Restored public VM assignments belong to removed pairings. Reconcile their GitHub registrations before updating.")
+            }
+        }
+        let publicSlots = github.dispatch.restoredSlots(on: publicID)
         let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
         let unreconciledSlots = publicSlots.subtracting(reconcilingSlots)
         if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil {
             let configuration = try pool.configuration()
+            let idleGuests = (vmControls?.activeGuestSlots ?? []).subtracting(vmControls?.activeSlots ?? [])
+            if configuration?.shareSimulatorSlots == true, let sharedLimit = configuration?.maximumConcurrentJobs,
+               sharedLimit > 0, idleGuests.count >= sharedLimit {
+                throw HostSettingsError("Restored public VM slots cannot reconcile while idle guests occupy the shared Simulator capacity. Increase shared capacity or retire the idle slots before updating.")
+            }
             let sharedSlotsUnavailable = configuration?.shareSimulatorSlots == true && configuration?.maximumConcurrentJobs == 0
             let limit = sharedSlotsUnavailable ? 0 : min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0)
             if vmControls?.isPaused != false || vmControls?.repositories.isEmpty != false || unreconciledSlots.contains(where: { $0 > limit }) {
@@ -83,7 +97,6 @@ extension HostSettingsModel {
            (vmControls?.pendingFinishReports ?? 0) == 0, nativeFinishReports == 0 {
             throw HostSettingsError("Restored local GitHub assignments need reconciliation. Resume this Mac so it can retire its previous runner slots before updating.")
         }
-        let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         var work = InterruptedWork()
         let report = activeRuns
         for run in report.runs { work.include(run) }
@@ -111,8 +124,10 @@ extension HostSettingsModel {
             "vmStorageMove": vmStorage?.pending != nil || vmStorage?.isCopying == true ? 1 : 0,
             "runtimeInstallations": simulatorRuntimes.activeCount,
             "nativeStorage": nativeStorageWorkForUpdate,
-            "configuration": configurationWorkForUpdate,
+            "configuration": configurationWorkForUpdate + github.configurationWorkForUpdate,
         ]
+        // A whole operation can begin and end while the filesystem scan is suspended.
+        if operationRevision != operations.updateActivityRevision { pending["operationChanges"] = 1 }
         if case .busy = requestedStorage { pending["storageConfiguration"] = 1 }
         var readiness: HostUpdateReadiness = try updateNeedsExecution() ? .waitingForExecution
             : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining

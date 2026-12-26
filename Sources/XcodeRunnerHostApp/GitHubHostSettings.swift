@@ -215,6 +215,14 @@ final class GitHubHostSettings {
     let reservations = GitHubJobReservations()
     private var isShuttingDown = false
     var storageIsReady = false
+    private var configurationOperations = 0
+    var configurationWorkForUpdate: Int {
+        (isBusy || isLoadingRepositories ? 1 : 0) + configurationOperations
+    }
+
+    private func requireConfigurationAdmission() throws {
+        try management?.settings?.requireConfigurationAdmission()
+    }
 
     /// Connection, selection, and registration updates serialize changes to the saved GitHub settings.
     var isBusy: Bool { isReadingCredentials || isConnecting || isSynchronizing || isSavingSelection }
@@ -261,6 +269,7 @@ final class GitHubHostSettings {
 
     /// An unreadable file may still list repositories whose runners need to be removed.
     private func updateConfiguration(_ update: (inout GitHubHostConfiguration) throws -> Void) throws {
+        try requireConfigurationAdmission()
         if let configurationReadError { throw HostSettingsError(configurationReadError) }
         var next = configuration
         try update(&next)
@@ -399,6 +408,8 @@ final class GitHubHostSettings {
 
     /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A client opens it on its own Mac.
     func signIn(opensBrowser: Bool = true) {
+        do { try requireConfigurationAdmission() }
+        catch { actionError = error.localizedDescription; return }
         guard !isBusy else { return }
         let operation = AuditOperation.current ?? .init()
         management?.settings?.recordChange("github.signIn", "requested", operation: operation.id)
@@ -457,6 +468,10 @@ final class GitHubHostSettings {
     }
 
     func signOut(confirmedLogin: String?) async {
+        do { try requireConfigurationAdmission() }
+        catch { actionError = error.localizedDescription; return }
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         guard canDisconnect else {
             actionError = Self.busy.localizedDescription
             return
@@ -476,6 +491,8 @@ final class GitHubHostSettings {
     }
 
     func reloadRepositories() async {
+        do { try requireConfigurationAdmission() }
+        catch { actionError = error.localizedDescription; return }
         guard canReloadRepositories else { return }
         if account == nil {
             readConfiguration()
@@ -602,6 +619,7 @@ final class GitHubHostSettings {
 
     /// Reserves registration management. A retry uses the coordinator's saved selection, including edits from another Mac.
     private func beginSelectionUpdate(_ selectedIDs: Set<Int>?) throws {
+        try requireConfigurationAdmission()
         guard !isShuttingDown else { throw HostSettingsError("XcodeHomeRunner is stopping.") }
         guard !isBusy, !isLoadingRepositories else { throw Self.busy }
         if let selectedIDs { try saveSelection(selectedIDs) }
@@ -714,6 +732,11 @@ final class GitHubHostSettings {
         defer {
             if AuditOperation.current != nil { audit?.recordChange("github.synchronize", result) }
         }
+        do {
+            if try installation.isUpdatingHost() { try await installation.waitForUpdateHandoffRelease() }
+            try Task.checkCancellation()
+        } catch is CancellationError { return }
+        catch { registrationError = error.localizedDescription; return }
         guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isReadingCredentials, !isConnecting else { return }
         guard management?.coordinator == nil else {
             runnerStatuses = []
@@ -963,6 +986,9 @@ final class GitHubHostSettings {
     }
 
     func setCacheBranch(_ value: String?, repository: Int, login: String) async throws {
+        try requireConfigurationAdmission()
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         let branch = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !branch.isEmpty {
             let check = try await Subprocess.run(.path("/usr/bin/git"), arguments: ["check-ref-format", "--branch", branch],

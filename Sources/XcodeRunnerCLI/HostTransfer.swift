@@ -39,6 +39,7 @@ enum HostTransfer {
     ) async throws -> Int32 {
         let (events, continuation) = AsyncStream<UpdateEvent>.makeStream()
         let uploadFinished = AsyncStream<Void>.makeStream()
+        let outputFailure = Mutex<(any Error)?>(nil)
         let queue = DispatchQueue(label: "xcode-runner.host-update-signals")
         let forwarding = Task { for await number in interrupts { continuation.yield(.interrupted(number)) } }
         defer {
@@ -60,29 +61,36 @@ enum HostTransfer {
                 var phase: UpdatePhase = archive == nil ? .awaitingReceiver : .transferring
                 var receivedArchive = archive == nil
                 let sink = output ?? .standardOutput
+                let emit: @Sendable (Data) -> Void = { bytes in
+                    outputFailure.withLock { failure in
+                        guard failure == nil else { return }
+                        do { try sink.write(contentsOf: bytes) }
+                        catch { failure = error }
+                    }
+                }
                 group.addTask {
                     var needsReceipt = archive != nil
                     var pending = Data()
                     do {
                         for try await chunk in execution.standardOutput {
                             let bytes = chunk.withUnsafeBytes { Data($0) }
-                            guard needsReceipt else { try sink.write(contentsOf: bytes); continue }
+                            guard needsReceipt else { emit(bytes); continue }
                             pending.append(bytes)
                             if let range = pending.range(of: archiveReceipt) {
-                                try sink.write(contentsOf: Data(pending[..<range.lowerBound]))
+                                emit(Data(pending[..<range.lowerBound]))
                                 let remaining = Data(pending[range.upperBound...])
                                 pending.removeAll()
                                 for await _ in uploadFinished.stream {}
                                 continuation.yield(.receivedArchive)
                                 needsReceipt = false
-                                try sink.write(contentsOf: remaining)
+                                emit(remaining)
                             } else {
                                 let ready = max(0, pending.count - archiveReceipt.count + 1)
-                                try sink.write(contentsOf: Data(pending.prefix(ready)))
+                                emit(Data(pending.prefix(ready)))
                                 pending.removeFirst(ready)
                             }
                         }
-                        try sink.write(contentsOf: pending)
+                        emit(pending)
                     } catch { continuation.yield(.transferFailed(error)) }
                 }
                 if let archive {
@@ -153,6 +161,7 @@ enum HostTransfer {
                 }
             }
         }
+        if let failure = outputFailure.withLock({ $0 }) { throw failure }
         switch result.terminationStatus {
         case .exited(let code):
             if code == 0 && !result.closureResult { throw HostSettingsError("The SSH receiver ended before acknowledging the candidate.") }

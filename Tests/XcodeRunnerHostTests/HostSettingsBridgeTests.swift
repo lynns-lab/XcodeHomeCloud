@@ -97,6 +97,9 @@ struct HostSettingsBridgeTests {
             _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
             Issue.record("A local upload was admitted during handoff")
         } catch { #expect(error.localizedDescription.contains("updated")) }
+        settings.github.signIn(opensBrowser: false)
+        #expect(!settings.github.isConnecting)
+        #expect(settings.github.errorMessage?.contains("updated") == true)
         do {
             _ = try await settings.saveJobOptions(.init(swiftBatching: .fixed(10)))
             Issue.record("Job defaults changed during committed handoff")
@@ -297,10 +300,9 @@ struct HostSettingsBridgeTests {
         let controls = PublicRunnerControls(installation: settings.installation, pairingID: deploymentID)
         controls.attach(to: settings, count: 2)
         settings.vmControls = controls
-        for (slot, paused, sharedZero, emptyRepositories) in [(1, true, false, false), (2, false, false, false), (1, false, true, false), (1, false, false, true)] {
-            try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        for (slot, paused, sharedLimit, count, emptyRepositories) in [(1, true, nil as Int?, 1, false), (2, false, nil, 1, false), (1, false, 0, 1, false), (1, false, nil, 1, true), (2, false, 1, 2, false)] {
+            try await settings.pool.configureHosted(.init(maximumConcurrentJobs: sharedLimit ?? 1, vmCount: count, shareSimulatorSlots: sharedLimit != nil))
             controls.updateRepositories(emptyRepositories ? [] : [.init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public")])
-            if sharedZero { try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 1, shareSimulatorSlots: true)) }
             let saved = """
             {"running":[{"mac":"\(deploymentID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
              "removals":{},"scaleSets":{"1":"coordinator"}}
@@ -325,6 +327,16 @@ struct HostSettingsBridgeTests {
             }
             #expect(try settings.updateHealth().hostState == "Running")
         }
+        let orphan = """
+        {"running":[{"mac":"\(UUID())","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(orphan.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        try settings.github.dispatch.restore(in: root)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An assignment from a removed public VM pairing waited indefinitely")
+        } catch { #expect(error.localizedDescription.contains("removed pairings")) }
     }
 
     #endif

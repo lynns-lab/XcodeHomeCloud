@@ -1,6 +1,6 @@
 """Install an administrator-selected signed app without accepting work on a server."""
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from enum import Enum
 import fcntl
 import json
@@ -159,20 +159,31 @@ def stop_update_process(process):
             signal.signal(number, handler)
 
 
+class DeferredUpdateSignal:
+    def __init__(self):
+        self.number = None
+
+    def __call__(self, number, _):
+        if self.number is None:
+            self.number = number
+
+
 @contextmanager
 def defer_update_signals():
-    pending = []
-    def postpone(number, _):
-        if not pending:
-            pending.append(number)
-    saved = {number: signal.signal(number, postpone) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    pending = DeferredUpdateSignal()
+    saved = {number: signal.signal(number, pending) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         yield
     finally:
         for number, handler in saved.items():
             signal.signal(number, handler)
-    if pending:
-        raise InterruptedError(f"Host update interrupted by signal {pending[0]}.")
+    if pending.number is not None:
+        # A surrounding recovery scope owns cancellation until restoration finishes.
+        handler = saved[pending.number]
+        if isinstance(handler, DeferredUpdateSignal):
+            handler(pending.number, None)
+        else:
+            interrupted(pending.number, None)
 
 
 def run_update_process(command, capture_output=False, check=True, pass_fds=()):
@@ -401,96 +412,99 @@ def update(source, connection=None):
             update_id = str(uuid.uuid4())
             failure = None
             failed_app = None
-            try:
-                print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
-                waiting_for_execution = False
-                while True:
-                    acquired = read_json([staged_tool, "host", "update", "--pause-for-update", "--update-id", update_id])
-                    if acquired == "waiting":
-                        # Surface recovery requirements even when execution must remain available.
-                        status = read_json([staged_tool, "host", "update", "--status"])
-                        if not waiting_for_execution:
-                            pending = {name: count for name, count in status["pending"].items() if count}
-                            print("Waiting for existing work that needs execution: " + json.dumps(pending, sort_keys=True), flush=True)
-                            waiting_for_execution = True
-                        time.sleep(0.25)
-                        continue
-                    if acquired != "acquired":
-                        raise ValueError("The host returned an unknown update pause result.")
-                    waiting_for_execution = False
-                    try:
-                        hold = wait_for_handoff(staged_tool, root, update_id)
-                        break
-                    except ExecutionDependency:
-                        finish_update(staged_tool, update_id)
-                        update_id = str(uuid.uuid4())
-                        # Local submissions need execution available in order to finish.
-                        time.sleep(0.25)
-                # The handoff lock prevents transfers in both the old and replacement service.
-                protected_fds = (install_lock.fileno(), hold.fileno())
-                phase = UpdatePhase.INSTALLING
-                # The mutating installer and its commands retain ownership if this receiver exits.
-                run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds)
-                phase = UpdatePhase.VERIFYING
-                wait_for_host(cli(installed), identity, wait_while_preparing=True)
-                if connection is not None:
-                    connection.check()
-                phase = UpdatePhase.VERIFIED
-                print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
-            except BaseException as error:
-                if connection is not None:
-                    connection.cancel()
-                failure = error
-                if isinstance(error, UpdateProcessStillRunning):
-                    phase = UpdatePhase.RECOVERY_REQUIRED
-                    raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. "
-                                                   + candidate_recovery_location([stage, installed], candidate_inode)) from error
-                if phase.requires_rollback:
-                    phase = UpdatePhase.RESTORING
-                    try:
-                        run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
-                                            "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
-                        if previous.exists() and previous.stat().st_ino == old_inode:
-                            failed_app = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
-                            if installed.exists():
-                                os.replace(installed, failed_app)
-                            os.replace(previous, installed)
-                        for path, contents in saved_files.items():
-                            restore_file(path, contents)
-                        link.unlink(missing_ok=True)
-                        link.symlink_to(old_link)
-                        bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
-                        result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
-                        if result.returncode == 5:
-                            time.sleep(1)  # launchd can briefly retain a booted-out service.
-                            result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
-                        result.check_returncode()
-                        wait_for_host(cli(installed), current["identity"], report_progress=False)
-                        phase = UpdatePhase.RESTORED
-                    except BaseException as rollback:
-                        phase = UpdatePhase.RECOVERY_REQUIRED
-                        raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
-                                           f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed} and {previous}. "
-                                           + candidate_recovery_location([stage, failed_app, installed], candidate_inode)) from error
-                    if failed_app is not None and failed_app.exists():
-                        try:
-                            shutil.rmtree(failed_app)
-                        except OSError as cleanup:
-                            raise RuntimeError(f"Host update failed; the previous host was restored: {error}. Could not remove {failed_app}: {cleanup}") from error
-                    raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
-                raise
-            finally:
+            with ExitStack() as recovery:
                 try:
-                    # Keep the handoff until the old or verified new service has its prior pause state.
-                    if phase.may_release_pause:
+                    print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
+                    waiting_for_execution = False
+                    while True:
+                        acquired = read_json([staged_tool, "host", "update", "--pause-for-update", "--update-id", update_id])
+                        if acquired == "waiting":
+                            # Surface recovery requirements even when execution must remain available.
+                            status = read_json([staged_tool, "host", "update", "--status"])
+                            if not waiting_for_execution:
+                                pending = {name: count for name, count in status["pending"].items() if count}
+                                print("Waiting for existing work that needs execution: " + json.dumps(pending, sort_keys=True), flush=True)
+                                waiting_for_execution = True
+                            time.sleep(0.25)
+                            continue
+                        if acquired != "acquired":
+                            raise ValueError("The host returned an unknown update pause result.")
+                        waiting_for_execution = False
                         try:
-                            finish_update(cli(installed), update_id)
-                        except BaseException as restoration:
-                            original = f"Host update failed: {failure}. " if failure is not None else ""
-                            raise RuntimeError(original + f"Could not release update pause {update_id}: {restoration}. "
-                                               "Re-run host update with the same selected app to recover its update pause.") from restoration
+                            hold = wait_for_handoff(staged_tool, root, update_id)
+                            break
+                        except ExecutionDependency:
+                            finish_update(staged_tool, update_id)
+                            update_id = str(uuid.uuid4())
+                            # Local submissions need execution available in order to finish.
+                            time.sleep(0.25)
+                    # The handoff lock prevents transfers in both the old and replacement service.
+                    protected_fds = (install_lock.fileno(), hold.fileno())
+                    phase = UpdatePhase.INSTALLING
+                    # The mutating installer and its commands retain ownership if this receiver exits.
+                    run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds)
+                    phase = UpdatePhase.VERIFYING
+                    wait_for_host(cli(installed), identity, wait_while_preparing=True)
+                    if connection is not None:
+                        connection.check()
+                    phase = UpdatePhase.VERIFIED
+                    print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
+                except BaseException as error:
+                    recovery.enter_context(defer_update_signals())
+                    if connection is not None:
+                        connection.cancel()
+                    failure = error
+                    if isinstance(error, UpdateProcessStillRunning):
+                        phase = UpdatePhase.RECOVERY_REQUIRED
+                        raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. "
+                                                       + candidate_recovery_location([stage, installed], candidate_inode)) from error
+                    if phase.requires_rollback:
+                        phase = UpdatePhase.RESTORING
+                        try:
+                            run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
+                                                "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
+                            if previous.exists() and previous.stat().st_ino == old_inode:
+                                failed_app = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
+                                if installed.exists():
+                                    os.replace(installed, failed_app)
+                                os.replace(previous, installed)
+                            for path, contents in saved_files.items():
+                                restore_file(path, contents)
+                            link.unlink(missing_ok=True)
+                            link.symlink_to(old_link)
+                            bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
+                            result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
+                            if result.returncode == 5:
+                                time.sleep(1)  # launchd can briefly retain a booted-out service.
+                                result = run_update_process(bootstrap, check=False, pass_fds=protected_fds)
+                            result.check_returncode()
+                            wait_for_host(cli(installed), current["identity"], report_progress=False)
+                            phase = UpdatePhase.RESTORED
+                        except BaseException as rollback:
+                            phase = UpdatePhase.RECOVERY_REQUIRED
+                            raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
+                                               f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed} and {previous}. "
+                                               + candidate_recovery_location([stage, failed_app, installed], candidate_inode)) from error
+                        if failed_app is not None and failed_app.exists():
+                            try:
+                                shutil.rmtree(failed_app)
+                            except OSError as cleanup:
+                                raise RuntimeError(f"Host update failed; the previous host was restored: {error}. Could not remove {failed_app}: {cleanup}") from error
+                        raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
+                    raise
                 finally:
-                    release(hold)
+                    with defer_update_signals():
+                        try:
+                            # Keep the handoff until the old or verified new service has its prior pause state.
+                            if phase.may_release_pause:
+                                try:
+                                    finish_update(cli(installed), update_id)
+                                except BaseException as restoration:
+                                    original = f"Host update failed: {failure}. " if failure is not None else ""
+                                    raise RuntimeError(original + f"Could not release update pause {update_id}: {restoration}. "
+                                                       "Re-run host update with the same selected app to recover its update pause.") from restoration
+                        finally:
+                            release(hold)
 
 
 def interrupted(number, _):

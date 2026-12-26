@@ -66,4 +66,24 @@ struct HostTransferTests {
         #expect(status == 41)
         #expect(try String(contentsOf: restored, encoding: .utf8) == "restored")
     }
+    @Test func outputFailureKeepsReceiverAlive() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let restored = root.appending(path: "restored")
+        let sink = root.appending(path: "read-only-output")
+        try Data().write(to: sink)
+        let output = try FileHandle(forReadingFrom: sink)
+        defer { try? output.close() }
+        let signals = AsyncStream<Int32>.makeStream()
+        defer { signals.continuation.finish() }
+        let code = "import os,pathlib,sys; os.write(1,b'x'*1048576); pathlib.Path(sys.argv[1]).write_text('restored')"
+        do {
+            _ = try await HostTransfer.runUpdate("/usr/bin/python3", ["-c", code, restored.path], output: output, interrupts: signals.stream)
+            Issue.record("A failed output write was reported as success")
+        } catch {
+            #expect(FileManager.default.fileExists(atPath: restored.path))
+        }
+    }
+
 }
