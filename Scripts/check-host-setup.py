@@ -1833,6 +1833,22 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     stable_host, stable_awake = host_plist.read_bytes(), awake_plist.read_bytes()
     before_prepare = launchctl_log.read_bytes()
     prepare = command[:2] + ["--prepare-install", staged]
+    installed_app = applications / "XcodeHomeRunner.app"
+    previous_app = applications / "XcodeHomeRunner.previous.app"
+    preserved_previous = root / "preserved previous.app"
+    previous_app.rename(preserved_previous)
+    installed_app.rename(previous_app)
+    installed_app.symlink_to(previous_app, target_is_directory=True)
+    try:
+        failure = subprocess.run(prepare, env=env, capture_output=True, text=True, timeout=HANG_LIMIT)
+        assert failure.returncode != 0 and "out of the rollback bundle" in failure.stderr
+        assert launchctl_log.read_bytes() == before_prepare
+        assert (previous_app / "Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+        assert Path(staged).exists()
+    finally:
+        installed_app.unlink()
+        previous_app.rename(installed_app)
+        preserved_previous.rename(previous_app)
     host_plist.chmod(0o400)
     subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
     assert host_plist.stat().st_mode & 0o777 == 0o400
@@ -1871,9 +1887,17 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
             awake_plist.write_bytes(stable_awake)
             cli_link.unlink()
             cli_link.symlink_to(installed_cli)
+    versioned_app = root / "versioned app"
+    installed_app.rename(versioned_app)
+    installed_app.symlink_to(versioned_app, target_is_directory=True)
+    cli_link.unlink()
+    cli_link.symlink_to(versioned_app / "Contents/Helpers/xcode-runner")
+    subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+    assert os.readlink(cli_link) == str(installed_cli), "Preparation kept a link tied to the old version"
+    assert installed_app.is_symlink() and launchctl_log.read_bytes() == before_prepare
     cli_link.unlink()
     subprocess.run(prepare, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
-    assert cli_link.resolve() == installed_cli
+    assert cli_link.resolve() == installed_cli.resolve()
     assert launchctl_log.read_bytes() == before_prepare
     host_plist.chmod(0o400)
     awake_plist.chmod(0o400)
@@ -1887,6 +1911,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
         host_plist.chmod(0o600)
         awake_plist.chmod(0o600)
     assert not Path(staged).parent.exists()
+    assert not installed_app.is_symlink() and versioned_app.exists()
     launchctl_log.write_text("")
     record = host / "storage-directory"
     old_storage = record.read_text()

@@ -112,6 +112,18 @@ bootstrap_host() {
 }
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
+if [[ "$mode" != stage ]]; then
+    python3 - "$app" <<'PY'
+from pathlib import Path
+import sys
+
+app = Path(sys.argv[1])
+previous = app.with_name("XcodeHomeRunner.previous.app")
+# The replacement removes this directory. A symlinked running app must not live inside it.
+if app.exists() and previous.is_dir() and not previous.is_symlink() and app.resolve().is_relative_to(previous.resolve()):
+    sys.exit(f"Move the installed app out of the rollback bundle before installing: {app} -> {app.resolve()}")
+PY
+fi
 if [[ "$mode" == prepared || "$mode" == prepare || "$mode" == activate ]]; then
     staging="$(cd "$(dirname "$source_app")" && pwd -P)"
     if [[ "$(dirname "$staging")" != "$applications" || "$(basename "$staging")" != .runner-host.* || "$(basename "$source_app")" != XcodeHomeRunner.app ]]; then
@@ -187,7 +199,7 @@ write_agent(plist, {
 # The stable CLI path already resolves to the old app until activation swaps that app.
 cli = root / "bin/xcode-runner"
 target = app / "Contents/Helpers/xcode-runner"
-if not cli.is_symlink() or cli.resolve() != target.resolve():
+if not cli.is_symlink() or os.readlink(cli) != str(target):
     pending = cli.with_name(".host-cli-" + str(uuid.uuid4()))
     pending.symlink_to(target)
     try:
