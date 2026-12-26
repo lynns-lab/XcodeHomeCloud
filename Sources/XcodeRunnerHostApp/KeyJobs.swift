@@ -38,25 +38,38 @@ final class KeyJobs {
 
     private enum RequestState {
         case preparing(Task<Void, Never>?)
+        /// The cancellation reply was sent; preparation still owns its cleanup.
+        case cancellationDelivered(Task<Void, Never>)
         case completed(HostLinkReply, at: ContinuousClock.Instant)
         case delivered(HostLinkReply, at: ContinuousClock.Instant)
 
         var result: HostLinkReply? {
-            switch self { case .preparing: nil; case .completed(let result, _), .delivered(let result, _): result }
+            switch self { case .preparing, .cancellationDelivered: nil; case .completed(let result, _), .delivered(let result, _): result }
         }
         var completedAt: ContinuousClock.Instant? {
-            switch self { case .preparing: nil; case .completed(_, let at), .delivered(_, let at): at }
+            switch self { case .preparing, .cancellationDelivered: nil; case .completed(_, let at), .delivered(_, let at): at }
         }
     }
 
-    private struct Request {
+    @MainActor private final class Request {
         let client: UUID
         let requiresAdministrator: Bool
         var state: RequestState = .preparing(nil)
+
+        init(client: UUID, requiresAdministrator: Bool) {
+            self.client = client
+            self.requiresAdministrator = requiresAdministrator
+        }
+    }
+
+    private enum Receipt {
+        case none
+        case result(Request)
+        case cancellation(Request)
     }
 
     private var requests: [UUID: Request] = [:]
-    private typealias Response = (reply: HostLinkReply, completedAt: ContinuousClock.Instant?)
+    private typealias Response = (reply: HostLinkReply, receipt: Receipt)
 
     private func discardExpiredRequests() {
         let now = HostLink.clock.now
@@ -69,57 +82,71 @@ final class KeyJobs {
     }
 
     private func response(_ id: UUID, request: KeyRequest?, client: UUID, on host: HostSettingsModel) -> Response {
-        guard host.authorizesClient(client) else { return (.refused("Client pairing changed."), nil) }
+        guard host.authorizesClient(client) else { return (.refused("Client pairing changed."), .none) }
         discardExpiredRequests()
         if let current = requests[id] {
-            guard current.client == client else { return (.refused("Request belongs to another Mac."), nil) }
+            guard current.client == client else { return (.refused("Request belongs to another Mac."), .none) }
             if current.requiresAdministrator {
                 do { try host.requireAdmin(client) }
-                catch { return (.refused(error.localizedDescription), nil) }
+                catch { return (.refused(error.localizedDescription), .none) }
             }
-            return (current.state.result ?? .pendingKeyRequest(id), current.state.completedAt)
+            if let result = current.state.result { return (result, .result(current)) }
+            return (.pendingKeyRequest(id), .none)
         }
-        guard let request else { return (.refused("Request expired. Refresh Runs before trying again."), nil) }
+        guard let request else { return (.refused("Request expired. Refresh Runs before trying again."), .none) }
         do {
-            guard try !host.isUpdatingHost() else { return (.refused("The coordinator is being updated. Retry when it returns."), nil) }
-        } catch { return (.refused(error.localizedDescription), nil) }
+            guard try !host.isUpdatingHost() else { return (.refused("The coordinator is being updated. Retry when it returns."), .none) }
+        } catch { return (.refused(error.localizedDescription), .none) }
         let requiresAdministrator: Bool = switch request {
         case .keys, .distribution(.save), .distribution(.remove): true
         default: false
         }
-        requests[id] = Request(client: client, requiresAdministrator: requiresAdministrator)
+        let current = Request(client: client, requiresAdministrator: requiresAdministrator)
+        requests[id] = current
         let task = Task {
             let result: HostLinkReply
             do { result = try await perform(request, client, host) }
             catch { result = .refused(error.localizedDescription) }
-            requests[id]?.state = .completed(result, at: HostLink.clock.now)
+            let at = HostLink.clock.now
+            if case .cancellationDelivered = current.state { current.state = .delivered(result, at: at) }
+            else { current.state = .completed(result, at: at) }
         }
         switch request {
-        case .distribution(.prepare), .distribution(.start): requests[id]?.state = .preparing(task)
+        case .distribution(.prepare), .distribution(.start): current.state = .preparing(task)
         default: break
         }
-        return (.pendingKeyRequest(id), nil)
+        return (.pendingKeyRequest(id), .none)
     }
 
     func cancelPreparation(_ id: UUID, client: UUID, on host: HostSettingsModel,
                            send: @Sendable (HostLinkReply) async throws -> Void) async throws {
         let response: Response
         if host.authorizesClient(client), let request = requests[id], request.client == client, !request.requiresAdministrator {
-            if let result = request.state.result { response = (result, request.state.completedAt) }
-            else if case .preparing(let task?) = request.state {
+            switch request.state {
+            case .completed(let result, _), .delivered(let result, _): response = (result, .result(request))
+            case .preparing(let task?), .cancellationDelivered(let task):
                 task.cancel()
-                response = (.pendingKeyRequest(id), nil)
-            } else { response = (.refused("Check Runs before cancelling this operation."), nil) }
-        } else { response = (.refused("Check the coordinator and refresh Runs."), nil) }
+                response = (.pendingKeyRequest(id), .cancellation(request))
+            case .preparing(nil): response = (.refused("Check Runs before cancelling this operation."), .none)
+            }
+        } else { response = (.refused("Check the coordinator and refresh Runs."), .none) }
         try await deliver(response, id: id, client: client, send: send)
     }
 
     private func deliver(_ response: Response, id: UUID, client: UUID,
                          send: @Sendable (HostLinkReply) async throws -> Void) async throws {
         try await send(response.reply)
-        if let at = response.completedAt, let current = requests[id], current.client == client,
-           case .completed(let result, let completed) = current.state, completed == at {
-            requests[id]?.state = .delivered(result, at: at)
+        let owner: Request
+        switch response.receipt {
+        case .none: return
+        case .result(let request), .cancellation(let request): owner = request
+        }
+        guard let current = requests[id], current === owner, current.client == client else { return }
+        switch current.state {
+        case .completed(let result, let at): current.state = .delivered(result, at: at)
+        case .preparing(let task?):
+            if case .cancellation = response.receipt { current.state = .cancellationDelivered(task) }
+        case .preparing(nil), .cancellationDelivered, .delivered: break
         }
     }
 

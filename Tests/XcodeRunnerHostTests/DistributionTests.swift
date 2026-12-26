@@ -37,6 +37,81 @@ final class MemoryReleaseCloud: SynchronizedSecrets {
 
 @MainActor @Suite(.timeLimit(.minutes(2)))
 struct DistributionTests {
+    @Test(arguments: [false, true], [false, true])
+    func cancelledPreparationWaitsForCleanupAndCancellationDelivery(finishesBeforeDelivery: Bool, deliveryFails: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try host.management.prepareLocalSubmission()
+        let client = host.management.hostID
+        let started = AsyncStream<Void>.makeStream()
+        let finished = AsyncStream<Void>.makeStream()
+        let cleanup = AsyncStream<Void>.makeStream()
+        let sending = AsyncStream<Void>.makeStream()
+        let deliver = AsyncStream<Void>.makeStream()
+        let cleanupTask = Task { var permit = cleanup.stream.makeAsyncIterator(); _ = await permit.next() }
+        let deliveryTask = Task { var permit = deliver.stream.makeAsyncIterator(); _ = await permit.next() }
+        defer {
+            cleanupTask.cancel(); deliveryTask.cancel()
+            started.continuation.finish(); finished.continuation.finish(); cleanup.continuation.finish()
+            sending.continuation.finish(); deliver.continuation.finish()
+        }
+        var attempts = 0
+        let keys = KeyJobs { _, _, _ in
+            attempts += 1
+            started.continuation.yield()
+            await cleanupTask.value
+            finished.continuation.yield()
+            return .distribution(.init(environments: [], runs: []))
+        }
+        let id = UUID()
+        try await keys.reply(id, request: .distribution(.prepare(17)), client: client, on: host) { response in
+            guard case .pendingKeyRequest(id) = response else { throw HostLinkError.unexpectedReply }
+        }
+        var began = started.stream.makeAsyncIterator()
+        _ = await began.next(isolation: MainActor.shared)
+        let cancellation = Task {
+            try await keys.cancelPreparation(id, client: client, on: host) { response in
+                guard case .pendingKeyRequest(id) = response else { throw HostLinkError.unexpectedReply }
+                sending.continuation.yield()
+                await deliveryTask.value
+                if deliveryFails { throw HostLinkError.timedOut }
+            }
+        }
+        defer {
+            cancellation.cancel()
+            cleanup.continuation.yield(); deliver.continuation.yield()
+            _ = await cancellation.result
+        }
+        var sent = sending.stream.makeAsyncIterator()
+        _ = await sent.next(isolation: MainActor.shared)
+        var completed = finished.stream.makeAsyncIterator()
+        if finishesBeforeDelivery {
+            cleanup.continuation.yield()
+            _ = await completed.next(isolation: MainActor.shared)
+        }
+        #expect(keys.pendingRequestCount == 1)
+        deliver.continuation.yield()
+        if deliveryFails {
+            await #expect(throws: HostLinkError.timedOut) { try await cancellation.value }
+        } else { try await cancellation.value }
+        if !finishesBeforeDelivery {
+            #expect(keys.pendingRequestCount == 1)
+            cleanup.continuation.yield()
+            _ = await completed.next(isolation: MainActor.shared)
+        }
+        #expect(keys.pendingRequestCount == (deliveryFails ? 1 : 0))
+        try await keys.cancelPreparation(id, client: client, on: host) { response in
+            guard case .distribution = response else { throw HostLinkError.unexpectedReply }
+        }
+        #expect(keys.pendingRequestCount == 0)
+        try await keys.reply(id, request: .distribution(.prepare(17)), client: client, on: host) { response in
+            guard case .distribution = response else { throw HostLinkError.unexpectedReply }
+        }
+        #expect(attempts == 1)
+    }
+
     @Test func completedKeyRepliesStayProtectedUntilDeliveryOrExpiry() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
