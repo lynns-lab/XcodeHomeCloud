@@ -201,7 +201,6 @@ extension VMDeployment {
         let image: VMImage
         private let files: [String: InputFileState]
 
-
         init(deployment: VMDeployment, storage: VMStorage, image: VMImage) throws {
             self.deployment = deployment
             self.storage = storage
@@ -493,9 +492,11 @@ extension VMDeployment {
         settings.vmSetup?.step = "Copying and verifying Xcode"
         try storage.checkActive()
         try VMStorage.createImageDirectory(preparation)
+        let ownedPreparation = try VMStorage.Location(preparation)
         // The script preserves the tools disk if it cannot eject it; only own deletion after success.
         try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
         try await VMImage.withCleanup {
+            try ownedPreparation.check()
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
             let verifiedRunner = try InputFileState(runner.path)
@@ -542,6 +543,7 @@ extension VMDeployment {
             settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
             try await usingGuest {
                 try storage.checkActive()
+                try ownedPreparation.check()
                 guard verifiedRunner == (try InputFileState(runner.path)) else {
                     throw HostSettingsError("The Actions runner archive changed after verification. Prepare the image again.")
                 }
@@ -558,7 +560,7 @@ extension VMDeployment {
             }
         } cleanup: {
             try storage.checkActive()
-            try FileManager.default.removeItem(at: preparation)
+            try ownedPreparation.removeDirectory()
         }
         try Task.checkCancellation()
         try storage.checkActive()

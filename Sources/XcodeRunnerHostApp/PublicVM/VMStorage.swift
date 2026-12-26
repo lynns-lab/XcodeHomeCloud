@@ -7,7 +7,7 @@ import XcodeRunnerHostSupport
 /// The service command identifies the installation. The selected disks can move independently of it.
 @MainActor @Observable
 final class VMStorage {
-    private struct Location: Codable, Equatable, Sendable {
+    struct Location: Codable, Equatable, Sendable {
         let directory: URL
         let volume: String
         let inode: UInt64?
@@ -30,6 +30,11 @@ final class VMStorage {
             guard current.volume == volume, inode == nil || current.inode == inode else {
                 throw HostSettingsError("The selected folder or volume for \(directory.path) is no longer mounted.")
             }
+        }
+
+        func removeDirectory() throws {
+            try check()
+            try FileManager.default.removeItem(at: directory)
         }
     }
 

@@ -73,7 +73,7 @@ import XcodeRunnerVM
         let reattaching = previous?.initial.path == initial.path && previous?.repositoryID == repositoryID &&
             previous?.pairing == pairing
         let deployment = Self(initial: initial, repositoryID: repositoryID, coordinator: coordinator,
-                              pairing: pairing, storageID: reattaching ? previous?.storageID : UUID())
+                              pairing: pairing, storageID: reattaching ? previous?.storageID : nil)
         let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, storageID: deployment.storageID, installation: installation)
         let storage = try VMStorage(initial: reattaching ? nil : initial, record: path)
         try storage.checkActive()

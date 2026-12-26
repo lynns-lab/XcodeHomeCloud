@@ -299,6 +299,27 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
+    @Test func preparationCleanupPreservesAReplacedDirectory() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let url = try VMStorage.createImageDirectory(root.appending(path: "Preparation"))
+        let owned = try VMStorage.Location(url)
+        let retired = root.appending(path: "Moved Preparation")
+        try files.moveItem(at: url, to: retired)
+        try VMStorage.createImageDirectory(url)
+        let marker = url.appending(path: "unrelated")
+        try Data([1]).write(to: marker)
+        #expect(throws: HostSettingsError.self) { try owned.removeDirectory() }
+        #expect(try Data(contentsOf: marker) == Data([1]))
+        #expect(files.fileExists(atPath: retired.path))
+        let replacement = try VMStorage.Location(url)
+        try replacement.removeDirectory()
+        #expect(!files.fileExists(atPath: url.path))
+    }
+
+    @available(macOS 27, *)
     @Test func imageGenerationsKeepLegacyRecordsAndCanReuseRetiredPaths() throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
