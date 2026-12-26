@@ -117,6 +117,7 @@ extension HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
         defer { await host.management.shutDown(); await closeAuditLogs(host) }
+        try host.management.setAdmin(true, for: shown.id)
         host.hostState = .running
         let pool = host.pool
         let configuration = try await pool.configure(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
@@ -138,9 +139,26 @@ extension HostPairingTests {
             .first { $0.lastPathComponent.hasPrefix("waiter-") })
         let collision = pool.directory.appending(path: "retained-" + original.lastPathComponent)
         try Data("keep".utf8).write(to: collision)
-        host.setWorkloadPaused(true, workload: .macOS)
-        #expect(host.pausedWorkloads == [.macOS] && host.workloadPauseErrors[.macOS]?.contains("saved") == true)
+        let answer = try await HostLink.send(.settings(.setWorkloadPaused(true, workload: .macOS)),
+            to: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString)
+        guard case .settings(let saved) = answer else { throw HostSettingsError("Pause reply: \(answer)") }
+        #expect(saved.pausedWorkloads == [.macOS] && saved.pausePublicationWarning?.contains("saved") == true)
+        let output = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostControl.Status.Output(saved))) as? [String: Any])
+        #expect(output["pausePublicationWarning"] as? String == saved.pausePublicationWarning)
+        let listener = NSXPCListener.anonymous()
+        let server = HostSettingsServer(settings: host, listener: listener)
+        server.start()
+        defer { server.stop() }
+        let bridgeAnswer = try await HostSettingsBridge(endpoint: listener.endpoint)
+            .request(.setWorkloadPaused(true, workload: .macOS, root: host.installation.hostRoot))
+        guard case .cleanupFailed(let warning) = bridgeAnswer else { throw HostSettingsError("Pause bridge reply: \(bridgeAnswer)") }
+        #expect(warning == saved.pausePublicationWarning)
+        #expect(host.pausedWorkloads == [.macOS] && host.workloadPauseErrors[.macOS] == nil)
         #expect(host.pauseError?.contains("saved") == true && host.runnerScanError == nil)
+        #expect(HostSettingsReport(host).pausePublicationWarning?.contains("saved") == true)
+        let failedPublication = try #require(try await pool.status())
+        #expect(failedPublication.waitingJobCount == 1 && failedPublication.admissionWaitingJobCount == 0)
+        #expect(NativeRunnerSlot.choices([folder], status: failedPublication, failures: [:]) == [[1: folder]])
         await host.audit.flush()
         guard case .audit(let changes) = await host.answerAudit(.list(.init(category: "configuration"))) else {
             throw HostLinkError.unexpectedReply
@@ -149,6 +167,7 @@ extension HostPairingTests {
         #expect(try Data(contentsOf: collision) == Data("keep".utf8))
         try FileManager.default.removeItem(at: collision)
         host.setWorkloadPaused(true, workload: .macOS)
+        try await waitForObservation { host.poolStatus?.availableSlots == 1 }
         #expect(host.workloadPauseErrors[.macOS] == nil)
         #expect(host.pauseError == nil)
         #expect(host.runnerSlots.waiting == 1 && host.runnerSlots.available == 1)
@@ -158,13 +177,13 @@ extension HostPairingTests {
         #expect(queued.map(\.state) == [.queued] && queued.first?.id.submission == submission.id)
         #expect(queued.first?.requestedAt == submission.requestedAt)
         let status = try #require(try await pool.status())
-        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.publishedWaitingJobCount == 0)
+        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.admissionWaitingJobCount == 0)
         #expect(NativeRunnerSlot.choices([folder], status: status, failures: [:]) == [[1: folder]])
         let report = await host.readRunnerSlots()
         #expect(report.available == 1 && report.waiting == 1 && report.limit == 1)
         #expect(report.workloads?.count == 1)
         let shared = try #require(report.workloads?.first)
-        #expect(shared.name == "Shared native jobs" && shared.reason == nil && shared.publishedWaiting == 0)
+        #expect(shared.name == "Shared native jobs" && shared.reason == nil && shared.admissionWaiting == 0)
         let sharedWorkloads = try #require(shared.sharedWorkloads)
         #expect(sharedWorkloads[RunnerWorkload.macOS.rawValue] == .paused)
         #expect(Set(sharedWorkloads.keys) == Set(RunnerWorkload.allCases.map(\.rawValue)))

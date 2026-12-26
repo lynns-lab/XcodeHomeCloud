@@ -94,8 +94,8 @@ struct HostSettingsServiceTests {
         #expect(!labels.editable && labels.unavailableReason == "Service unavailable.")
     }
 
-    @Test(arguments: RunnerWorkload.allCases)
-    func nativePauseSettingsKeepTheWholeMacPauseIndependent(_ workload: RunnerWorkload) async throws {
+    @Test(arguments: RunnerWorkload.allCases, [false, true])
+    func nativePauseSettingsKeepTheWholeMacPauseIndependent(_ workload: RunnerWorkload, publicationFailure: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -104,15 +104,17 @@ struct HostSettingsServiceTests {
             case .setWorkloadPaused(let paused, let selected, let root):
                 #expect(root == installation.hostRoot)
                 try installation.saveWorkloadPaused(paused, workload: selected)
-                return .saved
+                return publicationFailure ? .cleanupFailed("The pause was saved, but queue visibility could not change.") : .saved
             case .setPaused(let paused):
                 try installation.savePaused(paused)
-                return .saved
+                return publicationFailure ? .cleanupFailed("The pause was saved, but queue visibility could not change.") : .saved
             default: return .repositories(.init(selectedRepositoryIDs: [], choices: []), supportsWorkloadPauses: true)
             }
         })
         let patch = try JSONDecoder().decode(HostSettingsUpdate.self, from: Data("{\"scope\":\"paused\",\"paused\":true,\"workload\":\"\(workload.commandName)\"}".utf8))
-        _ = try await service.update(patch)
+        let saved = try await service.update(patch)
+        #expect(saved.state == (publicationFailure ? "savedWithErrors" : "saved"))
+        #expect(saved.errors == (publicationFailure ? ["The pause was saved, but queue visibility could not change."] : []))
         #expect(installation.pausedWorkloads() == [workload] && !installation.isPaused())
         _ = try await service.update(.paused(true))
         _ = try await service.update(.paused(false, workload: workload))

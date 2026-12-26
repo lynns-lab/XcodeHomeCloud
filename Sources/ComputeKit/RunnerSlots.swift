@@ -88,11 +88,11 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         package var sharedVMJobs: Int?
         /// Queues using this same capacity when separate workload limits are not configured.
         public package(set) var sharedWorkloads: [String: Admission]?
-        package var publishedWaiting: Int?
+        package var admissionWaiting: Int?
 
         package init(id: String, limit: Int, active: Int, waiting: Int, reason: String? = nil,
                      admission: Admission? = nil, sharedVMJobs: Int? = nil,
-                     sharedWorkloads: [String: Admission]? = nil, publishedWaiting: Int? = nil) {
+                     sharedWorkloads: [String: Admission]? = nil, admissionWaiting: Int? = nil) {
             self.id = id
             self.limit = limit
             self.active = active
@@ -101,11 +101,11 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.admission = admission
             self.sharedVMJobs = sharedVMJobs
             self.sharedWorkloads = sharedWorkloads
-            self.publishedWaiting = publishedWaiting
+            self.admissionWaiting = admissionWaiting
         }
 
         package var available: Int {
-            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - (publishedWaiting ?? waiting))
+            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - (admissionWaiting ?? waiting))
         }
 
         public var name: String {
@@ -227,7 +227,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
                 guard let status = kind == .simulator ? pool : additional[kind] else { return nil }
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
                                 active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs,
-                                sharedWorkloads: shared, publishedWaiting: status.publishedWaitingJobCount)
+                                sharedWorkloads: shared, admissionWaiting: status.admissionWaitingJobCount)
             }
         }
         if let pool, pool.configuration.shareSimulatorSlots == true {

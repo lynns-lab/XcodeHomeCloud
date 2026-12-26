@@ -88,6 +88,13 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
            let error = report.configurationCleanupError {
             return (.cleanupFailed(error), answer.followUp)
         }
+        switch request {
+        case .setPaused, .setWorkloadPaused:
+            if case .settings(let report) = answer.reply, let warning = report.pausePublicationWarning {
+                return (.cleanupFailed(warning), answer.followUp)
+            }
+        default: break
+        }
         return (.saved, answer.followUp)
     }
 

@@ -315,11 +315,13 @@ package struct HostSettingsService: Sendable {
         case .runnerLabels(let labels):
             _ = try await send(.updateRunnerLabels(labels))
         case .paused(let isPaused, let workload):
+            let response: HostSettingsBridgeResponse
             if let workload {
                 let service = try await savedRepositories().get()
                 guard service.supportsWorkloadPauses else { throw HostSettingsError(Self.workloadPauseUnavailable) }
-                _ = try await send(.setWorkloadPaused(isPaused, workload: workload, root: installation.hostRoot))
-            } else { _ = try await send(.setPaused(isPaused)) }
+                response = try await send(.setWorkloadPaused(isPaused, workload: workload, root: installation.hostRoot))
+            } else { response = try await send(.setPaused(isPaused)) }
+            if case .cleanupFailed(let warning) = response { errors.append(warning) }
         }
         let snapshot = await getSettings(scope: update.scope)
         errors += snapshot.settings.compactMap(\.readError)

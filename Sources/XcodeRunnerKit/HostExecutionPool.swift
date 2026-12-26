@@ -110,7 +110,7 @@ package struct RunnerIntake: Codable, Sendable {
         var isPaused: Bool {
             switch self {
             case .continuingWork: false
-            case .paired(_, let intake): intake.isPaused
+            case .paired(let workload, let intake): intake.isPaused(for: workload)
             case .standalone(let intake): intake.isUpdating
             }
         }
@@ -264,11 +264,11 @@ public struct HostExecutionPool: Sendable {
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
-        package var publishedWaitingJobCount: Int?
+        package var admissionWaitingJobCount: Int?
         package var sharedVMJobs: Int?
         package var usedSlots: Int { activeJobCount + (sharedVMJobs ?? 0) }
         package var freeSlots: Int { max(0, configuration.maximumConcurrentJobs - usedSlots) }
-        package var availableSlots: Int { max(0, freeSlots - (publishedWaitingJobCount ?? waitingJobCount)) }
+        package var availableSlots: Int { max(0, freeSlots - (admissionWaitingJobCount ?? waitingJobCount)) }
     }
 
     /// Reads the pool without initializing an unconfigured directory.
@@ -284,11 +284,6 @@ public struct HostExecutionPool: Sendable {
     /// Read all workload limits from the same saved configuration.
     @concurrent
     package func workloadStatuses() async throws -> [RunnerWorkload: Status] {
-        try currentWorkloadStatuses()
-    }
-
-    /// Reads without admission locks so the owner can sample after changing waiter publication.
-    package func currentWorkloadStatuses() throws -> [RunnerWorkload: Status] {
         guard let configuration = try configurationForStatus() else { return [:] }
         return try readWorkloadStatuses(configuration)
     }
@@ -337,8 +332,18 @@ public struct HostExecutionPool: Sendable {
         // be counted twice, but does not disappear from both counts.
         let slots = try inspectSlots(in: entryNames())
         return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waiting.count,
-                      publishedWaitingJobCount: waiting.count { WaiterLocation(name: $0) == .published },
+                      admissionWaitingJobCount: waiting.count { name in
+                          WaiterLocation(name: name) == .published && !Self.isPausedWaiter(directory.appending(path: name))
+                      },
                       sharedVMJobs: try sharedVMJobs(configuration)?.count)
+    }
+
+    private static func isPausedWaiter(_ file: URL) -> Bool {
+        // Status is a sample, without registration locks. A disappearing or partially written
+        // record remains conservatively counted as waiting; strict admission validates it.
+        guard let data = try? Data(contentsOf: file), !data.isEmpty,
+              let work = try? JSONDecoder().decode(RunnerIntake.Work.self, from: data) else { return false }
+        return work.isPaused
     }
 
     /// Darwin can query a flock without acquiring a conflicting lock, including

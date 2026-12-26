@@ -16,7 +16,7 @@ struct HostExecutionPoolTests {
         let identity = older.identifier
         try older.setPublication(.retained)
         let paused = try #require(try await pool.status())
-        #expect(paused.waitingJobCount == 2 && paused.publishedWaitingJobCount == 1)
+        #expect(paused.waitingJobCount == 2 && paused.admissionWaitingJobCount == 1)
         let first = try #require(try await pool.reserve(younger, preservingWaiter: true))
         try younger.withdraw()
         try await first.withDescriptor { _ in }
@@ -63,6 +63,29 @@ struct HostExecutionPoolTests {
         try FileManager.default.removeItem(at: published)
         try waiter.setPublication(.published)
         let slot = try #require(try await pool.reserve(waiter))
+        try await slot.withDescriptor { _ in }
+    }
+
+    @Test func statusKeepsIncompleteMetadataConservativelyWaiting() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root.appending(path: "Pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let intake = RunnerIntake(hostRoot: root)
+        let work = RunnerIntake.Work.paired(.simulator, intake: intake)
+        let waiter = try await pool.enqueue(requestedAt: .now, work: work)
+        defer { try? waiter.withdraw() }
+        let file = pool.directory.appending(path: waiter.identifier)
+        try Data("{\"paired\":".utf8).write(to: file)
+        var status = try #require(try await pool.status())
+        #expect(status.waitingJobCount == 1 && status.admissionWaitingJobCount == 1 && status.availableSlots == 0)
+        try JSONEncoder().encode(work).write(to: file)
+        try Data().write(to: intake.pausedRecord(for: .simulator))
+        status = try #require(try await pool.status())
+        #expect(status.waitingJobCount == 1 && status.admissionWaitingJobCount == 0 && status.availableSlots == 1)
+        let local = try await pool.enqueue(requestedAt: .now.addingTimeInterval(1))
+        defer { try? local.withdraw() }
+        let slot = try #require(try await pool.reserve(local))
         try await slot.withDescriptor { _ in }
     }
 

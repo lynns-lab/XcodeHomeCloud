@@ -2110,7 +2110,7 @@ struct HostSettingsTests {
         let slots = await host.readRunnerSlots()
         #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
             .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
-                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), publishedWaiting: 1),
+                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), admissionWaiting: 1),
         ]))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")
@@ -2512,6 +2512,7 @@ struct HostSettingsTests {
         #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 3)
         #expect(host.runnerDraft.pool.capacityInput == "3")
         #expect(host.runnerSlots.status == .unavailable && host.runnerSlots.reason == unavailable.reason)
+        #expect((await host.readRunnerSlots()).status == .unavailable)
         try FileManager.default.createDirectory(at: storage.workDirectory, withIntermediateDirectories: true)
         #expect((await host.readRunnerSlots()).status == .available)
     }

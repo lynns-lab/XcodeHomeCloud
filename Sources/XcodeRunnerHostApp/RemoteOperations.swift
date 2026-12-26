@@ -143,10 +143,10 @@ final class RemoteOperations {
         for entry in pending.values {
             guard let local = entry.request.local, let waiter = local.waiter else { continue }
             do { changed = try waiter.setPublication(publication(for: local.workload)) || changed }
-            catch { failures.append(error.localizedDescription) }
+            catch { failures.append("\(local.workload.commandName) (\(waiter.identifier)): \(error.localizedDescription)") }
         }
         if !failures.isEmpty {
-            throw HostSettingsError("The pause settings were saved, but \(failures.count) queue publication changes failed: " + failures.joined(separator: "; "))
+            throw HostSettingsError("The pause settings were saved, but \(failures.count) queued jobs could not change visibility. Resolve these file errors and apply the pause setting again: " + failures.joined(separator: "; "))
         }
         return changed
     }
@@ -2065,6 +2065,7 @@ extension HostSettingsModel {
                     decision("runnerPaused", selected.workload, selected.limit)
                     admission.consider(.busy)
                 } catch HostAvailability.unavailable(let reason) {
+                    operations.clearLocalCandidate(request, reason: "unavailable")
                     decision("unavailable", selected.workload, selected.limit)
                     expectsRetry = false
                     admission.consider(.unavailable([reason]))

@@ -177,7 +177,7 @@ final class MacPaneModel: PaneSaving {
 
     var isChangingPause: Bool { paired?.isChangingPause ?? false }
     /// Why the Mac did not pause or resume.
-    var pauseError: String? { thisMac?.pauseError ?? paired?.pauseError }
+    var pauseError: String? { thisMac?.pauseError ?? paired?.pauseError ?? report?.pausePublicationWarning }
 
     /// Pauses or resumes the Mac, which stops or starts its runner services without changing their registrations.
     func setPaused(_ isPaused: Bool) {

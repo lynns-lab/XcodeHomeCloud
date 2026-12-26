@@ -38,6 +38,7 @@ extension HostPairingTests {
         #expect(activities.active == 1)
         clock.advance(by: .seconds(5))
         try await waitForObservation { activities.active == 0 }
+        #expect(host.poolError == nil)
         #expect(try await host.pool.status()?.waitingJobCount == 0)
     }
 
@@ -519,6 +520,39 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func anUnavailableLocalCheckoutDoesNotBlockOtherSubmissions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, storage, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        defer {
+            await host.management.shutDown(); await host.managedMacs.shutDown()
+            await worker.management.shutDown(); await closeAuditLogs(host, worker)
+        }
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let (_, server) = try await pairedRunner(worker, for: host, state: .full)
+        defer { server.cancel() }
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
+                                        submission: submission, submissionHold: token)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        try #require(occupied != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        let next = try await host.pool.enqueue(requestedAt: submission.requestedAt.addingTimeInterval(1))
+        defer { try? next.withdraw() }
+        try Data("not a directory".utf8).write(to: storage.workDirectory.appending(path: "Remote"))
+        occupied = nil
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect((try await host.pool.status())?.waitingJobCount == 1)
+        let slot = try #require(try await host.pool.reserve(next))
+        try await slot.withDescriptor { _ in }
+    }
+
     @Test func aPauseBeforeAcceptanceKeepsTheOriginalWaiterAndItsTimeline() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -597,7 +631,7 @@ extension HostPairingTests {
         #expect(changed.withLock { $0 })
         let pool = workload.pool(in: host.pool)
         let status = try #require(try await pool.status())
-        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.publishedWaitingJobCount == 0)
+        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0 && status.admissionWaitingJobCount == 0)
         #expect((await host.readRunnerSlots()).waiting == 1)
         let laterHold = RemoteOperationClient.SubmissionHold()
         defer { laterHold.close() }

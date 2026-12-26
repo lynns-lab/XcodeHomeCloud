@@ -393,6 +393,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     /// Missing on hosts that cannot pause native queues independently. Empty means no independent queue pauses.
     var pausedWorkloads: Set<RunnerWorkload>?
     let savedPaused: Bool?
+    /// The policy was saved, but one or more queued jobs could not change visibility.
+    let pausePublicationWarning: String?
     /// Only a change reply carries the previous safe fields, observed by the Mac that applied the edit.
     var previousAuditValues: [String: String]?
     let runnerLabels: [String]
@@ -449,6 +451,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         isPaused = settings.isPaused
         pausedWorkloads = settings.pausedWorkloads
         savedPaused = settings.savedPaused
+        pausePublicationWarning = settings.pausePublicationError
         runnerLabels = settings.runnerLabels
         runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels
@@ -775,7 +778,7 @@ final class HostSettingsModel {
     var isPaused: Bool { pause != .accepting }
     private(set) var pausedWorkloads: Set<RunnerWorkload>
     private var pauseChangeError: String?
-    private var pausePublicationError: String?
+    private(set) var pausePublicationError: String?
     var pauseError: String? { pauseChangeError ?? pausePublicationError }
     private(set) var workloadPauseErrors: [RunnerWorkload: String] = [:]
     var registeredEnvironmentLabels: [String] = []
@@ -1191,10 +1194,11 @@ final class HostSettingsModel {
         do {
             try installation.saveWorkloadPaused(isPaused, workload: workload)
             saved = true
-            try refreshPause()
         } catch {
             throw HostSettingsError("Could not change \(workload.commandName) admission on \(HostPane.macName): \(error.localizedDescription)")
         }
+        // A persisted edit succeeds; refreshPause retains any publication warning in its report.
+        try? refreshPause()
     }
 
     var nativeStorageWorkForUpdate: Int {
@@ -1236,10 +1240,11 @@ final class HostSettingsModel {
         do {
             try installation.savePaused(isPaused)
             saved = true
-            try refreshPause()
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")
         }
+        // Keep a confirmed saved policy distinct from its fallible queue publication.
+        try? refreshPause()
     }
 
     func saveStorageSelection() async {
@@ -1485,18 +1490,18 @@ final class HostSettingsModel {
         refreshStorageSelection()
         refreshXcodes()
         refreshBuildService()
-        refreshAdmissionSnapshot()
+        startRunnerSlotSample()
+        await readPoolSnapshot()
         if poolError == nil { runnerDraft.pool.update(from: poolStatus?.configuration) }
     }
 
-    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status], storageError: String?) {
+    private func applyAdmissionSnapshot(_ statuses: [RunnerWorkload: HostExecutionPool.Status]) {
         var statuses = statuses
         let status = statuses.removeValue(forKey: .simulator)
         additionalPoolStatus = Dictionary(uniqueKeysWithValues: statuses.map { ($0.key.rawValue, $0.value) })
         poolStatus = status
         poolError = nil
         hasLoadedPoolStatus = true
-        sampledSlots = RunnerSlots(pool: status, additional: statuses, poolError: nil, storageError: storageError)
     }
 
     private func admissionSnapshotFailed(_ error: any Error) {
@@ -1504,19 +1509,59 @@ final class HostSettingsModel {
         poolStatus = nil
         poolError = "Could not read the execution pool: \(error.localizedDescription)"
         hasLoadedPoolStatus = true
-        sampledSlots = RunnerSlots(pool: nil, poolError: error.localizedDescription, storageError: storageError)
-    }
-
-    private func refreshAdmissionSnapshot() {
-        do { applyAdmissionSnapshot(try pool.currentWorkloadStatuses(), storageError: runnerStorageStatus.error ?? storageError) }
-        catch { admissionSnapshotFailed(error) }
     }
 
     func admissionQueueDidChange() {
-        refreshAdmissionSnapshot()
+        poolSampleGeneration &+= 1
+        startPoolSample()
     }
 
-    private var sampledSlots = RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.")
+    private var sampledSlots: RunnerSlots {
+        guard hasLoadedPoolStatus else { return RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.") }
+        let additional = Dictionary(uniqueKeysWithValues: additionalPoolStatus.compactMap { key, value in
+            RunnerWorkload(rawValue: key).map { ($0, value) }
+        })
+        return RunnerSlots(pool: poolStatus, additional: additional, poolError: poolError,
+                           storageError: runnerStorageStatus.error ?? storageError)
+    }
+    @ObservationIgnored private var poolSampleGeneration: UInt64 = 0
+    @ObservationIgnored private var poolRead: Task<Void, Never>?
+    @ObservationIgnored private var poolReaders: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    private func readPoolSnapshot() async {
+        let id = UUID()
+        let (events, continuation) = AsyncStream<Void>.makeStream()
+        poolReaders[id] = continuation
+        defer { poolReaders[id] = nil }
+        startPoolSample()
+        var iterator = events.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    private func startPoolSample() {
+        guard poolRead == nil else { return }
+        poolRead = Task {
+            while true {
+                let generation = poolSampleGeneration
+                let result: Result<[RunnerWorkload: HostExecutionPool.Status], any Error>
+                do { result = .success(try await pool.workloadStatuses()) }
+                catch { result = .failure(error) }
+                // Publication changed during the read. Only a sample of the current queue can
+                // replace the shared cache; an invalidated read is sampled again, not combined.
+                guard generation == poolSampleGeneration else { continue }
+                switch result {
+                case .success(let statuses): applyAdmissionSnapshot(statuses)
+                case .failure(let error): admissionSnapshotFailed(error)
+                }
+                break
+            }
+            poolRead = nil
+            for reader in poolReaders.values {
+                reader.yield(())
+                reader.finish()
+            }
+        }
+    }
     private enum RunnerStorageStatus {
         case unchecked, available, unavailable(String)
 
@@ -1525,7 +1570,7 @@ final class HostSettingsModel {
             return nil
         }
     }
-    @ObservationIgnored private var runnerStorageStatus = RunnerStorageStatus.unchecked
+    private var runnerStorageStatus = RunnerStorageStatus.unchecked
     @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
@@ -1557,7 +1602,6 @@ final class HostSettingsModel {
             let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
             if !Task.isCancelled, slotRead != nil {
                 runnerStorageStatus = .unavailable(error.localizedDescription)
-                sampledSlots = unavailable
             }
             return unavailable.forHost(self)
         }
@@ -1566,9 +1610,10 @@ final class HostSettingsModel {
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
         slotRead = Task {
+            async let pool: Void = readPoolSnapshot()
             let storageError = await readRunnerStorageError()
             runnerStorageStatus = storageError.map(RunnerStorageStatus.unavailable) ?? .available
-            refreshAdmissionSnapshot()
+            await pool
             slotRead = nil
             for reader in slotReaders.values {
                 reader.yield(sampledSlots)
