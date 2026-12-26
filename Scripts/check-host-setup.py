@@ -1976,8 +1976,10 @@ if [[ "$1" == --verify ]]; then
     printf '%s\\n' "$count" > "$CODESIGN_COUNTER"
     if [[ "$count" -eq 2 ]]; then
         if [[ -n "${VERIFICATION_EXIT:-}" ]]; then exit "$VERIFICATION_EXIT"; fi
-        python3 - <<'PYREADY'
+        exec python3 - <<'PYREADY'
 import os, signal
+# A CI background pipeline can inherit SIG_IGN; cancel this verifier before announcing readiness.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 os.write(int(os.environ["READY_DESCRIPTOR"]), b"ready\\n")
 signal.pause()
 PYREADY
