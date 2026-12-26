@@ -8,8 +8,6 @@ mode=install
 if [[ $# -gt 0 ]]; then
     case "$1" in
         --verify-app) mode=verify; shift ;;
-        --stage-only) mode=stage; shift ;;
-        --install-staged) mode=prepared; shift ;;
         --prepare-install) mode=prepare; shift ;;
         --activate-staged) mode=activate; shift ;;
     esac
@@ -51,7 +49,7 @@ source_cli="$source_app/Contents/Helpers/xcode-runner"
 # Read the saved layout without taking the lock that the old service may still hold.
 layout=$("$source_cli" host storage status --json)
 host_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hostRoot"])' <<< "$layout")
-if [[ "$mode" != stage ]]; then
+if [[ "$mode" != verify ]]; then
     if [[ -z "${XCODE_RUNNER_HOST_INSTALL_LOCK_FD:-}" ]]; then
         exec python3 - "$host_root" "$0" "${original_arguments[@]}" <<'PYLOCK'
 import fcntl, os, sys
@@ -86,11 +84,11 @@ fi
 
 has_saved_storage=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("storageDirectory") is not None))' <<< "$layout")
 applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicationsDirectory"])' <<< "$layout")
-if [[ "$mode" == prepared || "$mode" == prepare || "$mode" == activate ]]; then
+if [[ "$mode" == prepare || "$mode" == activate ]]; then
     staging="$(cd "$(dirname "$source_app")" && pwd -P)"
     staged_applications=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$applications")
     if [[ "$(dirname "$staging")" != "$staged_applications" || "$(basename "$staging")" != .runner-host.* || "$(basename "$source_app")" != XcodeHomeRunner.app ]]; then
-        echo "Install a staged bundle created by --stage-only in $staged_applications." >&2
+        echo "Supply the updater-owned staged bundle in $staged_applications." >&2
         exit 1
     fi
 fi
@@ -98,14 +96,14 @@ resolved_app=$(python3 - "$applications/XcodeHomeRunner.app" "$mode" <<'PYTARGET
 from pathlib import Path
 import json, os, sys
 app = Path(sys.argv[1])
-if sys.argv[2] != "stage" and app.is_symlink() and not app.exists() and os.path.lexists(app.with_name("XcodeHomeRunner.previous.app")):
+if app.is_symlink() and not app.exists() and os.path.lexists(app.with_name("XcodeHomeRunner.previous.app")):
     sys.exit(f"Repair or remove the dangling installed app alias before installing; keep the existing previous bundle: {app}")
 print(json.dumps(str(app.resolve()) if app.exists() else None))
 PYTARGET
 )
 configuration=(host storage configure --json)
 if [[ $# -eq 2 ]]; then configuration+=(--directory "$2"); fi
-if [[ "$mode" == install || "$mode" == prepared ]]; then
+if [[ "$mode" == install ]]; then
     if [[ "$has_saved_storage" -eq 0 ]]; then
         layout=$("$source_cli" "${configuration[@]}")
     elif [[ $# -eq 2 ]]; then
@@ -130,21 +128,15 @@ bootstrap_host() {
 }
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
-if [[ "$mode" == install || "$mode" == stage ]]; then
+if [[ "$mode" == install ]]; then
     staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
     trap 'rm -rf "$staging"' EXIT
 fi
-if [[ "$mode" == install || "$mode" == stage ]]; then ditto "$source_app" "$staging/XcodeHomeRunner.app"; fi
+if [[ "$mode" == install ]]; then ditto "$source_app" "$staging/XcodeHomeRunner.app"; fi
 codesign --verify --strict "$staging/XcodeHomeRunner.app"
-if [[ "$mode" == stage ]]; then
-    trap - EXIT
-    printf '%s\n' "$staging/XcodeHomeRunner.app"
-    exit 0
-fi
 # Prepare actual settings while the current service and app are still in place.
-# --stage-only and the existing --install-staged retain their initial-rollout behavior.
 app_exchange_script=$(cat "$script_directory/host-app-exchange.py")
-if [[ "$mode" == install || "$mode" == prepared ]]; then
+if [[ "$mode" == install ]]; then
     receipt="$staging/installation.json"
     python3 -c "$app_exchange_script" snapshot "$app" "$staging/XcodeHomeRunner.app" "$host_root"
     finish_installation() {

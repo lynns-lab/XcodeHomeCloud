@@ -5,6 +5,7 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import uuid
 
@@ -47,11 +48,25 @@ def restore_link(path, target):
     if target is None:
         path.unlink(missing_ok=True)
         return
-    if path.is_symlink() and os.readlink(path) == target:
+    if isinstance(target, str) and path.is_symlink() and os.readlink(path) == target:
         return
     pending = path.with_name(".host-update-cli-" + str(uuid.uuid4()))
-    pending.symlink_to(target)
+    stream = None
+    if isinstance(target, dict):
+        contents = base64.b64decode(target["file"]), target["mode"]
+        try:
+            if stat.S_ISREG(path.lstat().st_mode) and snapshot_file(path) == contents:
+                return
+        except FileNotFoundError:
+            pass
+        descriptor = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        stream = os.fdopen(descriptor, "wb")
+    else:
+        pending.symlink_to(target)
     try:
+        if stream is not None:
+            with stream:
+                restore_file(pending, contents)
         os.replace(pending, path)
     except BaseException as error:
         try:
@@ -81,6 +96,21 @@ def identity(path):
     return entry.st_dev, entry.st_ino
 
 
+def snapshot_link(path):
+    try:
+        attributes = path.lstat()
+    except FileNotFoundError:
+        return None
+    else:
+        if stat.S_ISLNK(attributes.st_mode):
+            return os.readlink(path)
+        elif stat.S_ISREG(attributes.st_mode):
+            contents, mode = snapshot_file(path, required=True)
+            return {"file": base64.b64encode(contents).decode(), "mode": mode}
+        else:
+            raise OSError(f"The installed CLI is neither a regular file nor a symbolic link: {path}")
+
+
 def snapshot_installation(installed, stage, root):
     agents = Path.home() / "Library/LaunchAgents"
     paths = [agents / "lynnpd.xcodehomerunner.plist", agents / "dev.lynnswap.XcodeRunnerKit.awake.plist"]
@@ -90,10 +120,7 @@ def snapshot_installation(installed, stage, root):
         saved = snapshot_file(path)
         files[str(path)] = [base64.b64encode(saved[0]).decode(), saved[1]] if saved is not None else None
     link = root / "bin/xcode-runner"
-    try:
-        target = os.readlink(link)
-    except FileNotFoundError:
-        target = None
+    target = snapshot_link(link)
     record = {"installed": str(installed), "original": identity(installed) if os.path.lexists(installed) else None,
               "candidate": identity(stage), "originalTarget": str(installed.resolve()) if installed.exists() else None,
               "files": files, "link": str(link), "target": target}

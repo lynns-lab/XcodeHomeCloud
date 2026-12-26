@@ -89,7 +89,7 @@ def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
     app_exchange = runpy.run_path(str(scripts / "host-app-exchange.py"))
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure", "cliLinkMissing", "cliLinkMissingRollback", "hostPlistControl", "hostPlistTerminator", "hostPlistAppKitDefaults", "appAliasRollback", "appRelativeAliasRollback", "appPreviousAliasRollback", "appPreviousDirectoryRollback", "appPreviousDirectory", "previousExecutableRollback", "previousCLIRollback", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "activationBeforeExchange", "stageCleanup", "stageCleanupAfterFailure", "activationAfterStop", "appPreviousDirectoryUnicode"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "hostPlistReadOnly", "awakePlistReadOnly", "awakeParentReadOnly", "prepareAwakeFailure", "preparePlistFailure", "prepareLinkFailure", "prepareInterrupted", "prepareInterruptedWhilePaused", "prepareDisconnected", "prepareUnconfirmed", "prepareRestoreFailure", "cliLinkMissing", "cliLinkMissingRollback", "hostPlistControl", "hostPlistTerminator", "hostPlistAppKitDefaults", "appAliasRollback", "appRelativeAliasRollback", "appPreviousAliasRollback", "appPreviousDirectoryRollback", "appPreviousDirectory", "previousExecutableRollback", "previousCLIRollback", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "activationBeforeExchange", "stageCleanup", "stageCleanupAfterFailure", "activationAfterStop", "appPreviousDirectoryUnicode", "cliFile", "cliFileRollback"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / ("homeガ" if scenario == "appPreviousDirectoryUnicode" else "home")
@@ -140,7 +140,11 @@ def check_host_update():
             if scenario == "previousCLIRollback":
                 link.unlink()
                 link.symlink_to(previous_app / "Contents/Helpers/xcode-runner")
-            old_link = os.readlink(link)
+            if scenario.startswith("cliFile"):
+                link.unlink()
+                link.write_bytes(b"#!/bin/sh\nexit 0\n")
+                link.chmod(0o750)
+            old_link = app_exchange["snapshot_link"](link)
             if scenario.startswith("cliLinkMissing"):
                 link.unlink()
                 old_link = None
@@ -238,8 +242,9 @@ def check_host_update():
                 return {"identity": old_identity, "paused": paused, "pending": {}, **({"updatePauseID": "stale"} if scenario == "recover" and not recovered else {})}
 
             def stage_app(command, **kwargs):
-                nonlocal paused
-                assert command[2] == "--stage-only", command
+                nonlocal paused, stage
+                assert command[0] == "/usr/bin/ditto" and Path(command[1]) == source, command
+                stage = Path(command[2])
                 events.append("stage")
                 if scenario == "concurrentPause":
                     paused = True
@@ -281,6 +286,9 @@ def check_host_update():
 
             def run(command, **kwargs):
                 nonlocal awake_loaded, service_loaded
+                if command[0] == "/usr/bin/ditto":
+                    stage_app(command)
+                    return subprocess.CompletedProcess(command, 0)
                 if command[:2] == ["/bin/launchctl", "print"]:
                     loaded = service_loaded if command[2].endswith("/lynnpd.xcodehomerunner") else awake_loaded
                     return subprocess.CompletedProcess(command, 0 if loaded else 113)
@@ -359,7 +367,7 @@ def check_host_update():
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected, **kwargs):
-                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "cliLinkMissingRollback", "previousExecutableRollback", "previousCLIRollback") or expected == identity and scenario.startswith("app") and scenario.endswith("Rollback"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback", "cliLinkMissingRollback", "cliFileRollback", "previousExecutableRollback", "previousCLIRollback") or expected == identity and scenario.startswith("app") and scenario.endswith("Rollback"):
                     raise ValueError("startup failed")
                 assert service_loaded
                 assert Path(tool).read_text() == expected["executableIdentity"]
@@ -391,9 +399,9 @@ def check_host_update():
 
             with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
                 "signature": signed, "read_json": read, "finish_update": finish, "print": output,
-                "run_update_process": lambda command, capture_output=False, check=True, **kwargs: subprocess.CompletedProcess(command, 0, stage_app(command)) if capture_output and command[0] == "/bin/bash" else run(command),
+                "run_update_process": lambda command, capture_output=False, check=True, **kwargs: run(command, **kwargs),
                 "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
-            }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run), patch.object(shutil, "rmtree", cleanup):
+            }), patch.object(time, "sleep"), patch.object(subprocess, "run", run), patch.object(shutil, "rmtree", cleanup):
                 failure = None
                 try:
                     connection_checks = []
@@ -406,7 +414,7 @@ def check_host_update():
                     failure = error
             if scenario == "activationAfterStop":
                 assert "stop" in events, events
-            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults", "appPreviousDirectory", "appPreviousDirectoryUnicode")), (scenario, failure)
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "cliLinkMissing", "hostPlistAppKitDefaults", "appPreviousDirectory", "appPreviousDirectoryUnicode", "cliFile")), (scenario, failure)
             assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup") or failure is None and scenario not in ("current", "recover") else "old")
             if failure and scenario not in ("output", "outputAndPauseRelease", "unconfirmed", "releaseInterrupted", "finalization", "finalizationInterrupted", "finalizationAfterRetain", "stageCleanup"):
                 assert awake_loaded == (scenario == "awakeInitiallyLoaded"), (scenario, events)
@@ -488,7 +496,11 @@ def check_host_update():
                 if previous_entry[1] is not None:
                     assert os.readlink(previous_app) == previous_entry[1]
                 assert plist.read_bytes() == old_plist and os.readlink(link) == old_link
-            if scenario == "cliLinkMissing":
+            if scenario == "cliFileRollback":
+                assert not link.is_symlink() and app_exchange["snapshot_link"](link) == old_link
+            elif scenario == "cliFile":
+                assert link.is_symlink() and link.resolve() == (installed / "Contents/Helpers/xcode-runner").resolve()
+            elif scenario == "cliLinkMissing":
                 assert link.resolve() == (installed / "Contents/Helpers/xcode-runner").resolve()
             elif scenario == "cliLinkMissingRollback":
                 assert not link.exists() and not link.is_symlink()
@@ -508,26 +520,29 @@ def check_host_update():
         app_exchange["restore_file"](path, (b"unchanged", 0o400))
         assert path.read_bytes() == b"unchanged" and path.stat().st_mode & 0o777 == 0o400
 
-    with tempfile.TemporaryDirectory(prefix="Invalid host staging ") as temporary:
-        home = Path(temporary)
-        removed = []
-        with patch.dict(os.environ, HOME=str(home)), patch.object(shutil, "rmtree", removed.append):
-            for output in ("", ".", "/", "/tmp/XcodeHomeRunner.app", str(home / "Applications/XcodeHomeRunner.app")):
-                with patch.dict(receiver["staged_app"].__wrapped__.__globals__, {
-                    "run_update_process": lambda *args, **kwargs: subprocess.CompletedProcess([], 0, output)
-                }):
-                    try:
-                        with receiver["staged_app"]("installer", "app"):
-                            raise AssertionError("An invalid staging path entered the cleanup scope")
-                    except ValueError:
-                        pass
-        assert not removed, removed
-        with patch.dict(os.environ, HOME=str(home), SHELLOPTS="noexec"):
-            try:
-                with receiver["staged_app"](str(scripts / "install-runner-host.sh"), str(home / "app")):
-                    raise AssertionError("Bash noexec produced no staging path")
-            except ValueError:
-                pass
+    for unconfirmed in (False, True):
+        with tempfile.TemporaryDirectory(prefix="Owned host staging ") as temporary:
+            home = Path(temporary)
+            applications = home / "Applications"
+            applications.mkdir()
+            copied = []
+            def interrupted_copy(command, **kwargs):
+                assert command[0] == "/usr/bin/ditto"
+                path = Path(command[2])
+                path.mkdir()
+                (path / "payload").write_text("completed candidate")
+                copied.append(path)
+                if unconfirmed:
+                    raise receiver["UpdateProcessStillRunning"]("The copy process still owns its output")
+                raise InterruptedError("Copy finished but its result was interrupted")
+            with patch.dict(os.environ, HOME=str(home)), patch.dict(receiver["staged_app"].__wrapped__.__globals__, run_update_process=interrupted_copy):
+                try:
+                    with receiver["staged_app"](home / "source.app"):
+                        raise AssertionError("An interrupted copy entered activation")
+                except (InterruptedError, receiver["UpdateProcessStillRunning"]) as error:
+                    if unconfirmed:
+                        assert str(copied[0].parent) in str(error)
+            assert copied[0].parent.exists() == unconfirmed
 
     waiting = receiver["wait_for_handoff"]
     with tempfile.TemporaryDirectory() as temporary:
@@ -804,6 +819,14 @@ def install_cli(home):
     installed = home / "Library/Application Support/XcodeRunnerKit.noindex/bin/xcode-runner"
     installed.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, installed)
+
+
+def stage_for_installer(app, home):
+    updater = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
+    (home / "Applications").mkdir(parents=True, exist_ok=True)
+    with patch.dict(os.environ, HOME=str(home)):
+        with updater["staged_app"](app, may_remove=lambda: False) as stage:
+            return str(stage)
 
 
 def host_app(directory):
@@ -1853,7 +1876,6 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     fake_launchctl = ('echo "$*" >> "$LAUNCHCTL_LOG"\n'
                       'if [[ "$1" == bootout ]]; then printf "%s" "$2" > "$LAUNCHCTL_STATE"; fi\n'
                       'if [[ "$1" == bootstrap ]]; then rm -f "$LAUNCHCTL_STATE"; fi\n'
-                      'if [[ "$1" == bootstrap && -n "${FREEZE_STAGE:-}" ]]; then chmod 500 "$FREEZE_STAGE"; fi\n'
                       'if [[ "$1" == bootout && -n "$NEXT_STORAGE" ]]; then printf "%s" "$NEXT_STORAGE" > "$STORAGE_RECORD"; fi\n'
                       'if [[ "$1" == print ]]; then stopped=; if [[ -f "$LAUNCHCTL_STATE" ]]; then read -r stopped < "$LAUNCHCTL_STATE"; fi; [[ "$2" == */"${ACTIVE_SERVICE:-}" && "$stopped" != "$2" ]]; fi')
     for name, body in {"codesign": "exit 0", "launchctl": fake_launchctl}.items():
@@ -1870,12 +1892,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     host = home / "Library/Application Support/XcodeRunnerKit.noindex"
     applications = home / "Applications"
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
-    invalid_stage = subprocess.run(command[:2] + ["--install-staged", str(app)], env=env,
-                                   capture_output=True, text=True, timeout=HANG_LIMIT)
-    assert invalid_stage.returncode != 0 and "staged bundle created by --stage-only" in invalid_stage.stderr
-    assert not (host / "storage-directory").exists(), "Invalid staging initialized the storage selection"
-    assert not launchctl_log.exists(), "Invalid staging contacted launchd"
-    staged_without_storage = subprocess.check_output(command[:2] + ["--stage-only", str(app)], env=env, text=True).removesuffix("\n")
+    staged_without_storage = stage_for_installer(app, home)
     assert not (host / "storage-directory").exists(), "Staging initialized the host's storage selection"
     assert not launchctl_log.exists(), "Staging contacted launchd"
     shutil.rmtree(Path(staged_without_storage).parent)
@@ -1894,8 +1911,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     (app / "Contents/MacOS/XcodeHomeRunner").write_text("updated executable")
     (setup / "install-github-runner.sh").write_text("updated setup script")
     before_stage = launchctl_log.read_bytes()
-    staged = subprocess.check_output(["bash", str(scripts / "install-runner-host.sh"), "--stage-only", str(app)],
-                                     env=env, text=True).removesuffix("\n")
+    staged = stage_for_installer(app, home)
     assert launchctl_log.read_bytes() == before_stage, "Preparing an update changed the live service"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     with (host / "storage.lock").open("rb") as coordinator:
@@ -1909,16 +1925,18 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
                 rejected = subprocess.run(command, env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(unrelated.fileno())},
                                           pass_fds=(unrelated.fileno(),), capture_output=True, text=True, timeout=HANG_LIMIT)
                 assert rejected.returncode != 0 and "does not match" in rejected.stderr
-            subprocess.run(["bash", str(scripts / "install-runner-host.sh"), "--install-staged", staged],
+            (Path(staged).parent / "caller notes").write_text("preserved caller data")
+            subprocess.run(["bash", str(scripts / "install-runner-host.sh"), staged],
                            env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(installation.fileno())},
                            pass_fds=(installation.fileno(),), check=True, capture_output=True, timeout=HANG_LIMIT)
-    assert not Path(staged).parent.exists()
+    assert Path(staged).exists() and (Path(staged).parent / "caller notes").read_text() == "preserved caller data"
+    shutil.rmtree(Path(staged).parent)
     assert (applications / "XcodeHomeRunner.previous.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
     assert (applications / "XcodeHomeRunner.previous.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"
     assert (applications / "XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "updated setup script"
     assert (host / "bin/xcode-runner").resolve() == installed_cli
-    staged = subprocess.check_output(command[:2] + ["--stage-only", str(app)], env=env, text=True).removesuffix("\n")
+    staged = stage_for_installer(app, home)
     host_plist = home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
     awake_plist = home / "Library/LaunchAgents/dev.lynnswap.XcodeRunnerKit.awake.plist"
     cli_link = host / "bin/xcode-runner"
@@ -2101,9 +2119,10 @@ exit 0
     awake_plist.write_bytes(plistlib.dumps(original_awake))
     awake_plist.chmod(0o604)
     cli_link.unlink()
-    cli_link.symlink_to(root / "original CLI")
+    cli_link.write_text('#!/bin/sh\nexec "$HOME/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$@"\n')
+    cli_link.chmod(0o750)
     original_configuration = {path: app_exchange["snapshot_file"](path) for path in (host_plist, awake_plist)}
-    original_cli = os.readlink(cli_link)
+    original_cli = app_exchange["snapshot_link"](cli_link)
     stages_before = set(applications.glob(".runner-host.*"))
     failure = subprocess.run(command + [old_storage], capture_output=True, timeout=HANG_LIMIT,
                              env={**env, "ACTIVE_SERVICE": "lynnpd.xcodehomerunner",
@@ -2111,7 +2130,7 @@ exit 0
     assert failure.returncode != 0
     assert record.read_text() == str(new_storage.resolve())
     assert all(app_exchange["snapshot_file"](path) == saved for path, saved in original_configuration.items())
-    assert os.readlink(cli_link) == original_cli
+    assert not cli_link.is_symlink() and app_exchange["snapshot_link"](cli_link) == original_cli
     assert set(applications.glob(".runner-host.*")) == stages_before
     calls = launchctl_log.read_text().splitlines()
     assert f"bootout gui/{os.getuid()}/lynnpd.xcodehomerunner" in calls
@@ -2123,26 +2142,38 @@ exit 0
     assert failure.returncode != 0
     assert not any(call.startswith("bootout ") for call in launchctl_log.read_text().splitlines())
     assert record.read_text() == str(new_storage.resolve())
-    staged = subprocess.check_output(command[:2] + ["--stage-only", str(app)], env=env, text=True).removesuffix("\n")
-    candidate_entry = app_exchange["identity"](Path(staged))
+    # A caller's source directory is never the installer's private recovery directory.
+    staged = stage_for_installer(app, home)
+    sidecar = Path(staged).parent / "caller notes"
+    sidecar.write_text("preserved source data")
     original_entry = app_exchange["identity"](installed_app)
     previous_entry = app_exchange["identity"](previous_app)
+    previous_flags = previous_app.lstat().st_flags
+    stages_before = set(applications.glob(".runner-host.*"))
+    retained = None
     try:
-        failure = subprocess.run(command[:2] + ["--install-staged", staged],
-                                 env={**env, "FREEZE_STAGE": str(Path(staged).parent)},
+        os.chflags(previous_app, previous_flags | stat.UF_IMMUTABLE, follow_symlinks=False)
+        failure = subprocess.run(command[:2] + [staged], env=env,
                                  capture_output=True, text=True, timeout=HANG_LIMIT)
         assert failure.returncode != 0 and "replacement service started" in failure.stderr
-        assert app_exchange["identity"](installed_app) == candidate_entry
-        assert app_exchange["identity"](Path(staged)) == original_entry
+        new_stages = set(applications.glob(".runner-host.*")) - stages_before
+        assert len(new_stages) == 1
+        retained = new_stages.pop()
+        receipt = retained / "installation.json"
+        record_data = json.loads(receipt.read_text())
+        assert app_exchange["identity"](installed_app) == tuple(record_data["candidate"])
+        assert app_exchange["identity"](retained / "XcodeHomeRunner.app") == original_entry
         assert app_exchange["identity"](previous_app) == previous_entry
-        receipt = Path(staged).parent / "installation.json"
-        saved_files, saved_link, saved_target = app_exchange["configuration_from_receipt"](json.loads(receipt.read_text()))
+        saved_files, saved_link, saved_target = app_exchange["configuration_from_receipt"](record_data)
         assert saved_files == {path.resolve(): saved for path, saved in original_configuration.items()}
         assert saved_link.parent.samefile(cli_link.parent) and saved_link.name == cli_link.name
         assert saved_target == original_cli and receipt.stat().st_mode & 0o777 == 0o600
+        assert sidecar.read_text() == "preserved source data" and Path(staged).exists()
         assert f"bootstrap gui/{os.getuid()} {host_plist}" in launchctl_log.read_text().splitlines()
     finally:
-        Path(staged).parent.chmod(0o700)
+        os.chflags(previous_app, previous_flags, follow_symlinks=False)
+        if retained is not None:
+            shutil.rmtree(retained)
         shutil.rmtree(Path(staged).parent)
     (tools / "codesign").write_text("#!/bin/bash\nif [[ \"$1\" == -dv ]]; then echo Signature=adhoc >&2; fi\n")
     failure = subprocess.run(command, env=env, capture_output=True)

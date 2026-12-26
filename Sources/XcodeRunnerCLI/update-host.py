@@ -340,26 +340,26 @@ def candidate_recovery_location(paths, inode):
 
 
 @contextmanager
-def staged_app(installer, source, may_remove=lambda: True):
-    path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
+def staged_app(source, may_remove=lambda: True, pass_fds=()):
     applications = Path.home() / "Applications"
-    if (not path.is_absolute() or path.name != "XcodeHomeRunner.app"
-            or not path.parent.name.startswith(".runner-host.") or path.parent.name == ".runner-host."
-            or path.parent.parent.resolve() != applications.resolve()):
-        raise ValueError("The installer did not return an absolute staged app inside Applications/.runner-host.*.")
+    directory = Path(tempfile.mkdtemp(prefix=".runner-host.", dir=applications))
     failure = None
     try:
+        path = directory / "XcodeHomeRunner.app"
+        run_update_process(["/usr/bin/ditto", source, path], pass_fds=pass_fds)
         yield path
     except BaseException as error:
         failure = error
+        if isinstance(error, UpdateProcessStillRunning):
+            raise UpdateProcessStillRunning(f"{error} Keep the update staging folder {directory} until its processes have stopped.") from error
         raise
     finally:
         try:
-            if may_remove() and path.parent.exists():
-                shutil.rmtree(path.parent)
+            if may_remove() and not isinstance(failure, UpdateProcessStillRunning) and directory.exists():
+                shutil.rmtree(directory)
         except OSError as error:
             original = f"Host update failed: {failure}. " if failure is not None else ""
-            raise RuntimeError(original + f"Could not remove the update staging folder {path.parent}: {error}") from error
+            raise RuntimeError(original + f"Could not remove the update staging folder {directory}: {error}") from error
 
 
 def agent_loaded(service):
@@ -442,10 +442,8 @@ def update(source, connection=None):
         engine = root / "WorkflowEngine" / identity["workflowEngine"]
         if (root / "WorkflowEngine").exists() and not all(os.access(engine / name, os.X_OK) for name in ("xrk-act", "node")):
             raise ValueError("Install the workflow engine matching the candidate before updating the host.")
-        setup = source / "Contents/Resources/HostSetup"
-        installer = setup / "install-runner-host.sh"
         phase = UpdatePhase.PREPARED
-        with staged_app(installer, source, may_remove=lambda: phase.may_remove_stage) as stage:
+        with staged_app(source, may_remove=lambda: phase.may_remove_stage, pass_fds=(install_lock.fileno(),)) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
