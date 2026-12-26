@@ -286,7 +286,9 @@ extension VZMacOSRestoreImage {
                     }
                 }
                 try await perform(wire, listener)
+                await listener.stopClockUpdates()
             } catch {
+                await listener.stopClockUpdates()
                 do { if machine.canStop { try await machine.stop() } }
                 catch let stop {
                     cleanupFailed()

@@ -410,7 +410,9 @@ The service prepares VMs in spare slots. If a Simulator job or iOS archive needs
 
 Sharing is off by default. While sharing is on, setting **Simulator jobs** to zero stops both queues from taking new jobs. Set **Concurrent VMs** to **Off** to stop only VM jobs.
 
-The service listens for jobs while the guest is paused. Once a repository claims the guest, the service resumes it and waits for the guest to synchronize its clock before sending job credentials. Images with older agents stay running while idle. Update the app in the trusted image to enable idle suspension.
+The service listens for jobs while the guest is paused. Once a repository claims the guest, the service resumes it and waits for the guest to synchronize its clock before sending job credentials. If the Mac wakes before the job transfer finishes, the service waits for the guest to confirm a fresh timestamp before it continues. The service sends the time again after each wake during a job. The guest also checks clock changes against the time elapsed since the last synchronization.
+
+Update the app in the trusted image to enable these checks. An older guest that supports only a single synchronization still resumes before each job. If the Mac wakes before the transfer finishes, the service retires that guest without completing the job transfer. Images without resume support stay running while idle.
 
 ### Network and caching
 

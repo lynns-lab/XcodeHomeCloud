@@ -887,9 +887,9 @@ extension VMImage {
             let swiftBuild = try job.swiftBuild.map { try VMSwiftBuild($0, in: root) }
             if let policy = job.policy {
                 let task = VMTask.networkJob(jit: job.jit, repositoryID: job.repositoryID, policy: policy, cache: access, swiftBatchCount: job.swiftBatchCount, swiftBuild: swiftBuild)
-                try await wire.send(task, limit: VMWire.jobLimit)
+                try await wire.send(task, limit: VMWire.jobLimit, clock: .suspending)
             } else {
-                try await wire.send(VMTask.run(jit: job.jit, cache: access, swiftBatchCount: job.swiftBatchCount, swiftBuild: swiftBuild), limit: VMWire.jobLimit)
+                try await wire.send(VMTask.run(jit: job.jit, cache: access, swiftBatchCount: job.swiftBatchCount, swiftBuild: swiftBuild), limit: VMWire.jobLimit, clock: .suspending)
             }
             // GitHub permits five days of execution in addition to listener startup and pickup.
             let outcome = try await withThrowingTaskGroup(of: (VMReport, TimeInterval)?.self) { group in

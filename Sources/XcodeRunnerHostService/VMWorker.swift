@@ -106,8 +106,8 @@ import XcodeRunnerVM
 
     package func resumeForJob() async throws {
         waiting = false
-        try await wire.send(true)
-        let ready = try await wire.receive(VMReport.self, timeout: .seconds(60))
+        try await wire.send(true, clock: .suspending)
+        let ready = try await wire.receive(VMReport.self, timeout: .seconds(60), clock: .suspending)
         guard ready.exitStatus == 0 else { throw HostSettingsError(ready.error ?? "Failed to resume the VM.") }
     }
 
@@ -171,7 +171,7 @@ import XcodeRunnerVM
                 try await withGuest(image: image, slot: 1) { wire, worker in
                     guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
                     try await worker.resumeForJob()
-                    try await wire.send(task)
+                    try await wire.send(task, clock: .suspending)
                     let runtimes: [String]
                     if case .checkIsolation = task { runtimes = worker.guest?.iOSRuntimes ?? [] }
                     else { runtimes = [] }

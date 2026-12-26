@@ -3,11 +3,12 @@ import ComputeKit
 import DistributionKit
 import Foundation
 import ParameterStoreKit
+import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
-import XcodeRunnerVM
+@testable import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
@@ -45,6 +46,226 @@ extension HostPairingTests {
         try files.removeItem(at: old)
         #expect(throws: (any Error).self) { try folder.resolve() }
     }
+
+    #if arch(arm64)
+    private func guestChannel() throws -> (VMWire, VMWire) {
+        var sockets = [Int32](repeating: -1, count: 2)
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        do { return try (VMWire(sockets[0]), VMWire(sockets[1])) }
+        catch {
+            for fd in sockets { close(fd) }
+            throw error
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aWakeDuringResumeInvalidatesTheFirstClockReply(supportsWakeClock: Bool) async throws {
+        let (wire, guest) = try guestChannel()
+        defer { close(wire.fd); close(guest.fd) }
+        let center = NotificationCenter()
+        let host = VMClockConnection(wire: wire, wakeNotifications: center, supportsWakeClock: supportsWakeClock)
+        async let replies: Void = {
+            let initial = try await guest.receive(Int.self, timeout: .seconds(5))
+            await MainActor.run { center.post(NSWorkspace.DidWakeMessage()) }
+            try await guest.send(initial)
+            if supportsWakeClock {
+                _ = try await guest.receive(Int.self, timeout: .seconds(5))
+                try await guest.send(-1)
+            }
+        }()
+        await #expect(throws: HostSettingsError.self) { try await host.resume() }
+        await host.stop()
+        try await replies
+        #expect(guest.isWaiting)
+    }
+
+    @Test(arguments: [false, true])
+    func onlyOneShotGuestsMayCloseTheClockAfterResume(supportsWakeClock: Bool) async throws {
+        let (wire, guest) = try guestChannel()
+        defer { close(wire.fd); close(guest.fd) }
+        let host = VMClockConnection(wire: wire, wakeNotifications: NotificationCenter(), supportsWakeClock: supportsWakeClock)
+        async let reply: Void = {
+            let time = try await guest.receive(Int.self, timeout: .seconds(5))
+            try await guest.send(time)
+        }()
+        try await host.resume()
+        try await reply
+        try #require(shutdown(guest.fd, SHUT_RDWR) == 0)
+        if supportsWakeClock {
+            await #expect(throws: HostSettingsError.self) { try await host.confirmClock() }
+        } else {
+            try await host.confirmClock()
+        }
+        await host.stop()
+    }
+
+    enum RouteInstallation: CaseIterable, Sendable { case beforeDispatch, signing, retirement }
+
+    @Test(arguments: RouteInstallation.allCases)
+    func hostWakeDuringRouteInstallation(stage: RouteInstallation) async throws {
+        let (wire, guest) = try guestChannel()
+        defer { close(wire.fd); close(guest.fd) }
+        let center = NotificationCenter()
+        let host = VMClockConnection(wire: wire, wakeNotifications: center, supportsWakeClock: true)
+        let (sender, receiver) = try guestChannel()
+        defer { close(sender.fd); close(receiver.fd) }
+        let writeTimer = ManualClock()
+        func sendJob() async throws {
+            try await sender.sendJob(.writeMarkers, limit: VMWire.messageLimit, synchronizing: host, timer: writeTimer)
+        }
+        async let replies: Void = {
+            let initial = try await guest.receive(Int.self, timeout: .seconds(5))
+            try await guest.send(initial)
+            guard case .install(let routes) = try await guest.receive(VMClockCommand.self, timeout: .seconds(5)) else {
+                throw HostLinkError.unexpectedReply
+            }
+            #expect(routes == [.notaryTickets])
+            await MainActor.run { center.post(NSWorkspace.DidWakeMessage()) }
+            if stage == .retirement {
+                await host.stop()
+                return
+            }
+            try await guest.send(true)
+            guard case .synchronize(let time) = try await guest.receive(VMClockCommand.self, timeout: .seconds(5)) else {
+                throw HostLinkError.unexpectedReply
+            }
+            if stage == .beforeDispatch {
+                #expect(receiver.isWaiting)
+                writeTimer.advance(by: .seconds(6))
+            }
+            await MainActor.run { center.post(NSWorkspace.DidWakeMessage()) }
+            try await guest.send(time)
+            let next = try await guest.receive(Int.self, timeout: .seconds(5))
+            if stage == .beforeDispatch {
+                #expect(receiver.isWaiting)
+                writeTimer.advance(by: .seconds(6))
+            }
+            try await guest.send(next)
+        }()
+        do {
+            try await host.resume()
+            switch stage {
+            case .beforeDispatch:
+                try await host.install([.notaryTickets])
+                try await sendJob()
+                guard case .writeMarkers = try await receiver.receive(VMTask.self, timeout: .seconds(5)) else {
+                    throw HostLinkError.unexpectedReply
+                }
+            case .signing:
+                try await sendJob()
+                try await host.install([.notaryTickets])
+            case .retirement:
+                try await sendJob()
+                await #expect(throws: CancellationError.self) { try await host.install([.notaryTickets]) }
+            }
+            try await replies
+        } catch {
+            await host.stop()
+            throw error
+        }
+        await host.stop()
+    }
+
+    @Test(arguments: [false, true])
+    func aWakeDuringJobTransferRequiresAFreshClock(supportsWakeClock: Bool) async throws {
+        let (wire, guest) = try guestChannel()
+        defer { close(wire.fd); close(guest.fd) }
+        let elapsed = ManualClock()
+        let host = VMClockConnection(wire: wire, wakeNotifications: NotificationCenter(),
+                                     supportsWakeClock: supportsWakeClock, elapsedNow: { elapsed.now })
+        let (sender, receiver) = try guestChannel()
+        defer { close(sender.fd); close(receiver.fd) }
+        var size: Int32 = 4096
+        try #require(setsockopt(sender.fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size)) == 0)
+        async let replies: Void = {
+            let initial = try await guest.receive(Int.self, timeout: .seconds(5))
+            try await guest.send(initial)
+            if supportsWakeClock {
+                _ = try await guest.receive(Int.self, timeout: .seconds(5))
+                try await guest.send(-1)
+            }
+        }()
+        try await host.resume()
+
+        // The first bytes fill the socket. Resume reading only after the wake.
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let handle = FileHandle(fileDescriptor: receiver.fd, closeOnDealloc: false)
+        defer { handle.readabilityHandler = nil }
+        handle.readabilityHandler = { reader in
+            reader.readabilityHandler = nil
+            signal.finish()
+        }
+        let transfer = Task {
+            defer { signal.finish() }
+            let job = VMTask.run(jit: String(repeating: "x", count: 256 * 1024))
+            try await sender.sendJob(job, limit: VMWire.jobLimit, synchronizing: host)
+        }
+        for await _ in started {}
+        // The wake notification is still queued when the socket becomes writable.
+        elapsed.advance(by: .seconds(30))
+        async let received = try? receiver.receive(VMTask.self, timeout: .seconds(5), limit: VMWire.jobLimit)
+        await #expect(throws: HostSettingsError.self) { try await transfer.value }
+        shutdown(sender.fd, SHUT_WR)
+        let job = await received
+        let accepted = job != nil
+        #expect(!accepted)
+        await host.stop()
+        try await replies
+    }
+
+    @Test func guestClockKeepsElapsedTimeWhenTheSystemClockGoesBack() async throws {
+        let notifications = NotificationCenter()
+        let elapsed = ManualClock()
+        let wall = Mutex(Date(timeIntervalSince1970: 0))
+        let writes = AsyncStream<Date>.makeStream()
+        let clock = GuestClock(notifications: notifications, sample: {
+            (elapsed.now, wall.withLock { $0 })
+        }, setTime: { time in
+            let date = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_usec) / 1_000_000)
+            wall.withLock { $0 = date }
+            writes.continuation.yield(date)
+        })
+
+        try await clock.maintain(100) {
+            var times = writes.stream.makeAsyncIterator()
+            let initial = await times.next()
+            #expect(initial == Date(timeIntervalSince1970: 100))
+            elapsed.advance(by: .milliseconds(6500))
+            wall.withLock { $0 = Date(timeIntervalSince1970: 106.5) }
+            try await clock.synchronize(to: 106)
+            #expect(wall.withLock { $0.timeIntervalSince1970 } == 106.5)
+            try await clock.synchronize(to: 200)
+            let resumed = await times.next()
+            #expect(resumed == Date(timeIntervalSince1970: 200))
+            elapsed.advance(by: .milliseconds(2500))
+            wall.withLock { $0 = Date(timeIntervalSince1970: 10) }
+            notifications.post(name: .NSSystemClockDidChange, object: nil)
+            let corrected = await times.next()
+            #expect(corrected == Date(timeIntervalSince1970: 202.5))
+        }
+    }
+
+    @Test func guestClockReportsAFailedCorrectionWhileWaitingForTheHost() async {
+        let notifications = NotificationCenter()
+        let elapsed = ManualClock()
+        let waiting = AsyncStream<Void>.makeStream()
+        let clock = GuestClock(notifications: notifications, sample: {
+            (elapsed.now, Date(timeIntervalSince1970: 0))
+        }, setTime: { time in
+            if time.tv_sec != 100 { throw POSIXError(.EPERM) }
+        })
+
+        let error = await #expect(throws: POSIXError.self) {
+            try await clock.maintain(100) {
+                elapsed.advance(by: .seconds(2))
+                notifications.post(name: .NSSystemClockDidChange, object: nil)
+                for await _ in waiting.stream {}
+                try Task.checkCancellation()
+            }
+        }
+        #expect(error?.code == .EPERM)
+    }
+    #endif
 
     @Test func aVMImageLockIsFreeOnceReleasedWhileAnotherProcessStarts() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
