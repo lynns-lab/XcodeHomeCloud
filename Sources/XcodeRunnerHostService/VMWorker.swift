@@ -174,7 +174,7 @@ import XcodeRunnerVM
                 let runtimes: [String]
                 if case .checkIsolation = task { runtimes = worker.guest?.iOSRuntimes ?? [] }
                 else { runtimes = [] }
-                let usage = try await wire.result(simulatorCount: runtimes.count)
+                let usage = try await wire.result(simulatorCount: runtimes.count + (runtimes.isEmpty ? 0 : 1))
                 if !runtimes.isEmpty {
                     print("Simulator tests passed on iOS \(runtimes.joined(separator: ", ")).")
                 }

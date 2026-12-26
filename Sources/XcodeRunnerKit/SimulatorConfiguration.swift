@@ -45,16 +45,10 @@ package struct SimulatorTool: Sendable {
     var componentOutput: (@Sendable (Data) throws -> Void)?
 
     func create(_ configuration: SimulatorConfiguration, name: String) async throws -> String {
-        let output = try await call([
+        try Self.createdIdentifier(await call([
             "create", name,
             configuration.deviceTypeIdentifier, configuration.runtimeIdentifier,
-        ]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let identifier = UUID(uuidString: output) else {
-            throw NSError(domain: "XcodeRunnerKit.simctl", code: 0, userInfo: [
-                NSLocalizedDescriptionKey: "simctl create returned an invalid device identifier: \(output)",
-            ])
-        }
-        return identifier.uuidString
+        ]), operation: "create")
     }
 
     private struct Runtime: Decodable {
@@ -172,7 +166,7 @@ package struct SimulatorTool: Sendable {
             .standardizedFileURL.resolvingSymlinksInPath()
     }
 
-    private func call(_ arguments: [String], outputLimit: Int = 1_048_576) async throws -> String {
+    func call(_ arguments: [String], outputLimit: Int = 1_048_576) async throws -> String {
         var options = PlatformOptions()
         options.createSession = true
         options.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]

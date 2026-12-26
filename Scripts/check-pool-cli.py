@@ -97,6 +97,7 @@ def main():
             return command("pool", "configure", "--pool-directory", pool,
                            "--maximum-concurrent-jobs", capacity, success=success)
 
+        assert "<name> <device-type> <runtime>" in command("pool", "create-simulator", "--help").stdout
         assert status() is None
         assert not pool.exists(), "Status initialized an unconfigured pool"
         assert "not configured" in command("pool", "status", "--pool-directory", pool).stdout
