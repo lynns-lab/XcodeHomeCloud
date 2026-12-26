@@ -41,6 +41,30 @@ package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
 
 }
 
+/// The service and local pool users must see the same pause when deciding whose turn it is.
+package struct RunnerIntake: Codable, Sendable {
+    private let hostRoot: URL
+
+    package init(hostRoot: URL) { self.hostRoot = hostRoot }
+
+    package var pausedRecord: URL { hostRoot.appending(path: "paused") }
+
+    package var isPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
+
+    /// A command can open the same Pool through a different symlink. Only the writer knows which host admitted it.
+    package enum Work: Codable, Sendable {
+        case continuingWork
+        case paired(RunnerWorkload, intake: RunnerIntake)
+
+        var isPaused: Bool {
+            switch self {
+            case .continuingWork: false
+            case .paired(_, let intake): intake.isPaused
+            }
+        }
+    }
+}
+
 /// Shares an execution limit between cooperating processes on one Mac.
 ///
 /// Repository runners share one local directory. Its saved maximum limits new
@@ -485,8 +509,8 @@ public struct HostExecutionPool: Sendable {
         package func withdraw() throws { try HostExecutionPool.removeWaiter(waiter.url) }
     }
 
-    package func enqueue(requestedAt: Date) async throws -> WaitingJob {
-        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt)
+    package func enqueue(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> WaitingJob {
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, work: work)
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
@@ -756,11 +780,12 @@ public struct HostExecutionPool: Sendable {
         let url: URL
     }
 
-    private func registerWaiter(requestedAt: Date) async throws -> (waiter: Waiter, ownership: FileHandle) {
+    private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork) async throws -> (waiter: Waiter, ownership: FileHandle) {
         try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true).map(\.sequence).max() ?? -1
+            let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
+                .map(\.sequence).max() ?? -1
             let (sequence, overflow) = previousSequence.addingReportingOverflow(1)
             guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
             let url = directory.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
@@ -769,6 +794,8 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
+                // Local commands and steps of running jobs keep their empty waiter records.
+                if case .paired = work { try handle.write(contentsOf: JSONEncoder().encode(work)) }
                 try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
                 return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
@@ -777,7 +804,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func inspectWaiters(in entries: [String], removingAbandoned: Bool) throws -> [Waiter] {
+    private func inspectWaiters(in entries: [String], removingAbandoned: Bool, includingPaused: Bool = false) throws -> [Waiter] {
         var waiters: [Waiter] = []
         for name in entries where Self.isWaiterName(name) {
             let entry = directory.appending(path: name)
@@ -790,6 +817,10 @@ public struct HostExecutionPool: Sendable {
                     let sequence = try Self.waiterSequence(in: name, at: entry)
                     var info = stat()
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
+                    if !includingPaused, info.st_size > 0 {
+                        let work = try JSONDecoder().decode(RunnerIntake.Work.self, from: handle.readToEnd() ?? Data())
+                        if work.isPaused { return }
+                    }
                     let modified = info.st_mtimespec
                     let date = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
                     waiters.append(Waiter(requestedAt: date, sequence: sequence, url: entry))

@@ -191,8 +191,7 @@ enum HostSettingsRequest: Codable, Sendable {
     /// Saves the labels that the Mac's runners get besides `xcode-runnerkit`. Whoever registers the Mac's runners
     /// puts them on the runners afterwards.
     case saveRunnerLabels([String])
-    /// Pauses or resumes the Mac. While paused, it stops its runner services once their jobs finish, starts none,
-    /// and refuses a paired Mac's builds. Its runners stay registered.
+    /// Pauses or resumes execution on this Mac. Existing jobs finish and paired submissions can wait in the queue.
     case setPaused(Bool)
     /// Restarts XcodeHomeRunner after sending the reply. The restart applies a saved storage folder
     /// and temporarily stops runner services.
@@ -284,6 +283,11 @@ struct RepositoryEnvironmentSelection: Codable, Hashable, Sendable {
         self.name = name
         id = nil
     }
+
+    init(name: String, id: Int) {
+        self.name = name
+        self.id = id
+    }
 }
 
 /// An operation that a paired Mac asks a coordinator to run with a snapshot of its checkout.
@@ -315,6 +319,8 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     /// Set after this hop acknowledges a monitored submission. An attempt may only use that live hold.
     var submissionHold: UUID? = nil
     var githubRepository: String? = nil
+    /// A paired workflow may wait for optional GitHub IDs while its client has time for discovery.
+    var waitForRepositoryContext: Bool? = nil
     var repositoryEnvironment: RepositoryEnvironmentSelection? = nil
     /// Set only by the coordinator when forwarding to a runner.
     var cacheRepositoryID: Int? = nil
@@ -386,8 +392,9 @@ enum WorkflowOutput: String, Codable, Sendable {
 }
 
 enum RemoteOperationEvent: Codable, Sendable {
-    case dispatching
-    /// The previous attempt for this held submission is still in progress.
+    /// Bind a CLI selection to the coordinator's repository before a retry can reach another process.
+    case dispatching(repositoryID: Int? = nil)
+    /// A previous attempt is still active or the host is starting up. Keep the same retry deadline.
     case dispatchInProgress
     case needsRuntimeDownload
     case busy

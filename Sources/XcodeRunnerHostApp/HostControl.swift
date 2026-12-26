@@ -465,10 +465,7 @@ struct HostControl: AsyncParsableCommand {
         }
 
         static func request(for name: String, in report: GitHubReport) throws -> RepositoryEnvironmentRequest {
-            let matches = report.environmentRepositories(in: .privateRunners).filter { $0.fullName.caseInsensitiveCompare(name) == .orderedSame }
-            guard matches.count == 1, let repository = matches.first else {
-                throw HostSettingsError("Select this private repository on the coordinator first.")
-            }
+            let repository = try report.privateEnvironmentRepository(named: name)
             return .init(repository: repository, kind: .secret, action: .list)
         }
     }

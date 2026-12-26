@@ -311,7 +311,7 @@ extension HostPairingTests {
             if operation.workflow?.output == .json { #expect(activities.active == 1) }
             let token = try #require(hold.withLock { $0 })
             #expect(operation.submissionHold == token)
-            try await reply(.operation(.dispatching))
+            try await reply(.operation(.dispatching()))
             try await reply(.operation(.accepted(checkoutDirectory: "/Checkout", outputDirectory: "/Output", runner: "Runner")))
             upload: while true {
                 switch try await next() {
@@ -384,11 +384,14 @@ extension HostPairingTests {
     func aClientRunsAJobRestrictedToSameRepositoryPullRequests(listed: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        let listing = AsyncStream<Void>.makeStream()
+        defer { listing.continuation.finish() }
         let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"message":"Offline"}"#, status: 503),
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: listed
                 ? #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":false}]}"#
-                : #"{"repositories":[]}"#)
+                : #"{"repositories":[]}"#, beforeReply: { for await _ in listing.stream {} })
         ])
         let client = await transport.client
         let credentials = MemorySecretStore()
@@ -398,12 +401,58 @@ extension HostPairingTests {
         )))
         // The saved selection still names the compiler cache when the app loses access.
         let saved = GitHubRepository(id: 202, fullName: "Owner/Project")
+        let dispatchClock = ManualClock()
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: saved, github: { installation in
             GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
         })
         defer { await closeAuditLogs(host) }
+        host.hostState = .needsAttention
+        host.github.storageIsReady = false
         await host.github.restore()
+        #expect(host.github.errorMessage != nil)
+        let invocation = WorkflowInvocation(file: "ci.yml", event: "pull_request", repository: saved.fullName,
+                                            sha: "a", ref: "feature", base: "main", definition: "", localWorkflows: [:], routingLabels: [])
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let pending = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .workflow(invocation),
+                                      submission: submission, githubRepository: saved.fullName)
+        let checkout = try await Checkout.containing(directory)
+        try await HostLink.$clock.withValue(dispatchClock) {
+            let hold = RemoteOperationClient.SubmissionHold()
+            defer { hold.close() }
+            try #require(hold.canRetryDispatch(for: RemoteOperation.keepaliveTimeout))
+            // Discovery uses some of the budget. Reading local Git and workflow files does not.
+            if !listed { dispatchClock.advance(by: .seconds(45)) }
+            _ = try await hold.connect(submission.id, to: shown, at: endpoint)
+            let prepared = await hold.preparingWorkflow {
+                dispatchClock.advance(by: RemoteOperation.keepaliveTimeout)
+                return invocation
+            }
+            #expect(host.github.isRestoringRepositories)
+            let result = await #expect(throws: HostAvailability.self) {
+                try await RemoteOperationClient.run(.workflow(prepared), in: checkout, on: shown, at: endpoint,
+                                                    outputDirectory: root.appending(path: "Output"), automatic: true,
+                                                    submission: submission, hold: hold, output: { _ in })
+            }
+            switch result {
+            case .retryDispatch? where listed:
+                let runs = await host.operations.history.report().runs
+                #expect(runs.map(\.id.submission) == [submission.id] && runs.first?.state == .queued)
+            case .unavailable(let reason)? where !listed && reason.contains("workflow engine"):
+                // Routing has started without IDs. The fixture installs its engine below.
+                break
+            default: Issue.record("Optional repository IDs should use only the first half of the client's retry window.")
+            }
+        }
+        guard host.github.isBusy else {
+            Issue.record("A paired workflow should trigger recovery while it can still wait for repository IDs.")
+            return
+        }
+        listing.continuation.finish()
+        try await waitForObservation { !host.github.isBusy }
+        #expect(!host.github.isRestoringRepositories)
+        host.github.storageIsReady = true
+        #expect(try host.preparingEnvironment(pending).workflow?.repositoryContext?.id == (listed ? 101 : nil))
         host.hostState = .running
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 1))
         try await git("switch", "-c", "feature", in: directory)
@@ -450,7 +499,6 @@ extension HostPairingTests {
         """.utf8).write(to: engine)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
 
-        let checkout = try await Checkout.containing(directory)
         let output = Output()
         let status = try await RemoteOperationClient.run(
             ["workflow", "ci.yml", "pull_request", "main", "json"], in: checkout, host: shown,
@@ -474,7 +522,11 @@ extension HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         defer { await closeAuditLogs(host) }
-        try await host.saveJobOptions(.init(swiftBatching: .fixed(12)))
+        let xcode = try #require(try await RunnerEnvironment.selectedXcode(selection: nil, includeRuntimes: false))
+        try await host.saveJobOptions(.init([.environment: [.init(name: "DEVELOPER_DIR", value: xcode.developerDirectory)]],
+                                            swiftBatching: .fixed(12)))
+        // A job default overrides the runner's unreadable fallback.
+        try Data("invalid".utf8).write(to: host.installation.hostRoot.appending(path: "developer-directory"))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
@@ -542,7 +594,7 @@ extension HostPairingTests {
     @Test func clientWorkflowNamesFollowTheReservedSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         defer { await closeAuditLogs(host) }
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 1)
@@ -572,6 +624,8 @@ extension HostPairingTests {
         key = 'XCODE_RUNNER_WORKFLOW_RUNNER_NAME'
         if 'XCODE_RUNNER_PLAN' in os.environ:
             assert key not in os.environ
+            with open(__file__ + '.plans', 'a') as log:
+                log.write('plan')
         else:
             for note in ['note: 0 hits / 3 cacheable tasks (0%)', 'note: 2 hits / 2 cacheable tasks (100%)']:
                 print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'raw_output': True, 'msg': note}))
@@ -580,6 +634,28 @@ extension HostPairingTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
 
         let checkout = try await Checkout.containing(directory)
+        do {
+            let hold = RemoteOperationClient.SubmissionHold()
+            defer { hold.close() }
+            let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+            let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+            let workflow = try await checkout.workflow(file: "ci.yml", event: "push", base: "main")
+            let pending = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .workflow(workflow),
+                                          submission: submission, submissionHold: token)
+            host.operations.storage = nil
+            host.hostState = .waitingForStorage
+            guard case .dispatchInProgress = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            let plans = engine.appendingPathExtension("plans")
+            let initial = try Data(contentsOf: plans)
+            host.hostState = .preparingStorage
+            guard case .dispatchInProgress = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            #expect(try Data(contentsOf: plans) == initial)
+            host.hostState = .needsAttention
+            guard case .unavailable = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            #expect(try Data(contentsOf: plans) == initial)
+            host.operations.storage = storage
+            host.hostState = .running
+        }
         @Sendable func run(_ event: String) async throws -> String {
             let output = Output()
             let status = try await RemoteOperationClient.run(
