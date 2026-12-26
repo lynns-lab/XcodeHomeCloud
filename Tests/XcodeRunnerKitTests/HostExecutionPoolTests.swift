@@ -255,8 +255,7 @@ struct HostExecutionPoolTests {
         try await pool.withSlot {}
 
         #expect(!FileManager.default.fileExists(atPath: abandoned.path))
-        // A process that another test starts holds a copy of the released slot's lock until it runs its program.
-        try await waitUntil { try await pool.status()?.activeJobCount == 0 }
+        #expect(try await pool.status()?.activeJobCount == 0)
         #expect(try await pool.status()?.waitingJobCount == 0)
     }
 
@@ -323,7 +322,7 @@ struct HostExecutionPoolTests {
         verification = nil
         // A second physical guest must not take the free capacity before this existing request can poll.
         #expect(try await pool.reserveVMForMaintenance(1) == nil)
-        try await pool.withSlotDescriptor(waiting: waiting) { _ in
+        try await pool.withLocalSlot(waiting: waiting) { _ in
             let competing = try await pool.reserveVMForMaintenance(1)
             #expect(competing == nil)
         }
@@ -414,14 +413,14 @@ struct HostExecutionPoolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let pool = HostExecutionPool(directory: root)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let previous = try await pool.withSlotDescriptor { slot in
+        let previous = try await pool.withLocalSlot { slot in
             try await HostExecutionPool.withGitHubJob(slot: slot) { token in
                 let isActive = try pool.hasGitHubJob(token)
                 #expect(isActive)
                 return token
             }
         }
-        try await pool.withSlotDescriptor { slot in
+        try await pool.withLocalSlot { slot in
             let previousIsActive = try pool.hasGitHubJob(previous)
             #expect(!previousIsActive)
             try await HostExecutionPool.withGitHubJob(slot: slot) { token in

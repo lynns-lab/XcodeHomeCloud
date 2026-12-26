@@ -565,7 +565,7 @@ extension NativeReport {
 
     func claim(_ id: Int, on host: HostSettingsModel) async throws -> RunnerTarget {
         guard try !host.isUpdatingHost(), let folder = folders[id], !host.installation.isPaused(for: offer.workload),
-              let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
+              let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot(for: .worker) else { throw CancellationError() }
         try Task.checkCancellation()
         let directory = folder.directory
         let mounted = offer.workload == .macOS ? host.macOSStorage : nil

@@ -107,7 +107,7 @@ extension HostPairingTests {
         let waiter = try await pool.enqueue(requestedAt: .now)
         let queued = try await pool.status()
         #expect(NativeRunnerSlot.choices([a, b], status: queued, failures: [:]).isEmpty)
-        let busy = try await pool.withSlotDescriptor(waiting: waiter) { _ in try await pool.status() }
+        let busy = try await pool.withLocalSlot(waiting: waiter) { _ in try await pool.status() }
         #expect(busy?.waitingJobCount == 0)
         #expect(NativeRunnerSlot.choices([a, b], status: busy, failures: [:]).isEmpty)
     }

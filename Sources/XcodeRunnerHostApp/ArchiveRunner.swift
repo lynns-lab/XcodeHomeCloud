@@ -356,7 +356,7 @@ extension HostSettingsModel {
         guard let configuration = try admission.configuration(), configuration.maximumConcurrentJobs > 0 else {
             throw HostSettingsError("The runner has no iOS job slots.")
         }
-        guard let slot = try await admission.reserveAvailableSlot() else { throw HostAvailability.busy }
+        guard let slot = try await admission.reserveAvailableSlot(for: .worker) else { throw HostAvailability.busy }
         try requireArchiveAdmission()
         let developer = try distributionDeveloperDirectory()
         let service = try jobOptions?.swiftBuild?.executable(in: installation.hostRoot)

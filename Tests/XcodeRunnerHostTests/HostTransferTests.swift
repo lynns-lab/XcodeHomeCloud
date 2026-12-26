@@ -129,6 +129,7 @@ struct HostTransferTests {
         _ = try await build.value
         #expect(try !base.hasLocalBuildsForUpdate())
         #expect(try base.workloadForLocalBuild(token) == nil)
+        #expect(try await workload.pool(in: base).status()?.activeJobCount == 0)
         try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
         #expect(try installation.updatePauseID() == nil)
     }
@@ -182,7 +183,7 @@ struct HostTransferTests {
         let base = HostExecutionPool(directory: installation.poolDirectory)
         try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
         let other = HostInstallation(homeDirectory: root.appending(path: "Other"))
-        let token = try await workload.pool(in: base).withSlotDescriptor { slot in
+        let token = try await workload.pool(in: base).withLocalSlot { slot in
             try await HostExecutionPool.withGitHubJob(slot: slot) { token in
                 let environment = ["XCODE_RUNNER_GITHUB_JOB": token]
                 #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
@@ -231,7 +232,7 @@ struct HostTransferTests {
         try Data(UUID().uuidString.utf8).write(to: marker)
         let host = (poolDirectory: installation.poolDirectory, hostRoot: installation.hostRoot, isWorkflow: workflow)
         let explicitPool = trailingSlash ? ["--pool-directory", installation.poolDirectory.path + "/"] : []
-        let token = try await RunnerWorkload.macOS.pool(in: base).withSlotDescriptor { descriptor in
+        let token = try await RunnerWorkload.macOS.pool(in: base).withLocalSlot { descriptor in
             try await HostExecutionPool.withGitHubJob(slot: descriptor) { token in
                 let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=iOS Simulator"] + explicitPool)
                 var continuation = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))

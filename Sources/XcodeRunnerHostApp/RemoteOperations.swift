@@ -260,12 +260,12 @@ final class RemoteOperations {
                              in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
         guard let request, let submission = operation.submission else {
             guard !installation.isPaused(for: workload) else { return nil }
-            return try await pool.reserveAvailableSlot()
+            return try await pool.reserveAvailableSlot(for: .worker)
         }
         // Preserve the waiter's place across a pause without taking a slot.
         guard let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload) else { return nil }
         guard !installation.isPaused(for: workload) else { return nil }
-        let reserved = try await pool.reserve(waiter, preservingWaiter: true)
+        let reserved = try await pool.reserve(waiter, for: .worker, preservingWaiter: true)
         try request.checkWaiting()
         if installation.isPaused(for: workload) {
             do { try waiter.returnToQueue(.retained) }

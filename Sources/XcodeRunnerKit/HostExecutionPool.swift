@@ -514,11 +514,11 @@ public struct HostExecutionPool: Sendable {
     public func withSlot<Result: Sendable>(
         operation: @Sendable () async throws -> Result
     ) async throws -> Result {
-        try await withSlotDescriptor { _ in try await operation() }
+        try await withLocalSlot { _ in try await operation() }
     }
 
-    /// Gives a job supervisor the live descriptor so a surviving child keeps the job's slot.
-    package func withSlotDescriptor<Result: Sendable>(
+    /// Only the current process holds this slot. Reserve a worker slot to pass it to a child.
+    package func withLocalSlot<Result: Sendable>(
         requestedAt: Date = Date(), waiting job: WaitingJob? = nil,
         _ operation: @Sendable (Int32) async throws -> Result
     ) async throws -> Result {
@@ -592,7 +592,7 @@ public struct HostExecutionPool: Sendable {
             let slot: Reservation?
             do {
                 try Task.checkCancellation()
-                slot = try await claimSlot(for: waiter)
+                slot = try await claimSlot(for: waiter, owner: .local)
                 if slot == nil { try await Task.sleep(for: .milliseconds(100)) }
             } catch {
                 return CleanupOutcome(value: .failure(error))
@@ -610,8 +610,14 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// An execution slot held while a runner receives a checkout and runs the CLI. The CLI inherits
-    /// the lock so that it keeps its slot even if the runner exits.
+    /// A worker must be able to keep its slot after the host exits. Other pool locks
+    /// must not survive their owner, even while an unrelated child is between fork and exec.
+    package enum SlotOwner: Sendable {
+        case local
+        case worker
+    }
+
+    /// An execution slot held while a runner receives a checkout and runs the CLI.
     package struct Reservation: Sendable {
         fileprivate let handle: FileHandle
         package let workload: RunnerWorkload
@@ -686,13 +692,13 @@ public struct HostExecutionPool: Sendable {
 
     /// Paired acceptance keeps ownership until the client receives its receipt, so a failed
     /// attempt can return the original waiter to its original place.
-    package func reserve(_ job: WaitingJob, preservingWaiter: Bool = false) async throws -> Reservation? {
-        try await claimSlot(for: job.waiter, preservingWaiter: preservingWaiter)
+    package func reserve(_ job: WaitingJob, for owner: SlotOwner = .local, preservingWaiter: Bool = false) async throws -> Reservation? {
+        try await claimSlot(for: job.waiter, owner: owner, preservingWaiter: preservingWaiter)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.
-    package func reserveAvailableSlot() async throws -> Reservation? {
-        try await claimSlot(for: nil)
+    package func reserveAvailableSlot(for owner: SlotOwner = .local) async throws -> Reservation? {
+        try await claimSlot(for: nil, owner: owner)
     }
 
     /// The official runner closes unrelated descriptors before starting workflow steps. Its supervisor
@@ -792,7 +798,7 @@ public struct HostExecutionPool: Sendable {
               let index = Int(name.dropFirst(5).dropLast(5)), index >= 0, name == "slot-\(index).lock" else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0, fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0, fcntl(descriptor, F_SETFD, FD_CLOEXEC | FD_CLOFORK) == 0 else {
             throw Self.posixError()
         }
     }
@@ -890,7 +896,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func claimSlot(for waiter: Waiter?, preservingWaiter: Bool = false) async throws -> Reservation? {
+    private func claimSlot(for waiter: Waiter?, owner: SlotOwner, preservingWaiter: Bool = false) async throws -> Reservation? {
         // A full pool or an earlier waiter does not need another turn at the
         // coordinator. Repeat the admission decision under the lock before claiming.
         if let waiter {
@@ -915,7 +921,7 @@ public struct HostExecutionPool: Sendable {
             if let waiter {
                 guard waiters.prefix(free).contains(where: { $0.url.lastPathComponent == waiter.url.lastPathComponent }) else { return nil }
             } else if waiters.count >= free { return nil }
-            let handle = try Self.open(directory.appending(path: "slot-\(slots.availableIndex).lock"))
+            let handle = try Self.open(directory.appending(path: "slot-\(slots.availableIndex).lock"), owner: owner)
             do {
                 if try Self.tryLock(handle) {
                     if let waiter {
@@ -1152,8 +1158,9 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private static func open(_ url: URL, create: Bool = true) throws -> FileHandle {
-        let descriptor = Darwin.open(url.path(percentEncoded: false), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), S_IRUSR | S_IWUSR)
+    private static func open(_ url: URL, create: Bool = true, owner: SlotOwner = .local) throws -> FileHandle {
+        let flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0) | (owner == .local ? O_CLOFORK : 0)
+        let descriptor = Darwin.open(url.path(percentEncoded: false), flags, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw posixError() }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
