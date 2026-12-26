@@ -132,9 +132,7 @@ extension HostSettingsModel {
             }
             let assigned = github.dispatch.assignedSlots(on: mac)
             guard !assigned.isEmpty else { continue }
-            if sample.publicVM == nil, let report, report.publicVM == nil,
-               report.vmSetup?.isRunning != true, report.vmReplacement?.isRunning != true,
-               let error = report.vmError ?? (report.vmSetup == nil ? nil : "No public VM image is attached.") {
+            if sample.publicVM == nil, let report, let error = report.missingPublicVMDeploymentReason {
                 throw HostSettingsError("Public VM assignments on \(sample.name), slots \(assigned.sorted().map(String.init).joined(separator: ", ")), cannot finish without their deployment: \(error) Restore its image or storage and reconcile its GitHub registrations before updating the coordinator.")
             }
             guard
@@ -165,6 +163,9 @@ extension HostSettingsModel {
         let publicSlots = github.dispatch.assignedSlots(on: publicID)
         let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
         let unreconciledSlots = publicSlots.subtracting(reconcilingSlots)
+        if !unreconciledSlots.isEmpty, let reason = Self.publicVMUnavailableReason {
+            throw HostSettingsError("Local public VM assignments cannot finish on this Mac: \(reason) Restore a supported VM host and reconcile its GitHub registrations before updating.")
+        }
         if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil || (vmSetup != nil && vmSetup?.isRunning != true) {
             let configuration = try pool.configuration()
             let idleGuests = (vmControls?.activeGuestSlots ?? []).subtracting(vmControls?.activeSlots ?? [])

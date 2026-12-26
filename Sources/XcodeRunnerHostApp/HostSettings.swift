@@ -387,6 +387,15 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let vmReplacement: VMSetupStatus?
     let maximumVMCount: Int?
     let vmError: String?
+    /// Runtime availability for reconciling existing assignments; not an error on a native-only host.
+    let publicVMUnavailableReason: String?
+
+    var missingPublicVMDeploymentReason: String? {
+        guard publicVM == nil else { return nil }
+        if let publicVMUnavailableReason { return publicVMUnavailableReason }
+        guard vmSetup?.isRunning != true, vmReplacement?.isRunning != true else { return nil }
+        return vmError ?? (vmSetup == nil ? nil : "No public VM image is attached.")
+    }
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
@@ -440,6 +449,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         vmSetup = settings.vmControls == nil ? settings.vmSetup : nil
         vmReplacement = settings.vmControls == nil ? nil : settings.vmSetup
         maximumVMCount = settings.maximumVMCount
+        publicVMUnavailableReason = HostSettingsModel.publicVMUnavailableReason
         if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
             vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
         } else { vmError = settings.vmError }

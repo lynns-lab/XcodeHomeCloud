@@ -5,6 +5,17 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
+extension HostSettingsModel {
+    nonisolated static var publicVMUnavailableReason: String? {
+        #if arch(arm64)
+        if #available(macOS 27, *) { return nil }
+        return "Public VMs require macOS 27 or later."
+        #else
+        return "Public macOS VMs require Apple silicon."
+        #endif
+    }
+}
+
 struct VMSetupStatus: Codable, Equatable, Sendable {
     var step: String?
     var directory: String?

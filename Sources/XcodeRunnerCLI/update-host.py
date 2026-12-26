@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
+from xml.parsers.expat import ExpatError
 
 
 IDENTIFIER = "lynnpd.xcodehomerunner"
@@ -425,6 +426,14 @@ def update(source, connection=None):
             awake_was_loaded = agent_loaded(awake_service)
             saved_files = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
                            for path in (plist, awake_plist)}
+            if saved_files[plist] is None:
+                raise ValueError(f"Restore the installed host LaunchAgent at {plist} before updating; rollback must be able to bootstrap it.")
+            try:
+                previous_agent = plistlib.loads(saved_files[plist][0])
+            except (ValueError, plistlib.InvalidFileException, ExpatError) as error:
+                raise ValueError(f"Repair the installed host LaunchAgent at {plist} before updating: {error}") from error
+            if not isinstance(previous_agent, dict) or previous_agent.get("Label") != IDENTIFIER:
+                raise ValueError(f"Restore the {IDENTIFIER} LaunchAgent at {plist} before updating; rollback must bootstrap the same service.")
             link = root / "bin/xcode-runner"
             old_link = os.readlink(link)
             old_inode = installed.stat().st_ino

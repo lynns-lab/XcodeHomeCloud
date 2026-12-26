@@ -15,6 +15,26 @@ private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, remove
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func unavailableVMRuntimeIsNotAnErrorOnANativeHost() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let original = HostSettingsReport(settings)
+        var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        let reason = "Public VMs require macOS 27 or later."
+        fields["publicVMUnavailableReason"] = reason
+        let unsupported = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
+        let displayed = PairedMacSettings()
+        displayed.show(unsupported)
+        #expect(displayed.report?.vmError == nil)
+        #expect(unsupported.missingPublicVMDeploymentReason == reason)
+        fields.removeValue(forKey: "publicVMUnavailableReason")
+        let legacy = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(legacy.publicVMUnavailableReason == nil)
+        #expect(legacy.missingPublicVMDeploymentReason == nil)
+    }
+
     @Test func localBuildsKeepExecutionAvailableUntilTheirSlotContextEnds() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
