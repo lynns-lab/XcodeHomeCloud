@@ -57,6 +57,12 @@ extension HostSettingsModel {
               hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
     }
 
+    private static func nativeReconciliationFailure(hostState: HostState, storageError: String?,
+                                                     runnerScanError: String?, poolError: String?) -> String? {
+        let storageFailure = hostState == .needsAttention ? (storageError ?? "Storage preparation failed.") : nil
+        return storageFailure ?? runnerScanError ?? poolError
+    }
+
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
         try management.restorePairingsIfNeeded()
@@ -76,6 +82,12 @@ extension HostSettingsModel {
         } ?? .busy
         if hostState == .needsAttention {
             throw HostSettingsError("Resolve the native storage preparation failure before updating: " + (storageError ?? "Inspect the host service and retry storage preparation."))
+        }
+        if github.native.values.contains(where: { !$0.assignedSlots(on: management.hostID).isEmpty }),
+           pools.values.allSatisfy({ $0.activeJobCount == 0 }),
+           let error = Self.nativeReconciliationFailure(hostState: hostState, storageError: storageError,
+                                                       runnerScanError: runnerScanError, poolError: poolError) {
+            throw HostSettingsError("Local native GitHub assignments need reconciliation: \(error) Restore this Mac's native service before updating.")
         }
         if hostState == .running, case .selected(let selected) = requestedStorage,
            let selected, selected != activeStorageDirectory {
@@ -110,8 +122,8 @@ extension HostSettingsModel {
                 throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
             }
             if !nativeQueues.isEmpty, (sample.slots.active ?? 0) == 0, let report {
-                let storageFailure = report.hostState == .needsAttention ? (report.storageError ?? "Storage preparation failed.") : nil
-                if let error = storageFailure ?? report.runnerScanError ?? report.poolError {
+                if let error = Self.nativeReconciliationFailure(hostState: report.hostState, storageError: report.storageError,
+                                                               runnerScanError: report.runnerScanError, poolError: report.poolError) {
                     throw HostSettingsError("Native GitHub assignments on \(sample.name) need reconciliation (\(nativeQueues.joined(separator: ", "))): \(error) Restore its native service before updating.")
                 }
             }

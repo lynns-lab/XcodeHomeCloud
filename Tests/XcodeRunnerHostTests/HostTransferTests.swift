@@ -10,7 +10,7 @@ struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
 
     @Test(arguments: RunnerWorkload.allCases)
-    func localUpdateMustNotWaitForItsOwnGitHubReservation(_ workload: RunnerWorkload) async throws {
+    func hostUpdateMustNotWaitForItsOwnGitHubReservation(_ workload: RunnerWorkload) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -21,6 +21,8 @@ struct HostTransferTests {
             try await HostExecutionPool.withGitHubJob(slot: slot) { token in
                 let environment = ["XCODE_RUNNER_GITHUB_JOB": token]
                 #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+                try Host.Update.requireIndependentCaller(environment: ["GITHUB_ACTIONS": "true", "RUNNER_NAME": "runner",
+                    "XCODE_RUNNER_GITHUB_JOB": "slot-0:" + UUID().uuidString], installation: installation)
                 try Host.Update.requireIndependentCaller(environment: environment, installation: other)
                 return token
             }

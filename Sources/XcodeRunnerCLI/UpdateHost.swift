@@ -8,7 +8,7 @@ extension Host {
     struct Update: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Install a signed XcodeHomeRunner app locally or on SSH destinations, one Mac at a time.",
-            discussion: "Connect as the runner account. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
+            discussion: "Connect as the runner account from an independent management terminal, outside a running GitHub job. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
         )
         @Argument(help: "The administrator-selected, signed XcodeHomeRunner.app.") var application: String?
         @Argument(help: "SSH destinations. Omit to update this Mac.") var destinations: [String] = []
@@ -69,7 +69,7 @@ extension Host {
                 return
             }
             guard let application else { throw ValidationError("Choose an app.") }
-            if destinations.isEmpty { try Self.requireIndependentCaller() }
+            try Self.requireIndependentCaller()
             let app = URL(filePath: application, relativeTo: .currentDirectory()).standardizedFileURL
             guard Bundle(url: app)?.bundleIdentifier == "lynnpd.xcodehomerunner" else {
                 throw ValidationError("Choose an XcodeHomeRunner app bundle.")
@@ -120,7 +120,7 @@ extension Host {
                                              installation: HostInstallation = .init()) throws {
             if let job = environment["XCODE_RUNNER_GITHUB_JOB"],
                try HostExecutionPool(directory: installation.poolDirectory).workloadForGitHubJob(job) != nil {
-                throw ValidationError("Run the host update outside this Mac's GitHub job. Its execution reservation cannot finish while this command is running.")
+                throw ValidationError("Run the host update from an independent management terminal, outside this Mac's GitHub job. The updated runner or coordinator may need this job's reservation to finish first.")
             }
         }
     }

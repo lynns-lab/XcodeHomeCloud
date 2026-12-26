@@ -108,6 +108,21 @@ struct HostSettingsBridgeTests {
         try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
         let jobs = try #require(settings.github.native[.checks])
         try jobs.restore(in: settings.installation.hostRoot)
+        settings.runnerScanError = "Could not scan native runner folders."
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 0, checkJobs: 1))
+        let running = try #require(try await RunnerWorkload.checks.pool(in: settings.pool).reserveAvailableSlot())
+        #expect(try await settings.updateStatus().pending["nativeJobs"] == 1)
+        try await running.withDescriptor { _ in }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An unreadable local runner inventory left restored registrations waiting indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Local native GitHub assignments"))
+            #expect(error.localizedDescription.contains("Could not scan native runner folders"))
+        }
+        #expect(try settings.installation.updatePauseID() == nil)
+        settings.runnerScanError = nil
         #expect(try await settings.updateStatus().pending["restoredLocalAssignments"] == 1)
         _ = try await settings.github.nativePlan(.init(service: UUID(), labels: [:]), from: settings.management.hostID)
         #expect(jobs.activeAssignmentCount == 0)

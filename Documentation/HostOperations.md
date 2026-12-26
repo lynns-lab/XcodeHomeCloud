@@ -15,6 +15,8 @@ If the XcodeHomeRunner service fails to start, check `launchctl print "gui/$(id 
 
 ## Replace the host app from the CLI
 
+Run this management command from an independent terminal outside a running XcodeHomeRunner GitHub job. A job cannot wait for an updater that needs that same job's execution reservation or coordinator assignment to finish. The command checks the actual active local job token for both local and SSH updates; GitHub environment labels alone do not restrict it. Reading status and submitting ordinary jobs are unchanged.
+
 Use the new signed app's bundled CLI. Supply a local app chosen by the administrator and SSH destinations for the runner accounts:
 
 ```sh
