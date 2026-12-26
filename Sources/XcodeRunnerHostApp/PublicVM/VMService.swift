@@ -395,6 +395,11 @@ final class PublicRunnerControls {
         self.beginActivity = beginActivity
     }
 
+    func imageDidChange() {
+        failure = nil
+        state = finishRetry == nil ? .preparingVM : .finishing
+    }
+
     static func directoryName(_ slot: Int) -> String { VMGuestInfo.directoryName(slot) }
     var draining: Bool { controls.shouldDrain || controls.replacement.blocks(number) || number > controls.vmCount }
 
@@ -537,6 +542,7 @@ extension VMImage {
                 storage = prepared.storage
                 image = prepared.image
                 controls.storage = prepared.storage
+                for slot in slots { slot.imageDidChange() }
                 settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
                 // Public image edits use this sample session. A new generation invalidates old edits.
                 sampler = RunnerMetricSampler()

@@ -1148,6 +1148,9 @@ struct HostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: root))
         let slot = PublicVMSlot(1, controls: controls)
+        controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+        slot.failure = "The retired image failed preflight."
+        #expect(slot.report?.state == .failed)
         let running = AsyncStream<Void>.makeStream()
         let finishJob = AsyncStream<Void>.makeStream()
         let cleaning = AsyncStream<Void>.makeStream()
@@ -1173,7 +1176,12 @@ struct HostSettingsTests {
         defer { parked.cancel() }
         try await controls.replacement.waitForParkedSlot()
         var image = "old"
-        let switching = Task { try await controls.replacement.switchWhenDrained { image = "new" } }
+        let switching = Task {
+            try await controls.replacement.switchWhenDrained {
+                image = "new"
+                slot.imageDidChange()
+            }
+        }
         defer { switching.cancel() }
         try await parked.value
         #expect(image == "old")
@@ -1186,6 +1194,8 @@ struct HostSettingsTests {
         controls.replacement.activateIfReady()
         try await switching.value
         #expect(image == "new")
+        #expect(slot.failure == nil)
+        #expect(slot.report?.state == .preparingVM)
     }
     #endif
 
