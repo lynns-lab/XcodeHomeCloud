@@ -136,6 +136,7 @@ import XcodeRunnerVM
         let folder = image.root.appending(path: VMGuestInfo.directoryName(slot), directoryHint: .isDirectory)
         do { try image.discardInterruptedGuest(slot: slot) }
         catch { cleanedUp(.failure(error)); throw error }
+        cleanedUp(.success(nil))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var retired: Bool? = false
         try await VMImage.withCleanup {
@@ -166,9 +167,9 @@ import XcodeRunnerVM
         }
     }
 
-    package static func verify(_ image: VMImage) async throws {
+    package static func verify(_ image: VMImage, cleanedUp: @escaping @MainActor (Result<Bool?, any Error>) -> Void = { _ in }) async throws {
         for task in [VMTask.writeMarkers, .checkIsolation] {
-            try await withGuest(image: image, slot: 1) { wire, worker in
+            try await withGuest(image: image, slot: 1, cleanedUp: cleanedUp) { wire, worker in
                 guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
                 try await worker.resumeForJob()
                 try await wire.send(task)

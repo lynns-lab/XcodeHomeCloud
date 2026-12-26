@@ -18,52 +18,145 @@ enum HostTransfer {
         return archive
     }
 
+    private static let archiveReceipt = Data([0] + Array("XHR_ARCHIVE_RECEIVED".utf8) + [0])
+
+    private enum UpdateEvent: Sendable {
+        case interrupted(Int32)
+        case transferFailed(any Error)
+        case receivedArchive
+        case activationSent(Result<Void, any Error>)
+        case exited
+    }
+
+    private enum UpdatePhase {
+        case transferring, activating, awaitingReceiver, cancelling
+    }
+
     /// Keep the update channel alive until the receiver has finished cancellation and recovery.
     static func runUpdate(
         _ executable: String, _ arguments: [String], archive: FileHandle? = nil,
         output: FileHandle? = nil, interrupts: AsyncStream<Int32>
     ) async throws -> Int32 {
-        let (events, continuation) = AsyncStream<Int32>.makeStream()
+        let (events, continuation) = AsyncStream<UpdateEvent>.makeStream()
+        let uploadFinished = AsyncStream<Void>.makeStream()
         let queue = DispatchQueue(label: "xcode-runner.host-update-signals")
-        let forwarding = Task { for await number in interrupts { continuation.yield(number) } }
+        let forwarding = Task { for await number in interrupts { continuation.yield(.interrupted(number)) } }
         defer {
             continuation.finish()
+            uploadFinished.continuation.finish()
             forwarding.cancel()
         }
         var options = PlatformOptions()
-        // A terminal signal reaches the CLI; the receiver gets exactly one forwarded request.
         options.createSession = true
         let result = try await Subprocess.run(
             .path(.init(executable)), arguments: .init(arguments), platformOptions: options,
-            input: .inputWriter,
-            output: .fileDescriptor(.init(rawValue: (output ?? .standardOutput).fileDescriptor), closeAfterSpawningProcess: false),
-            error: .currentStandardError
+            input: .inputWriter, output: .sequence, error: .currentStandardError
         ) { execution in
             let exited = DispatchSource.makeProcessSource(identifier: execution.processIdentifier.value, eventMask: .exit, queue: queue)
-            exited.setEventHandler { continuation.finish() }
+            exited.setEventHandler { continuation.yield(.exited); continuation.finish() }
             exited.resume()
             defer { exited.cancel() }
-            if let archive {
-                while let data = try archive.read(upToCount: 1024 * 1024), !data.isEmpty {
-                    _ = try await execution.standardInputWriter.write(Array(data))
+            return try await withThrowingTaskGroup(of: Void.self, returning: Bool.self) { group in
+                var phase: UpdatePhase = archive == nil ? .awaitingReceiver : .transferring
+                var receivedArchive = archive == nil
+                let sink = output ?? .standardOutput
+                group.addTask {
+                    var needsReceipt = archive != nil
+                    var pending = Data()
+                    do {
+                        for try await chunk in execution.standardOutput {
+                            let bytes = chunk.withUnsafeBytes { Data($0) }
+                            guard needsReceipt else { try sink.write(contentsOf: bytes); continue }
+                            pending.append(bytes)
+                            if let range = pending.range(of: archiveReceipt) {
+                                try sink.write(contentsOf: Data(pending[..<range.lowerBound]))
+                                let remaining = Data(pending[range.upperBound...])
+                                pending.removeAll()
+                                for await _ in uploadFinished.stream {}
+                                continuation.yield(.receivedArchive)
+                                needsReceipt = false
+                                try sink.write(contentsOf: remaining)
+                            } else {
+                                let ready = max(0, pending.count - archiveReceipt.count + 1)
+                                try sink.write(contentsOf: Data(pending.prefix(ready)))
+                                pending.removeFirst(ready)
+                            }
+                        }
+                        try sink.write(contentsOf: pending)
+                    } catch { continuation.yield(.transferFailed(error)) }
                 }
-            } else {
-                try await execution.standardInputWriter.finish()
-            }
-            var cancelled = false
-            for await number in events {
-                guard !cancelled else { continue }
-                cancelled = true
-                if archive != nil {
-                    _ = try await execution.standardInputWriter.write(Array("cancel\n".utf8))
+                if let archive {
+                    group.addTask {
+                        defer { uploadFinished.continuation.finish() }
+                        do {
+                            while let data = try archive.read(upToCount: 1024 * 1024), !data.isEmpty {
+                                try Task.checkCancellation()
+                                _ = try await execution.standardInputWriter.write(Array(data))
+                            }
+                        } catch { continuation.yield(.transferFailed(error)) }
+                    }
+                } else {
+                    uploadFinished.continuation.finish()
                     try await execution.standardInputWriter.finish()
-                } else if kill(execution.processIdentifier.value, number) != 0, errno != ESRCH {
-                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                }
+                do {
+                    for await event in events {
+                        switch event {
+                        case .receivedArchive:
+                            guard case .transferring = phase else { continue }
+                            receivedArchive = true
+                            phase = .activating
+                            group.addTask {
+                                do {
+                                    _ = try await execution.standardInputWriter.write(Array("start\n".utf8))
+                                    continuation.yield(.activationSent(.success(())))
+                                } catch { continuation.yield(.activationSent(.failure(error))) }
+                            }
+                        case .activationSent(let sent):
+                            try sent.get()
+                            if case .cancelling = phase {
+                                _ = try await execution.standardInputWriter.write(Array("cancel\n".utf8))
+                                try await execution.standardInputWriter.finish()
+                            } else { phase = .awaitingReceiver }
+                        case .transferFailed(let error):
+                            if case .cancelling = phase { continue }
+                            throw error
+                        case .interrupted(let number):
+                            switch phase {
+                            case .cancelling: continue
+                            case .transferring:
+                                // No activation has been sent, even if SSH has buffered the archive.
+                                phase = .cancelling
+                                group.cancelAll()
+                                if kill(-execution.processIdentifier.value, number) != 0, errno != ESRCH {
+                                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                                }
+                            case .activating:
+                                // Receipt proves the input pipe is drained; finish this small frame, then cancel.
+                                phase = .cancelling
+                            case .awaitingReceiver:
+                                phase = .cancelling
+                                if archive != nil {
+                                    _ = try await execution.standardInputWriter.write(Array("cancel\n".utf8))
+                                    try await execution.standardInputWriter.finish()
+                                } else if kill(execution.processIdentifier.value, number) != 0, errno != ESRCH {
+                                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                                }
+                            }
+                        case .exited: return receivedArchive
+                        }
+                    }
+                    return receivedArchive
+                } catch {
+                    group.cancelAll()
+                    throw error
                 }
             }
         }
         switch result.terminationStatus {
-        case .exited(let code): return code
+        case .exited(let code):
+            if code == 0 && !result.closureResult { throw HostSettingsError("The SSH receiver ended before acknowledging the candidate.") }
+            return code
         case .signaled(let number): return 128 + number
         }
     }

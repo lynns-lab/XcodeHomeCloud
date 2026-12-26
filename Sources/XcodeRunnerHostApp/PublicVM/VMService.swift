@@ -13,7 +13,40 @@ import XcodeRunnerVM
 
 @MainActor @Observable
 final class VMGuestCleanup {
-    var failures: [Int: String] = [:]
+    struct Guest: Hashable {
+        let device: dev_t
+        let inode: ino_t
+        let slot: Int
+    }
+    struct Failure {
+        let directory: URL
+        let message: String
+    }
+    private(set) var failures: [Guest: Failure] = [:]
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    func discardInterruptedGuest(in image: VMImage, slot: Int, checking storage: () throws -> Void = {}) throws {
+        try storage()
+        let record = try observer(imageRoot: image.root, slot: slot)
+        do { try image.discardInterruptedGuest(slot: slot); record(.success(())) }
+        catch { record(.failure(error)); throw error }
+    }
+    #endif
+
+    func observer(imageRoot: URL, slot: Int) throws -> @MainActor (Result<Void, any Error>) -> Void {
+        var attributes = stat()
+        guard stat(imageRoot.path, &attributes) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let guest = Guest(device: attributes.st_dev, inode: attributes.st_ino, slot: slot)
+        let directory = imageRoot.appending(path: VMGuestInfo.directoryName(slot))
+        // Capture identity before starting a guest; cleanup can fail after a directory is moved.
+        return { [self] result in
+            switch result {
+            case .success: failures[guest] = nil
+            case .failure(let error): failures[guest] = Failure(directory: directory, message: error.localizedDescription)
+            }
+        }
+    }
 }
 
 @MainActor @Observable
@@ -337,14 +370,7 @@ final class PublicRunnerControls {
     }
 
     func discardInterruptedGuest(in image: VMImage, storage: VMStorage) throws {
-        do {
-            try storage.checkActive()
-            try image.discardInterruptedGuest(slot: number)
-            controls.guestCleanup.failures[number] = nil
-        } catch {
-            controls.guestCleanup.failures[number] = error.localizedDescription
-            throw error
-        }
+        try controls.guestCleanup.discardInterruptedGuest(in: image, slot: number, checking: storage.checkActive)
     }
 
     func withFreshGuest(_ operation: () async throws -> Void) async rethrows {
@@ -635,15 +661,15 @@ extension VMImage {
                     }
                     try await slot.runIfAvailable {
                         var admission: RunnerAudit?
+                        let recordCleanup = try controls.guestCleanup.observer(imageRoot: image.root, slot: slot.number)
                         try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { result in
+                            recordCleanup(result.map { _ in () })
                             switch result {
                             case .success(let success):
-                                controls.guestCleanup.failures[slot.number] = nil
                                 discardedJob = success == true && slot.consumed
                                 if success == false { admission?.cleanupFailed = true }
                                 admission?.cleanedUp(confirmed: success != nil)
-                            case .failure(let error):
-                                controls.guestCleanup.failures[slot.number] = error.localizedDescription
+                            case .failure:
                                 admission?.cleanupFailed = true
                                 admission?.cleanedUp(confirmed: true)
                             }
@@ -745,7 +771,8 @@ extension VMImage {
                         }
                     }) { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
-                        try await VMWorker.verify(copy)
+                        let recordCleanup = try controls.guestCleanup.observer(imageRoot: copy.root, slot: 1)
+                        try await VMWorker.verify(copy, cleanedUp: { recordCleanup($0.map { _ in () }) })
                         return copy
                     }
                     if let verified { image = verified }

@@ -817,6 +817,8 @@ final class HostSettingsModel {
     }
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
+    private var configurationOperations = 0
+    var configurationWorkForUpdate: Int { configurationOperations + writes.count }
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []
     var runnerScanError: String?
@@ -900,6 +902,9 @@ final class HostSettingsModel {
 
     @discardableResult
     func saveJobOptions(_ edits: HostJobOptions.Edits) async throws -> [String: String] {
+        try requireConfigurationAdmission()
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         guard management.coordinator == nil else { throw HostSettingsError("Edit job defaults on the coordinator.") }
         let release: SwiftBuildRelease?
         switch edits.swiftBuild {
@@ -939,6 +944,9 @@ final class HostSettingsModel {
         _ options: HostJobOptions, from coordinator: UUID, archive: Data? = nil,
         install: (SwiftBuildRelease, Data, URL) async throws -> Void = { try await $0.install($1, in: $2) }
     ) async throws {
+        try requireConfigurationAdmission()
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         guard management.coordinator?.id == coordinator else { throw HostSettingsError("Only the coordinator can supply job defaults.") }
         // A reconnect may deliver a newer snapshot while the previous package is unpacking.
         pendingSwiftBuild = nil
@@ -1501,6 +1509,8 @@ final class HostSettingsModel {
 
     /// Saves the default limit on a new installation, so runners can register and jobs can start before the limit is edited.
     func configureDefaultPool() async {
+        configurationOperations += 1
+        defer { configurationOperations -= 1 }
         do {
             let saved = try pool.configuration()
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
@@ -1643,6 +1653,7 @@ final class HostSettingsModel {
     }
 
     private func savePoolConfiguration(_ changes: HostExecutionPool.ConfigurationUpdate) async throws -> HostExecutionPool.Configuration {
+        try requireConfigurationAdmission()
         if let count = changes.vmCount, count > maximumVMCount {
             throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
         }

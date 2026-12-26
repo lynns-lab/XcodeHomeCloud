@@ -432,9 +432,9 @@ except InterruptedError:
     process = subprocess.Popen([sys.executable, "-c", channel_probe, str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py")],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        process.stdin.write(b"candidate")
+        process.stdin.write(b"candidatestart\n")
         process.stdin.flush()
-        assert process.stdout.readline() == b"ready\n"
+        assert process.stdout.readline() == b"\x00XHR_ARCHIVE_RECEIVED\x00ready\n"
         process.stdin.write(b"cancel\n")
         process.stdin.flush()
         output, error = process.communicate(timeout=30)

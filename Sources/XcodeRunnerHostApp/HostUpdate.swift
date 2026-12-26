@@ -53,9 +53,9 @@ extension HostSettingsModel {
            let selected, selected != activeStorageDirectory {
             throw HostSettingsError("Apply the saved native storage selection by restarting this Mac’s host before updating its app.")
         }
-        let failedCleanup = vmGuestCleanup.failures.filter { vmControls?.activeGuestSlots.contains($0.key) != true }
+        let failedCleanup = vmGuestCleanup.failures
         if !failedCleanup.isEmpty {
-            let details = failedCleanup.sorted { $0.key < $1.key }.map { "VM \($0.key): \($0.value)" }.joined(separator: "\n")
+            let details = failedCleanup.values.sorted { $0.directory.path < $1.directory.path }.map { "\($0.directory.path): \($0.message)" }.joined(separator: "\n")
             throw HostSettingsError("Public VM cleanup needs recovery before updating. Retry the guest cleanup or inspect its files. " + details)
         }
         let vmStorage = vmControls?.storage
@@ -111,6 +111,7 @@ extension HostSettingsModel {
             "vmStorageMove": vmStorage?.pending != nil || vmStorage?.isCopying == true ? 1 : 0,
             "runtimeInstallations": simulatorRuntimes.activeCount,
             "nativeStorage": nativeStorageWorkForUpdate,
+            "configuration": configurationWorkForUpdate,
         ]
         if case .busy = requestedStorage { pending["storageConfiguration"] = 1 }
         var readiness: HostUpdateReadiness = try updateNeedsExecution() ? .waitingForExecution
@@ -154,6 +155,10 @@ extension HostSettingsModel {
         let publicID = try publicVMPairingForUpdate()
         return github.native.values.contains { $0.hasRestoredAssignments(on: management.hostID) } ||
             github.dispatch.hasRestoredAssignments(on: publicID)
+    }
+
+    func requireConfigurationAdmission() throws {
+        guard try !isUpdatingHost() else { throw HostSettingsError("Host configuration is being updated. Retry when it returns.") }
     }
 
     func executionPauseAvailability() throws -> HostAvailability {

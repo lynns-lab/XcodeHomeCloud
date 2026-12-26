@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import XcodeRunnerHostProtocol
 
 extension URL {
     /// The physical path the compiler sees. Storage records keep this form so that
@@ -89,35 +88,29 @@ package struct HostInstallation: Sendable {
         guard query.l_type == F_WRLCK else { return .idle }
         let contents = try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).readToEnd() ?? Data()
         guard let id = UUID(uuidString: String(decoding: contents.dropFirst(), as: UTF8.self)) else {
-            throw HostSettingsError("The host update handoff record is invalid.")
+            throw ConfigurationError.hostUpdate("The host update handoff record is invalid.")
         }
         switch contents.first {
         case 0x50: return .preparing(id)
         case 0x41: return .committed(id)
-        default: throw HostSettingsError("The host update handoff phase is invalid.")
+        default: throw ConfigurationError.hostUpdate("The host update handoff phase is invalid.")
         }
     }
 
-    /// Wait on the receiver's lease without polling or blocking the actor's executor.
-    package func waitForUpdateHandoffRelease() async throws {
-        let path = updateHandoffLock.path
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            DispatchQueue.global(qos: .utility).async {
-                let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-                guard descriptor >= 0 else {
-                    if errno == ENOENT { continuation.resume(); return }
-                    continuation.resume(throwing: POSIXError(.init(rawValue: errno) ?? .EIO))
-                    return
-                }
-                defer { close(descriptor) }
-                while flock(descriptor, LOCK_SH) != 0 {
-                    if errno == EINTR { continue }
-                    continuation.resume(throwing: POSIXError(.init(rawValue: errno) ?? .EIO))
-                    return
-                }
-                continuation.resume()
-            }
+    /// Use nonblocking attempts so stopping a replacement can cancel its VM monitor.
+    @concurrent package func waitForUpdateHandoffRelease() async throws {
+        let descriptor = open(updateHandoffLock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
+            let code = errno
+            guard code == EWOULDBLOCK || code == EINTR else { throw POSIXError(.init(rawValue: code) ?? .EIO) }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
     }
 
     /// Called by the service under its actor and storage lock after its final idle decision.
@@ -127,7 +120,7 @@ package struct HostInstallation: Sendable {
         defer { close(descriptor) }
         let state = try Self.updateHandoffState(descriptor)
         if state == .committed(id) { return }
-        guard state == .preparing(id) else { throw HostSettingsError("The update receiver no longer owns this handoff.") }
+        guard state == .preparing(id) else { throw ConfigurationError.hostUpdate("The update receiver no longer owns this handoff.") }
         // Keep the locked inode. One byte changes the phase without an intermediate unlocked record.
         var phase: UInt8 = 0x41
         while true {
@@ -254,7 +247,7 @@ package struct HostInstallation: Sendable {
         do { data = try Data(contentsOf: updatePauseRecord) }
         catch CocoaError.fileReadNoSuchFile { return nil }
         guard let value = String(data: data, encoding: .utf8), let id = UUID(uuidString: value) else {
-            throw HostSettingsError("The host update pause record is unreadable. Inspect \(updatePauseRecord.path).")
+            throw ConfigurationError.hostUpdate("The host update pause record is unreadable. Inspect \(updatePauseRecord.path).")
         }
         return id
     }
@@ -696,6 +689,7 @@ package struct HostInstallation: Sendable {
         case invalidStorageRecord(URL)
         case wrongVolume(URL)
         case unsafeStorage(String)
+        case hostUpdate(String)
         case invalidBuildServiceRecord(URL)
         case invalidDeveloperDirectoryRecord(URL)
         case alreadyConfigured(URL)
@@ -703,7 +697,7 @@ package struct HostInstallation: Sendable {
 
         package var errorDescription: String? {
             switch self {
-            case .unsafeStorage(let reason): reason
+            case .unsafeStorage(let reason), .hostUpdate(let reason): reason
             case .wrongVolume(let url): "Reconnect the selected storage volume for \(url.path)."
             case .invalidStorageRecord(let url): "Invalid storage configuration at \(url.path(percentEncoded: false))."
             case .invalidBuildServiceRecord(let url): "Invalid build service configuration at \(url.path(percentEncoded: false))."

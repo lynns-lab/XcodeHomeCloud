@@ -107,7 +107,8 @@ extension VMDeployment {
                 try storage.checkActive()
                 _ = try VMFiles.guestSources(in: directory)
                 let image = try VMImage(root: directory)
-                try await VMWorker.verify(image)
+                let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: image.root, slot: 1)
+                try await VMWorker.verify(image, cleanedUp: { recordCleanup($0.map { _ in () }) })
                 try Task.checkCancellation()
                 guard settings.management.coordinator?.id == coordinator,
                       try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
@@ -232,7 +233,8 @@ extension VMDeployment {
         try Task.checkCancellation()
         try storage.checkActive()
         settings.vmSetup?.step = "Building the compiler cache"
-        try await VMImage(root: directory).publishCache()
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
+        try await VMImage(root: directory).publishCache(cleanedUp: recordCleanup)
     }
 }
 #endif

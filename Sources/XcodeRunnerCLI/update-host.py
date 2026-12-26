@@ -517,6 +517,15 @@ def main(mode, name, archive_bytes=None):
                         raise ValueError("The SSH transfer ended before the complete candidate arrived.")
                     output.write(chunk)
                     remaining -= len(chunk)
+            os.write(sys.stdout.fileno(), b"\x00XHR_ARCHIVE_RECEIVED\x00")
+            start = bytearray()
+            while not start.endswith(b"\n"):
+                chunk = os.read(sys.stdin.fileno(), 1)
+                if not chunk:
+                    raise InterruptedError("The SSH transfer ended before update activation.")
+                start.extend(chunk)
+            if start != b"start\n":
+                raise InterruptedError("The host update was cancelled before activation.")
             with SSHConnection(sys.stdout.fileno(), control=sys.stdin.fileno()) as connection:
                 run_update_process(["/usr/bin/ditto", "-x", archive, app])
                 update(app, connection)

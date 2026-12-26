@@ -6,6 +6,8 @@ import Testing
 import XcodeHomeCloudKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerHostService
+import XcodeRunnerVM
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
@@ -82,6 +84,10 @@ struct HostSettingsBridgeTests {
         #expect(committed.ready)
         #expect(try settings.installation.updateHandoffState() == .committed(updateID))
         #expect(try settings.isUpdatingHost())
+        let cancelledWait = Task { try await settings.installation.waitForUpdateHandoffRelease() }
+        cancelledWait.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelledWait.value }
+        #expect(try settings.isUpdatingHost())
         try settings.management.prepareLocalSubmission()
         let operatorID = CoordinatorSource.local(settings).submitterID
         if case .refused(let reason) = settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) {
@@ -90,6 +96,10 @@ struct HostSettingsBridgeTests {
         do {
             _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
             Issue.record("A local upload was admitted during handoff")
+        } catch { #expect(error.localizedDescription.contains("updated")) }
+        do {
+            _ = try await settings.saveJobOptions(.init(swiftBatching: .fixed(10)))
+            Issue.record("Job defaults changed during committed handoff")
         } catch { #expect(error.localizedDescription.contains("updated")) }
         do {
             _ = try await settings.configureReleaseCloud(.enable)
@@ -185,7 +195,8 @@ struct HostSettingsBridgeTests {
         let storage = try VMStorage(initial: image, record: root.appending(path: "vm-storage.json"))
         let controls = PublicRunnerControls(installation: settings.installation, storage: storage, guestCleanup: settings.vmGuestCleanup)
         settings.vmControls = controls
-        settings.vmGuestCleanup.failures[1] = "The disposable guest disk is still busy."
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: image, slot: 1)
+        recordCleanup(.failure(HostSettingsError("The disposable guest disk is still busy.")))
         settings.vmControls = nil
         do {
             _ = try await settings.updateStatus()
@@ -193,11 +204,22 @@ struct HostSettingsBridgeTests {
         } catch { #expect(error.localizedDescription.contains("guest disk")) }
         settings.vmControls = controls
         controls.activeGuestSlots.insert(1)
+        recordCleanup(.success(()))
         let recovering = try await settings.updateStatus()
         #expect(recovering.pending["vmWorkers"] == 1)
-        #expect(recovering.pending["vmCleanup"] == 1)
+        #expect(recovering.pending["vmCleanup"] == 0)
         controls.activeGuestSlots.remove(1)
-        settings.vmGuestCleanup.failures[1] = nil
+        let candidate = root.appending(path: "Candidate")
+        try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        let candidateCleanup = try settings.vmGuestCleanup.observer(imageRoot: candidate, slot: 1)
+        candidateCleanup(.failure(HostSettingsError("Candidate cleanup failed.")))
+        recordCleanup(.success(()))
+        #expect(settings.vmGuestCleanup.failures.count == 1)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("Cleanup of another image cleared a candidate's failed cleanup")
+        } catch { #expect(error.localizedDescription.contains("Candidate cleanup")) }
+        candidateCleanup(.success(()))
         #expect(try await settings.updateStatus().pending["vmCleanup"] == 0)
         try storage.request(root.appending(path: "Moved image").path)
         #expect(try await settings.updateStatus().pending["vmStorageMove"] == 1)
@@ -229,6 +251,37 @@ struct HostSettingsBridgeTests {
     }
 
     #if arch(arm64)
+    @available(macOS 27, *)
+    @Test func verificationCleanupFailureStaysWithTheImage() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let directory = root.appending(path: "Verification image")
+        let guest = directory.appending(path: VMGuestInfo.directoryName(1))
+        try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
+        for name in ["HardwareModel", "System.asif"] { try Data(name.utf8).write(to: directory.appending(path: name)) }
+        let storage = try VMStorage(initial: directory, record: root.appending(path: "image.json"))
+        let image = try VMImage(root: directory)
+        let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        await #expect(throws: (any Error).self) {
+            try await VMWorker.verify(image, cleanedUp: { recordCleanup($0.map { _ in () }) })
+        }
+        #expect(FileManager.default.fileExists(atPath: guest.path))
+        #expect(settings.vmGuestCleanup.failures.count == 1)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("A verification cleanup failure disappeared before VM service attachment")
+        } catch { #expect(error.localizedDescription.contains("cleanup needs recovery")) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let controls = PublicRunnerControls(installation: settings.installation, storage: storage, guestCleanup: settings.vmGuestCleanup)
+        try PublicVMSlot(1, controls: controls).discardInterruptedGuest(in: image, storage: storage)
+        #expect(settings.vmGuestCleanup.failures.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: guest.path))
+    }
+
     @available(macOS 27, *)
     @Test func updateReportsRestoredVMsWhoseSlotsCannotReconcile() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

@@ -33,7 +33,7 @@ import XcodeRunnerHostProtocol
                 let root = try folder.resolve()
                 defer { root.stopAccessingSecurityScopedResource() }
                 let image = try VMImage(root: root)
-                try await image.withGuest(cleanupFailed: { cleanupFailed = true }) { wire, listener in
+                try await image.withGuest(cleanedUp: { if case .failure = $0 { cleanupFailed = true } }) { wire, listener in
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }
                     let signing = try VMWire(STDOUT_FILENO)
                     listener.onStart = {
