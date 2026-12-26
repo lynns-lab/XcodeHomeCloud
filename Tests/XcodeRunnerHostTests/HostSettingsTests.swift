@@ -2538,6 +2538,87 @@ struct HostSettingsTests {
         #expect(host.runnerDraft.pool.capacityInput == "3")
     }
 
+    @Test func capacityWaitsForItsFirstStorageVerdict() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (started, capture) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        defer { capture.finish(); finish.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            storageAvailabilityReader: { storage in
+                try await RemoteOperations.requireStorage(storage)
+                capture.yield(())
+                for await _ in release { break }
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        await host.refreshPoolStatus()
+        var captured = started.makeAsyncIterator()
+        await captured.next()
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
+        #expect(host.runnerSlots.status == .refreshing)
+        #expect(host.runnerSlots.available == nil && host.runnerSlots.active == nil)
+        #expect(HostSettingsReport(host).jobCounts == nil)
+        finish.finish()
+        #expect((await host.readRunnerSlots()).available == 2)
+    }
+
+    @Test func repeatedStorageTimeoutsKeepTheHealthyPoolSample() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blocking = Mutex(false)
+        let (storageStarted, captureStorage) = AsyncStream<Void>.makeStream()
+        let (poolStarted, capturePool) = AsyncStream<Void>.makeStream()
+        let (releaseStorage, finishStorage) = AsyncStream<Void>.makeStream()
+        let (releasePool, finishPool) = AsyncStream<Void>.makeStream()
+        defer { captureStorage.finish(); capturePool.finish(); finishStorage.finish(); finishPool.finish() }
+        let host = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Home")),
+            poolStatusReader: { pool in
+                let result = try await pool.workloadStatuses()
+                if blocking.withLock({ $0 }) {
+                    capturePool.yield(())
+                    for await _ in releasePool { break }
+                }
+                return result
+            }, storageAvailabilityReader: { storage in
+                try await RemoteOperations.requireStorage(storage)
+                if blocking.withLock({ $0 }) {
+                    captureStorage.yield(())
+                    for await _ in releaseStorage { break }
+                }
+            })
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 2)
+        #expect((await host.readRunnerSlots()).available == 2)
+        blocking.withLock { $0 = true }
+        let clock = ManualClock()
+        try await HostLink.$clock.withValue(clock) {
+            let first = Task { await host.readRunnerSlots() }
+            defer { first.cancel() }
+            var storage = storageStarted.makeAsyncIterator()
+            var pool = poolStarted.makeAsyncIterator()
+            await storage.next()
+            await pool.next()
+            let second = Task { await host.readRunnerSlots() }
+            defer { second.cancel() }
+            let timeout = HostLink.requestTimeout + HostLink.requestTimeout / 2
+            try await clock.waitForTimer(after: timeout, count: 2)
+            clock.advance(by: timeout)
+            #expect((await first.value).status == .unknown)
+            #expect((await second.value).status == .unknown)
+            #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 2)
+            #expect(host.poolStatus?.activeJobCount == 0 && host.poolError == nil)
+            #expect(host.runnerSlots.status == .unavailable)
+            finishStorage.finish()
+            finishPool.finish()
+            #expect((await host.readRunnerSlots()).available == 2)
+        }
+    }
+
     @Test func poolRefreshPreservesTheLastStorageFailureUntilANewProbeSucceeds() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

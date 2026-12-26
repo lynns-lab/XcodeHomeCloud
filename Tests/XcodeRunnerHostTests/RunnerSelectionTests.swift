@@ -631,6 +631,7 @@ extension HostPairingTests {
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
                                         submission: submission, submissionHold: token)
         host.setWorkloadPaused(true, workload: workload)
+        _ = await host.readRunnerSlots()
         let changed = Mutex(false)
         withObservationTracking { _ = host.runnerSlots } onChange: { changed.withLock { $0 = true } }
         guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }

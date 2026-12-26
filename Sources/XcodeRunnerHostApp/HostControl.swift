@@ -864,17 +864,39 @@ struct HostControl: AsyncParsableCommand {
     @MainActor static func setPaused(_ paused: Bool, scope: IntakeScope, mac: MacOption) async throws {
         let host = try await mac.destination()
         if let workload = scope.workload {
-            guard let report = try await settings(host: host, mac: mac.mac) else {
-                throw HostSettingsError("The selected Mac has no native queue settings.")
-            }
-            guard report.pausedWorkloads != nil else {
-                throw HostSettingsError("Update XcodeHomeRunner on the selected Mac to pause individual workloads.")
-            }
-            try await perform(.setWorkloadPaused(paused, workload: workload), host: host, mac: mac.mac)
+            try await setWorkloadPaused(paused, workload: workload, host: host, mac: mac.mac)
         } else if scope == .publicVM {
             try await publicChange(.setPaused(paused), host: host, mac: mac.mac)
         } else {
             try await perform(.setPaused(paused), host: host, mac: mac.mac)
+        }
+    }
+
+    @MainActor static func setWorkloadPaused(
+        _ paused: Bool, workload: RunnerWorkload, host: PairedMac?, mac: String?,
+        over bridge: HostSettingsBridge = .init()
+    ) async throws {
+        func requireSupport(_ report: HostSettingsReport?) throws {
+            guard let report else { throw HostSettingsError("The selected Mac has no native queue settings.") }
+            guard report.pausedWorkloads != nil else {
+                throw HostSettingsError("Update XcodeHomeRunner on the selected Mac to pause individual workloads.")
+            }
+        }
+        if let mac {
+            try write(try await managed(mac, on: host, over: bridge) { id in
+                let current = try await macs(.read(refreshing: id), on: host, over: bridge)
+                try requireSupport(current.macs.first { $0.id == id }?.settings)
+                return .setWorkloadPaused(paused, workload: workload, mac: id)
+            })
+        } else {
+            guard case .settings(let current) = try await reply(to: .settings(.read), on: host, over: bridge) else {
+                throw unexpectedAnswer
+            }
+            try requireSupport(current)
+            guard case .settings(let updated) = try await reply(to: .settings(.setWorkloadPaused(paused, workload: workload)), on: host, over: bridge) else {
+                throw unexpectedAnswer
+            }
+            try write(updated)
         }
     }
 
@@ -1105,10 +1127,10 @@ struct HostControl: AsyncParsableCommand {
     @MainActor static func managed(
         _ mac: String, on host: PairedMac?,
         over bridge: HostSettingsBridge = .init(),
-        _ request: (HostPairing.ID) throws -> ManagedMacsRequest
+        _ request: (HostPairing.ID) async throws -> ManagedMacsRequest
     ) async throws -> ManagedMacsReport.Mac {
         let (id, publicVM) = try await managedRunner(mac, on: host, over: bridge)
-        var change = try request(id)
+        var change = try await request(id)
         if let publicVM {
             switch change {
             case .read, .changePublic: break

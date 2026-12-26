@@ -1356,6 +1356,39 @@ struct HostSettingsBridgeTests {
         #expect(report.selectableRepositories.map(\.fullName) == ["owner/Existing", "owner/New"])
     }
 
+    @Test func scopedPauseKeepsTheRunnerCheckedForSupportWhenItsNameIsReused() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let original = UUID(), replacement = UUID()
+        var checked = false
+        var changed: UUID?
+        var inventory = settings.managedMacsRelay.report(for: UUID(), on: settings)
+        func report(_ id: UUID) -> HostLinkReply {
+            inventory.macs = [.init(id: id, name: "Runner", status: .online, settings: HostSettingsReport(settings), readAt: .now)]
+            inventory.runnerMacs = []
+            return .macs(inventory)
+        }
+        let server = ScriptedSettingsServer { request in
+            switch request {
+            case .macs(.read(refreshing: nil)): return report(checked ? replacement : original)
+            case .macs(.read(refreshing: let id)):
+                #expect(id == original)
+                checked = true
+                return report(original)
+            case .macs(.setWorkloadPaused(let paused, let workload, let id)):
+                #expect(paused && workload == .simulator)
+                changed = id
+                return report(id)
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.stop() }
+        try await HostControl.setWorkloadPaused(true, workload: .simulator, host: nil, mac: "Runner", over: server.bridge)
+        #expect(checked && changed == original)
+    }
+
     @Test func commandsReachAManagedRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1560,4 +1593,37 @@ struct HostSettingsBridgeTests {
         server.start()
         return (server, HostSettingsBridge(endpoint: listener.endpoint))
     }
+}
+
+@MainActor
+private final class ScriptedSettingsServer: NSObject, NSXPCListenerDelegate, HostSettingsBridgeProtocol {
+    private let listener = NSXPCListener.anonymous()
+    private let answer: @MainActor (HostLinkRequest) async throws -> HostLinkReply
+    var bridge: HostSettingsBridge { HostSettingsBridge(endpoint: listener.endpoint) }
+
+    init(answer: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) {
+        self.answer = answer
+        super.init()
+        listener.delegate = self
+        listener.activate()
+    }
+
+    func stop() { listener.invalidate() }
+
+    nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        connection.exportedInterface = NSXPCInterface(with: HostSettingsBridgeProtocol.self)
+        connection.exportedObject = self
+        connection.activate()
+        return true
+    }
+
+    nonisolated func link(_ request: Data, withReply reply: @escaping HostServiceReply) {
+        Task { @MainActor in
+            do { reply(try JSONEncoder().encode(await answer(JSONDecoder().decode(HostLinkRequest.self, from: request))), nil) }
+            catch { reply(nil, error.localizedDescription) }
+        }
+    }
+
+    nonisolated func settings(_ request: Data, withReply reply: @escaping HostServiceReply) { reply(nil, "Unexpected settings request") }
+    nonisolated func pairing(_ request: Data, withReply reply: @escaping HostServiceReply) { reply(nil, "Unexpected pairing request") }
 }

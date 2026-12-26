@@ -1006,6 +1006,7 @@ final class HostSettingsModel {
     /// - Parameters:
     ///   - installedXcodes: Lists the Xcode apps on this Mac. Tests pass a list in place of Launch Services.
     ///   - poolStatusReader: Reads execution leases and limits. Tests can suspend an actual IO result.
+    ///   - storageAvailabilityReader: Checks job directories. Tests can suspend the actual IO result.
     ///   - operationTool: The command-line tool that runs a paired Mac's build or test. Tests pass a script in place
     ///     of the app's `xcode-runner`.
     init(
@@ -1013,6 +1014,7 @@ final class HostSettingsModel {
         management: HostManagement? = nil, managedMacs: PairedMacs? = nil,
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
         poolStatusReader: @escaping @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status] = { try await $0.workloadStatuses() },
+        storageAvailabilityReader: @escaping @Sendable (HostInstallation.Storage) async throws -> Void = { try await RemoteOperations.requireStorage($0) },
         operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
         beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
@@ -1027,6 +1029,7 @@ final class HostSettingsModel {
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
         self.poolStatusReader = poolStatusReader
+        self.storageAvailabilityReader = storageAvailabilityReader
         self.listInstalledXcodes = installedXcodes
         let hostManagement = management ?? HostManagement(
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
@@ -1528,7 +1531,7 @@ final class HostSettingsModel {
     }
 
     private var sampledSlots: RunnerSlots {
-        guard poolAppliedGeneration == poolSampleGeneration else {
+        guard runnerStorageStatus != .unchecked, poolAppliedGeneration == poolSampleGeneration else {
             if let error = runnerStorageStatus.error ?? storageError {
                 return RunnerSlots(state: .unavailable, available: 0, reason: error)
             }
@@ -1585,18 +1588,21 @@ final class HostSettingsModel {
             poolRead = nil
         }
     }
-    private enum RunnerStorageStatus {
-        case unchecked, checking(previousError: String?), available, unavailable(String)
+    private enum RunnerStorageStatus: Equatable {
+        case unchecked, available, unavailable(String)
 
         var error: String? {
             if case .unavailable(let error) = self { return error }
-            if case .checking(let previousError) = self { return previousError }
             return nil
         }
     }
     private var runnerStorageStatus = RunnerStorageStatus.unchecked
+    @ObservationIgnored private let storageAvailabilityReader: @Sendable (HostInstallation.Storage) async throws -> Void
     @ObservationIgnored private var storageRead: Task<Void, Never>?
-    @ObservationIgnored private var slotRead: Task<Void, Never>?
+    private enum RunnerSlotRead {
+        case storage(Task<Void, Never>), pool(Task<Void, Never>)
+    }
+    @ObservationIgnored private var slotRead: RunnerSlotRead?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
     var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
@@ -1604,7 +1610,7 @@ final class HostSettingsModel {
     private func readRunnerStorageError() async -> String? {
         guard let storage = operations.storage else { return "Storage unavailable." }
         do {
-            try await RemoteOperations.requireStorage(storage)
+            try await storageAvailabilityReader(storage)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -1625,11 +1631,11 @@ final class HostSettingsModel {
             return sample.forHost(self)
         } catch {
             let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
-            if !Task.isCancelled, slotRead != nil {
-                if case .checking = runnerStorageStatus {
-                    runnerStorageStatus = .unavailable(error.localizedDescription)
-                } else if poolRead != nil {
-                    admissionSnapshotFailed(error)
+            if !Task.isCancelled {
+                switch slotRead {
+                case .storage: runnerStorageStatus = .unavailable(error.localizedDescription)
+                case .pool: admissionSnapshotFailed(error)
+                case nil: break
                 }
             }
             return unavailable.forHost(self)
@@ -1639,9 +1645,10 @@ final class HostSettingsModel {
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
         let storage = startRunnerStorageSample()
-        slotRead = Task {
+        let read = Task {
             async let pool: Void = readPoolSnapshot()
             await storage.value
+            if case .storage(let task) = slotRead { slotRead = .pool(task) }
             await pool
             slotRead = nil
             for reader in slotReaders.values {
@@ -1649,11 +1656,11 @@ final class HostSettingsModel {
                 reader.finish()
             }
         }
+        slotRead = .storage(read)
     }
 
     private func startRunnerStorageSample() -> Task<Void, Never> {
         if let storageRead { return storageRead }
-        runnerStorageStatus = .checking(previousError: runnerStorageStatus.error)
         let read = Task {
             let error = await readRunnerStorageError()
             runnerStorageStatus = error.map(RunnerStorageStatus.unavailable) ?? .available
