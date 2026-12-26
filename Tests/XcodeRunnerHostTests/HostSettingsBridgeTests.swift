@@ -161,7 +161,7 @@ struct HostSettingsBridgeTests {
          "removals":{},"scaleSets":{"1":"coordinator"}}
         """
         try Data(saved.utf8).write(to: record)
-        settings.vmSetup = .init(step: "Attaching image")
+        settings.vmSetup = .init(phase: .running("Attaching image"))
         if let reason = HostSettingsModel.publicVMUnavailableReason {
             do {
                 _ = try await settings.updateStatus()
@@ -680,7 +680,7 @@ struct HostSettingsBridgeTests {
             #expect(try settings.pauseForUpdate(UUID()) == .waiting)
             settings.vmSetup = .init()
             await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
-            settings.vmSetup = .init(step: "Attaching image")
+            settings.vmSetup = .init(phase: .running("Attaching image"))
             #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
             settings.vmSetup = nil
             settings.vmControls = controls

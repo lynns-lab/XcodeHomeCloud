@@ -800,7 +800,7 @@ final class HostSettingsModel {
         guard case .enqueued = vmSetupRequests.yield(.init(request: setup, coordinator: management.coordinator)) else {
             throw HostSettingsError("VM setup stopped. Refresh this Mac and try again.")
         }
-        vmSetup = VMSetupStatus(step: "Starting setup")
+        vmSetup = VMSetupStatus(phase: .running("Starting setup"))
         if AuditOperation.current == nil { recordChange("configuration.prepareVM", "pending") }
     }
 

@@ -78,6 +78,24 @@ struct HostSettingsTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func vmSetupPreservesWireFieldsAndProgressMessages() throws {
+        let folder = "/Volumes/VM/Image"
+        let states: [([String: String], VMSetupStatus.Phase)] = [
+            ([:], .idle),
+            (["step": "Preparing runtime assets"], .running("Preparing runtime assets")),
+            (["step": "Verifying", "directory": folder], .running("Verifying")),
+            (["directory": folder], .attached(notice: nil)),
+            (["directory": folder, "notice": "Already attached."], .attached(notice: "Already attached.")),
+            (["directory": folder, "error": "Verification failed."], .failed("Verification failed."))
+        ]
+        for (fields, phase) in states {
+            let status = try JSONDecoder().decode(VMSetupStatus.self, from: JSONEncoder().encode(fields))
+            #expect(status.phase == phase)
+            let encoded = try JSONEncoder().encode(status)
+            #expect(try JSONDecoder().decode([String: String].self, from: encoded) == fields)
+        }
+    }
+
     @Test func vmSetupRequiresConsentAndKeepsTheRunnerOffUntilVerification() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -193,6 +211,12 @@ struct HostSettingsTests {
         #expect(try license.require("Agree", in: VMSetupScreen.sheet) == confirmation)
     }
 
+    private func waitForSetupFailure(_ settings: HostSettingsModel) async throws {
+        try await waitForObservation { settings.vmSetup?.isRunning != true }
+        if case .failed = settings.vmSetup?.phase { return }
+        Issue.record("The VM setup request finished without reporting the expected failure.")
+    }
+
     @Test func failedVMSetupCanRetryWithoutOverwritingAnExistingDirectory() async throws {
         guard #available(macOS 27, *) else { return }
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -209,10 +233,10 @@ struct HostSettingsTests {
         defer { await closeAuditLogs(settings) }
         let monitor = Task { await VMDeployment.monitor(settings) }
         defer { monitor.cancel() }
-        try await waitUntil { settings.vmSetup != nil }
+        try await waitForObservation { settings.vmSetup != nil }
         for _ in 0..<2 {
             try settings.prepareVM(.existing(directory: directory.path))
-            try await waitUntil { settings.vmSetup?.error != nil }
+            try await waitForSetupFailure(settings)
             #expect(settings.maximumVMCount == 0)
             #expect(!FileManager.default.fileExists(atPath: settings.installation.hostRoot.appending(path: "public-vm.json").path))
         }
@@ -255,7 +279,7 @@ struct HostSettingsTests {
         let native = try #require(try await settings.pool.reserveAvailableSlot())
         for _ in 0..<2 {
             try settings.prepareVM(.existing(directory: root.appending(path: "InvalidCandidate").path))
-            try await waitForObservation { settings.vmSetup?.error != nil }
+            try await waitForSetupFailure(settings)
             #expect(try Data(contentsOf: file) == data)
             #expect(controls.storage === storage)
             #expect(controls.pinnedRepositoryID == 7)
@@ -264,15 +288,15 @@ struct HostSettingsTests {
             #expect(!activated)
         }
         try settings.prepareVM(.existing(directory: initial.path))
-        try await waitForObservation { settings.vmSetup?.notice != nil }
-        #expect(settings.vmSetup?.notice == "This image is already attached. Verification was not repeated.")
-        #expect(settings.vmSetup?.error == nil)
+        try await waitForObservation { settings.vmSetup?.isRunning != true }
+        let notice = "This image is already attached. Verification was not repeated."
+        #expect(settings.vmSetup?.phase == .attached(notice: notice))
         #expect(try Data(contentsOf: file) == data)
         #expect(!activated)
         let report = HostSettingsReport(settings)
         #expect(report.vmSetup == nil)
         #expect(report.vmSetupWarning == nil)
-        #expect(report.vmReplacement?.notice == settings.vmSetup?.notice)
+        #expect(report.vmReplacement == settings.vmSetup)
         struct LegacyVMReport: Decodable {
             let vmSetup: VMSetupStatus?
             let maximumVMCount: Int?
@@ -282,14 +306,13 @@ struct HostSettingsTests {
         #expect(legacy.maximumVMCount == 2)
         let output = try JSONEncoder().encode(HostControl.Status.Output(report))
         let json = try #require(try JSONSerialization.jsonObject(with: output) as? [String: Any])
-        #expect((json["vmSetup"] as? [String: Any])?["notice"] as? String == settings.vmSetup?.notice)
+        #expect((json["vmSetup"] as? [String: Any])?["notice"] as? String == notice)
         try FileManager.default.moveItem(at: initial, to: root.appending(path: "MovedOldImage"))
         try FileManager.default.createDirectory(at: initial, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let marker = initial.appending(path: "keep")
         try Data([2]).write(to: marker)
         try settings.prepareVM(.existing(directory: initial.path))
-        try await waitForObservation { settings.vmSetup?.error != nil }
-        #expect(settings.vmSetup?.notice == nil)
+        try await waitForSetupFailure(settings)
         #expect(try Data(contentsOf: marker) == Data([2]))
         #expect(try Data(contentsOf: file) == data)
         try await native.withDescriptor { _ in }
@@ -2038,14 +2061,14 @@ struct HostSettingsTests {
         let report = HostSettingsReport(host)
         #expect(report.runnerUnavailableReason == host.storageError)
 
-        host.vmSetup = VMSetupStatus(error: "Could not verify the image.")
+        host.vmSetup = VMSetupStatus(phase: .failed("Could not verify the image."))
         #expect(HostSettingsReport(host).vmSetupWarning == nil)
-        #expect(HostSettingsReport(host).vmSetup?.error == "Could not verify the image.")
+        #expect(HostSettingsReport(host).vmSetup?.phase == .failed("Could not verify the image."))
         try await base.configureHosted(.init(vmCount: 1))
         await host.refreshPoolStatus()
         let vmOnly = HostSettingsReport(host)
         #expect(vmOnly.vmSetupWarning == "Set Concurrent VMs to Off and save before setting up a new image.")
-        #expect(vmOnly.vmSetup?.error == "Could not verify the image.")
+        #expect(vmOnly.vmSetup?.phase == .failed("Could not verify the image."))
         #expect(vmOnly.poolStatus?.configuration.vmCount == 1)
     }
 
