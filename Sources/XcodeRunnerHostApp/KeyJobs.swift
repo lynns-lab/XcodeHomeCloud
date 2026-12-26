@@ -84,7 +84,7 @@ final class KeyJobs {
 
     private var jobs: [UUID: Job] = [:]
     var activeCount: Int { jobs.count }
-    var preparationCount: Int { requests.values.count { $0.preparation != nil } }
+    var pendingRequestCount: Int { requests.values.count { $0.result == nil } }
 
     func statuses(for client: UUID?) -> [KeyJobStatus] {
         jobs.values.filter { $0.client == client || $0.client == nil }.map {

@@ -20,10 +20,12 @@ struct HostSettingsBridgeTests {
         try await settings.pool.configure(maximumConcurrentJobs: 1)
         let (server, bridge) = serve(settings)
         defer { server.stop() }
-        guard case .updatePause(let firstPause) = try await bridge.request(.pauseForUpdate) else {
+        let vm = PublicRunnerControls(installation: settings.installation)
+        let updateID = UUID()
+        guard case .updatePause(let firstPause) = try await bridge.request(.pauseForUpdate(updateID)) else {
             throw HostLinkError.unexpectedReply
         }
-        #expect(firstPause == true)
+        #expect(firstPause == .acquired)
         let waiter = try await settings.pool.enqueue(requestedAt: .now)
         defer { try? waiter.withdraw() }
         guard case .updateStatus(let waiting) = try await bridge.request(.getUpdateStatus) else {
@@ -31,15 +33,22 @@ struct HostSettingsBridgeTests {
         }
         #expect(waiting.ready)
         #expect(waiting.hostState == "Running")
-        guard case .updatePause(let changed) = try await bridge.request(.pauseForUpdate) else {
+        guard case .updatePause(let changed) = try await bridge.request(.pauseForUpdate(updateID)) else {
             throw HostLinkError.unexpectedReply
         }
-        #expect(changed == false)
+        #expect(changed == .acquired)
         let descriptor = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(descriptor >= 0)
         defer { close(descriptor) }
         #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
         #expect(try settings.isUpdatingHost())
+        settings.setPaused(false)
+        #expect(settings.isPaused)
+        #expect(throws: PublicRunnerControls.Paused.self) { try vm.checkAdmission() }
+        do {
+            _ = try await settings.simulatorRuntimes.answer(.install(.init(platform: .iOS, version: "26.5")), settings: settings)
+            Issue.record("A runtime installation started during handoff")
+        } catch HostAvailability.busy { }
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
         let busy = Mutex(false)
         try await settings.dispatch(operation, from: UUID(), includingManagedMacs: true, allowRuntimeDownload: false,
@@ -54,6 +63,13 @@ struct HostSettingsBridgeTests {
         #expect(flock(descriptor, LOCK_UN) == 0)
         #expect(try !settings.isUpdatingHost())
         #expect(settings.isPaused)
+        _ = try await bridge.request(.setPaused(true))
+        _ = try await bridge.request(.finishUpdate(updateID))
+        #expect(settings.isPaused)
+        #expect(try settings.installation.updatePauseID() == nil)
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(updateID)) }
+        _ = try await bridge.request(.setPaused(false))
+        #expect(!settings.isPaused)
     }
 
     @Test func updateReadinessProtectsManagedRunnerTransfersAndExecutionLeases() async throws {
@@ -82,6 +98,31 @@ struct HostSettingsBridgeTests {
         #expect(try await settings.updateStatus().pending["routedRuns"] == 1)
         settings.operations.history.record(.operation(.finished(cleanupWarning: nil)), for: run.id)
         #expect(try await settings.updateStatus().pending["routedRuns"] == 0)
+        let image = root.appending(path: "Image")
+        try FileManager.default.createDirectory(at: image, withIntermediateDirectories: true)
+        for name in ["HardwareModel", "MachineID", "AuxiliaryStorage", "System.asif", "Cache.asif"] {
+            try Data(name.utf8).write(to: image.appending(path: name))
+        }
+        let storage = try VMStorage(initial: image, record: root.appending(path: "vm-storage.json"))
+        let controls = PublicRunnerControls(installation: settings.installation, storage: storage)
+        settings.vmControls = controls
+        try storage.request(root.appending(path: "Moved image").path)
+        #expect(try await settings.updateStatus().pending["vmStorageMove"] == 1)
+        await storage.moveIfNeeded { _, _ in
+            let copying = try await settings.updateStatus()
+            #expect(copying.pending["vmWorkers"] == 0)
+            #expect(copying.pending["vmStorageMove"] == 1)
+            #expect(!copying.ready)
+        }
+        #expect(storage.status(volumes: nil).error == nil)
+        #expect(try await settings.updateStatus().pending["vmStorageMove"] == 0)
+        let handoff = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(handoff >= 0)
+        defer { close(handoff) }
+        #expect(flock(handoff, LOCK_EX | LOCK_NB) == 0)
+        await controls.apply(.init(id: UUID(), operation: .saveStorage(directory: root.appending(path: "Another image").path)))
+        #expect(controls.receipt?.error != nil)
+        #expect(storage.pending == nil)
     }
 
     @Test func updateReportsCleanupThatCannotFinishWithoutIntervention() async throws {

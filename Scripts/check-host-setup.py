@@ -85,14 +85,14 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
             host = home / "Library/Application Support/XcodeRunnerKit.noindex"
             installed = home / "Applications/XcodeHomeRunner.app"
             source = root / "input/XcodeHomeRunner.app"
-            for app, text in ((source, "old" if scenario == "current" else "new"), (installed, "old")):
+            for app, text in ((source, "old" if scenario in ("current", "recover") else "new"), (installed, "old")):
                 (app / "Contents/Helpers").mkdir(parents=True)
                 (app / "Contents/Helpers/xcode-runner").write_text(text)
                 setup = app / "Contents/Resources/HostSetup"
@@ -108,25 +108,29 @@ def check_host_update():
             stage = installed.parent / ".runner-host.fixture/XcodeHomeRunner.app"
             identity = {"protocolVersion": 76, "executableIdentity": "new", "workflowEngine": "engine"}
             old_identity = {**identity, "executableIdentity": "old"}
-            if scenario == "current":
+            if scenario in ("current", "recover"):
                 identity = old_identity
             paused = scenario == "paused"
             events = []
+            recovered = False
+            tokens = []
 
             def read(command):
-                if command[-1] == "--pause-for-update":
+                if "--pause-for-update" in command:
+                    tokens.append(command[-1])
                     if scenario == "outbound" and "outbound waited" not in events:
                         events.append("outbound waited")
-                        return None
-                    if not paused:
-                        events.append(("pause", True))
-                    return not paused
+                        return "waiting"
+                    events.append(("pause", True))
+                    if scenario == "pauseReplyLost":
+                        raise InterruptedError("Pause reply lost")
+                    return "acquired"
                 if command[2:4] == ["storage", "status"]:
                     return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
                 if command[-1] == "--identity":
                     return identity
                 assert command[-1] == "--status", command
-                return {"identity": old_identity, "paused": paused}
+                return {"identity": old_identity, "paused": paused, **({"updatePauseID": "stale"} if scenario == "recover" and not recovered else {})}
 
             def stage_app(command, **kwargs):
                 nonlocal paused
@@ -137,23 +141,36 @@ def check_host_update():
                 if scenario == "stage":
                     raise subprocess.CalledProcessError(1, command)
                 shutil.copytree(source, stage)
+                if scenario == "sourceRemoved":
+                    shutil.rmtree(source)
                 return str(stage) + "\n"
 
             def pause(tool, value):
+                nonlocal recovered
+                if not value:
+                    recovered = True
                 events.append(("pause", value))
+
+            def finish(tool, token):
+                if scenario == "outputAndPauseRelease":
+                    raise OSError("pause release failed")
+                assert token == (tokens[-1] if tokens else "stale")
+                pause(tool, False)
 
             def handoff(tool, root):
                 assert stage.exists()
                 assert paused or events[-1] == ("pause", True)
                 events.append("handoff")
                 if scenario == "outboundDuringDrain" and events.count("handoff") == 1:
-                    raise receiver["OutboundSubmission"]()
+                    raise receiver["ExecutionDependency"]()
                 if scenario == "cleanup":
                     raise ValueError("Cleanup requires a restart")
                 return object()
 
             def run(command, **kwargs):
                 if command[0] == "/bin/bash":
+                    assert Path(command[1]) == stage / "Contents/Resources/HostSetup/install-runner-host.sh"
+                    assert Path(command[1]).exists()
                     assert events[-1] == "handoff"
                     events.append("install")
                     previous = installed.with_name("XcodeHomeRunner.previous.app")
@@ -183,8 +200,13 @@ def check_host_update():
                 events.append("healthy")
                 return {}
 
+            def output(*args, **kwargs):
+                if scenario in ("output", "outputAndPauseRelease") and args[0].startswith("Updated the running host"):
+                    raise BrokenPipeError("status output failed")
+                print(*args, **kwargs)
+
             with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
-                "signature": lambda *args: "TEAM", "read_json": read, "set_paused": pause,
+                "signature": lambda *args: "TEAM", "read_json": read, "finish_update": finish, "print": output,
                 "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
             }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
                 failure = None
@@ -192,21 +214,28 @@ def check_host_update():
                     update(source)
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
-            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain")), (scenario, failure)
-            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if failure is None and scenario != "current" else "old")
+            assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
+            assert (installed / "Contents/Helpers/xcode-runner").read_text() == ("new" if scenario in ("output", "outputAndPauseRelease") or failure is None and scenario not in ("current", "recover") else "old")
             assert not stage.parent.exists(), (scenario, events)
             if scenario == "stage":
                 assert events == ["stage"]
             elif scenario == "current":
                 assert events == []
-            elif scenario == "cleanup":
+            elif scenario == "recover":
+                assert events == ["healthy", ("pause", False)]
+            elif scenario in ("output", "outputAndPauseRelease"):
+                assert "bootstrap" not in events
+                if scenario == "outputAndPauseRelease":
+                    assert "status output failed" in str(failure) and "pause release failed" in str(failure)
+                    assert ("pause", False) not in events
+                else:
+                    assert events[-2:] == [("pause", False), "released"]
+            elif scenario in ("cleanup", "pauseReplyLost"):
                 assert "install" not in events
                 assert events[-2:] == [("pause", False), "released"]
             else:
                 assert events.index("stage") < events.index("handoff") < events.index("install")
-                if paused:
-                    assert not any(isinstance(event, tuple) and event[0] == "pause" for event in events)
-                elif scenario == "rollback":
+                if scenario == "rollback":
                     assert ("pause", False) not in events
                     assert "Restoring the previous host also failed" in str(failure)
                 else:
@@ -233,7 +262,7 @@ def check_host_update():
                 else:
                     assert not locked
             sampled.append((ready, locked))
-            return {"ready": ready, "paused": True, "pending": {"vmWorkers": int(not ready)}}
+            return {"readiness": "ready" if ready else "draining", "paused": True, "pending": {"vmWorkers": int(not ready)}}
         def after_busy(_):
             with (root / "host-update-handoff.lock").open("a+b") as other:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -253,6 +282,14 @@ def check_host_update():
             assert "storage" in str(error)
         else:
             raise AssertionError("The updater accepted an unprepared host")
+
+    with patch.dict(health.__globals__, read_json=lambda _: (_ for _ in ()).throw(InterruptedError("interrupted"))):
+        try:
+            health("unused", {}, timeout=0)
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError("A startup interrupt was swallowed")
 
     verify = receiver["signature"]
     with tempfile.TemporaryDirectory() as temporary:

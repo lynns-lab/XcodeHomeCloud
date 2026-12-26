@@ -320,7 +320,6 @@ extension HostSettingsModel {
 
     func runArchive(_ job: ArchiveJob, slot: ArchiveSlot, source: URL, result: URL,
                     xcodebuild: String = "/usr/bin/xcodebuild") async throws {
-        guard !isPaused else { throw HostSettingsError("Runner unavailable.") }
         try await operations.withArchiveWorkspace { root, lease in
             do {
                 try await slot.reservation.withDescriptor { descriptor in

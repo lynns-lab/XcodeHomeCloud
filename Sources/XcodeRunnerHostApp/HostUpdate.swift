@@ -34,6 +34,17 @@ extension HostSettingsModel {
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus() async throws -> HostUpdateStatus {
         let pools = try await pool.workloadStatuses()
+        let vmStorage = vmControls?.storage
+        if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
+            throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
+        }
+        let updatePauseID = try installation.updatePauseID()
+        let restoredLocalAssignments = github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
+        if isPaused, updatePauseID == nil, restoredLocalAssignments,
+           pools.values.allSatisfy({ $0.activeJobCount == 0 }), (vmControls?.activeGuestWorkers ?? 0) == 0,
+           (vmControls?.pendingFinishReports ?? 0) == 0, nativeFinishReports == 0 {
+            throw HostSettingsError("Restored local GitHub assignments need reconciliation. Resume this Mac so it can retire its previous runner slots before updating.")
+        }
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         var work = InterruptedWork()
         let report = activeRuns
@@ -43,6 +54,7 @@ extension HostSettingsModel {
             "nativeJobs": pools.values.reduce(0) { $0 + $1.activeJobCount },
             "githubReservations": github.reservations.count,
             "githubAssignments": github.jobQueues.reduce(0) { $0 + $1.activeAssignmentCount },
+            "restoredLocalAssignments": restoredLocalAssignments ? 1 : 0,
             "nativeFinishReports": nativeFinishReports,
             "clientOperations": operations.activeOperations,
             "outboundSubmissions": management.outboundSubmissionsForUpdate,
@@ -52,12 +64,21 @@ extension HostSettingsModel {
             "routedRuns": work.runs + work.transfers,
             "archives": work.archives + work.uploads + archivesFromCoordinator + distribution.preparingArchiveCount(),
             "signingRequests": signingRequests,
-            "authorizations": keyJobs.activeCount + keyJobs.preparationCount,
+            "authorizations": keyJobs.activeCount + keyJobs.pendingRequestCount,
             "vmWorkers": vmControls?.activeGuestWorkers ?? 0,
             "vmFinishReports": vmControls?.pendingFinishReports ?? 0,
             "vmSetup": vmSetup?.isRunning == true ? 1 : 0,
+            "vmStorageMove": vmStorage?.pending != nil || vmStorage?.isCopying == true ? 1 : 0,
+            "runtimeInstallations": simulatorRuntimes.activeCount,
         ]
-        return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending, hostState: hostState.rawValue)
+        let readiness: HostUpdateReadiness = updateNeedsExecution ? .waitingForExecution
+            : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining
+        return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending, hostState: hostState.rawValue, updatePauseID: updatePauseID, readiness: readiness)
+    }
+
+    var updateNeedsExecution: Bool {
+        management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
+            github.jobQueues.contains { $0.hasRestoredAssignments(on: management.hostID) }
     }
 
     /// Both the old and replacement service observe the receiver's kernel-held handoff.

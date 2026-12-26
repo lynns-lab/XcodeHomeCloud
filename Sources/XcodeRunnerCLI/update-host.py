@@ -1,6 +1,7 @@
 """Install an administrator-selected signed app without accepting work on a server."""
 import base64
 from contextlib import contextmanager
+from enum import Enum
 import fcntl
 import json
 import os
@@ -13,9 +14,28 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 IDENTIFIER = "lynnpd.xcodehomerunner"
+
+
+class UpdatePhase(Enum):
+    PREPARED = "prepared"
+    INSTALLING = "installing"
+    VERIFYING = "verifying"
+    VERIFIED = "verified"
+    RESTORING = "restoring"
+    RESTORED = "restored"
+    RECOVERY_REQUIRED = "recoveryRequired"
+
+    @property
+    def requires_rollback(self):
+        return self in (self.INSTALLING, self.VERIFYING)
+
+    @property
+    def may_release_pause(self):
+        return self in (self.PREPARED, self.VERIFIED, self.RESTORED)
 
 
 def cli(app):
@@ -44,10 +64,8 @@ def signature(app, expected_team=None):
     return team
 
 
-def set_paused(tool, value):
-    report = read_json([tool, "host", "settings", "update", json.dumps({"scope": "paused", "paused": value})])
-    if report.get("errors"):
-        raise ValueError(" ".join(report["errors"]))
+def finish_update(tool, update_id):
+    read_json([tool, "host", "update", "--finish-update", "--update-id", update_id])
 
 
 def release(hold):
@@ -55,7 +73,7 @@ def release(hold):
         hold.close()
 
 
-class OutboundSubmission(Exception):
+class ExecutionDependency(Exception):
     pass
 
 
@@ -66,15 +84,15 @@ def wait_for_handoff(tool, root):
         status = read_json([tool, "host", "update", "--status"])
         if not status["paused"]:
             raise ValueError("This Mac was resumed while the update was waiting; retry the update.")
-        if status["pending"].get("outboundSubmissions", 0):
-            raise OutboundSubmission()
-        if status["ready"]:
+        if status["readiness"] == "waitingForExecution":
+            raise ExecutionDependency()
+        if status["readiness"] == "ready":
             hold = (root / "host-update-handoff.lock").open("a+b")
             try:
                 os.fchmod(hold.fileno(), 0o600)
                 fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 status = read_json([tool, "host", "update", "--status"])
-                if status["ready"]:
+                if status["readiness"] == "ready":
                     return hold
             except BaseException:
                 release(hold)
@@ -101,6 +119,8 @@ def wait_for_host(tool, expected, timeout=60):
             if status["hostState"] != "Running":
                 raise ValueError("The selected host has not finished startup: " + status["hostState"])
             return status
+        except InterruptedError:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failure = error
         if time.monotonic() >= deadline:
@@ -153,6 +173,10 @@ def update(source):
         current = read_json([tool, "host", "update", "--status"])
         if current["identity"]["protocolVersion"] != identity["protocolVersion"]:
             raise ValueError("Update the host with the existing rollout procedure before changing its protocol.")
+        if current.get("updatePauseID"):
+            wait_for_host(tool, current["identity"])
+            finish_update(tool, current["updatePauseID"])
+            current = read_json([tool, "host", "update", "--status"])
         if current["identity"] == identity:
             print("The selected signed app is already running; execution was not paused.", flush=True)
             return
@@ -161,12 +185,14 @@ def update(source):
             raise ValueError("Install the workflow engine matching the candidate before updating the host.")
         setup = source / "Contents/Resources/HostSetup"
         installer = setup / "install-runner-host.sh"
-        stop_script = (setup / "stop-runner-service.py").read_text()
         with staged_app(installer, source) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
                 raise ValueError("The staged app changed during preparation.")
+            setup = stage / "Contents/Resources/HostSetup"
+            installer = setup / "install-runner-host.sh"
+            stop_script = (setup / "stop-runner-service.py").read_text()
             previous = applications / "XcodeHomeRunner.previous.app"
             domain = f"gui/{os.getuid()}"
             plist = Path.home() / f"Library/LaunchAgents/{IDENTIFIER}.plist"
@@ -177,39 +203,42 @@ def update(source):
             old_link = os.readlink(link)
             old_inode = installed.stat().st_ino
             hold = None
-            started = False
-            healthy = True
-            changed_pause = False
+            phase = UpdatePhase.PREPARED
+            update_id = str(uuid.uuid4())
+            failure = None
             try:
                 print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
                 waiting_submissions = False
                 while True:
-                    changed_pause = read_json([staged_tool, "host", "update", "--pause-for-update"])
-                    if changed_pause is None:
+                    acquired = read_json([staged_tool, "host", "update", "--pause-for-update", "--update-id", update_id])
+                    if acquired == "waiting":
                         if not waiting_submissions:
-                            print("Waiting for jobs submitted from this Mac's host window…", flush=True)
+                            print("Waiting for window submissions and signing authorizations that need this Mac…", flush=True)
                             waiting_submissions = True
                         time.sleep(0.25)
                         continue
+                    if acquired != "acquired":
+                        raise ValueError("The host returned an unknown update pause result.")
                     waiting_submissions = False
                     try:
                         hold = wait_for_handoff(staged_tool, root)
                         break
-                    except OutboundSubmission:
-                        if changed_pause:
-                            set_paused(staged_tool, False)
-                            changed_pause = False
+                    except ExecutionDependency:
+                        finish_update(staged_tool, update_id)
+                        update_id = str(uuid.uuid4())
                         # Local submissions need execution available in order to finish.
                         time.sleep(0.25)
                 # The handoff lock prevents transfers in both the old and replacement service.
-                started = True
-                healthy = False
+                phase = UpdatePhase.INSTALLING
                 subprocess.run(["/bin/bash", installer, "--install-staged", stage], check=True)
+                phase = UpdatePhase.VERIFYING
                 wait_for_host(cli(installed), identity)
-                healthy = True
+                phase = UpdatePhase.VERIFIED
                 print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
             except BaseException as error:
-                if started:
+                failure = error
+                if phase.requires_rollback:
+                    phase = UpdatePhase.RESTORING
                     try:
                         subprocess.run(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
                                         "--ownership-lock", str(root / "runner-host.lock")], check=True)
@@ -231,8 +260,9 @@ def update(source):
                             result = subprocess.run(bootstrap)
                         result.check_returncode()
                         wait_for_host(cli(installed), current["identity"])
-                        healthy = True
+                        phase = UpdatePhase.RESTORED
                     except BaseException as rollback:
+                        phase = UpdatePhase.RECOVERY_REQUIRED
                         raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
                                            f"The host remains paused; inspect {installed} and {previous}.") from error
                     raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
@@ -240,8 +270,13 @@ def update(source):
             finally:
                 try:
                     # Keep the handoff until the old or verified new service has its prior pause state.
-                    if healthy and changed_pause:
-                        set_paused(cli(installed), False)
+                    if phase.may_release_pause:
+                        try:
+                            finish_update(cli(installed), update_id)
+                        except BaseException as restoration:
+                            original = f"Host update failed: {failure}. " if failure is not None else ""
+                            raise RuntimeError(original + f"Could not release update pause {update_id}: {restoration}. "
+                                               "Re-run host update with the same selected app to recover its update pause.") from restoration
                 finally:
                     release(hold)
 

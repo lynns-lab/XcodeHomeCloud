@@ -51,7 +51,8 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case updateRunnerLabels([String])
     case setPaused(Bool)
     case getUpdateStatus
-    case pauseForUpdate
+    case pauseForUpdate(UUID)
+    case finishUpdate(UUID)
 }
 
 package enum HostSettingsBridgeResponse: Codable, Sendable {
@@ -61,7 +62,7 @@ package enum HostSettingsBridgeResponse: Codable, Sendable {
     case cleanupFailed(String)
     case vmCapacity(Int)
     case updateStatus(HostUpdateStatus)
-    case updatePause(changed: Bool?)
+    case updatePause(HostUpdatePause)
 }
 
 /// The local updater compares this with the candidate app before stopping the service.
@@ -83,28 +84,45 @@ package struct HostUpdateIdentity: Codable, Sendable, Equatable {
     }
 }
 
+package enum HostUpdatePause: String, Codable, Sendable {
+    case waiting
+    case acquired
+}
+
+package enum HostUpdateReadiness: String, Codable, Sendable {
+    case waitingForExecution
+    case draining
+    case ready
+}
+
 /// A fresh local sample. Queued submissions do not prevent an update.
 package struct HostUpdateStatus: Codable, Sendable {
     package let identity: HostUpdateIdentity
     package let paused: Bool
     package let pending: [String: Int]
     package let hostState: String
-    package var ready: Bool { paused && pending.values.allSatisfy { $0 == 0 } }
+    package let updatePauseID: UUID?
+    package let readiness: HostUpdateReadiness
+    package var ready: Bool { readiness == .ready }
 
-    package init(identity: HostUpdateIdentity, paused: Bool, pending: [String: Int], hostState: String) {
+    package init(identity: HostUpdateIdentity, paused: Bool, pending: [String: Int], hostState: String, updatePauseID: UUID?, readiness: HostUpdateReadiness) {
         self.identity = identity
         self.paused = paused
         self.pending = pending
         self.hostState = hostState
+        self.updatePauseID = updatePauseID
+        self.readiness = readiness
     }
 
-    private enum CodingKeys: String, CodingKey { case identity, paused, pending, ready, hostState }
+    private enum CodingKeys: String, CodingKey { case identity, paused, pending, ready, hostState, updatePauseID, readiness }
     package init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         identity = try container.decode(HostUpdateIdentity.self, forKey: .identity)
         paused = try container.decode(Bool.self, forKey: .paused)
         pending = try container.decode([String: Int].self, forKey: .pending)
         hostState = try container.decode(String.self, forKey: .hostState)
+        updatePauseID = try container.decodeIfPresent(UUID.self, forKey: .updatePauseID)
+        readiness = try container.decode(HostUpdateReadiness.self, forKey: .readiness)
     }
     package func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -112,6 +130,8 @@ package struct HostUpdateStatus: Codable, Sendable {
         try container.encode(paused, forKey: .paused)
         try container.encode(pending, forKey: .pending)
         try container.encode(hostState, forKey: .hostState)
+        try container.encodeIfPresent(updatePauseID, forKey: .updatePauseID)
+        try container.encode(readiness, forKey: .readiness)
         try container.encode(ready, forKey: .ready)
     }
 }

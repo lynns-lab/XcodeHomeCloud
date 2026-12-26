@@ -599,6 +599,7 @@ final class HostSettingsModel {
     var runsFromCoordinator: [UUID: HostRun] = [:]
     var archivesFromCoordinator = 0
     let repositoryStore: (Int) -> any SecretStore
+    @ObservationIgnored private var finishedHostUpdates: Set<UUID> = []
     @ObservationIgnored var nativeFinishReports = 0
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
@@ -1029,12 +1030,20 @@ final class HostSettingsModel {
         }
     }
 
-    /// Returns nil while this process still owns a window submission; otherwise reports whether it changed the pause.
-    func pauseForUpdate() throws -> Bool? {
-        guard management.outboundSubmissionsForUpdate == 0 else { return nil }
-        guard !isPaused else { return false }
-        try savePaused(true, requester: nil, source: "hostUpdate")
-        return true
+    /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
+    func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
+        guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
+        guard !updateNeedsExecution else { return .waiting }
+        try installation.pauseForUpdate(id)
+        refreshPause()
+        return .acquired
+    }
+
+    func finishUpdate(_ id: UUID) throws {
+        // A disconnected XPC client may still have an acquisition task queued on this actor.
+        finishedHostUpdates.insert(id)
+        try installation.finishUpdate(id)
+        refreshPause()
     }
 
     /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops
@@ -1048,7 +1057,7 @@ final class HostSettingsModel {
         }
         do {
             try installation.savePaused(isPaused)
-            self.isPaused = isPaused
+            self.isPaused = installation.isPaused()
             saved = true
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")

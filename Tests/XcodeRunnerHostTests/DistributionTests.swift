@@ -589,8 +589,9 @@ struct DistributionTests {
         try #require(guest != nil)
         _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
                                                       mac: mac, endpoint: endpoint) {
-            // The runner must accept before waiting for the VM to finish closing its sessions.
+            // An already accepted archive keeps its execution lease when this Mac pauses.
             #expect(guest != nil)
+            runner.setPaused(true)
             guest = nil
         }
         #expect(guest == nil)

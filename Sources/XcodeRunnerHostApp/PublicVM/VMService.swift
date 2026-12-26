@@ -96,6 +96,7 @@ final class PublicRunnerControls {
                 guard let storage else { throw HostSettingsError("VM settings are unavailable.") }
                 try storage.setVMCount(count)
             case .saveStorage(let path):
+                guard try !installation.isUpdatingHost() else { throw HostAvailability.busy }
                 guard let storage else { throw HostSettingsError("VM storage is unavailable.") }
                 try storage.request(path)
             }
@@ -130,6 +131,7 @@ final class PublicRunnerControls {
 
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
+        if try installation.isUpdatingHost() { throw Paused() }
         if shouldDrain || waitingForMemory || slot > vmCount { throw Paused() }
         // A saved reduction takes effect even while the service is cleaning up retired Simulators.
         if let host, slot > (try host.pool.configuration()?.vmCount ?? 0) { throw Paused() }

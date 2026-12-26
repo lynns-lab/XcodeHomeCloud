@@ -561,7 +561,7 @@ extension NativeReport {
     }
 
     func claim(_ id: Int, on host: HostSettingsModel) async throws -> RunnerTarget {
-        guard let folder = folders[id], !host.isPaused,
+        guard try !host.isUpdatingHost(), let folder = folders[id], !host.isPaused,
               let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
         try Task.checkCancellation()
         let directory = folder.directory
@@ -571,7 +571,7 @@ extension NativeReport {
             try Task.checkCancellation()
             guard mounted.volumeUUID == host.macOSStorage?.volumeUUID else { throw CancellationError() }
         }
-        guard !host.isPaused, host.xcodeStorageAccess.allowsGitHubJobs(offer.workload),
+        guard try !host.isUpdatingHost(), !host.isPaused, host.xcodeStorageAccess.allowsGitHubJobs(offer.workload),
               try directory.jobRegistration() == folder.registration,
               !host.github.reservations.contains(directory.url) else { throw CancellationError() }
         try host.github.reservations.begin(directory, installation: host.installation)
