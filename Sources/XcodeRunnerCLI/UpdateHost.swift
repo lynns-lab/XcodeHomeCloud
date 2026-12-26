@@ -86,11 +86,11 @@ extension Host {
                 return
             }
             let verification = try JSONEncoder().encode(["verify", app.path]).base64EncodedString()
-            let checked = try await HostTransfer.run("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, verification])
+            let checked = try await HostTransfer.run("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, verification], interrupts: cancellation.subscribe())
             try cancellation.check()
             guard checked == 0 else { throw HostSettingsError("Candidate verification exited with status \(checked).") }
             // The complete archive is ready before any destination stops executing jobs.
-            let archive = try await HostTransfer.archive(of: app)
+            let archive = try await HostTransfer.archive(of: app, interrupts: cancellation.subscribe())
             let archiveBytes = try archive.seekToEnd()
             try cancellation.check()
             for (index, destination) in destinations.enumerated() {

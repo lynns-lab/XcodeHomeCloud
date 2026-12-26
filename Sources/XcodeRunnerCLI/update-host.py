@@ -325,14 +325,13 @@ def restore_file(path, contents):
         path.unlink(missing_ok=True)
     else:
         data, mode = contents
-        descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".host-update-")
-        try:
-            with os.fdopen(descriptor, "wb") as file:
-                file.write(data)
+        # The installer writes existing plists in place. Keep their ownership, ACLs and hard links too.
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, mode)
+        with os.fdopen(descriptor, "wb") as file:
+            if os.fstat(file.fileno()).st_mode & 0o777 != mode:
                 os.fchmod(file.fileno(), mode)
-            os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+            file.write(data)
+            file.truncate()
 
 
 def candidate_recovery_location(paths, inode):
@@ -450,8 +449,10 @@ def update(source, connection=None):
             awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
             awake_service = f"{domain}/dev.lynnswap.XcodeRunnerKit.awake"
             awake_was_loaded = agent_loaded(awake_service)
-            saved_files = {plist: rollback_agent(plist, installed),
-                           awake_plist: (awake_plist.read_bytes(), awake_plist.stat().st_mode & 0o777) if awake_plist.exists() else None}
+            rollback_plist = plist.resolve()
+            rollback_awake_plist = awake_plist.resolve()
+            saved_files = {rollback_plist: rollback_agent(rollback_plist, installed),
+                           rollback_awake_plist: (rollback_awake_plist.read_bytes(), rollback_awake_plist.stat().st_mode & 0o777) if rollback_awake_plist.exists() else None}
             link = root / "bin/xcode-runner"
             old_link = os.readlink(link)
             old_inode = installed.stat().st_ino

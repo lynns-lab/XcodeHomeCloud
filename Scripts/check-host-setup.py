@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch", "hostPlistMissing", "hostPlistInvalid", "hostPlistOtherService", "hostPlistExecutable", "hostPlistArguments", "hostPlistMachService", "hostPlistSymlink", "hostPlistProgramKey", "hostPlistMachDictionary", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -136,6 +136,20 @@ def check_host_update():
                 plist.write_bytes(b"<plist><dict>")
             elif scenario == "hostPlistOtherService":
                 plist.write_bytes(plistlib.dumps({"Label": "another.service"}))
+            awake_plist = plist.with_name("dev.lynnswap.XcodeRunnerKit.awake.plist")
+            managed_plist = root / "Managed host.plist"
+            managed_awake = root / "Managed awake.plist"
+            old_awake = plistlib.dumps({"Label": "dev.lynnswap.XcodeRunnerKit.awake",
+                "ProgramArguments": ["/usr/bin/caffeinate", "-i", "-s"]})
+            if scenario == "hostPlistSymlinkRollback":
+                plist.rename(managed_plist)
+                plist.symlink_to(managed_plist)
+            elif scenario == "hostPlistHardLinkRollback":
+                os.link(plist, managed_plist)
+            elif scenario in ("awakePlistSymlinkRollback", "awakePlistDanglingRollback"):
+                if scenario == "awakePlistSymlinkRollback":
+                    managed_awake.write_bytes(old_awake)
+                awake_plist.symlink_to(managed_awake)
             stage = installed.parent / ".runner-host.fixture/XcodeHomeRunner.app"
             identity = {"protocolVersion": 76, "executableIdentity": "new", "workflowEngine": "engine"}
             old_identity = {**identity, "executableIdentity": "old"}
@@ -225,6 +239,7 @@ def check_host_update():
                     os.replace(installed, previous)
                     os.replace(stage, installed)
                     plist.write_bytes(b"new plist")
+                    awake_plist.write_bytes(b"new awake plist")
                     if scenario == "install":
                         raise subprocess.CalledProcessError(1, command)
                     if scenario == "interrupted":
@@ -246,7 +261,7 @@ def check_host_update():
                 return subprocess.CompletedProcess(command, 0)
 
             def healthy(tool, expected, **kwargs):
-                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded"):
+                if expected == identity and scenario in ("health", "rollback", "bootstrapRetry", "currentUnhealthy", "rollbackInterrupted", "awakeInitiallyLoaded", "hostPlistSymlinkRollback", "awakePlistSymlinkRollback", "hostPlistHardLinkRollback", "awakePlistDanglingRollback"):
                     raise ValueError("startup failed")
                 assert Path(tool).read_text() == expected["executableIdentity"]
                 events.append("healthy")
@@ -325,6 +340,14 @@ def check_host_update():
                     assert "bootstrap" in events
                     if scenario != "rollback":
                         assert "previous host was restored" in str(failure)
+            if scenario == "hostPlistSymlinkRollback":
+                assert plist.is_symlink() and managed_plist.read_bytes() == old_plist
+            elif scenario == "hostPlistHardLinkRollback":
+                assert plist.samefile(managed_plist) and managed_plist.read_bytes() == old_plist
+            elif scenario == "awakePlistSymlinkRollback":
+                assert awake_plist.is_symlink() and managed_awake.read_bytes() == old_awake
+            elif scenario == "awakePlistDanglingRollback":
+                assert awake_plist.is_symlink() and not managed_awake.exists()
 
     with tempfile.TemporaryDirectory(prefix="Invalid host staging ") as temporary:
         home = Path(temporary)
