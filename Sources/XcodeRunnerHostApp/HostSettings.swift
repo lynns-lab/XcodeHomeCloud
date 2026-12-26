@@ -1549,16 +1549,17 @@ final class HostSettingsModel {
     @ObservationIgnored private var poolReadSequence: UInt64 = 0
     @ObservationIgnored private let poolStatusReader: @Sendable (HostExecutionPool) async throws -> [RunnerWorkload: HostExecutionPool.Status]
     @ObservationIgnored private var poolRead: Task<Void, Never>?
-    @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, sample: UInt64, continuation: AsyncStream<Void>.Continuation)] = [:]
+    @ObservationIgnored private var poolReaders: [UUID: (generation: UInt64, sample: UInt64, continuation: AsyncStream<UInt64>.Continuation)] = [:]
 
-    private func readPoolSnapshot() async {
+    @discardableResult
+    private func readPoolSnapshot() async -> UInt64? {
         let id = UUID()
-        let (events, continuation) = AsyncStream<Void>.makeStream()
+        let (events, continuation) = AsyncStream<UInt64>.makeStream()
         poolReaders[id] = (poolSampleGeneration, poolReadSequence &+ 1, continuation)
         defer { poolReaders[id] = nil }
         startPoolSample()
         var iterator = events.makeAsyncIterator()
-        _ = await iterator.next()
+        return await iterator.next()
     }
 
     private func startPoolSample() {
@@ -1579,7 +1580,7 @@ final class HostSettingsModel {
                 // changes keep capacity refreshing while the same background sampler continues.
                 let completed = poolReaders.filter { $0.value.generation <= generation && $0.value.sample <= sample }
                 for (id, reader) in completed {
-                    reader.continuation.yield(())
+                    reader.continuation.yield(sample)
                     reader.continuation.finish()
                     poolReaders[id] = nil
                 }
@@ -1603,7 +1604,7 @@ final class HostSettingsModel {
         case storage(Task<Void, Never>), pool(Task<Void, Never>)
     }
     @ObservationIgnored private var slotRead: RunnerSlotRead?
-    @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
+    @ObservationIgnored private var slotReaders: [UUID: (sample: UInt64, continuation: AsyncStream<RunnerSlots>.Continuation)] = [:]
 
     var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
 
@@ -1619,7 +1620,7 @@ final class HostSettingsModel {
     func readRunnerSlots() async -> RunnerSlots {
         let id = UUID()
         let (events, continuation) = AsyncStream<RunnerSlots>.makeStream()
-        slotReaders[id] = continuation
+        slotReaders[id] = (poolReadSequence &+ 1, continuation)
         defer { slotReaders[id] = nil }
         startRunnerSlotSample()
         do {
@@ -1646,15 +1647,22 @@ final class HostSettingsModel {
         guard slotRead == nil else { return }
         let storage = startRunnerStorageSample()
         let read = Task {
-            async let pool: Void = readPoolSnapshot()
+            async let pool = readPoolSnapshot()
             await storage.value
             if case .storage(let task) = slotRead { slotRead = .pool(task) }
-            await pool
-            slotRead = nil
-            for reader in slotReaders.values {
-                reader.yield(sampledSlots)
-                reader.finish()
+            var completedSample = await pool
+            // A late reader may arrive after the pool result while storage is still pending.
+            while let sample = completedSample {
+                let ready = slotReaders.filter { $0.value.sample <= sample }
+                for (id, reader) in ready {
+                    reader.continuation.yield(sampledSlots)
+                    reader.continuation.finish()
+                    slotReaders[id] = nil
+                }
+                if slotReaders.isEmpty { break }
+                completedSample = await readPoolSnapshot()
             }
+            slotRead = nil
         }
         slotRead = .storage(read)
     }
