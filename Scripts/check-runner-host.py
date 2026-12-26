@@ -183,6 +183,27 @@ def stop_host(host, runners):
                 if alive(pid): os.kill(pid, signal.SIGTERM)
 
 
+class FixtureShutdownError(RuntimeError):
+    """The service could still own files in this fixture's home."""
+
+
+def stop_launch_agent(target, ownership):
+    failure = sys.exc_info()[1]
+    try:
+        subprocess.run([sys.executable, str(scripts/'stop-runner-service.py'), target,
+                        '--ownership-lock', str(ownership)], check=True)
+    except Exception as error:
+        raise FixtureShutdownError(f'Could not stop fixture {target}: {error}') from (failure if failure is not None else error)
+
+
+def remove_fixture(directory):
+    try:
+        shutil.rmtree(directory)
+    except OSError as error:
+        print(f'Could not remove fixture {directory}: {error}', file=sys.stderr)
+        raise
+
+
 def timeline_records(timeline):
     if not timeline.exists():
         return []
@@ -372,7 +393,7 @@ def check_service(root):
         restarted = json.loads((launched/'pid.json').read_text())
         assert restarted['pid'] != process['pid']
     finally:
-        subprocess.run(['launchctl','bootout',target],check=True)
+        stop_launch_agent(target, host_root/'runner-host.lock')
     wait_for(lambda:not alive(restarted['pid']), 'Runner survived service removal')
     pool_configuration = json.loads((host_root/'Pool/configuration.json').read_text())
     assert pool_configuration['maximumConcurrentJobs'] == 4, 'A new installation did not save the default execution limit'
@@ -917,8 +938,20 @@ def check_storage_change(root):
 def run_check(check):
     if interrupted.is_set():
         return
-    with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as temporary:
-        check(Path(temporary))
+    temporary = Path(tempfile.mkdtemp(prefix='RunnerHost test 日本語 '))
+    try:
+        check(temporary)
+    except FixtureShutdownError:
+        print(f'Retained fixture because service shutdown failed: {temporary}', file=sys.stderr)
+        raise
+    except BaseException:
+        try:
+            remove_fixture(temporary)
+        except OSError:
+            pass  # The cleanup failure was reported; keep the original test failure.
+        raise
+    else:
+        remove_fixture(temporary)
 
 
 # Each probe has its own home, settings, job queue and execution pool.
