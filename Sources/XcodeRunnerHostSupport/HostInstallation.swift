@@ -622,6 +622,28 @@ package struct HostInstallation: Sendable {
         try hostedLocations(environment)?.poolDirectory
     }
 
+    /// Retains an existing submitted operation through its command's lifetime. Stale environment
+    /// values do not grant a new command the execution reservation of a finished workflow.
+    package static func hostedOperationLease(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> FileHandle? {
+        guard let path = environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] else { return nil }
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        var retained = false
+        defer { if !retained { close(descriptor) } }
+        var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard query.l_type == F_RDLCK else { return nil }
+        guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        retained = true
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
     static func hostedLocations(_ environment: [String: String]) throws -> (storageDirectory: URL, hostRoot: URL, poolDirectory: URL, isWorkflow: Bool)? {
         let directory = environment["XCODE_RUNNER_HOST_STORAGE_DIRECTORY"]
         let root = environment["XCODE_RUNNER_HOST_ROOT"]

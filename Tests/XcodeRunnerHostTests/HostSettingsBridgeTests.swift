@@ -8,13 +8,42 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerHostService
 import XcodeRunnerVM
-import XcodeRunnerKit
+@testable import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
 private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, removed, attached }
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func localBuildsKeepExecutionAvailableUntilTheirSlotContextEnds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let updateID = UUID()
+        let result = await RunnerWorkload.macOS.pool(in: settings.pool).respectingHostUpdates(in: settings.installation.hostRoot)
+            .slotOutcome(requestedAt: Date()) { _ in
+            await MainActor.run {
+                Result<Void, any Error> {
+                    #expect(try settings.pauseForUpdate(updateID) == .waiting)
+                    #expect(try settings.installation.updatePauseID() == nil)
+                    // Even if a slot starts between the pause and the next status scan, the updater releases
+                    // that pause through its existing waitingForExecution path before trying again.
+                    try settings.installation.pauseForUpdate(updateID)
+                    #expect(try settings.updateNeedsExecution())
+                    try settings.finishUpdate(updateID)
+                }
+            }
+        }
+        try result.value.get().get()
+        #expect(result.cleanupErrors.isEmpty)
+        let nextUpdate = UUID()
+        #expect(try settings.pauseForUpdate(nextUpdate) == .acquired)
+        try settings.finishUpdate(nextUpdate)
+    }
+
     @Test func anUnreadablePairingStoreCannotLeaveAssignmentsWaiting() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -108,6 +137,21 @@ struct HostSettingsBridgeTests {
         try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
         let jobs = try #require(settings.github.native[.checks])
         try jobs.restore(in: settings.installation.hostRoot)
+        settings.runnerScanError = "Could not scan native runner folders."
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 0, checkJobs: 1))
+        let running = try #require(try await RunnerWorkload.checks.pool(in: settings.pool).reserveAvailableSlot())
+        #expect(try await settings.updateStatus().pending["nativeJobs"] == 1)
+        try await running.withDescriptor { _ in }
+        #expect(try settings.pauseForUpdate(UUID()) == .waiting)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An unreadable local runner inventory left restored registrations waiting indefinitely")
+        } catch {
+            #expect(error.localizedDescription.contains("Local native GitHub assignments"))
+            #expect(error.localizedDescription.contains("Could not scan native runner folders"))
+        }
+        #expect(try settings.installation.updatePauseID() == nil)
+        settings.runnerScanError = nil
         #expect(try await settings.updateStatus().pending["restoredLocalAssignments"] == 1)
         _ = try await settings.github.nativePlan(.init(service: UUID(), labels: [:]), from: settings.management.hostID)
         #expect(jobs.activeAssignmentCount == 0)
@@ -157,6 +201,11 @@ struct HostSettingsBridgeTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(firstPause == .acquired)
+        let competingID = UUID()
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(competingID)) }
+        #expect(try settings.installation.updatePauseID() == updateID)
+        _ = try await bridge.request(.finishUpdate(competingID))
+        #expect(try settings.installation.updatePauseID() == updateID)
         let waiter = try await settings.pool.enqueue(requestedAt: .now)
         defer { try? waiter.withdraw() }
         guard case .updateStatus(let waiting) = try await bridge.request(.getUpdateStatus) else {
@@ -220,9 +269,10 @@ struct HostSettingsBridgeTests {
         #expect(try settings.isUpdatingHost())
         try settings.management.prepareLocalSubmission()
         let operatorID = CoordinatorSource.local(settings).submitterID
-        if case .refused(let reason) = settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) {
-            #expect(reason.contains("updated"))
-        } else { Issue.record("A new distribution request was admitted during handoff") }
+        try await settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) { response in
+            if case .refused(let reason) = response { #expect(reason.contains("updated")) }
+            else { Issue.record("A new distribution request was admitted during handoff") }
+        }
         do {
             _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
             Issue.record("A local upload was admitted during handoff")
@@ -619,6 +669,10 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
         defer { await closeAuditLogs(settings) }
+        let images = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup/Images")
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        for name in [".DS_Store", UUID().uuidString] { try Data("unrelated".utf8).write(to: images.appending(path: name)) }
+        #expect(try await settings.updateStatus().pending["cleanupRecords"] == 0)
         let record = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup").appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
         let lease = open(record.appending(path: "lease").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)

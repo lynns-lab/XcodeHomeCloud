@@ -65,8 +65,10 @@ public struct XcodeRunner: Sendable {
         guard let executionPool else {
             return try await runManaged(action, request: request, onOutput: onOutput).get()
         }
-        let slot = await executionPool.slotOutcome(requestedAt: requestedAt) {
-            await runManaged(action, request: request, onOutput: onOutput)
+        let slot = await executionPool.slotOutcome(requestedAt: requestedAt) { context in
+            var request = request
+            if let context { request.environment = context.adding(to: request.environment) }
+            return await runManaged(action, request: request, onOutput: onOutput)
         }
         let outcome: XcodeBuildOutcome
         switch slot.value {

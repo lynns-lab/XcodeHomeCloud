@@ -354,11 +354,14 @@ private final class RunnerService {
                 options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(35))]
                 let serviceOptions = options
                 let directory = self.directory
+                let pool = try HostInstallation.hostedPoolDirectory() ?? HostInstallation().poolDirectory
                 let result = try await HostExecutionPool.withGitHubJob(slot: slot) { job in
+                    let environment = HostExecutionContext.slot(kind: .gitHub, token: job, poolDirectory: pool)
+                        .adding(to: ["ACTIONS_RUNNER_SVC": "1"])
                     let result = try await Subprocess.run(
                         .path("/bin/bash"),
                         arguments: .init([directory.appending(path: "runsvc.sh").path]),
-                        environment: .inherit.updating(["ACTIONS_RUNNER_SVC": "1", "XCODE_RUNNER_GITHUB_JOB": .init(job)]),
+                        environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map { (.init(stringLiteral: $0.key), .init($0.value)) })),
                         workingDirectory: .init(directory.path(percentEncoded: false)),
                         platformOptions: serviceOptions,
                         input: .none,

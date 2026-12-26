@@ -1,11 +1,197 @@
 import Darwin
 import Foundation
 import Testing
+import XcodeRunnerHostSupport
+@testable import XcodeRunnerKit
 @testable import XcodeRunnerCLI
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
+
+    @Test(arguments: RunnerWorkload.allCases)
+    func hostUpdateMustNotWaitForItsOwnLocalBuild(_ workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let base = HostExecutionPool(directory: installation.poolDirectory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let executable = root.appending(path: "xcodebuild")
+        let release = root.appending(path: "release")
+        try #require(mkfifo(release.path, S_IRUSR | S_IWUSR) == 0)
+        try """
+        #!/bin/sh
+        printf '%s\\n%s\\n' "$XCODE_RUNNER_LOCAL_BUILD" "$XCODE_RUNNER_EXECUTION_POOL"
+        IFS= read -r released < "$RELEASE_FILE"
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        var configured = XcodeRunner(executableURL: executable)
+        configured.executionPool = workload.pool(in: base).respectingHostUpdates(in: installation.hostRoot)
+        let runner = configured
+        var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", outputDirectory: root.appending(path: "output"))
+        request.environment = ["RELEASE_FILE": release.path, "HOME": root.appending(path: "Other").path]
+        let configuredRequest = request
+        let (output, continuation) = AsyncStream<Data>.makeStream()
+        let build = Task {
+            defer { continuation.finish() }
+            return try await runner.run(.build, request: configuredRequest, onOutput: { continuation.yield($0) })
+        }
+        defer { build.cancel() }
+        var line = Data()
+        for await chunk in output {
+            line.append(chunk)
+            if line.filter({ $0 == 10 }).count == 2 { break }
+        }
+        let fields = line.split(separator: 10, omittingEmptySubsequences: false)
+        try #require(fields.count == 3 && fields[2].isEmpty)
+        let token = String(decoding: fields[0], as: UTF8.self)
+        #expect(String(decoding: fields[1], as: UTF8.self) == base.directory.path(percentEncoded: false))
+        let environment = [HostExecutionContext.localBuildEnvironmentKey: token,
+            HostExecutionContext.poolEnvironmentKey: String(decoding: fields[1], as: UTF8.self)]
+        #expect(try base.workloadForLocalBuild(token) == workload)
+        #expect(try base.workloadForGitHubJob(token) == nil)
+        #expect(try base.hasLocalBuildsForUpdate())
+        #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+        try Host.Update.requireIndependentCaller(environment: [HostExecutionContext.localBuildEnvironmentKey: "slot-0:local:" + UUID().uuidString], installation: installation)
+        try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_HOST_ROOT": installation.hostRoot.path], installation: installation)
+        #expect(throws: (any Error).self) {
+            try Host.Update.requireIndependentCaller(environment: environment, installation: HostInstallation(homeDirectory: root.appending(path: "Other")))
+        }
+        let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"])
+        var nested = XcodeRunner(executableURL: executable)
+        try options.configureExecutionPools(of: &nested,
+            host: (installation.poolDirectory, installation.hostRoot, true), environment: environment, installation: installation)
+        let nestedPool = try #require(nested.executionPool)
+        // A local context does not impersonate a GitHub reservation or a submitted workflow lease.
+        if workload == .macOS { #expect(try await nestedPool.reserveAvailableSlot() == nil) }
+        let writer = try FileHandle(forWritingTo: release)
+        try writer.write(contentsOf: Data("release\n".utf8))
+        try writer.close()
+        _ = try await build.value
+        #expect(try !base.hasLocalBuildsForUpdate())
+        #expect(try base.workloadForLocalBuild(token) == nil)
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test func aCustomPoolKeepsItsInheritedExecutionContext() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let managed = HostExecutionPool(directory: installation.poolDirectory).respectingHostUpdates(in: installation.hostRoot)
+        try await managed.configure(maximumConcurrentJobs: 1)
+        let custom = HostExecutionPool(directory: root.appending(path: "Custom"))
+        try await custom.configure(maximumConcurrentJobs: 1)
+        let executable = root.appending(path: "tool")
+        try "#!/bin/sh\nprintf '%s\\n%s\\n' \"$XCODE_RUNNER_LOCAL_BUILD\" \"$XCODE_RUNNER_EXECUTION_POOL\"\n"
+            .write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        var configured = XcodeRunner(executableURL: executable)
+        configured.executionPool = custom
+        let runner = configured
+        let operation = await managed.slotOutcome(requestedAt: Date()) { context in
+            do {
+                let context = try #require(context)
+                var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", outputDirectory: root.appending(path: "output"))
+                request.environment = context.environment
+                let result = try await runner.run(.build, request: request)
+                let text = try String(contentsOf: result.logURL, encoding: .utf8)
+                if case .slot(_, let token, let pool) = context {
+                    #expect(text == token + "\n" + (try #require(pool)).path(percentEncoded: false) + "\n")
+                }
+                #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: context.environment, installation: installation) }
+                return Result<Void, any Error>.success(())
+            } catch { return Result<Void, any Error>.failure(error) }
+        }
+        try operation.value.get().get()
+        #expect(operation.cleanupErrors.isEmpty)
+        let unrelated = await custom.slotOutcome(requestedAt: Date()) { context in
+            #expect(context == nil)
+            return Result<Void, any Error> {
+                try Host.Update.requireIndependentCaller(environment: context?.environment ?? [:], installation: installation)
+            }
+        }
+        try unrelated.value.get().get()
+        #expect(unrelated.cleanupErrors.isEmpty)
+    }
+
+    @Test(arguments: RunnerWorkload.allCases)
+    func hostUpdateMustNotWaitForItsOwnGitHubReservation(_ workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let base = HostExecutionPool(directory: installation.poolDirectory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let other = HostInstallation(homeDirectory: root.appending(path: "Other"))
+        let token = try await workload.pool(in: base).withSlotDescriptor { slot in
+            try await HostExecutionPool.withGitHubJob(slot: slot) { token in
+                let environment = ["XCODE_RUNNER_GITHUB_JOB": token]
+                #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+                try Host.Update.requireIndependentCaller(environment: ["GITHUB_ACTIONS": "true", "RUNNER_NAME": "runner",
+                    "XCODE_RUNNER_GITHUB_JOB": "slot-0:" + UUID().uuidString], installation: installation)
+                try Host.Update.requireIndependentCaller(environment: environment, installation: other)
+                let inherited = environment.merging(["HOME": other.homeDirectory.path,
+                    "XCODE_RUNNER_HOST_ROOT": installation.hostRoot.path,
+                    "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": root.appending(path: "Storage").path]) { _, value in value }
+                #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: inherited, installation: other) }
+                return token
+            }
+        }
+        try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
+        try Host.Update.requireIndependentCaller(environment: [:], installation: installation)
+        #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test func hostUpdateMustNotWaitForItsSubmittedOperationLease() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let installation = HostInstallation(homeDirectory: root)
+        let file = root.appending(path: "lease")
+        let environment = ["XCODE_RUNNER_REMOTE_OPERATION_LEASE": file.path]
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        try Data().write(to: file)
+        let lease = try FileHandle(forUpdating: file)
+        defer { try? lease.close() }
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        #expect(flock(lease.fileDescriptor, LOCK_SH | LOCK_NB) == 0)
+        #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
+        #expect(flock(lease.fileDescriptor, LOCK_UN) == 0)
+        try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
+        #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func expiredHostedWorkUsesFreshUpdateAwareAdmission(workflow: Bool, trailingSlash: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let base = HostExecutionPool(directory: installation.poolDirectory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let marker = RunnerIntake(hostRoot: installation.hostRoot).updatePauseRecord
+        try Data(UUID().uuidString.utf8).write(to: marker)
+        let host = (poolDirectory: installation.poolDirectory, hostRoot: installation.hostRoot, isWorkflow: workflow)
+        let explicitPool = trailingSlash ? ["--pool-directory", installation.poolDirectory.path + "/"] : []
+        let token = try await RunnerWorkload.macOS.pool(in: base).withSlotDescriptor { descriptor in
+            try await HostExecutionPool.withGitHubJob(slot: descriptor) { token in
+                let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=iOS Simulator"] + explicitPool)
+                var continuation = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))
+                try options.configureExecutionPools(of: &continuation, host: host, environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
+                let pool = try #require(continuation.executionPool)
+                let slot = try #require(try await pool.reserveAvailableSlot())
+                try await slot.withDescriptor { _ in }
+                return token
+            }
+        }
+        let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"] + explicitPool)
+        var fresh = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))
+        try options.configureExecutionPools(of: &fresh, host: host, environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
+        let selected = try #require(fresh.executionPool)
+        #expect(try await selected.reserveAvailableSlot() == nil)
+        try FileManager.default.removeItem(at: marker)
+        let slot = try #require(try await selected.reserveAvailableSlot())
+        try await slot.withDescriptor { _ in }
+    }
 
     @Test(arguments: Route.allCases)
     func cancellationWaitsForReceiverRecovery(_ route: Route) async throws {

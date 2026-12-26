@@ -57,6 +57,12 @@ extension HostSettingsModel {
               hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
     }
 
+    private static func nativeReconciliationFailure(hostState: HostState, storageError: String?,
+                                                     runnerScanError: String?, poolError: String?) -> String? {
+        let storageFailure = hostState == .needsAttention ? (storageError ?? "Storage preparation failed.") : nil
+        return storageFailure ?? runnerScanError ?? poolError
+    }
+
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
         try management.restorePairingsIfNeeded()
@@ -67,14 +73,21 @@ extension HostSettingsModel {
         let localIDs: Set<UUID> = [publicID, management.hostID]
         let assignedMacs = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
         let remoteAssignments = assignedMacs.subtracting(localIDs)
-        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlots(for: remoteAssignments,
-            diagnosingVMs: github.dispatch.assignedMacs.subtracting(localIDs))
+        let nativeAssignments = github.native.values.reduce(into: Set<UUID>()) { $0.formUnion($1.assignedMacs) }.subtracting(localIDs)
+        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlotsForUpdate(native: nativeAssignments,
+            publicVM: github.dispatch.assignedMacs.subtracting(localIDs))
         let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
         } ?? .busy
         if hostState == .needsAttention {
             throw HostSettingsError("Resolve the native storage preparation failure before updating: " + (storageError ?? "Inspect the host service and retry storage preparation."))
+        }
+        if github.native.values.contains(where: { !$0.assignedSlots(on: management.hostID).isEmpty }),
+           pools.values.allSatisfy({ $0.activeJobCount == 0 }),
+           let error = Self.nativeReconciliationFailure(hostState: hostState, storageError: storageError,
+                                                       runnerScanError: runnerScanError, poolError: poolError) {
+            throw HostSettingsError("Local native GitHub assignments need reconciliation: \(error) Restore this Mac's native service before updating.")
         }
         if hostState == .running, case .selected(let selected) = requestedStorage,
            let selected, selected != activeStorageDirectory {
@@ -88,21 +101,40 @@ extension HostSettingsModel {
             throw HostSettingsError("Public VM cleanup needs recovery before updating. Retry the guest cleanup or inspect its files. " + details)
         }
         let vmStorage = vmControls?.storage
+        if let controls = vmControls, controls.coordinatorChanged, controls.pendingFinishReports > 0 {
+            throw HostSettingsError("VM completion reports still belong to the previous coordinator. Restore that pairing and reattach the VM image to reconcile its runner registrations before updating.")
+        }
         if let error = vmStorage?.saveFailure {
             throw HostSettingsError("Resolve the unsaved VM storage request before updating: " + error)
         }
         if let status = vmStorage?.status(volumes: nil), status.pending != nil, !status.copying, let error = status.error {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
-        for sample in remoteCapacity {
-            guard let mac = sample.id, managedMacs.status(of: mac) == .online else { continue }
+        for (sample, report) in remoteCapacity {
+            guard let mac = sample.id else { continue }
+            switch managedMacs.status(of: mac) {
+            case .rejected:
+                throw HostSettingsError("GitHub assignments on \(sample.name) need reconciliation because its pairing was rejected. Restore its pairing before updating.")
+            case .incompatible:
+                throw HostSettingsError("GitHub assignments on \(sample.name) need reconciliation because its app protocol is incompatible. Install a compatible app before updating.")
+            case .online: break
+            default: continue
+            }
             let nativeQueues = github.native.compactMap { kind, jobs in jobs.assignedSlots(on: mac).isEmpty ? nil : kind.rawValue }.sorted()
             if !nativeQueues.isEmpty, sample.isDedicatedVM {
                 throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
             }
+            if !nativeQueues.isEmpty, (sample.slots.active ?? 0) == 0, let report {
+                if let error = Self.nativeReconciliationFailure(hostState: report.hostState, storageError: report.storageError,
+                                                               runnerScanError: report.runnerScanError, poolError: report.poolError) {
+                    throw HostSettingsError("Native GitHub assignments on \(sample.name) need reconciliation (\(nativeQueues.joined(separator: ", "))): \(error) Restore its native service before updating.")
+                }
+            }
             let assigned = github.dispatch.assignedSlots(on: mac)
             guard !assigned.isEmpty else { continue }
-            if let error = sample.publicVMError {
+            if sample.publicVM == nil, let report, report.publicVM == nil,
+               report.vmSetup?.isRunning != true, report.vmReplacement?.isRunning != true,
+               let error = report.vmError ?? (report.vmSetup == nil ? nil : "No public VM image is attached.") {
                 throw HostSettingsError("Public VM assignments on \(sample.name), slots \(assigned.sorted().map(String.init).joined(separator: ", ")), cannot finish without their deployment: \(error) Restore its image or storage and reconcile its GitHub registrations before updating the coordinator.")
             }
             guard
@@ -204,9 +236,9 @@ extension HostSettingsModel {
     func updateNeedsExecution() throws -> Bool {
         try management.restorePairingsIfNeeded()
         try github.restoreJobQueuesForUpdate()
-        return try management.outboundSubmissionsForUpdate != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
+        return try management.outboundSubmissionsForUpdate != 0 || archivesFromCoordinator != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
             distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
-            hasRestoredLocalAssignmentsForUpdate()
+            hasRestoredLocalAssignmentsForUpdate() || pool.hasLocalBuildsForUpdate()
     }
 
     private func publicVMPairingForUpdate() throws -> UUID {

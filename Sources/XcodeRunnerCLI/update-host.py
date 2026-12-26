@@ -351,6 +351,11 @@ def candidate_recovery_location(paths, inode):
 @contextmanager
 def staged_app(installer, source, may_remove=lambda: True):
     path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
+    applications = Path.home() / "Applications"
+    if (not path.is_absolute() or path.name != "XcodeHomeRunner.app"
+            or not path.parent.name.startswith(".runner-host.") or path.parent.name == ".runner-host."
+            or path.parent.parent.resolve() != applications.resolve()):
+        raise ValueError("The installer did not return an absolute staged app inside Applications/.runner-host.*.")
     try:
         yield path
     finally:
@@ -385,6 +390,8 @@ def update(source, connection=None):
         fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         signature(installed, team)
         current = read_json([tool, "host", "update", "--health"])
+        if read_json([cli(installed), "host", "update", "--identity"]) != current["identity"]:
+            raise ValueError("The installed app differs from the running host. Reconcile it with the existing installer before updating, so rollback can restore the running app.")
         if current["identity"]["protocolVersion"] != identity["protocolVersion"]:
             raise ValueError("Update the host with the existing rollout procedure before changing its protocol.")
         if current.get("updatePauseID"):

@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged", "installedMismatch"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -133,6 +133,8 @@ def check_host_update():
                 if command[2:4] == ["storage", "status"]:
                     return {"hostRoot": str(host), "applicationsDirectory": str(installed.parent)}
                 if command[-1] == "--identity":
+                    if Path(command[0]) == installed / "Contents/Helpers/xcode-runner":
+                        return {**old_identity, "executableIdentity": "unexpected"} if scenario == "installedMismatch" else old_identity
                     return identity
                 assert command[-1] in ("--status", "--health"), command
                 if scenario == "waitingNeedsRecovery" and command[-1] == "--status":
@@ -258,7 +260,7 @@ def check_host_update():
                 assert events == ["stage"]
             elif scenario == "current":
                 assert events == ["healthy"]
-            elif scenario in ("currentUnhealthy", "teamChanged"):
+            elif scenario in ("currentUnhealthy", "teamChanged", "installedMismatch"):
                 assert events == []
             elif scenario == "recover":
                 assert events == ["healthy", ("pause", False), "healthy"]
@@ -293,6 +295,27 @@ def check_host_update():
                     assert "bootstrap" in events
                     if scenario != "rollback":
                         assert "previous host was restored" in str(failure)
+
+    with tempfile.TemporaryDirectory(prefix="Invalid host staging ") as temporary:
+        home = Path(temporary)
+        removed = []
+        with patch.dict(os.environ, HOME=str(home)), patch.object(shutil, "rmtree", removed.append):
+            for output in ("", ".", "/", "/tmp/XcodeHomeRunner.app", str(home / "Applications/XcodeHomeRunner.app")):
+                with patch.dict(receiver["staged_app"].__wrapped__.__globals__, {
+                    "run_update_process": lambda *args, **kwargs: subprocess.CompletedProcess([], 0, output)
+                }):
+                    try:
+                        with receiver["staged_app"]("installer", "app"):
+                            raise AssertionError("An invalid staging path entered the cleanup scope")
+                    except ValueError:
+                        pass
+        assert not removed, removed
+        with patch.dict(os.environ, HOME=str(home), SHELLOPTS="noexec"):
+            try:
+                with receiver["staged_app"](str(scripts / "install-runner-host.sh"), str(home / "app")):
+                    raise AssertionError("Bash noexec produced no staging path")
+            except ValueError:
+                pass
 
     waiting = receiver["wait_for_handoff"]
     with tempfile.TemporaryDirectory() as temporary:

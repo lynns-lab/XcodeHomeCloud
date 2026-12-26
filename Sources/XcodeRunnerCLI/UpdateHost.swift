@@ -2,12 +2,13 @@ import ArgumentParser
 import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 extension Host {
     struct Update: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Install a signed XcodeHomeRunner app locally or on SSH destinations, one Mac at a time.",
-            discussion: "Connect as the runner account. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
+            discussion: "Connect as the runner account from an independent management terminal, outside a running hosted job, local build or submitted workflow. Stage the app before pausing execution and keep an existing pause. The running host must support this update API and use the same protocol."
         )
         @Argument(help: "The administrator-selected, signed XcodeHomeRunner.app.") var application: String?
         @Argument(help: "SSH destinations. Omit to update this Mac.") var destinations: [String] = []
@@ -68,6 +69,7 @@ extension Host {
                 return
             }
             guard let application else { throw ValidationError("Choose an app.") }
+            try Self.requireIndependentCaller()
             let app = URL(filePath: application, relativeTo: .currentDirectory()).standardizedFileURL
             guard Bundle(url: app)?.bundleIdentifier == "lynnpd.xcodehomerunner" else {
                 throw ValidationError("Choose an XcodeHomeRunner app bundle.")
@@ -112,6 +114,21 @@ extension Host {
 
         private func write(_ value: some Encodable) throws {
             try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(value) + Data("\n".utf8))
+        }
+
+        static func requireIndependentCaller(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                             installation: HostInstallation = .init()) throws {
+            let message = "Run the host update from an independent management terminal, outside a hosted job, local build or submitted workflow. The updated runner or coordinator may need this execution to finish first."
+            for context in HostExecutionContext.inherited(from: environment) {
+                switch context {
+                case .slot(let kind, let token, let directory):
+                    let pool = try HostExecutionPool(directory: directory ?? HostInstallation.hostedPoolDirectory(environment: environment) ?? installation.poolDirectory)
+                    let owner = try kind == .gitHub ? pool.workloadForGitHubJob(token) : pool.workloadForLocalBuild(token)
+                    if owner != nil { throw ValidationError(message) }
+                case .operation:
+                    if try HostInstallation.hostedOperationLease(environment: context.environment) != nil { throw ValidationError(message) }
+                }
+            }
         }
     }
 }

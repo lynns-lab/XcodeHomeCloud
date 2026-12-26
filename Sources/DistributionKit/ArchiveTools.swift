@@ -3,6 +3,7 @@ import Foundation
 import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// The runner creates the archive without a distribution identity. Only the coordinator exports and uploads it.
 package struct ArchiveTools {
@@ -26,6 +27,7 @@ package struct ArchiveTools {
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
+        environment = try HostExecutionContext(operationLease: lease).adding(to: environment)
         if let developer { environment["DEVELOPER_DIR"] = developer }
         if let buildService { environment["SWBBUILDSERVICE_PATH"] = buildService.path(percentEncoded: false) }
         var platform = PlatformOptions()
