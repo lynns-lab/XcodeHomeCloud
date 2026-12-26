@@ -1166,6 +1166,11 @@ final class HostSettingsModel {
         }
     }
 
+    func pausePublicationFailed(_ error: HostSettingsError) {
+        pausePublicationError = error.localizedDescription
+        admissionQueueDidChange()
+    }
+
     /// Pauses or resumes this Mac from its own window.
     func setPaused(_ isPaused: Bool) {
         do {
@@ -1563,10 +1568,11 @@ final class HostSettingsModel {
         }
     }
     private enum RunnerStorageStatus {
-        case unchecked, available, unavailable(String)
+        case unchecked, checking(previousError: String?), available, unavailable(String)
 
         var error: String? {
             if case .unavailable(let error) = self { return error }
+            if case .checking(let previousError) = self { return previousError }
             return nil
         }
     }
@@ -1601,7 +1607,11 @@ final class HostSettingsModel {
         } catch {
             let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
             if !Task.isCancelled, slotRead != nil {
-                runnerStorageStatus = .unavailable(error.localizedDescription)
+                if case .checking = runnerStorageStatus {
+                    runnerStorageStatus = .unavailable(error.localizedDescription)
+                } else if poolRead != nil {
+                    admissionSnapshotFailed(error)
+                }
             }
             return unavailable.forHost(self)
         }
@@ -1609,6 +1619,7 @@ final class HostSettingsModel {
 
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
+        runnerStorageStatus = .checking(previousError: runnerStorageStatus.error)
         slotRead = Task {
             async let pool: Void = readPoolSnapshot()
             let storageError = await readRunnerStorageError()
@@ -1640,6 +1651,7 @@ final class HostSettingsModel {
             let saved = try pool.configuration()
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
                 try await pool.configureHosted(defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
+                admissionQueueDidChange()
             }
             defaultPoolError = nil
         } catch is CancellationError {
@@ -1704,6 +1716,10 @@ final class HostSettingsModel {
                 }
                 try acceptRestart()
             case .restartStoppingVMs: try acceptRestart()
+            }
+            switch request {
+            case .setPaused, .setWorkloadPaused: await readPoolSnapshot()
+            default: break
             }
             var report = HostSettingsReport(self)
             if let requester, let pairing = management.client(requester) {
@@ -1798,6 +1814,7 @@ final class HostSettingsModel {
             saved = failure.savedConfiguration
             configurationCleanupError = failure.localizedDescription
         }
+        admissionQueueDidChange()
         defaultPoolError = nil
         return saved
     }

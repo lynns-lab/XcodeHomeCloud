@@ -146,13 +146,21 @@ final class RemoteOperations {
             catch { failures.append("\(local.workload.commandName) (\(waiter.identifier)): \(error.localizedDescription)") }
         }
         if !failures.isEmpty {
-            throw HostSettingsError("The pause settings were saved, but \(failures.count) queued jobs could not change visibility. Resolve these file errors and apply the pause setting again: " + failures.joined(separator: "; "))
+            throw Self.publicationFailure(failures)
         }
         return changed
     }
 
     private func publication(for workload: RunnerWorkload) -> HostExecutionPool.WaitingJob.Publication {
         installation.isPaused(for: workload) ? .retained : .published
+    }
+
+    private static func publicationFailure(_ failures: [String]) -> HostSettingsError {
+        HostSettingsError("The pause settings were saved, but \(failures.count) queued jobs could not change visibility. Resolve these file errors and apply the pause setting again: " + failures.joined(separator: "; "))
+    }
+
+    private func publicationFailed(_ error: any Error, waiter: HostExecutionPool.WaitingJob, workload: RunnerWorkload) {
+        host?.pausePublicationFailed(Self.publicationFailure(["\(workload.commandName) (\(waiter.identifier)): \(error.localizedDescription)"]))
     }
     private(set) var updateActivityRevision: UInt64 = 0
     private(set) var activeOperations = 0 {
@@ -201,13 +209,13 @@ final class RemoteOperations {
     }
 
     fileprivate func enqueue(_ submission: RemoteOperation.Submission, eligibility: Eligibility, for request: Pending,
-                             in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.WaitingJob {
+                             in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.WaitingJob? {
         try request.checkWaiting()
         let waiter: HostExecutionPool.WaitingJob
         var changed: Bool
         if let local = request.local, local.directory == pool.directory, local.workload == workload, let existing = local.waiter {
             waiter = existing
-            changed = try waiter.returnToQueue(publication(for: workload))
+            changed = false
         } else {
             clearLocalCandidate(request, reason: "poolChanged")
             waiter = try await pool.enqueue(requestedAt: submission.requestedAt, work: .paired(workload, intake: installation.intake),
@@ -223,7 +231,11 @@ final class RemoteOperations {
         }
         request.local = .init(directory: pool.directory, workload: workload, state: .queued(waiter, requestedAt: submission.requestedAt),
                               eligibility: eligibility, recheckAt: clock.now + PairedMacs.statusInterval)
-        changed = try waiter.setPublication(publication(for: workload)) || changed
+        do { changed = try waiter.returnToQueue(publication(for: workload)) || changed }
+        catch {
+            publicationFailed(error, waiter: waiter, workload: workload)
+            return nil
+        }
         if changed { host?.admissionQueueDidChange() }
         return waiter
     }
@@ -247,7 +259,7 @@ final class RemoteOperations {
             return try await pool.reserveAvailableSlot()
         }
         // Preserve the waiter's place across a pause without taking a slot.
-        let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload)
+        guard let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload) else { return nil }
         guard !installation.isPaused(for: workload) else { return nil }
         let reserved = try await pool.reserve(waiter, preservingWaiter: true)
         try request.checkWaiting()
@@ -312,7 +324,10 @@ final class RemoteOperations {
                         Task { @MainActor [weak host] in host?.admissionQueueDidChange() }
                     }
                 }
-                catch { Self.logger.error("Could not return a paired Mac waiter to its queue: \(error.localizedDescription, privacy: .private)") }
+                catch {
+                    publicationFailed(error, waiter: waiter, workload: local.workload)
+                    Self.logger.error("Could not return a paired Mac waiter to its queue: \(error.localizedDescription, privacy: .private)")
+                }
             }
             return
         }

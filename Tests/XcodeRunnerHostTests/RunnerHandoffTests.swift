@@ -143,6 +143,7 @@ extension HostPairingTests {
             to: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString)
         guard case .settings(let saved) = answer else { throw HostSettingsError("Pause reply: \(answer)") }
         #expect(saved.pausedWorkloads == [.macOS] && saved.pausePublicationWarning?.contains("saved") == true)
+        #expect(saved.runnerSlots.available == 1 && saved.runnerSlots.waiting == 1)
         let output = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostControl.Status.Output(saved))) as? [String: Any])
         #expect(output["pausePublicationWarning"] as? String == saved.pausePublicationWarning)
         let listener = NSXPCListener.anonymous()
@@ -205,7 +206,22 @@ extension HostPairingTests {
         host.setWorkloadPaused(true, workload: .checks)
         let paused = await host.readRunnerSlots()
         #expect(paused.status == .nativePaused && paused.available == 0 && paused.waiting == 1)
-        host.setWorkloadPaused(false, workload: .macOS)
+        try Data("keep".utf8).write(to: original)
+        guard case .settings(let unpublished) = await host.answer(.setWorkloadPaused(false, workload: .macOS)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(unpublished.pausedWorkloads == [.simulator, .checks] && unpublished.pausePublicationWarning != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        #expect(FileManager.default.fileExists(atPath: collision.path))
+        #expect(try Data(contentsOf: original) == Data("keep".utf8))
+        let retrying = await host.operations.history.report().runs
+        #expect(retrying.map(\.state) == [.queued] && retrying.first?.id.submission == submission.id)
+        #expect(retrying.first?.requestedAt == submission.requestedAt)
+        try FileManager.default.removeItem(at: original)
+        guard case .settings(let resumed) = await host.answer(.setWorkloadPaused(false, workload: .macOS)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(resumed.runnerSlots.available == 0 && resumed.runnerSlots.waiting == 1 && resumed.pausePublicationWarning == nil)
         #expect((try await pool.status())?.waitingJobCount == 1)
         guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
         #expect(try pool.configuration() == configuration)
