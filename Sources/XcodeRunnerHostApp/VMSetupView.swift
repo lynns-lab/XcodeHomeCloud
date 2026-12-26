@@ -10,22 +10,23 @@ struct VMSetupRow: View {
 
     var body: some View {
         LabeledContent("VM image") {
-            if let step = status.step {
+            switch status.phase {
+            case .running(let step):
                 if model.isOnline { ProgressView().controlSize(.small) }
                 Text(step).foregroundStyle(.secondary)
-            } else {
+            case .idle, .attached, .failed:
                 Button("Set Up…") { inventory = GuestRuntimes() }
                     .accessibilityIdentifier("set-up-public-vms")
                     .sheet(item: $inventory) { VMSetupSheet(inventory: $0, model: model) }
             }
         }
-        if let error = status.error {
+        if case .failed(let error) = status.phase {
             ErrorText(error)
             if let directory = status.directory {
                 LabeledContent("Image folder") { Text(directory).textSelection(.enabled) }
             }
         }
-        if let notice = status.notice { Text(notice).foregroundStyle(.secondary) }
+        if case .attached(let notice?) = status.phase { Text(notice).foregroundStyle(.secondary) }
     }
 }
 

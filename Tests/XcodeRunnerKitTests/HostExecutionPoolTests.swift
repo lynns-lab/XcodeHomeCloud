@@ -47,19 +47,27 @@ struct HostExecutionPoolTests {
         try Data(UUID().uuidString.utf8).write(to: intake.updatePauseRecord)
         let running = try await base.workloadStatusesForUpdate()
         #expect(running[workload]?.activeJobCount == 1)
-        try await existing.withDescriptor { _ in }
+        try await finishSimulatedJob(existing)
         #expect(try await standalone.reserveAvailableSlot() == nil)
         #expect(try await standalone.reserve(local) == nil)
         let finishing = try #require(try await continuingPool.reserve(continuation))
-        try await finishing.withDescriptor { _ in }
+        try await finishSimulatedJob(finishing)
         #expect(try await pool.status()?.waitingJobCount == 2)
         try FileManager.default.removeItem(at: intake.updatePauseRecord)
         let localSlot = try #require(try await standalone.reserve(local))
-        try await localSlot.withDescriptor { _ in }
+        try await finishSimulatedJob(localSlot)
         #expect(try await pool.reserve(paired) == nil)
         try FileManager.default.removeItem(at: intake.pausedRecord)
         let pairedSlot = try #require(try await pool.reserve(paired))
-        try await pairedSlot.withDescriptor { _ in }
+        try await finishSimulatedJob(pairedSlot)
+    }
+
+    // These jobs have no worker to inherit the slot. Closing the descriptor alone can leave
+    // an unrelated child from a parallel test holding the lock until exec.
+    private func finishSimulatedJob(_ slot: HostExecutionPool.Reservation) async throws {
+        try await slot.withDescriptor { descriptor in
+            try #require(flock(descriptor, LOCK_UN) == 0)
+        }
     }
 
     @Test func jobsRequireExplicitConfiguration() async throws {

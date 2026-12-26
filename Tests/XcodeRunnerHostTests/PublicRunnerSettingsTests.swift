@@ -224,7 +224,7 @@ extension HostPairingTests {
             _ = try await coordinator.updateStatus()
             Issue.record("A confirmed image failure hid the worker's pending assignments")
         } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "Template volume unavailable")) }
-        runner.vmSetup = .init(step: "Attaching image")
+        runner.vmSetup = .init(phase: .running("Attaching image"))
         if let reason = HostSettingsModel.publicVMUnavailableReason {
             do {
                 _ = try await coordinator.updateStatus()

@@ -16,12 +16,57 @@ extension HostSettingsModel {
     }
 }
 
-struct VMSetupStatus: Codable, Equatable, Sendable {
-    var step: String?
+struct VMSetupStatus: Equatable, Sendable {
+    enum Phase: Equatable, Sendable {
+        case idle
+        case running(String)
+        case attached(notice: String?)
+        case failed(String)
+    }
+
+    var phase: Phase = .idle
     var directory: String?
-    var error: String?
-    var notice: String?
-    var isRunning: Bool { step != nil }
+
+    var isRunning: Bool {
+        switch phase {
+        case .running: true
+        case .idle, .attached, .failed: false
+        }
+    }
+
+    mutating func fail(_ error: any Error) {
+        let step = if case .running(let step) = phase { step } else { "VM setup" }
+        phase = .failed("\(step): \(error.localizedDescription)")
+    }
+}
+
+extension VMSetupStatus: Codable {
+    // Paired Macs and the CLI use the same flat fields. The step text belongs to the reporting Mac.
+    private enum CodingKeys: CodingKey { case step, directory, error, notice }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        directory = try values.decodeIfPresent(String.self, forKey: .directory)
+        if let step = try values.decodeIfPresent(String.self, forKey: .step) {
+            phase = .running(step)
+        } else if let error = try values.decodeIfPresent(String.self, forKey: .error) {
+            phase = .failed(error)
+        } else {
+            let notice = try values.decodeIfPresent(String.self, forKey: .notice)
+            phase = directory == nil && notice == nil ? .idle : .attached(notice: notice)
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encodeIfPresent(directory, forKey: .directory)
+        switch phase {
+        case .idle: break
+        case .running(let step): try values.encode(step, forKey: .step)
+        case .attached(let notice): try values.encodeIfPresent(notice, forKey: .notice)
+        case .failed(let error): try values.encode(error, forKey: .error)
+        }
+    }
 }
 
 enum VMSetupRequest: Codable, Sendable {
@@ -285,10 +330,10 @@ extension VMDeployment {
             _ = try settings.pool.configurationForVMMaintenance()
             _ = try VMWorker.executable()
             if let restore {
-                settings.vmSetup?.step = "Checking the macOS restore image"
+                settings.vmSetup?.phase = .running("Checking the macOS restore image")
                 localRestore = try await restoreImage(at: URL(filePath: restore), acceptGuestMacOSLicense: macOSLicense)
             } else { localRestore = nil }
-            settings.vmSetup?.step = "Checking Xcode and Swift package support"
+            settings.vmSetup?.phase = .running("Checking Xcode and Swift package support")
             if path == nil { try settings.installation.storage()?.requireAvailableParent() }
             directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory, excluding: currentDirectory)
         }
@@ -311,10 +356,10 @@ extension VMDeployment {
         let prepared = try PreparedImage(deployment: deployment, storage: storage, image: image, guestCleanup: settings.vmGuestCleanup)
         let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: image.root, slot: 1)
         try await VMWorker.verify(image, cleanedUp: { recordCleanup($0.map { _ in () }) }, usingGuest: { operation in
-            settings.vmSetup?.step = "Waiting for one VM slot to verify the image"
+            settings.vmSetup?.phase = .running("Waiting for one VM slot to verify the image")
             try await usingGuest {
                 try prepared.checkStorageAndDiscardGuests()
-                settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
+                settings.vmSetup?.phase = .running("Checking isolation and cache reuse in two fresh VMs")
                 try await operation()
             }
         })
@@ -411,7 +456,7 @@ extension VMDeployment {
                 }
                 if prepared == nil { try activeStorage.checkActive() }
                 if let prepared {
-                    settings.vmSetup?.step = "Waiting for public jobs and VM cleanup before switching images"
+                    settings.vmSetup?.phase = .running("Waiting for public jobs and VM cleanup before switching images")
                     try await controls.replacement.switchWhenDrained {
                         guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
                         try save(prepared, settings: settings, file: settings.installation.hostRoot.appending(path: "public-vm.json"))
@@ -419,12 +464,12 @@ extension VMDeployment {
                         selected = prepared.deployment
                     }
                 }
-                settings.vmSetup = VMSetupStatus(directory: prepared?.storage.directory.path ?? activeStorage.directory.path,
-                                                notice: prepared == nil ? "This image is already attached. Verification was not repeated." : nil)
+                let notice = prepared == nil ? "This image is already attached. Verification was not repeated." : nil
+                settings.vmSetup = VMSetupStatus(phase: .attached(notice: notice),
+                                                  directory: prepared?.storage.directory.path ?? activeStorage.directory.path)
             } catch {
                 if Task.isCancelled { return }
-                let step = settings.vmSetup?.step ?? "VM setup"
-                settings.vmSetup = VMSetupStatus(directory: settings.vmSetup?.directory, error: "\(step): \(error.localizedDescription)")
+                settings.vmSetup?.fail(error)
             }
         }
     }
@@ -459,8 +504,7 @@ extension VMDeployment {
                 return
             } catch {
                 if Task.isCancelled { return }
-                let step = settings.vmSetup?.step ?? "VM setup"
-                settings.vmSetup = VMSetupStatus(directory: settings.vmSetup?.directory, error: "\(step): \(error.localizedDescription)")
+                settings.vmSetup?.fail(error)
             }
         }
     }
@@ -527,10 +571,10 @@ extension VMDeployment {
             "--package-path", scripts.appending(path: "BuildProbe").path,
             "--scratch-path", directory.appending(path: "Probe").path, "dump-package"
         ])
-        if !builds.isEmpty { settings.vmSetup?.step = "Checking the selected iOS Simulator runtimes" }
+        if !builds.isEmpty { settings.vmSetup?.phase = .running("Checking the selected iOS Simulator runtimes") }
         let bytes = try await runtimeBytes(for: builds, developerDirectory: "\(xcode)/Contents/Developer")
         // Prepare the large host inputs before parking any public worker.
-        settings.vmSetup?.step = "Copying and verifying Xcode"
+        settings.vmSetup?.phase = .running("Copying and verifying Xcode")
         try storage.checkActive()
         try VMStorage.createImageDirectory(preparation)
         let ownedPreparation = try VMStorage.Location(preparation)
@@ -538,12 +582,12 @@ extension VMDeployment {
         try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
         try await VMImage.withCleanup {
             try ownedPreparation.check()
-            settings.vmSetup?.step = "Downloading and verifying the Actions runner"
+            settings.vmSetup?.phase = .running("Downloading and verifying the Actions runner")
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
             let hostPreparation = try VMStorage.createTemporaryDirectory()
             try await VMImage.withCleanup {
                 let provisioning = hostPreparation.directory.appending(path: "Inputs")
-                settings.vmSetup?.step = "Preparing the app and iOS Simulator inputs for provisioning"
+                settings.vmSetup?.phase = .running("Preparing the app and iOS Simulator inputs for provisioning")
                 try await run(.path("/usr/bin/env"), [
                     "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                     scripts.appending(path: "provision-public-vm.sh").path,
@@ -557,18 +601,18 @@ extension VMDeployment {
                     try verified.check()
                 }
                 @MainActor func install(_ image: PreparedRestore) async throws {
-                    settings.vmSetup?.step = "Waiting for one VM slot to install macOS"
+                    settings.vmSetup?.phase = .running("Waiting for one VM slot to install macOS")
                     try await usingGuest {
                         try checkInputs()
                         try image.file.check()
-                        settings.vmSetup?.step = "Installing macOS"
+                        settings.vmSetup?.phase = .running("Installing macOS")
                         try await VMImage(root: directory).install(from: image.image, runtimeBytes: bytes)
                     }
                 }
                 if let restore {
                     try await install(restore)
                 } else {
-                    settings.vmSetup?.step = "Downloading macOS from Apple"
+                    settings.vmSetup?.phase = .running("Downloading macOS from Apple")
                     let latest = try await VZMacOSRestoreImage.latestSupported
                     let (url, response) = try await URLSession.shared.download(from: latest.url)
                     let ipsw = directory.appending(path: "Restore.ipsw")
@@ -589,11 +633,12 @@ extension VMDeployment {
                         try download.remove()
                     }
                 }
-                settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
+                settings.vmSetup?.phase = .running("Waiting for one VM slot to set up Xcode and the Actions runner")
                 try await usingGuest {
                     try checkInputs()
-                    settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
+                    let step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
                         : "Setting up Xcode, the Actions runner and iOS Simulator builds \(builds.joined(separator: ", "))"
+                    settings.vmSetup?.phase = .running(step)
                     try await run(.path("/usr/bin/env"), [
                         "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                         scripts.appending(path: "provision-public-vm.sh").path,
@@ -609,13 +654,13 @@ extension VMDeployment {
         }
         try Task.checkCancellation()
         try storage.checkActive()
-        settings.vmSetup?.step = "Building the compiler cache"
+        settings.vmSetup?.phase = .running("Building the compiler cache")
         let recordCleanup = try settings.vmGuestCleanup.observer(imageRoot: directory, slot: 1)
         try await VMImage(root: directory).publishCache(cleanedUp: recordCleanup, usingGuest: { operation in
-            settings.vmSetup?.step = "Waiting for one VM slot to build and validate the compiler cache"
+            settings.vmSetup?.phase = .running("Waiting for one VM slot to build and validate the compiler cache")
             try await usingGuest {
                 try storage.checkActive()
-                settings.vmSetup?.step = "Building and validating the compiler cache"
+                settings.vmSetup?.phase = .running("Building and validating the compiler cache")
                 try await operation()
             }
         })
