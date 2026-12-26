@@ -118,7 +118,8 @@ final class PublicRunnerControls {
     let pairingID: UUID?
     var activeSlots: Set<Int> = []
     var activeGuestSlots: Set<Int> = []
-    var finishingSlots: Set<Int> = []
+    var finishingReports: [Int: HostSettingsModel.GitHubFinishReport] = [:]
+    var finishingSlots: Set<Int> { Set(finishingReports.keys) }
     let guestCleanup: VMGuestCleanup
     var recoverGuestCleanup: (@MainActor () -> Void)?
     var activeGuestWorkers: Int { activeGuestSlots.count }
@@ -286,12 +287,12 @@ final class PublicRunnerControls {
         catch let refusal as HostSettingsError { throw refusal }
         catch {
             // The slot can be paused or disabled before it ever offers another guest.
-            controls.finishingSlots.insert(number)
+            controls.finishingReports[number] = .init(retrying: error)
             let number = number
             finishRetry = Task { [weak self, controls] in
                 defer {
                     self?.finishRetry = nil
-                    controls.finishingSlots.remove(number)
+                    controls.finishingReports[number] = nil
                 }
                 while !Task.isCancelled {
                     do { try await HostLink.clock.sleep(for: PairedMacs.settingsInterval) } catch { return }
@@ -299,7 +300,10 @@ final class PublicRunnerControls {
                     catch let refusal as HostSettingsError {
                         self?.failure = refusal.localizedDescription
                         return
-                    } catch { continue }
+                    } catch {
+                        controls.finishingReports[number] = .init(retrying: error)
+                        continue
+                    }
                 }
             }
             throw error

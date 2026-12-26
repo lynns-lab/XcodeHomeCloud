@@ -701,8 +701,8 @@ extension NativeReport {
     func finish(_ job: GitHubRunnerJob, error: String?, usage: CompilationCacheUsage? = nil, on host: HostSettingsModel,
                 releasingSlot: @MainActor () -> Void = {},
                 send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
-        host.nativeFinishReports += 1
-        defer { host.nativeFinishReports -= 1 }
+        host.nativeFinishingJobs[job.id] = .pending
+        defer { host.nativeFinishingJobs[job.id] = nil }
         releasingSlot()
         guard coordinator != nil else {
             try await host.github.finishNative(.init(mac: host.management.hostID, number: offer.number),
@@ -714,6 +714,7 @@ extension NativeReport {
             let reply: HostLinkReply
             do { reply = try await send(message) }
             catch {
+                host.nativeFinishingJobs[job.id] = .init(retrying: error)
                 try await HostLink.clock.sleep(for: PairedMacs.settingsInterval)
                 continue
             }

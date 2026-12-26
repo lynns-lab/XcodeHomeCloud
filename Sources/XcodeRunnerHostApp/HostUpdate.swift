@@ -178,6 +178,13 @@ extension HostSettingsModel {
                 throw HostSettingsError("Local public VM assignments need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating.")
             }
         }
+        let completionFailures = nativeFinishingJobs.values.compactMap(\.failure) +
+            (vmControls?.finishingReports.values.compactMap(\.failure) ?? [])
+        if !completionFailures.isEmpty {
+            throw HostSettingsError("GitHub completion reports cannot reach their coordinator: " +
+                                    Set(completionFailures).sorted().joined(separator: " ") +
+                                    " Restore a compatible coordinator pairing and let completion reporting finish before updating.")
+        }
         let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()
         var work = InterruptedWork()
         let report = activeRuns

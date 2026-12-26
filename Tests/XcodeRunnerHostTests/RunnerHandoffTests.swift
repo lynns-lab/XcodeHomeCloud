@@ -507,7 +507,7 @@ extension HostPairingTests {
         #expect(ended.contains(exit == .unused ? #""outcome":"failed""# : #""outcome":"finished""#))
     }
 
-    enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish }
+    enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish, rejected, incompatible }
 
     @Test(arguments: FinishPairing.allCases)
     func nativeReverseConnectionRetriesFinishAfterTheCoordinatorRestarts(_ pairing: FinishPairing) async throws {
@@ -573,28 +573,42 @@ extension HostPairingTests {
                 if pairing != .replacedBeforeFinish {
                     try await clock.waitForTimer(after: interval)
                     #expect(await runner.nativeFinishReports == 1)
-                    #expect(try await runner.updateStatus().pending["nativeFinishReports"] == 1)
+                    if pairing == .rejected || pairing == .incompatible {
+                        do {
+                            _ = try await runner.updateStatus()
+                            Issue.record("An explicit completion connection rejection was treated as a transient wait")
+                        } catch { #expect(error.localizedDescription.contains("GitHub completion reports")) }
+                    } else {
+                        #expect(try await runner.updateStatus().pending["nativeFinishReports"] == 1)
+                    }
                     clock.advance(by: interval)
                 }
             }()
             try await slot.finish(job, error: nil, usage: usage, on: runner) { request in
                 attempts += 1
                 if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
-                if attempts == 1 { throw HostLinkError.timedOut }
+                if attempts == 1 {
+                    switch pairing {
+                    case .rejected: throw HostLinkError.rejected
+                    case .incompatible: throw HostLinkError.incompatible(.newer)
+                    default: throw HostLinkError.timedOut
+                    }
+                }
                 return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
             }
             try await retry
         }
         #expect(runner.nativeFinishReports == 0)
+        #expect(try await runner.updateStatus().pending["nativeFinishReports"] == 0)
         switch pairing {
-        case .unchanged:
+        case .unchanged, .rejected, .incompatible:
             #expect(attempts == 2)
             let action = ActionJob(id: 37, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
             #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[37] == usage)
         case .removedDuringSend: #expect(attempts == 1)
         case .replacedBeforeFinish: #expect(attempts == 0)
         }
-        if pairing != .unchanged {
+        if pairing == .removedDuringSend || pairing == .replacedBeforeFinish {
             dispatch.unpair(mac.id)
             try await waitForObservation { dispatch.capacity(for: 1) == 0 }
         }
@@ -807,7 +821,8 @@ extension HostPairingTests {
     }
 
     @available(macOS 27, *)
-    @Test func disabledPublicVMSlotRetriesItsFinishAndFreesDemandForAnotherMac() async throws {
+    @Test(arguments: [HostLinkError.timedOut, .rejected, .incompatible(.newer)])
+    func disabledPublicVMSlotRetriesItsFinishAndFreesDemandForAnotherMac(_ connectionFailure: HostLinkError) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
@@ -843,15 +858,22 @@ extension HostPairingTests {
         let usage = try #require(CompilationCacheUsage(hits: 1, cacheableTasks: 3))
         let clock = ManualClock()
         await HostLink.$clock.withValue(clock) {
-            await #expect(throws: HostLinkError.timedOut) {
+            await #expect(throws: connectionFailure) {
                 try await slot.reportFinish(id: job.id, error: failure, usage: usage) { request in
                     attempts += 1
-                    if attempts == 1 { throw HostLinkError.timedOut }
+                    if attempts == 1 { throw connectionFailure }
                     return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
                 }
             }
         }
-        #expect(try await runner.updateStatus().pending["vmFinishReports"] == 1)
+        if connectionFailure.isConnectionFailure {
+            #expect(try await runner.updateStatus().pending["vmFinishReports"] == 1)
+        } else {
+            do {
+                _ = try await runner.updateStatus()
+                Issue.record("An explicit completion connection rejection was treated as a transient wait")
+            } catch { #expect(error.localizedDescription.contains("GitHub completion reports")) }
+        }
         controls.coordinatorChanged = true
         do {
             _ = try await runner.updateStatus()

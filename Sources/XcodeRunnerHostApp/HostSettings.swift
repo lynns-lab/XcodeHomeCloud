@@ -712,7 +712,27 @@ final class HostSettingsModel {
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored private var finishedHostUpdates: Set<UUID> = []
     @ObservationIgnored private var nativeStorageTasks = 0
-    @ObservationIgnored var nativeFinishReports = 0
+    enum GitHubFinishReport {
+        case pending
+        case blocked(HostLinkError)
+
+        init(retrying error: any Error) {
+            if let error = error as? HostLinkError {
+                switch error {
+                case .rejected, .incompatible: self = .blocked(error); return
+                default: break
+                }
+            }
+            self = .pending
+        }
+
+        var failure: String? {
+            if case .blocked(let error) = self { return error.localizedDescription }
+            return nil
+        }
+    }
+    @ObservationIgnored var nativeFinishingJobs: [UUID: GitHubFinishReport] = [:]
+    var nativeFinishReports: Int { nativeFinishingJobs.count }
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
                                                           localStore: KeychainSecretStore.localKeys(hostRoot: installation.hostRoot))
