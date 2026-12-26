@@ -47,27 +47,19 @@ struct HostExecutionPoolTests {
         try Data(UUID().uuidString.utf8).write(to: intake.updatePauseRecord)
         let running = try await base.workloadStatusesForUpdate()
         #expect(running[workload]?.activeJobCount == 1)
-        try await finishSimulatedJob(existing)
+        try await existing.withDescriptor { _ in }
         #expect(try await standalone.reserveAvailableSlot() == nil)
         #expect(try await standalone.reserve(local) == nil)
         let finishing = try #require(try await continuingPool.reserve(continuation))
-        try await finishSimulatedJob(finishing)
+        try await finishing.withDescriptor { _ in }
         #expect(try await pool.status()?.waitingJobCount == 2)
         try FileManager.default.removeItem(at: intake.updatePauseRecord)
         let localSlot = try #require(try await standalone.reserve(local))
-        try await finishSimulatedJob(localSlot)
+        try await localSlot.withDescriptor { _ in }
         #expect(try await pool.reserve(paired) == nil)
         try FileManager.default.removeItem(at: intake.pausedRecord)
         let pairedSlot = try #require(try await pool.reserve(paired))
-        try await finishSimulatedJob(pairedSlot)
-    }
-
-    // These jobs have no worker to inherit the slot. Closing the descriptor alone can leave
-    // an unrelated child from a parallel test holding the lock until exec.
-    private func finishSimulatedJob(_ slot: HostExecutionPool.Reservation) async throws {
-        try await slot.withDescriptor { descriptor in
-            try #require(flock(descriptor, LOCK_UN) == 0)
-        }
+        try await pairedSlot.withDescriptor { _ in }
     }
 
     @Test func jobsRequireExplicitConfiguration() async throws {
@@ -114,8 +106,7 @@ struct HostExecutionPoolTests {
         try await pool.withSlot {}
 
         #expect(!FileManager.default.fileExists(atPath: abandoned.path))
-        // A process that another test starts holds a copy of the released slot's lock until it runs its program.
-        try await waitUntil { try await pool.status()?.activeJobCount == 0 }
+        #expect(try await pool.status()?.activeJobCount == 0)
         #expect(try await pool.status()?.waitingJobCount == 0)
     }
 
@@ -182,7 +173,7 @@ struct HostExecutionPoolTests {
         verification = nil
         // A second physical guest must not take the free capacity before this existing request can poll.
         #expect(try await pool.reserveVMForMaintenance(1) == nil)
-        try await pool.withSlotDescriptor(waiting: waiting) { _ in
+        try await pool.withLocalSlot(waiting: waiting) { _ in
             let competing = try await pool.reserveVMForMaintenance(1)
             #expect(competing == nil)
         }
@@ -273,14 +264,14 @@ struct HostExecutionPoolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let pool = HostExecutionPool(directory: root)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let previous = try await pool.withSlotDescriptor { slot in
+        let previous = try await pool.withLocalSlot { slot in
             try await HostExecutionPool.withGitHubJob(slot: slot) { token in
                 let isActive = try pool.hasGitHubJob(token)
                 #expect(isActive)
                 return token
             }
         }
-        try await pool.withSlotDescriptor { slot in
+        try await pool.withLocalSlot { slot in
             let previousIsActive = try pool.hasGitHubJob(previous)
             #expect(!previousIsActive)
             try await HostExecutionPool.withGitHubJob(slot: slot) { token in

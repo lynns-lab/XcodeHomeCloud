@@ -378,8 +378,7 @@ extension HostPairingTests {
 
             let coordinator = try FileHandle(forUpdating: pool.directory.appending(path: "pool.lock"))
             defer { try? coordinator.close() }
-            // A process that another test starts holds a copy of the lock that `enqueue` released until it runs its program.
-            try await waitUntil { flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0 }
+            try #require(flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
 
             await host.refreshPoolStatus()
             guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
