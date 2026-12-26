@@ -1,4 +1,5 @@
 import AppKit
+import CompilerCacheKit
 import ComputeKit
 import Darwin
 import DistributionKit
@@ -15,6 +16,73 @@ import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 extension HostPairingTests {
+    enum CompilerHandoff: CaseIterable { case recover, refusal, acknowledgedDisconnect, cancel, timeout }
+
+    @Test(arguments: CompilerHandoff.allCases)
+    func compilerContributionRetriesOnlyBeforeAcknowledgment(handoff scenario: CompilerHandoff) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer { await closeAuditLogs(host, runner) }
+        defer { await host.managedMacs.shutDown(); await runner.management.shutDown() }
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        try Data(("A" + UUID().uuidString).utf8).write(to: host.installation.updateHandoffLock)
+        let lock = try FileHandle(forUpdating: host.installation.updateHandoffLock)
+        defer { try? lock.close() }
+        #expect(flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let scope = CompilerScope(repository: 1, owner: 2, isPublic: true)
+        let key = CacheKey(.object, hashing: Data("cache output".utf8))
+        let bytes = Data("cache output".utf8)
+        let buffer = CompilerBuffer()
+        let entry = try #require(buffer.reserve(key, bytes))
+        var batch = SharedCompilerCache.Batch(coordinator: mac.pairing, scope: scope)
+        let appended = batch.append(.init(entries: [key: entry]), from: .init(run: 1, runner: 9, name: "runner"))
+        #expect(appended)
+        let requests = Mutex(0)
+        let uploads = Mutex(0)
+        let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) { request, reply, next in
+            requests.withLock { $0 += 1 }
+            if try await host.isUpdatingHost() {
+                return try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+            }
+            if scenario == .refusal { return try await reply(.refused("Contribution rejected")) }
+            guard case .compilerCache(.offer(let offered, _)) = request else { throw HostLinkError.unexpectedReply }
+            #expect(offered == scope)
+            try await reply(.compilerCache(.missing([key])))
+            guard case .compilerCache(.upload(let uploaded, let value)) = try await next() else { throw HostLinkError.unexpectedReply }
+            #expect(uploaded == key && value.bytes == bytes)
+            uploads.withLock { $0 += 1 }
+            if scenario == .acknowledgedDisconnect { throw CancellationError() }
+            try await reply(.completed)
+        }
+        defer { server.cancel() }
+        let cache = SharedCompilerCache(coordinator: mac.pairing)
+        let clock = ManualClock()
+        let transfer = Task { try await HostLink.$clock.withValue(clock) { try await cache.send(batch, to: endpoint) } }
+        defer { transfer.cancel() }
+        try await clock.waitForTimer(after: .milliseconds(250))
+        #expect(requests.withLock { $0 } == 1 && uploads.withLock { $0 } == 0)
+        if scenario == .cancel {
+            transfer.cancel()
+            await #expect(throws: CancellationError.self) { try await transfer.value }
+        } else if scenario == .timeout {
+            clock.advance(by: .seconds(120))
+            await #expect(throws: HostLinkError.timedOut) { try await transfer.value }
+        } else {
+            #expect(flock(lock.fileDescriptor, LOCK_UN) == 0)
+            clock.advance(by: .milliseconds(250))
+            switch scenario {
+            case .recover: try await transfer.value
+            case .refusal: await #expect(throws: HostSettingsError.self) { try await transfer.value }
+            case .acknowledgedDisconnect: await #expect(throws: HostLinkError.self) { try await transfer.value }
+            case .cancel, .timeout: break
+            }
+            #expect(requests.withLock { $0 } == 2)
+            #expect(uploads.withLock { $0 } == (scenario == .refusal ? 0 : 1))
+        }
+    }
+
     @Test(arguments: [false, true])
     func savingALimitPreservesUnreadRunnerSettings(paired: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

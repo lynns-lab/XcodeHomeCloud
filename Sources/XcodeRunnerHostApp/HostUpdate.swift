@@ -63,8 +63,11 @@ extension HostSettingsModel {
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
         let publicID = try publicVMPairingForUpdate()
-        let remoteAssignments = github.dispatch.assignedMacs.subtracting([publicID])
-        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlots(for: remoteAssignments)
+        let localIDs: Set<UUID> = [publicID, management.hostID]
+        let assignedMacs = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
+        let remoteAssignments = assignedMacs.subtracting(localIDs)
+        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlots(for: remoteAssignments,
+            diagnosingVMs: github.dispatch.assignedMacs.subtracting(localIDs))
         let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
@@ -92,6 +95,10 @@ extension HostSettingsModel {
         }
         for sample in remoteCapacity {
             guard let mac = sample.id, managedMacs.status(of: mac) == .online else { continue }
+            let nativeQueues = github.native.compactMap { kind, jobs in jobs.assignedSlots(on: mac).isEmpty ? nil : kind.rawValue }.sorted()
+            if !nativeQueues.isEmpty, sample.isDedicatedVM {
+                throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
+            }
             let assigned = github.dispatch.assignedSlots(on: mac)
             guard !assigned.isEmpty else { continue }
             if let error = sample.publicVMError {
@@ -115,9 +122,10 @@ extension HostSettingsModel {
             }
         }
         if managedMacs.pairingMessage == nil, management.errorMessage == nil {
-            let members = Set(managedMacs.macs.map(\.id) + [publicID])
-            if !github.dispatch.assignedMacs.subtracting(members).isEmpty {
-                throw HostSettingsError("Public VM assignments belong to removed pairings. Reconcile their GitHub registrations before updating.")
+            let members = Set(managedMacs.macs.map(\.id)).union(localIDs)
+            let currentAssignments = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
+            if !currentAssignments.subtracting(members).isEmpty {
+                throw HostSettingsError("GitHub assignments belong to removed pairings. Reconcile their runner registrations before updating.")
             }
         }
         let publicSlots = github.dispatch.assignedSlots(on: publicID)

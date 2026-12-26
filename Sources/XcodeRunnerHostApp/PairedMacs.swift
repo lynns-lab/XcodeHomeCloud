@@ -951,6 +951,10 @@ final class PairedMacs: MacList {
                 }, ownsRunner: { job, scope in
                     job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.report?.runners ?? [])
                 }, reply: reply, next: next)
+            } catch HostAvailability.busy {
+                // Close before the missing-key acknowledgment, so an uploading runner can
+                // retain this batch through a short coordinator handoff.
+                throw CancellationError()
             } catch {
                 try await reply(.refused("Compiler cache unavailable."))
             }
@@ -2104,7 +2108,7 @@ final class PairedMacs: MacList {
 
     /// The coordinator window and client requests share each live slot probe. A settings read
     /// can contain an older pool snapshot and cannot replace the probe.
-    func readRunnerSlots(for selected: Set<UUID>? = nil) async -> [RunnerMacStatus] {
+    func readRunnerSlots(for selected: Set<UUID>? = nil, diagnosingVMs: Set<UUID> = []) async -> [RunnerMacStatus] {
         let reads = nativeMacs.filter { selected?.contains($0.id) ?? true }.map { mac in
             if let read = slotReads[mac.id] { return read }
             let read = Task { [endpoint = endpoints[mac.id]] in
@@ -2132,7 +2136,10 @@ final class PairedMacs: MacList {
             samples += macs.filter { selected.contains($0.id) && settings[$0.id]?.publicVM != nil }.map { runnerStatus(of: $0.listed) }
             // Only an update checking assigned jobs needs deployment diagnostics. Keep the shared
             // slot probe independent of settings reads used for this recovery decision.
-            let diagnostics = samples.map { sample in Task { await diagnoseVMForUpdate(sample) } }
+            let diagnostics = samples.map { sample in Task {
+                guard let id = sample.id, diagnosingVMs.contains(id) else { return sample }
+                return await diagnoseVMForUpdate(sample)
+            } }
             defer { for task in diagnostics { task.cancel() } }
             samples = []
             for task in diagnostics { samples.append(await task.value) }

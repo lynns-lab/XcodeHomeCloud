@@ -123,6 +123,19 @@ extension HostPairingTests {
             _ = try await coordinator.updateStatus()
             Issue.record("A disabled restored dedicated VM slot waited indefinitely")
         } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+        let native = """
+        {"running":[{"mac":"\(mac.id)","number":0},{"id":"\(UUID())","repository":1,"runner":11,"service":"\(UUID())"}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        let queue = try #require(coordinator.github.native[.checks])
+        let nativeRoot = root.appending(path: "Native")
+        try FileManager.default.createDirectory(at: nativeRoot, withIntermediateDirectories: true)
+        try Data(native.utf8).write(to: nativeRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
+        try queue.restore(in: nativeRoot)
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A dedicated VM service was expected to retire native registrations")
+        } catch { #expect(error.localizedDescription.contains("Native GitHub assignments on Runner")) }
     }
 
     @Test func guestBookmarkCannotOpenAReplacementFolderAtTheSamePath() throws {

@@ -1036,22 +1036,39 @@ final class SharedCompilerCache {
         }
     }
 
-    private func send(_ batch: Batch) async throws {
+    func send(_ batch: Batch, to endpoint: NWEndpoint? = nil) async throws {
         guard currentCoordinator == batch.coordinator else { throw HostLinkError.rejected }
         if let coordinator = batch.coordinator {
-            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(coordinator.id), type: HostLink.managementService,
+            let endpoint = endpoint ?? NWEndpoint.service(name: PackageFetch.serviceName(coordinator.id), type: HostLink.managementService,
                                               domain: "local.", interface: nil)
-            try await HostLink.within(.seconds(120)) {
-                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { exchange in
-                    try await exchange.send(.compilerCache(.offer(batch.scope, batch.manifests)))
-                    guard case .compilerCache(.missing(let keys)) = try await exchange.receive() else {
-                        throw HostLinkError.unexpectedReply
+            let deadline = HostLink.clock.now + .seconds(120)
+            let acknowledged = Mutex(false)
+            while true {
+                try Task.checkCancellation()
+                guard currentCoordinator == batch.coordinator else { throw HostLinkError.rejected }
+                guard HostLink.clock.now < deadline else { throw HostLinkError.timedOut }
+                do {
+                    try await HostLink.before(deadline) {
+                        try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString,
+                                                    authenticationDeadline: deadline) { exchange in
+                            try await exchange.send(.compilerCache(.offer(batch.scope, batch.manifests)))
+                            let answer = try await exchange.receive()
+                            if case .refused(let reason) = answer { throw HostSettingsError(reason) }
+                            guard case .compilerCache(.missing(let keys)) = answer else { throw HostLinkError.unexpectedReply }
+                            acknowledged.withLock { $0 = true }
+                            for key in keys {
+                                guard let data = batch.values[key] else { throw HostLinkError.unexpectedReply }
+                                try await exchange.send(.compilerCache(.upload(key, CompilerPayload(data.data))))
+                            }
+                            guard case .completed = try await exchange.receive() else { throw HostLinkError.unexpectedReply }
+                        }
                     }
-                    for key in keys {
-                        guard let data = batch.values[key] else { throw HostLinkError.unexpectedReply }
-                        try await exchange.send(.compilerCache(.upload(key, CompilerPayload(data.data))))
-                    }
-                    guard case .completed = try await exchange.receive() else { throw HostLinkError.unexpectedReply }
+                    return
+                } catch {
+                    try Task.checkCancellation()
+                    guard !acknowledged.withLock({ $0 }), let failure = error as? HostLinkError,
+                          failure.isConnectionFailure, HostLink.clock.now < deadline else { throw error }
+                    try await HostLink.clock.sleep(until: min(deadline, HostLink.clock.now + .milliseconds(250)), tolerance: nil)
                 }
             }
         } else {

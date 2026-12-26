@@ -522,12 +522,21 @@ struct HostSettingsBridgeTests {
             settings.vmControls = controls
             await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
             let unrelated = PublicVMSlot(slot == 1 ? 2 : 1, controls: controls)
-            await unrelated.withFreshGuest {
+            try await unrelated.withFreshGuest {
                 do {
                     _ = try await settings.updateStatus()
                     Issue.record("An unrelated idle guest hid an unavailable restored VM slot")
                 } catch { #expect(error.localizedDescription.contains("public VM")) }
+                if sharedLimit == 1, slot == 2 {
+                    try await unrelated.claim(1, name: "owner/Public")
+                    try unrelated.consume(1)
+                    unrelated.release()
+                    #expect(controls.activeSlots.contains(1))
+                    #expect(unrelated.report?.state == .finishing)
+                    #expect(try await settings.updateStatus().pending["vmWorkers"] == 1)
+                }
             }
+            #expect(controls.activeSlots.isEmpty)
             let reconciling = PublicVMSlot(slot, controls: controls)
             try await reconciling.withFreshGuest {
                 let status = try await settings.updateStatus()

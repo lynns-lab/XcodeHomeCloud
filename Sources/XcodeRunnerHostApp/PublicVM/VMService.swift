@@ -412,11 +412,13 @@ final class PublicRunnerControls {
     }
 
     func release() {
-        if !consumed { jobReservation = nil }
+        if !consumed {
+            jobReservation = nil
+            controls.activeSlots.remove(number)
+        }
         claimed = nil
-        controls.activeSlots.remove(number)
         serving = nil
-        state = consumed ? .preparingVM : .waitingForJob
+        state = consumed ? .finishing : .waitingForJob
     }
 
     func discardInterruptedGuest(in image: VMImage, storage: VMStorage) throws {
@@ -429,7 +431,12 @@ final class PublicRunnerControls {
         release()
         state = .preparingVM
         // A job consumes the guest until the worker has stopped and discarded its files.
-        defer { jobActivity = nil; jobReservation = nil }
+        defer {
+            controls.activeSlots.remove(number)
+            jobActivity = nil
+            jobReservation = nil
+            if state == .finishing { state = .preparingVM }
+        }
         try await operation()
     }
 
