@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import uuid
 from unittest.mock import patch
 from execution_pool_probe import build_execution_pool_probe
@@ -85,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -212,11 +213,14 @@ def check_host_update():
 
             with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
                 "signature": lambda *args: "TEAM", "read_json": read, "finish_update": finish, "print": output,
+                "run_update_process": lambda command, capture_output=False, check=True: subprocess.CompletedProcess(command, 0, stage_app(command)) if capture_output else run(command),
                 "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
             }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
                 failure = None
                 try:
-                    update(source)
+                    def disconnect():
+                        raise InterruptedError("SSH disconnected")
+                    update(source, types.SimpleNamespace(check=disconnect, cancel=lambda: None) if scenario == "disconnected" else None)
                 except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                     failure = error
             assert (failure is None) == (scenario in ("success", "current", "paused", "concurrentPause", "outbound", "outboundDuringDrain", "sourceRemoved", "recover")), (scenario, failure)
@@ -310,6 +314,56 @@ def check_host_update():
             pass
         else:
             raise AssertionError("A startup interrupt was swallowed")
+
+    # A silent SSH channel must still cancel the receiver when its reader disappears.
+    reader, writer = os.pipe()
+    disconnected = threading.Event()
+    with patch.object(os, "kill", lambda *_: disconnected.set()):
+        with receiver["SSHConnection"](writer) as connection:
+            connection.check()
+            os.close(reader)
+            assert disconnected.wait(5), "The closed SSH channel did not interrupt the receiver"
+            try:
+                connection.check()
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("A closed channel was accepted at commit")
+    os.close(writer)
+
+    # Reproduce an interrupted installer whose descendant ignores SIGTERM.
+    real_popen = subprocess.Popen
+    processes = []
+    child_pid = None
+    def interrupting_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        processes.append(process)
+        def interrupted_communication():
+            nonlocal child_pid
+            child_pid = int(process.stdout.readline())
+            raise InterruptedError("installer interrupted")
+        process.communicate = interrupted_communication
+        return process
+    child = "import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print(os.getpid(),flush=True); time.sleep(60)"
+    installer = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1]]).wait()"
+    try:
+        boundary = types.SimpleNamespace(Popen=interrupting_popen, PIPE=subprocess.PIPE, CompletedProcess=subprocess.CompletedProcess, check_output=subprocess.check_output)
+        with patch.dict(receiver["run_update_process"].__globals__, subprocess=boundary):
+            try:
+                receiver["run_update_process"]([sys.executable, "-c", installer, child], capture_output=True)
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("The interrupted installer was accepted")
+        status = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+        assert not status.stdout.strip() or status.stdout.strip().startswith("Z"), "An installer child survived rollback admission"
+    finally:
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
 
     verify = receiver["signature"]
     with tempfile.TemporaryDirectory() as temporary:

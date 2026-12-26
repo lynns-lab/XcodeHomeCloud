@@ -578,6 +578,19 @@ package struct HostInstallation: Sendable {
         return try operation()
     }
 
+    /// Try a synchronous critical section without blocking an actor on another process.
+    package func withStorageLockIfAvailable<Result>(_ operation: () throws -> Result) throws -> Result? {
+        let descriptors = try storageLockDescriptors()
+        defer { close(descriptors.owned) }
+        while flock(descriptors.locking, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            if code == EWOULDBLOCK { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+        return try operation()
+    }
+
     @concurrent package func withStorageLock<Result: Sendable>(
         _ operation: @Sendable () throws -> Result
     ) async throws -> Result {

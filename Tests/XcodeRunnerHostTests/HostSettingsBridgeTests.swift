@@ -66,6 +66,18 @@ struct HostSettingsBridgeTests {
         defer { close(descriptor) }
         #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
         #expect(try !settings.isUpdatingHost())
+        let storageLock = open(settings.installation.hostRoot.appending(path: "storage.lock").path, O_RDWR | O_CLOEXEC)
+        #expect(storageLock >= 0)
+        defer { close(storageLock) }
+        #expect(flock(storageLock, LOCK_EX | LOCK_NB) == 0)
+        let storageAvailable = try settings.installation.withStorageLockIfAvailable { true }
+        #expect(storageAvailable == nil)
+        guard case .updateStatus(let busyStorage) = try await bridge.request(.confirmUpdateHandoff(updateID)) else { throw HostLinkError.unexpectedReply }
+        #expect(busyStorage.readiness == .draining)
+        #expect(busyStorage.pending["storageConfiguration"] == 1)
+        #expect(try !settings.isUpdatingHost())
+        guard case .updateHealth = try await bridge.request(.getUpdateHealth) else { throw HostLinkError.unexpectedReply }
+        #expect(flock(storageLock, LOCK_UN) == 0)
         guard case .updateStatus(let committed) = try await bridge.request(.confirmUpdateHandoff(updateID)) else { throw HostLinkError.unexpectedReply }
         #expect(committed.ready)
         #expect(try settings.installation.updateHandoffState() == .committed(updateID))
@@ -223,10 +235,18 @@ struct HostSettingsBridgeTests {
             #expect(try settings.pauseForUpdate(UUID()) == .waiting)
             settings.vmControls = controls
             await controls.apply(.init(id: UUID(), operation: .setPaused(paused)))
-            do {
-                _ = try await settings.updateStatus()
-                Issue.record("An unavailable VM slot was assumed to reconcile automatically")
-            } catch { #expect(error.localizedDescription.contains("public VM")) }
+            let unrelated = PublicVMSlot(slot == 1 ? 2 : 1, controls: controls)
+            await unrelated.withFreshGuest {
+                do {
+                    _ = try await settings.updateStatus()
+                    Issue.record("An unrelated idle guest hid an unavailable restored VM slot")
+                } catch { #expect(error.localizedDescription.contains("public VM")) }
+            }
+            let reconciling = PublicVMSlot(slot, controls: controls)
+            try await reconciling.withFreshGuest {
+                let status = try await settings.updateStatus()
+                #expect(status.pending["vmWorkers"] == 1)
+            }
             #expect(try settings.updateHealth().hostState == "Running")
         }
     }

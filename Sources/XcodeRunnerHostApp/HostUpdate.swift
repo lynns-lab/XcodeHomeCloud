@@ -31,6 +31,11 @@ extension HostUpdateIdentity {
 }
 
 extension HostSettingsModel {
+    private enum UpdateStorageSelection {
+        case busy
+        case selected(URL?)
+    }
+
     func updateHealth() throws -> HostUpdateHealth {
         .init(identity: try HostUpdateIdentity.current(), hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
     }
@@ -38,11 +43,14 @@ extension HostSettingsModel {
     /// Reads leases rather than the last UI sample. A coordinator's routed work must finish too.
     func updateStatus(confirming id: UUID? = nil) async throws -> HostUpdateStatus {
         let pools = try await pool.workloadStatuses()
-        let requestedStorage = try await installation.withStorageLock { try installation.requestedStorageDirectory() }
+        let requestedStorage = try installation.withStorageLockIfAvailable {
+            UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
+        } ?? .busy
         if hostState == .needsAttention {
             throw HostSettingsError("Resolve the native storage preparation failure before updating: " + (storageError ?? "Inspect the host service and retry storage preparation."))
         }
-        if hostState == .running, let requestedStorage, requestedStorage != activeStorageDirectory {
+        if hostState == .running, case .selected(let selected) = requestedStorage,
+           let selected, selected != activeStorageDirectory {
             throw HostSettingsError("Apply the saved native storage selection by restarting this Mac’s host before updating its app.")
         }
         let vmStorage = vmControls?.storage
@@ -50,16 +58,15 @@ extension HostSettingsModel {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
         let updatePauseID = try installation.updatePauseID()
-        if pools.values.allSatisfy({ $0.activeJobCount == 0 }),
-           (vmControls?.activeGuestWorkers ?? 0) == 0, (vmControls?.pendingFinishReports ?? 0) == 0 {
-            let publicSlots = github.dispatch.restoredSlots(on: try publicVMPairingForUpdate())
-            if !publicSlots.isEmpty, vmControls != nil || vmError != nil {
-                let configuration = try pool.configuration()
-                let sharedSlotsUnavailable = configuration?.shareSimulatorSlots == true && configuration?.maximumConcurrentJobs == 0
-                let limit = sharedSlotsUnavailable ? 0 : min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0)
-                if vmControls?.isPaused != false || vmControls?.repositories.isEmpty != false || publicSlots.contains(where: { $0 > limit }) {
-                    throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs, select their repositories, and enable their previous slots before updating.")
-                }
+        let publicSlots = github.dispatch.restoredSlots(on: try publicVMPairingForUpdate())
+        let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
+        let unreconciledSlots = publicSlots.subtracting(reconcilingSlots)
+        if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil {
+            let configuration = try pool.configuration()
+            let sharedSlotsUnavailable = configuration?.shareSimulatorSlots == true && configuration?.maximumConcurrentJobs == 0
+            let limit = sharedSlotsUnavailable ? 0 : min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0)
+            if vmControls?.isPaused != false || vmControls?.repositories.isEmpty != false || unreconciledSlots.contains(where: { $0 > limit }) {
+                throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs, select their repositories, and enable their previous slots before updating.")
             }
         }
         let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()
@@ -73,7 +80,7 @@ extension HostSettingsModel {
         let report = activeRuns
         for run in report.runs { work.include(run) }
         for run in report.distributions ?? [] { work.include(run) }
-        let pending: [String: Int] = [
+        var pending: [String: Int] = [
             "nativeJobs": pools.values.reduce(0) { $0 + $1.activeJobCount },
             "githubReservations": github.reservations.count,
             "githubAssignments": github.jobQueues.reduce(0) { $0 + $1.activeAssignmentCount },
@@ -96,21 +103,26 @@ extension HostSettingsModel {
             "runtimeInstallations": simulatorRuntimes.activeCount,
             "nativeStorage": nativeStorageWorkForUpdate,
         ]
-        let readiness: HostUpdateReadiness = try updateNeedsExecution() ? .waitingForExecution
+        if case .busy = requestedStorage { pending["storageConfiguration"] = 1 }
+        var readiness: HostUpdateReadiness = try updateNeedsExecution() ? .waitingForExecution
             : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining
-        if let id, readiness == .ready { try commitIdleHandoff(id) }
+        if let id, readiness == .ready, try !commitIdleHandoff(id) {
+            pending["storageConfiguration"] = 1
+            readiness = .draining
+        }
         return HostUpdateStatus(identity: try HostUpdateIdentity.current(), paused: isPaused, pending: pending, hostState: hostState.rawValue, updatePauseID: updatePauseID, readiness: readiness)
     }
 
     // Stay synchronous: admission must close in the actor turn that decided the host was idle.
-    private func commitIdleHandoff(_ id: UUID) throws {
-        try installation.withStorageLock {
+    private func commitIdleHandoff(_ id: UUID) throws -> Bool {
+        try installation.withStorageLockIfAvailable {
             try requireActiveUpdate(id)
             if let requested = try installation.requestedStorageDirectory(), requested != activeStorageDirectory {
                 throw HostSettingsError("The saved native storage selection changed during handoff. Apply it before updating.")
             }
             try installation.commitUpdateHandoff(id)
-        }
+            return true
+        } ?? false
     }
 
     func updateNeedsExecution() throws -> Bool {

@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -36,6 +38,139 @@ class UpdatePhase(Enum):
     @property
     def may_release_pause(self):
         return self in (self.PREPARED, self.VERIFIED, self.RESTORED)
+
+
+class SSHConnectionState(Enum):
+    CONNECTED = "connected"
+    INTERRUPTED = "interrupted"
+    CLOSED = "closed"
+
+
+class SSHConnection:
+    """The SSH channel's write end reports EOF even when no progress text changes."""
+    def __init__(self, descriptor):
+        self.descriptor = descriptor
+        self.state = SSHConnectionState.CONNECTED
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        self.queue = select.kqueue()
+        self.wake_read, self.wake_write = os.pipe()
+        try:
+            self.queue.control([
+                select.kevent(self.descriptor, filter=select.KQ_FILTER_WRITE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR),
+                select.kevent(self.wake_read, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD),
+            ], 0, 0)
+            self.thread = threading.Thread(target=self.watch, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.queue.close()
+            os.close(self.wake_read)
+            os.close(self.wake_write)
+            raise
+        return self
+
+    def interrupt(self):
+        with self.lock:
+            if self.state == SSHConnectionState.CONNECTED:
+                self.state = SSHConnectionState.INTERRUPTED
+                os.kill(os.getpid(), signal.SIGHUP)
+
+    def cancel(self):
+        # Once recovery has started, channel loss must not interrupt that recovery again.
+        with self.lock:
+            self.state = SSHConnectionState.INTERRUPTED
+
+    def watch(self):
+        try:
+            while True:
+                for event in self.queue.control(None, 2, None):
+                    if event.ident == self.wake_read:
+                        return
+                    if event.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR):
+                        self.interrupt()
+                        return
+        except OSError:
+            self.interrupt()
+
+    def check(self):
+        probe = select.kqueue()
+        try:
+            events = probe.control([select.kevent(self.descriptor, filter=select.KQ_FILTER_WRITE, flags=select.KQ_EV_ADD)], 1, 0)
+        finally:
+            probe.close()
+        with self.lock:
+            if any(event.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR) for event in events):
+                self.state = SSHConnectionState.INTERRUPTED
+            if self.state != SSHConnectionState.CONNECTED:
+                raise InterruptedError("The SSH connection closed during the host update.")
+
+    def __exit__(self, *_):
+        with self.lock:
+            self.state = SSHConnectionState.CLOSED
+        os.write(self.wake_write, b"x")
+        self.thread.join()
+        self.queue.close()
+        os.close(self.wake_read)
+        os.close(self.wake_write)
+
+
+class UpdateProcessStillRunning(RuntimeError):
+    pass
+
+
+def stop_update_process(process):
+    # Delay repeated cancellation while checking that every installer child has stopped.
+    saved = {number: signal.signal(number, signal.SIG_IGN) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5
+        forced = False
+        while True:
+            process.poll()
+            table = subprocess.check_output(["/bin/ps", "-axo", "pgid=,stat="], text=True)
+            live = any(int(group) == process.pid and not state.startswith("Z")
+                       for group, state in (line.split() for line in table.splitlines()))
+            if not live:
+                process.wait()
+                return
+            if time.monotonic() >= deadline:
+                if forced:
+                    raise RuntimeError("The update process group did not finish shutdown.")
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                forced = True
+                deadline = time.monotonic() + 5
+            time.sleep(0.05)
+    finally:
+        for number, handler in saved.items():
+            signal.signal(number, handler)
+
+
+def run_update_process(command, capture_output=False, check=True):
+    process = subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE if capture_output else None, text=capture_output)
+    try:
+        output, _ = process.communicate()
+    except BaseException as error:
+        try:
+            stop_update_process(process)
+        except BaseException as termination:
+            raise UpdateProcessStillRunning(f"Update interrupted: {error}. Could not stop its process group: {termination}. "
+                                            "Verify the update processes have stopped before restoring the app.") from error
+        raise
+    result = subprocess.CompletedProcess(command, process.returncode, output)
+    if check and result.returncode != 0:
+        try:
+            stop_update_process(process)
+        except BaseException as termination:
+            raise UpdateProcessStillRunning(f"The update exited with status {result.returncode}, but its children could not be stopped: {termination}.") from termination
+        result.check_returncode()
+    return result
 
 
 def cli(app):
@@ -159,7 +294,7 @@ def restore_file(path, contents):
 
 @contextmanager
 def staged_app(installer, source):
-    path = Path(subprocess.check_output(["/bin/bash", installer, "--stage-only", source], text=True).removesuffix("\n"))
+    path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
     try:
         yield path
     finally:
@@ -170,7 +305,7 @@ def staged_app(installer, source):
             print(f"Could not remove the update staging folder {path.parent}: {error}", file=sys.stderr)
 
 
-def update(source):
+def update(source, connection=None):
     applications = Path.home() / "Applications"
     installed = applications / "XcodeHomeRunner.app"
     team = signature(installed)
@@ -248,18 +383,25 @@ def update(source):
                         time.sleep(0.25)
                 # The handoff lock prevents transfers in both the old and replacement service.
                 phase = UpdatePhase.INSTALLING
-                subprocess.run(["/bin/bash", installer, "--install-staged", stage], check=True)
+                run_update_process(["/bin/bash", installer, "--install-staged", stage])
                 phase = UpdatePhase.VERIFYING
                 wait_for_host(cli(installed), identity, wait_while_preparing=True)
+                if connection is not None:
+                    connection.check()
                 phase = UpdatePhase.VERIFIED
                 print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
             except BaseException as error:
+                if connection is not None:
+                    connection.cancel()
                 failure = error
+                if isinstance(error, UpdateProcessStillRunning):
+                    phase = UpdatePhase.RECOVERY_REQUIRED
+                    raise RuntimeError(f"{error} Local execution remains paused; inspect the host installation before retrying.") from error
                 if phase.requires_rollback:
                     phase = UpdatePhase.RESTORING
                     try:
-                        subprocess.run(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
-                                        "--ownership-lock", str(root / "runner-host.lock")], check=True)
+                        run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
+                                            "--ownership-lock", str(root / "runner-host.lock")])
                         if previous.exists() and previous.stat().st_ino == old_inode:
                             failed = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
                             if installed.exists():
@@ -272,10 +414,10 @@ def update(source):
                         link.unlink(missing_ok=True)
                         link.symlink_to(old_link)
                         bootstrap = ["/bin/launchctl", "bootstrap", domain, plist]
-                        result = subprocess.run(bootstrap)
+                        result = run_update_process(bootstrap, check=False)
                         if result.returncode == 5:
                             time.sleep(1)  # launchd can briefly retain a booted-out service.
-                            result = subprocess.run(bootstrap)
+                            result = run_update_process(bootstrap, check=False)
                         result.check_returncode()
                         wait_for_host(cli(installed), current["identity"], report_progress=False)
                         phase = UpdatePhase.RESTORED
@@ -314,8 +456,9 @@ def main(mode, name):
         # Receive the complete administrator-supplied app before touching admission.
         with tempfile.TemporaryDirectory(prefix="XcodeHomeRunner-update-") as scratch:
             app = Path(scratch) / "XcodeHomeRunner.app"
-            subprocess.run(["/usr/bin/ditto", "-x", "-", app], check=True)
-            update(app)
+            with SSHConnection(sys.stdout.fileno()) as connection:
+                run_update_process(["/usr/bin/ditto", "-x", "-", app])
+                update(app, connection)
 
 
 if __name__ == "__main__":
