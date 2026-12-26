@@ -112,6 +112,12 @@ struct HostSettingsBridgeTests {
                                                   reply: { _ in Issue.record("A package transfer started during handoff") }, next: { .packageEnd })
         }
         #expect(throws: HostSettingsError.self) { try settings.management.waitToPair(as: .client) }
+        await #expect(throws: (any Error).self) {
+            try await settings.sharedCompilerCache.respond(to: .offer(.init(repository: 1, owner: 42, isPublic: true), []),
+                                                          paired: { true }, ownsRunner: { _, _ in true },
+                                                          reply: { _ in Issue.record("A contribution started during committed handoff") },
+                                                          next: { .packageEnd })
+        }
         await #expect(throws: HostSettingsError.self) { try await settings.managedMacs.pair(at: .hostPort(host: "127.0.0.1", port: 1)) }
         settings.github.signIn(opensBrowser: false)
         #expect(!settings.github.isConnecting)
@@ -139,6 +145,7 @@ struct HostSettingsBridgeTests {
         settings.setPaused(false)
         #expect(settings.isPaused)
         #expect(HostSettingsReport(settings).savedPaused == false)
+        #expect(!settings.savedPaused)
         let preferences = HostSettingsService(installation: settings.installation, hostRequest: bridge.request)
         let resumed = try await preferences.update(.paused(false))
         #expect(resumed.settings.first?.value == .bool(false))
@@ -166,6 +173,7 @@ struct HostSettingsBridgeTests {
         #expect(settings.isPaused)
         _ = try await bridge.request(.setPaused(true))
         #expect(HostSettingsReport(settings).savedPaused == true)
+        #expect(settings.savedPaused)
         _ = try await bridge.request(.finishUpdate(updateID))
         #expect(settings.isPaused)
         #expect(try settings.installation.updatePauseID() == nil)

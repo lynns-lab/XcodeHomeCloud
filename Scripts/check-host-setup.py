@@ -1640,8 +1640,18 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     with (host / "storage.lock").open("rb") as coordinator:
         fcntl.flock(coordinator, fcntl.LOCK_EX)
-        subprocess.run(["bash", str(scripts / "install-runner-host.sh"), "--install-staged", staged],
-                       env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
+        with (host / "host-update-install.lock").open("a+b") as installation:
+            fcntl.flock(installation, fcntl.LOCK_EX)
+            rejected = subprocess.run(command, env=env, capture_output=True, text=True, timeout=HANG_LIMIT)
+            assert rejected.returncode != 0 and "installation lock" in rejected.stderr
+            assert launchctl_log.read_bytes() == before_stage
+            with (root / "unrelated-lock").open("a+b") as unrelated:
+                rejected = subprocess.run(command, env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(unrelated.fileno())},
+                                          pass_fds=(unrelated.fileno(),), capture_output=True, text=True, timeout=HANG_LIMIT)
+                assert rejected.returncode != 0 and "does not match" in rejected.stderr
+            subprocess.run(["bash", str(scripts / "install-runner-host.sh"), "--install-staged", staged],
+                           env={**env, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(installation.fileno())},
+                           pass_fds=(installation.fileno(),), check=True, capture_output=True, timeout=HANG_LIMIT)
     assert not Path(staged).parent.exists()
     assert (applications / "XcodeHomeRunner.previous.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"

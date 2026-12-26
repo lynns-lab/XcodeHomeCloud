@@ -719,6 +719,8 @@ final class SharedCompilerCache {
     private var queue: [Batch] = []
     private let buffer = CompilerBuffer()
     private(set) var upload: Task<Void, Never>?
+    private var incomingContributions = 0
+    var workForHostUpdate: Int { (upload == nil ? 0 : 1) + incomingContributions }
 
     struct Batch {
         let coordinator: HostPairing?
@@ -912,6 +914,9 @@ final class SharedCompilerCache {
             try await reply(.compilerCache(result))
             return
         }
+        if try settings?.isUpdatingHost() == true { throw HostAvailability.busy }
+        incomingContributions += 1
+        defer { incomingContributions -= 1 }
         try await receive(scope, manifests: manifests, paired: paired, ownsRunner: { ownsRunner($0, scope) }) { missing in
             try await reply(.compilerCache(.missing(missing)))
             var received: [CacheKey: Data] = [:]

@@ -25,7 +25,7 @@ struct MacRoleRows: View {
 
     var body: some View {
         let isHost = management.coordinator == nil && management.pairingWindow?.role != .coordinator
-        let isRunner = !service.isPaused
+        let isRunner = !service.savedPaused
         let managedMacCount = service.managedMacs.macs.count
         Toggle("Coordinator", isOn: Binding(get: { isHost }, set: setHost))
             .disabled(management.isStoppingManagement || (isHost && !canStopHosting))

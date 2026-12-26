@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 
 usage="Usage: install-runner-host.sh APP [STORAGE_DIRECTORY]; drain jobs before updating"
+original_arguments=("$@")
 mode=install
 if [[ $# -gt 0 ]]; then
     case "$1" in
@@ -47,6 +48,40 @@ PYTHON
 source_cli="$source_app/Contents/Helpers/xcode-runner"
 # Read the saved layout without taking the lock that the old service may still hold.
 layout=$("$source_cli" host storage status --json)
+host_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hostRoot"])' <<< "$layout")
+if [[ "$mode" != stage ]]; then
+    if [[ -z "${XCODE_RUNNER_HOST_INSTALL_LOCK_FD:-}" ]]; then
+        exec python3 - "$host_root" "$0" "${original_arguments[@]}" <<'PYLOCK'
+import fcntl, os, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+root.mkdir(parents=True, exist_ok=True)
+try:
+    fd = os.open(root / "host-update-install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.set_inheritable(fd, True)
+    environment = {**os.environ, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(fd)}
+    os.execve("/bin/bash", ["/bin/bash", *sys.argv[2:]], environment)
+except OSError as error:
+    sys.exit(f"Could not acquire the host installation lock: {error}")
+PYLOCK
+    fi
+    python3 - "$host_root" "$XCODE_RUNNER_HOST_INSTALL_LOCK_FD" <<'PYLOCK'
+import fcntl, os, sys
+from pathlib import Path
+
+try:
+    fd = int(sys.argv[2])
+    received, expected = os.fstat(fd), (Path(sys.argv[1]) / "host-update-install.lock").stat()
+    if (received.st_dev, received.st_ino) != (expected.st_dev, expected.st_ino):
+        raise ValueError("The inherited host installation lock does not match this host.")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except (OSError, ValueError) as error:
+    sys.exit(f"Could not acquire the host installation lock: {error}")
+PYLOCK
+fi
+
 has_saved_storage=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("storageDirectory") is not None))' <<< "$layout")
 configuration=(host storage configure --json)
 if [[ $# -eq 2 ]]; then configuration+=(--directory "$2"); fi

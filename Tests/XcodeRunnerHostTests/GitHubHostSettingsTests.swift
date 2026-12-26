@@ -303,9 +303,11 @@ struct GitHubHostSettingsTests {
             if pending {
                 let refresh = Duration.seconds(GitHubHostSettings.runningJobRefreshSeconds)
                 try await clock.waitForTimer(after: refresh)
+                #expect(try await host.updateStatus().pending["compilerCacheContributions"] == 1)
                 clock.advance(by: refresh)
             }
             await cache.upload?.value
+            #expect(try await host.updateStatus().pending["compilerCacheContributions"] == 0)
         }
         let reader = try #require(await cache.open(repository: 1, isPublic: true, job: nil))
         #expect(await reader.handle(.read(key)) == (conclusion == "success" ? value : nil))
@@ -315,6 +317,7 @@ struct GitHubHostSettingsTests {
             await #expect(throws: HostLinkError.rejected) {
                 try await cache.respond(to: .offer(scope, [.init(job: job, keys: [other])]),
                                         paired: { true }, ownsRunner: { _, _ in true }, reply: { _ in }) {
+                    #expect(try await host.updateStatus().pending["compilerCacheContributions"] == 1)
                     try await github.setCacheBranch("release", repository: 1, login: "owner")
                     return .compilerCache(.upload(other, CompilerPayload(value)))
                 }

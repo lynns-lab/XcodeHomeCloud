@@ -81,9 +81,10 @@ extension HostSettingsModel {
             let active = Set((vm.details?.slots ?? []).filter {
                 $0.guest != nil || $0.state == .running || $0.state == .startingJob || $0.state == .finishing
             }.map(\.number))
-            let blocked = github.dispatch.restoredSlots(on: mac).subtracting(active).filter { $0 > count }
+            let cannotOffer = vm.details?.isPaused == true || vm.details?.repositories?.isEmpty == true || sample.slots.state == "paused"
+            let blocked = github.dispatch.restoredSlots(on: mac).subtracting(active).filter { $0 > count || cannotOffer }
             if !blocked.isEmpty {
-                throw HostSettingsError("Restored public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Enable their previous slots before updating the coordinator.")
+                throw HostSettingsError("Restored public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories and enable their previous slots before updating the coordinator.")
             }
         }
         if managedMacs.pairingMessage == nil, management.errorMessage == nil {
@@ -143,6 +144,7 @@ extension HostSettingsModel {
             "nativeStorage": nativeStorageWorkForUpdate,
             "configuration": configurationWorkForUpdate + github.configurationWorkForUpdate,
             "packageTransfers": github.activePackageTransfers,
+            "compilerCacheContributions": sharedCompilerCache.workForHostUpdate,
         ]
         // A whole operation can begin and end while the filesystem scan is suspended.
         if operationRevision != operations.updateActivityRevision { pending["operationChanges"] = 1 }

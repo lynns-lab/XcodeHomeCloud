@@ -48,8 +48,19 @@ extension HostPairingTests {
         runner.publicVM?.details?.vmCount = 2
         runner.publicVM?.details?.slots = [.init(number: 2, state: .waitingForJob, guest: nil, error: nil)]
         #expect(try await coordinator.updateStatus().pending["githubAssignments"] == 1)
+        runner.publicVM?.details?.slots = []
+        for condition in [(paused: true, emptyRepositories: false), (paused: false, emptyRepositories: true)] {
+            runner.publicVM?.details?.isPaused = condition.paused
+            runner.publicVM?.details?.repositories = condition.emptyRepositories ? [] : nil
+            do {
+                _ = try await coordinator.updateStatus()
+                Issue.record("A restored remote VM slot with no eligible work waited indefinitely")
+            } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
+        }
         var dedicated = try #require(runner.publicVM?.details)
         dedicated.hosted = nil
+        dedicated.isPaused = false
+        dedicated.repositories = nil
         dedicated.vmCount = 1
         dedicated.slots = []
         try await coordinator.managedMacs.answerPackageRequest(

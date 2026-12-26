@@ -445,7 +445,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         } else { vmError = settings.vmError }
         hostState = settings.hostState
         isPaused = settings.isPaused
-        savedPaused = settings.installation.savedPaused
+        savedPaused = settings.savedPaused
         runnerLabels = settings.runnerLabels
         runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels
@@ -761,7 +761,15 @@ final class HostSettingsModel {
             }
         }
     }
-    private(set) var isPaused: Bool
+    private enum Pause {
+        case accepting, updating, paused
+        init(_ installation: HostInstallation) {
+            self = installation.savedPaused ? .paused : installation.intake.isUpdating ? .updating : .accepting
+        }
+    }
+    private var pause: Pause
+    var savedPaused: Bool { pause == .paused }
+    var isPaused: Bool { pause != .accepting }
     private(set) var pauseError: String?
     var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = [] {
@@ -1001,7 +1009,7 @@ final class HostSettingsModel {
             KeychainSecretStore.repository(id, hostRoot: installation.hostRoot)
         }
         self.installation = installation
-        self.isPaused = installation.isPaused()
+        pause = Pause(installation)
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
         self.listInstalledXcodes = installedXcodes
@@ -1131,7 +1139,9 @@ final class HostSettingsModel {
 
     /// Reads the record again, which can change outside this window as the saved storage folder and Xcode can. The
     /// scan of the runner services calls this, because reading the pool's status can wait for another process.
-    func refreshPause() { isPaused = installation.isPaused() }
+    func refreshPause() {
+        pause = Pause(installation)
+    }
 
     /// Pauses or resumes this Mac from its own window.
     func setPaused(_ isPaused: Bool) {
@@ -1181,7 +1191,7 @@ final class HostSettingsModel {
         }
         do {
             try installation.savePaused(isPaused)
-            self.isPaused = installation.isPaused()
+            refreshPause()
             saved = true
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")

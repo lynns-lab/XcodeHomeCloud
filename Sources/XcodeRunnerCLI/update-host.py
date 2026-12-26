@@ -186,12 +186,12 @@ def defer_update_signals():
             interrupted(pending.number, None)
 
 
-def run_update_process(command, capture_output=False, check=True, pass_fds=()):
+def run_update_process(command, capture_output=False, check=True, pass_fds=(), env=None):
     process = None
     try:
         # A signal must not escape between fork and obtaining the process handle.
         with defer_update_signals():
-            process = subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE if capture_output else None, text=capture_output, pass_fds=pass_fds)
+            process = subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE if capture_output else None, text=capture_output, pass_fds=pass_fds, env=env)
         output, _ = process.communicate()
     except BaseException as error:
         if process is None:
@@ -455,7 +455,8 @@ def update(source, connection=None):
                     protected_fds = (install_lock.fileno(), hold.fileno())
                     phase = UpdatePhase.INSTALLING
                     # The mutating installer and its commands retain ownership if this receiver exits.
-                    run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds)
+                    run_update_process(["/bin/bash", installer, "--install-staged", stage], pass_fds=protected_fds,
+                                       env={**os.environ, "XCODE_RUNNER_HOST_INSTALL_LOCK_FD": str(install_lock.fileno())})
                     phase = UpdatePhase.VERIFYING
                     wait_for_host(cli(installed), identity, wait_while_preparing=True)
                     if connection is not None:
