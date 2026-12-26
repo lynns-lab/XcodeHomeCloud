@@ -37,6 +37,21 @@ extension HostSettingsModel {
         case selected(URL?)
     }
 
+    private struct VMReconciliation {
+        let count: Int
+        let paused: Bool
+        let hasRepositories: Bool
+        let sharedSimulatorLimit: Int?
+        let idleGuests: Int
+
+        func blockedSlots(_ restored: Set<Int>, excluding active: Set<Int>) -> Set<Int> {
+            let sharedCapacityUnavailable = sharedSimulatorLimit.map { $0 == 0 || idleGuests >= $0 } ?? false
+            return restored.subtracting(active).filter {
+                $0 > count || paused || !hasRepositories || sharedCapacityUnavailable
+            }
+        }
+    }
+
     func updateHealth() throws -> HostUpdateHealth {
         .init(identity: try HostUpdateIdentity.current(), serviceInstance: Self.updateServiceInstance,
               hostState: hostState.rawValue, updatePauseID: try installation.updatePauseID())
@@ -81,10 +96,15 @@ extension HostSettingsModel {
             let active = Set((vm.details?.slots ?? []).filter {
                 $0.guest != nil || $0.state == .running || $0.state == .startingJob || $0.state == .finishing
             }.map(\.number))
-            let cannotOffer = vm.details?.isPaused == true || vm.details?.repositories?.isEmpty == true || sample.slots.state == "paused"
-            let blocked = github.dispatch.restoredSlots(on: mac).subtracting(active).filter { $0 > count || cannotOffer }
+            let idleGuests = (vm.details?.slots ?? []).filter {
+                $0.guest != nil && $0.state != .running && $0.state != .startingJob && $0.state != .finishing
+            }.count
+            let capacity = VMReconciliation(count: count, paused: vm.details?.isPaused == true || sample.slots.state == "paused",
+                                            hasRepositories: vm.details?.repositories?.isEmpty != true,
+                                            sharedSimulatorLimit: sample.slots.sharedSimulatorLimit, idleGuests: idleGuests)
+            let blocked = capacity.blockedSlots(github.dispatch.restoredSlots(on: mac), excluding: active)
             if !blocked.isEmpty {
-                throw HostSettingsError("Restored public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories and enable their previous slots before updating the coordinator.")
+                throw HostSettingsError("Restored public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating the coordinator.")
             }
         }
         if managedMacs.pairingMessage == nil, management.errorMessage == nil {
@@ -99,14 +119,12 @@ extension HostSettingsModel {
         if !unreconciledSlots.isEmpty, vmControls != nil || vmError != nil {
             let configuration = try pool.configuration()
             let idleGuests = (vmControls?.activeGuestSlots ?? []).subtracting(vmControls?.activeSlots ?? [])
-            if configuration?.shareSimulatorSlots == true, let sharedLimit = configuration?.maximumConcurrentJobs,
-               sharedLimit > 0, idleGuests.count >= sharedLimit {
-                throw HostSettingsError("Restored public VM slots cannot reconcile while idle guests occupy the shared Simulator capacity. Increase shared capacity or retire the idle slots before updating.")
-            }
-            let sharedSlotsUnavailable = configuration?.shareSimulatorSlots == true && configuration?.maximumConcurrentJobs == 0
-            let limit = sharedSlotsUnavailable ? 0 : min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0)
-            if vmControls?.isPaused != false || vmControls?.repositories.isEmpty != false || unreconciledSlots.contains(where: { $0 > limit }) {
-                throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs, select their repositories, and enable their previous slots before updating.")
+            let capacity = VMReconciliation(count: min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0),
+                                            paused: vmControls?.isPaused != false, hasRepositories: vmControls?.repositories.isEmpty == false,
+                                            sharedSimulatorLimit: configuration?.shareSimulatorSlots == true ? configuration?.maximumConcurrentJobs : nil,
+                                            idleGuests: idleGuests.count)
+            if !capacity.blockedSlots(publicSlots, excluding: reconcilingSlots).isEmpty {
+                throw HostSettingsError("Restored local public VM assignments need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating.")
             }
         }
         let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()

@@ -216,8 +216,8 @@ def cli(app):
     return Path(app) / "Contents/Helpers/xcode-runner"
 
 
-def read_json(command):
-    return json.loads(subprocess.check_output([str(value) for value in command], text=True, timeout=15))
+def read_json(command, timeout=15):
+    return json.loads(subprocess.check_output([str(value) for value in command], text=True, timeout=timeout))
 
 
 def signature(app, expected_team=None):
@@ -255,7 +255,7 @@ def wait_for_handoff(tool, root, update_id):
     previous = None
     while True:
         # Existing work must be able to request signing and archives while draining.
-        status = read_json([tool, "host", "update", "--status"])
+        status = read_json([tool, "host", "update", "--status"], timeout=45)
         if not status["paused"]:
             raise ValueError("This Mac was resumed while the update was waiting; retry the update.")
         if status["readiness"] == "waitingForExecution":
@@ -270,7 +270,7 @@ def wait_for_handoff(tool, root, update_id):
                 hold.write(("P" + update_id).encode())
                 hold.flush()
                 fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                status = read_json([tool, "host", "update", "--confirm-handoff", "--update-id", update_id])
+                status = read_json([tool, "host", "update", "--confirm-handoff", "--update-id", update_id], timeout=45)
                 if status["readiness"] == "ready":
                     return hold
             except BaseException:
@@ -433,7 +433,7 @@ def update(source, connection=None):
                         acquired = read_json([staged_tool, "host", "update", "--pause-for-update", "--update-id", update_id])
                         if acquired == "waiting":
                             # Surface recovery requirements even when execution must remain available.
-                            status = read_json([staged_tool, "host", "update", "--status"])
+                            status = read_json([staged_tool, "host", "update", "--status"], timeout=45)
                             if not waiting_for_execution:
                                 pending = {name: count for name, count in status["pending"].items() if count}
                                 print("Waiting for existing work that needs execution: " + json.dumps(pending, sort_keys=True), flush=True)

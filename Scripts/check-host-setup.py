@@ -117,7 +117,7 @@ def check_host_update():
             awake_loaded = scenario == "awakeInitiallyLoaded"
             tokens = []
 
-            def read(command):
+            def read(command, **_):
                 if "--pause-for-update" in command:
                     tokens.append(command[-1])
                     if scenario == "waitingNeedsRecovery":
@@ -287,7 +287,7 @@ def check_host_update():
         root = Path(temporary)
         samples = iter(((False, False), (True, False), (False, True), (True, False), (True, True)))
         sampled = []
-        def readiness(command):
+        def readiness(command, **_):
             ready, locked = next(samples)
             path = root / "host-update-handoff.lock"
             with path.open("a+b") as other:

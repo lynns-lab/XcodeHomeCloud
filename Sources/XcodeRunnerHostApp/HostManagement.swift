@@ -452,6 +452,8 @@ final class HostManagement {
                         do {
                             try await settings.applyJobOptions(options, from: pairing.id, archive: archive)
                             try await reply(.settings(await HostSettingsReport(settings)))
+                        } catch HostAvailability.busy {
+                            try await reply(.operation(.busy))
                         } catch { try await reply(.refused(error.localizedDescription)) }
                     case .applySettings(let request, let operation):
                         guard role == .coordinator, let settings = await self.settings, request.isChange else {

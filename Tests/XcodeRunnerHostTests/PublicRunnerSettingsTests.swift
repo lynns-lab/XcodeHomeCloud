@@ -57,6 +57,20 @@ extension HostPairingTests {
                 Issue.record("A restored remote VM slot with no eligible work waited indefinitely")
             } catch { #expect(error.localizedDescription.contains("Runner, slots 2")) }
         }
+        runner.publicVM?.details?.isPaused = false
+        runner.publicVM?.details?.repositories = nil
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 2, shareSimulatorSlots: true))
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("A remote VM ignored its disabled shared Simulator capacity")
+        } catch { #expect(error.localizedDescription.contains("shared Simulator capacity")) }
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2, shareSimulatorSlots: true))
+        runner.publicVM?.details?.slots = [.init(number: 1, state: .waitingForJob,
+            guest: .init(macOS: nil, xcode: nil, preflight: try #require(.init(hits: 1, cacheableTasks: 1))), error: nil)]
+        do {
+            _ = try await coordinator.updateStatus()
+            Issue.record("An idle remote guest hid the shared capacity needed for reconciliation")
+        } catch { #expect(error.localizedDescription.contains("shared Simulator capacity")) }
         var dedicated = try #require(runner.publicVM?.details)
         dedicated.hosted = nil
         dedicated.isPaused = false

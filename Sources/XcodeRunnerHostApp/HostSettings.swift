@@ -958,7 +958,7 @@ final class HostSettingsModel {
         _ options: HostJobOptions, from coordinator: UUID, archive: Data? = nil,
         install: (SwiftBuildRelease, Data, URL) async throws -> Void = { try await $0.install($1, in: $2) }
     ) async throws {
-        try requireConfigurationAdmission()
+        guard try !isUpdatingHost() else { throw HostAvailability.busy }
         configurationOperations += 1
         defer { configurationOperations -= 1 }
         guard management.coordinator?.id == coordinator else { throw HostSettingsError("Only the coordinator can supply job defaults.") }

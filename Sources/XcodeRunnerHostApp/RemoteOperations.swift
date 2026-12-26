@@ -1806,6 +1806,8 @@ extension HostSettingsModel {
                     do {
                         routed.submissionHold = try await operations.prepareRunner(mac, at: endpoint, managedBy: managedMacs,
                                                                                     for: routed.command, pending: request)
+                    } catch HostAvailability.busy {
+                        throw HostAvailability.busy
                     } catch let error as HostLinkError where error.isConnectionFailure {
                         try Task.checkCancellation()
                         throw HostAvailability.retryDispatch(error.localizedDescription)

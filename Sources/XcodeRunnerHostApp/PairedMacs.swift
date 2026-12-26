@@ -1507,6 +1507,7 @@ final class PairedMacs: MacList {
                     let archive = sendPackage ? try desired.swiftBuild?.archive(in: owner.installation.hostRoot) : nil
                     let request = HostLinkRequest.syncJobOptions(desired, archive: archive)
                     let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
+                    if case .operation(.busy) = reply { throw HostAvailability.busy }
                     if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
                     guard case .settings(let saved) = reply, saved.jobOptions == desired,
                           !requiresSwiftBuild || desired.swiftBuild == nil || saved.swiftBuildInstalled == true else { throw HostLinkError.unexpectedReply }
