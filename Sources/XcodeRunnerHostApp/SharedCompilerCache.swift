@@ -345,9 +345,9 @@ final class CompilerBuffer: Sendable {
     private let mapTemporary: @Sendable (Data) throws -> Data
     private let temporaryWriteRetry = Mutex<ContinuousClock.Instant?>(nil)
 
-    // The package test build alone produces about 900 MiB of distinct results.
-    // Limit staging across simultaneous jobs and leave memory for the transfer itself.
-    init(capacity: Int = 4 * SharedCompilerCache.batchLimit, batchLimit: Int = SharedCompilerCache.batchLimit,
+    // A cold app build can stage over 1 GiB before its test targets compile.
+    // Concurrent jobs share the budget, with larger results backed by temporary files.
+    init(capacity: Int = 8 * SharedCompilerCache.batchLimit, batchLimit: Int = SharedCompilerCache.batchLimit,
          memoryLimit: Int = 128 * 1024 * 1024, mapTemporary: @escaping @Sendable (Data) throws -> Data = CompilerBuffer.mappedData) {
         self.capacity = capacity
         self.batchLimit = batchLimit

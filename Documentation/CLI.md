@@ -222,7 +222,7 @@ Client runs and manual workflow dispatches can read shared results. The coordina
 
 Public VMs discard their writable disk overlays after every job. After the coordinator grants read access, a paired Mac can serve results it previously fetched from the coordinator for the same pairing, owner and repository. The guest never mounts the Mac’s cache. Writes from the guest stay out of this local copy. Pull request jobs can reuse these local copies while collecting newly compiled results for the coordinator. A trusted push that can contribute checks the coordinator for missing entries. The Mac also keeps the results that the coordinator returns during these jobs for the next guest. The Mac reclaims idle copies under the same storage limits as the shared cache.
 
-Each runner stages up to 1 GiB of results across jobs. After 128 MiB it uses temporary files, provided the temporary volume has at least 16 GB free. The files are unlinked immediately and released with the last reference to their contents. If staging fills up or temporary storage is unavailable, the build continues locally.
+Each runner stages up to 2 GiB of results across jobs. After 128 MiB it uses temporary files, provided the temporary volume has at least 16 GB free. The files are unlinked immediately and released with the last reference to their contents. If staging fills up or temporary storage is unavailable, the build continues locally.
 
 Paired Macs compress compiler results with LZFSE for transmission in either direction when it reduces the payload size. Cache keys, the on-disk format and the size limits still use the original bytes.
 
