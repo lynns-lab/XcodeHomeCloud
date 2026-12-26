@@ -240,7 +240,8 @@ def check_host_update():
                 assert "bootstrap" not in events
                 assert ("pause", False) not in events
                 assert "Local execution remains paused" in str(failure)
-                assert "retained" in str(failure)
+                assert str(installed) in str(failure)
+                assert (installed / "Contents/Helpers/xcode-runner").read_text() == "new"
             elif scenario in ("output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery"):
                 assert "bootstrap" not in events
                 if scenario == "outputAndPauseRelease":
@@ -256,6 +257,9 @@ def check_host_update():
                 if scenario == "rollback":
                     assert ("pause", False) not in events
                     assert "Restoring the previous host also failed" in str(failure)
+                    candidate = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
+                    assert str(candidate) in str(failure)
+                    assert (candidate / "Contents/Helpers/xcode-runner").read_text() == "new"
                 else:
                     assert events[-2:] == [("pause", False), "released"], (scenario, events)
                 if failure:
@@ -408,6 +412,37 @@ def check_host_update():
                 except ProcessLookupError:
                     pass
                 process.wait()
+
+    # The archive ends at its declared byte count; cancellation keeps the same channel open.
+    channel_probe = """
+import pathlib,runpy,sys,threading
+receiver=runpy.run_path(sys.argv[1])
+def unpack(command, **_):
+    assert pathlib.Path(command[2]).read_bytes() == b'candidate'
+def wait_for_cancel(*_):
+    print('ready',flush=True)
+    threading.Event().wait()
+receiver['main'].__globals__.update(run_update_process=unpack,update=wait_for_cancel)
+try:
+    receiver['main']('receive','XcodeHomeRunner.app','9')
+except InterruptedError:
+    print('cancelled',flush=True)
+    sys.exit(17)
+"""
+    process = subprocess.Popen([sys.executable, "-c", channel_probe, str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py")],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        process.stdin.write(b"candidate")
+        process.stdin.flush()
+        assert process.stdout.readline() == b"ready\n"
+        process.stdin.write(b"cancel\n")
+        process.stdin.flush()
+        output, error = process.communicate(timeout=30)
+        assert process.returncode == 17 and b"cancelled" in output, (process.returncode, output, error)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
 
     verify = receiver["signature"]
     with tempfile.TemporaryDirectory() as temporary:

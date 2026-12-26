@@ -307,17 +307,22 @@ extension HostSettingsModel {
         let buildService: URL?
     }
 
-    func archiveSlot() async throws -> ArchiveSlot {
+    func requireArchiveAdmission() throws {
+        guard try !isUpdatingHost() else { throw HostAvailability.busy }
         if isPaused, try installation.updatePauseID() != nil { throw HostAvailability.busy }
-        guard !isPaused, hostState == .running, let storage = operations.storage else {
-            throw HostSettingsError("The runner is paused or unavailable.")
-        }
+        guard !isPaused, hostState == .running else { throw HostSettingsError("The runner is paused or unavailable.") }
+    }
+
+    func archiveSlot() async throws -> ArchiveSlot {
+        try requireArchiveAdmission()
+        guard let storage = operations.storage else { throw HostSettingsError("The runner is paused or unavailable.") }
         try await RemoteOperations.requireStorage(storage)
         let admission = RunnerWorkload.simulator.pool(in: pool)
         guard let configuration = try admission.configuration(), configuration.maximumConcurrentJobs > 0 else {
             throw HostSettingsError("The runner has no iOS job slots.")
         }
         guard let slot = try await admission.reserveAvailableSlot() else { throw HostAvailability.busy }
+        try requireArchiveAdmission()
         let developer = try distributionDeveloperDirectory()
         let service = try jobOptions?.swiftBuild?.executable(in: installation.hostRoot)
         return ArchiveSlot(reservation: slot, developer: developer, buildService: service)
@@ -355,6 +360,7 @@ extension HostSettingsModel {
                     let source = folder.appending(path: "Source.tar.gz")
                     let result = folder.appending(path: "Archive.zip")
                     let output = try ArtifactStore.output(source)
+                    try requireArchiveAdmission()
                     try await reply(.archiveEvent(.accepted))
                     accepted = true
                     archivesFromCoordinator += 1

@@ -183,19 +183,21 @@ struct HostSettingsBridgeTests {
             try Data(name.utf8).write(to: image.appending(path: name))
         }
         let storage = try VMStorage(initial: image, record: root.appending(path: "vm-storage.json"))
-        let controls = PublicRunnerControls(installation: settings.installation, storage: storage)
+        let controls = PublicRunnerControls(installation: settings.installation, storage: storage, guestCleanup: settings.vmGuestCleanup)
         settings.vmControls = controls
-        controls.guestCleanupFailures[1] = "The disposable guest disk is still busy."
+        settings.vmGuestCleanup.failures[1] = "The disposable guest disk is still busy."
+        settings.vmControls = nil
         do {
             _ = try await settings.updateStatus()
             Issue.record("A failed guest cleanup was treated as an idle VM")
         } catch { #expect(error.localizedDescription.contains("guest disk")) }
+        settings.vmControls = controls
         controls.activeGuestSlots.insert(1)
         let recovering = try await settings.updateStatus()
         #expect(recovering.pending["vmWorkers"] == 1)
         #expect(recovering.pending["vmCleanup"] == 1)
         controls.activeGuestSlots.remove(1)
-        controls.guestCleanupFailures[1] = nil
+        settings.vmGuestCleanup.failures[1] = nil
         #expect(try await settings.updateStatus().pending["vmCleanup"] == 0)
         try storage.request(root.appending(path: "Moved image").path)
         #expect(try await settings.updateStatus().pending["vmStorageMove"] == 1)
@@ -207,6 +209,15 @@ struct HostSettingsBridgeTests {
         }
         #expect(storage.status(volumes: nil).error == nil)
         #expect(try await settings.updateStatus().pending["vmStorageMove"] == 0)
+        try storage.request(root.appending(path: "Unsaved move").path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+        await storage.moveIfNeeded { _, _ in throw HostSettingsError("Verification failed.") }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        #expect(storage.pending == nil && storage.saveFailure != nil)
+        do {
+            _ = try await settings.updateStatus()
+            Issue.record("An uncleared on-disk VM move was treated as drained")
+        } catch { #expect(error.localizedDescription.contains("unsaved VM storage")) }
         try Data(("A" + UUID().uuidString).utf8).write(to: settings.installation.updateHandoffLock)
         let handoff = open(settings.installation.updateHandoffLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(handoff >= 0)

@@ -145,7 +145,7 @@ let package = Package(
             dependencies: [
                 .product(name: "CryptoExtras", package: "swift-crypto"),
                 "CompilerCacheKit", "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
-                "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
+                "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerCLI", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
                 "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
             ],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]

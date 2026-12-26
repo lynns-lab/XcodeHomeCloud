@@ -687,6 +687,7 @@ final class HostSettingsModel {
 
     var maximumVMCount = 0
     var vmError: String?
+    let vmGuestCleanup = VMGuestCleanup()
     var vmControls: PublicRunnerControls?
 
     func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target,

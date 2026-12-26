@@ -48,8 +48,9 @@ class SSHConnectionState(Enum):
 
 class SSHConnection:
     """The SSH channel's write end reports EOF even when no progress text changes."""
-    def __init__(self, descriptor):
+    def __init__(self, descriptor, control=None):
         self.descriptor = descriptor
+        self.control = control
         self.state = SSHConnectionState.CONNECTED
         self.lock = threading.Lock()
 
@@ -57,10 +58,13 @@ class SSHConnection:
         self.queue = select.kqueue()
         self.wake_read, self.wake_write = os.pipe()
         try:
-            self.queue.control([
+            changes = [
                 select.kevent(self.descriptor, filter=select.KQ_FILTER_WRITE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR),
                 select.kevent(self.wake_read, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD),
-            ], 0, 0)
+            ]
+            if self.control is not None:
+                changes.append(select.kevent(self.control, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD))
+            self.queue.control(changes, 0, 0)
             self.thread = threading.Thread(target=self.watch, daemon=True)
             self.thread.start()
         except BaseException:
@@ -87,7 +91,7 @@ class SSHConnection:
                 for event in self.queue.control(None, 2, None):
                     if event.ident == self.wake_read:
                         return
-                    if event.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR):
+                    if event.ident == self.control or event.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR):
                         self.interrupt()
                         return
         except OSError:
@@ -96,11 +100,14 @@ class SSHConnection:
     def check(self):
         probe = select.kqueue()
         try:
-            events = probe.control([select.kevent(self.descriptor, filter=select.KQ_FILTER_WRITE, flags=select.KQ_EV_ADD)], 1, 0)
+            changes = [select.kevent(self.descriptor, filter=select.KQ_FILTER_WRITE, flags=select.KQ_EV_ADD)]
+            if self.control is not None:
+                changes.append(select.kevent(self.control, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD))
+            events = probe.control(changes, 2, 0)
         finally:
             probe.close()
         with self.lock:
-            if any(event.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR) for event in events):
+            if any(event.ident == self.control or event.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR) for event in events):
                 self.state = SSHConnectionState.INTERRUPTED
             if self.state != SSHConnectionState.CONNECTED:
                 raise InterruptedError("The SSH connection closed during the host update.")
@@ -313,6 +320,20 @@ def restore_file(path, contents):
             Path(temporary).unlink(missing_ok=True)
 
 
+def candidate_recovery_location(paths, inode):
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            if path.stat().st_ino == inode:
+                return f"The selected candidate remains at {path}."
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            return f"Could not locate the selected candidate at {path}: {error}."
+    return "The selected candidate is no longer in the update locations; provide the signed source again."
+
+
 @contextmanager
 def staged_app(installer, source, may_remove=lambda: True):
     path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
@@ -360,6 +381,7 @@ def update(source, connection=None):
         with staged_app(installer, source, may_remove=lambda: phase != UpdatePhase.RECOVERY_REQUIRED) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
+            candidate_inode = stage.stat().st_ino
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
                 raise ValueError("The staged app changed during preparation.")
             setup = stage / "Contents/Resources/HostSetup"
@@ -378,6 +400,7 @@ def update(source, connection=None):
             phase = UpdatePhase.PREPARED
             update_id = str(uuid.uuid4())
             failure = None
+            failed_app = None
             try:
                 print("Candidate staged; waiting for this Mac's existing jobs and cleanup.", flush=True)
                 waiting_for_execution = False
@@ -420,19 +443,18 @@ def update(source, connection=None):
                 failure = error
                 if isinstance(error, UpdateProcessStillRunning):
                     phase = UpdatePhase.RECOVERY_REQUIRED
-                    raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. Candidate retained at {stage}.") from error
+                    raise UpdateProcessStillRunning(f"{error} Local execution remains paused; inspect the host installation before retrying. "
+                                                   + candidate_recovery_location([stage, installed], candidate_inode)) from error
                 if phase.requires_rollback:
                     phase = UpdatePhase.RESTORING
                     try:
                         run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
                                             "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
                         if previous.exists() and previous.stat().st_ino == old_inode:
-                            failed = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
+                            failed_app = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
                             if installed.exists():
-                                os.replace(installed, failed)
+                                os.replace(installed, failed_app)
                             os.replace(previous, installed)
-                            if failed.exists():
-                                shutil.rmtree(failed)
                         for path, contents in saved_files.items():
                             restore_file(path, contents)
                         link.unlink(missing_ok=True)
@@ -448,7 +470,13 @@ def update(source, connection=None):
                     except BaseException as rollback:
                         phase = UpdatePhase.RECOVERY_REQUIRED
                         raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
-                                           f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed}, {previous}, and the retained candidate at {stage}.") from error
+                                           f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed} and {previous}. "
+                                           + candidate_recovery_location([stage, failed_app, installed], candidate_inode)) from error
+                    if failed_app is not None and failed_app.exists():
+                        try:
+                            shutil.rmtree(failed_app)
+                        except OSError as cleanup:
+                            raise RuntimeError(f"Host update failed; the previous host was restored: {error}. Could not remove {failed_app}: {cleanup}") from error
                     raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
                 raise
             finally:
@@ -469,7 +497,7 @@ def interrupted(number, _):
     raise InterruptedError(f"Host update interrupted by signal {number}.")
 
 
-def main(mode, name):
+def main(mode, name, archive_bytes=None):
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     if mode == "verify":
@@ -480,8 +508,17 @@ def main(mode, name):
         # Receive the complete administrator-supplied app before touching admission.
         with tempfile.TemporaryDirectory(prefix="XcodeHomeRunner-update-") as scratch:
             app = Path(scratch) / "XcodeHomeRunner.app"
-            with SSHConnection(sys.stdout.fileno()) as connection:
-                run_update_process(["/usr/bin/ditto", "-x", "-", app])
+            archive = Path(scratch) / "candidate.zip"
+            remaining = int(archive_bytes)
+            with archive.open("wb") as output:
+                while remaining:
+                    chunk = os.read(sys.stdin.fileno(), min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError("The SSH transfer ended before the complete candidate arrived.")
+                    output.write(chunk)
+                    remaining -= len(chunk)
+            with SSHConnection(sys.stdout.fileno(), control=sys.stdin.fileno()) as connection:
+                run_update_process(["/usr/bin/ditto", "-x", archive, app])
                 update(app, connection)
 
 

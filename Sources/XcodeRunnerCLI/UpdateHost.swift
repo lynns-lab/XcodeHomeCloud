@@ -72,26 +72,35 @@ extension Host {
             guard Bundle(url: app)?.bundleIdentifier == "lynnpd.xcodehomerunner" else {
                 throw ValidationError("Choose an XcodeHomeRunner app bundle.")
             }
+            let cancellation = HostUpdateCancellation()
+            defer { cancellation.finish() }
+            try cancellation.check()
             let receiver = Data(PackageResources.update_host_py).base64EncodedString()
             if destinations.isEmpty {
                 let options = try JSONEncoder().encode(["local", app.path]).base64EncodedString()
-                let code = try await HostTransfer.run("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, options])
+                let code = try await HostTransfer.runUpdate("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, options], interrupts: cancellation.subscribe())
+                try cancellation.check()
                 guard code == 0 else { throw HostSettingsError("Host update exited with status \(code).") }
                 return
             }
             let verification = try JSONEncoder().encode(["verify", app.path]).base64EncodedString()
             let checked = try await HostTransfer.run("/usr/bin/python3", ["-c", "import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))", receiver, verification])
+            try cancellation.check()
             guard checked == 0 else { throw HostSettingsError("Candidate verification exited with status \(checked).") }
             // The complete archive is ready before any destination stops executing jobs.
             let archive = try await HostTransfer.archive(of: app)
+            let archiveBytes = try archive.seekToEnd()
+            try cancellation.check()
             for (index, destination) in destinations.enumerated() {
                 do {
+                    try cancellation.check()
                     print("Updating \(destination)…")
                     fflush(nil)
                     try archive.seek(toOffset: 0)
-                    let options = try JSONEncoder().encode(["receive", "XcodeHomeRunner.app"]).base64EncodedString()
+                    let options = try JSONEncoder().encode(["receive", "XcodeHomeRunner.app", String(archiveBytes)]).base64EncodedString()
                     let command = "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' \(receiver) \(options)"
-                    let code = try await HostTransfer.run("/usr/bin/ssh", ["-T", "--", destination, command], input: archive)
+                    let code = try await HostTransfer.runUpdate("/usr/bin/ssh", ["-T", "--", destination, command], archive: archive, interrupts: cancellation.subscribe())
+                    try cancellation.check()
                     guard code == 0 else { throw HostSettingsError("Host update exited with status \(code).") }
                 } catch {
                     let remaining = destinations.dropFirst(index + 1)

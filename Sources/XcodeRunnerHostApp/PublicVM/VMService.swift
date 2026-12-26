@@ -12,6 +12,11 @@ import XcodeRunnerKit
 import XcodeRunnerVM
 
 @MainActor @Observable
+final class VMGuestCleanup {
+    var failures: [Int: String] = [:]
+}
+
+@MainActor @Observable
 final class PublicRunnerControls {
     struct Paused: Error {}
 
@@ -44,7 +49,7 @@ final class PublicRunnerControls {
     var activeSlots: Set<Int> = []
     var activeGuestSlots: Set<Int> = []
     var finishingSlots: Set<Int> = []
-    var guestCleanupFailures: [Int: String] = [:]
+    let guestCleanup: VMGuestCleanup
     var activeGuestWorkers: Int { activeGuestSlots.count }
     var pendingFinishReports: Int { finishingSlots.count }
     var memoryPressure: Int32?
@@ -64,9 +69,10 @@ final class PublicRunnerControls {
         host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleCoordinator || coordinatorChanged
     }
 
-    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil, pairingID: UUID? = nil) {
+    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil, pairingID: UUID? = nil, guestCleanup: VMGuestCleanup = .init()) {
         self.pinnedRepositoryID = pinnedRepositoryID
         self.pairingID = pairingID
+        self.guestCleanup = guestCleanup
         self.storage = storage
         self.installation = installation
         isPaused = installation.isPaused()
@@ -330,6 +336,17 @@ final class PublicRunnerControls {
         state = consumed ? .preparingVM : .waitingForJob
     }
 
+    func discardInterruptedGuest(in image: VMImage, storage: VMStorage) throws {
+        do {
+            try storage.checkActive()
+            try image.discardInterruptedGuest(slot: number)
+            controls.guestCleanup.failures[number] = nil
+        } catch {
+            controls.guestCleanup.failures[number] = error.localizedDescription
+            throw error
+        }
+    }
+
     func withFreshGuest(_ operation: () async throws -> Void) async rethrows {
         controls.activeGuestSlots.insert(number)
         defer { controls.activeGuestSlots.remove(number) }
@@ -455,13 +472,13 @@ extension VMImage {
                 SharedCompilerCache.log.notice("Runner storage unavailable. Serving public jobs from the coordinator cache.")
             }
         }
-        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID, pairingID: pairing)
+        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID, pairingID: pairing, guestCleanup: settings?.vmGuestCleanup ?? .init())
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
-        for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         // Status is independent of admission. Losing a paired Mac update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
+        for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }
         if let settings {
             let count = try settings.pool.configuration()?.vmCount ?? 0
             settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
@@ -604,14 +621,7 @@ extension VMImage {
                 do {
                     if slot.draining || controls.repositoryIDs.isEmpty {
                         if slot.failure != nil {
-                            try storage.checkActive()
-                            do {
-                                try image.discardInterruptedGuest(slot: slot.number)
-                                controls.guestCleanupFailures[slot.number] = nil
-                            } catch {
-                                controls.guestCleanupFailures[slot.number] = error.localizedDescription
-                                throw error
-                            }
+                            try slot.discardInterruptedGuest(in: image, storage: storage)
                         }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))
@@ -628,12 +638,12 @@ extension VMImage {
                         try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { result in
                             switch result {
                             case .success(let success):
-                                controls.guestCleanupFailures[slot.number] = nil
+                                controls.guestCleanup.failures[slot.number] = nil
                                 discardedJob = success == true && slot.consumed
                                 if success == false { admission?.cleanupFailed = true }
                                 admission?.cleanedUp(confirmed: success != nil)
                             case .failure(let error):
-                                controls.guestCleanupFailures[slot.number] = error.localizedDescription
+                                controls.guestCleanup.failures[slot.number] = error.localizedDescription
                                 admission?.cleanupFailed = true
                                 admission?.cleanedUp(confirmed: true)
                             }
@@ -731,8 +741,7 @@ extension VMImage {
                 if storage.pending != nil {
                     let verified = await storage.moveIfNeeded(prepare: {
                         for slot in slots {
-                            try image.discardInterruptedGuest(slot: slot.number)
-                            controls.guestCleanupFailures[slot.number] = nil
+                            try slot.discardInterruptedGuest(in: image, storage: storage)
                         }
                     }) { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
