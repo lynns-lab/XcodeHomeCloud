@@ -1459,6 +1459,7 @@ struct HostSettingsTests {
             let slot = PublicVMSlot(1, controls: controls)
             settings.restartHost = {}
             try await slot.claim(7, name: "owner/App")
+            await settings.refreshPoolStatus()
             #expect(HostSettingsReport(settings).jobCounts?.active == 0)
             #expect(HostSettingsReport(settings).activeJobsForRestart == 1)
             settings.setPaused(true)
@@ -1476,6 +1477,7 @@ struct HostSettingsTests {
                 return
             }
             slot.release()
+            await settings.refreshPoolStatus()
             #expect(HostSettingsReport(settings).activeJobsForRestart == 0)
         }
         #endif
