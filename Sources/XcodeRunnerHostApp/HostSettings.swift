@@ -1230,11 +1230,13 @@ final class HostSettingsModel {
         }
     }
 
-    func finishUpdate(_ id: UUID) throws {
+    @discardableResult
+    func finishUpdate(_ id: UUID) throws -> HostSettingsError? {
         // A disconnected XPC client may still have an acquisition task queued on this actor.
         finishedHostUpdates.insert(id)
         try installation.finishUpdate(id)
-        try refreshPause()
+        do { try refreshPause(); return nil }
+        catch { return error }
     }
 
     /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops

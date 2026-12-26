@@ -151,10 +151,17 @@ extension HostPairingTests {
         let server = HostSettingsServer(settings: host, listener: listener)
         server.start()
         defer { server.stop() }
-        let bridgeAnswer = try await HostSettingsBridge(endpoint: listener.endpoint)
-            .request(.setWorkloadPaused(true, workload: .macOS, root: host.installation.hostRoot))
+        let bridge = HostSettingsBridge(endpoint: listener.endpoint)
+        let bridgeAnswer = try await bridge.request(.setWorkloadPaused(true, workload: .macOS, root: host.installation.hostRoot))
         guard case .cleanupFailed(let warning) = bridgeAnswer else { throw HostSettingsError("Pause bridge reply: \(bridgeAnswer)") }
         #expect(warning == saved.pausePublicationWarning)
+        let updateID = UUID()
+        try await waitForObservation { host.configurationWorkForUpdate == 0 }
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.pauseForUpdate(updateID)) }
+        #expect(try host.installation.updatePauseID() == updateID)
+        guard case .cleanupFailed = try await bridge.request(.finishUpdate(updateID)) else { throw HostLinkError.unexpectedReply }
+        #expect(try host.installation.updatePauseID() == nil)
+        #expect(!host.isPaused && host.pausedWorkloads == [.macOS])
         #expect(host.pausedWorkloads == [.macOS] && host.workloadPauseErrors[.macOS] == nil)
         #expect(host.pauseError?.contains("saved") == true && host.runnerScanError == nil)
         #expect(HostSettingsReport(host).pausePublicationWarning?.contains("saved") == true)

@@ -2112,7 +2112,7 @@ struct HostSettingsTests {
         let slots = await host.readRunnerSlots()
         #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
             .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
-                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) }), admissionWaiting: 1),
+                  sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) })),
         ]))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")

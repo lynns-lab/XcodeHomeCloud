@@ -11,7 +11,7 @@ struct HostExecutionPoolTests {
         let pool = HostExecutionPool(directory: root)
         try await pool.configure(maximumConcurrentJobs: 1)
         let older = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100))
-        let younger = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 200))
+        let younger = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100))
         defer { try? older.withdraw(); try? younger.withdraw() }
         let identity = older.identifier
         try older.setPublication(.retained)
@@ -38,6 +38,71 @@ struct HostExecutionPoolTests {
         let last = try #require(try await pool.reserve(local))
         try await last.withDescriptor { _ in }
         #expect((try await pool.status())?.waitingJobCount == 0)
+    }
+
+    @Test func sequenceAllocationRecoversItsFirstWriteAndIncludesOlderCLIWaiters() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let counter = root.appending(path: "pool.lock")
+        #expect(try Data(contentsOf: counter).isEmpty)
+        let requestedAt = Date(timeIntervalSince1970: 100)
+        func legacyWaiter(_ sequence: Int) throws -> FileHandle {
+            let file = root.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
+            try Data().write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: file.path)
+            let descriptor = open(file.path, O_RDWR | O_CLOEXEC | O_CLOFORK)
+            try #require(descriptor >= 0)
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            try #require(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
+            return handle
+        }
+        let earlierCLI = try legacyWaiter(10)
+        var partial = UInt64(11).littleEndian
+        try withUnsafeBytes(of: &partial) { try Data($0).write(to: counter) }
+        let first = try await pool.enqueue(requestedAt: requestedAt)
+        defer { try? first.withdraw() }
+        let laterCLI = try legacyWaiter(20)
+        let last = try await pool.enqueue(requestedAt: requestedAt)
+        defer { try? last.withdraw() }
+        #expect(try await pool.reserve(first) == nil)
+        #expect(try await pool.reserve(last) == nil)
+        try earlierCLI.close()
+        let firstSlot = try #require(try await pool.reserve(first))
+        try await firstSlot.withDescriptor { _ in }
+        #expect(try await pool.reserve(last) == nil)
+        try laterCLI.close()
+        let lastSlot = try #require(try await pool.reserve(last))
+        try await lastSlot.withDescriptor { _ in }
+    }
+
+    @Test func sequenceAllocationKeepsTiedOrderAfterAnInterruptedOlderRecord() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let requestedAt = Date(timeIntervalSince1970: 100)
+        let first = try await pool.enqueue(requestedAt: requestedAt)
+        let second = try await pool.enqueue(requestedAt: requestedAt)
+        defer { try? first.withdraw(); try? second.withdraw() }
+        try first.setPublication(.retained)
+        let counter = try FileHandle(forUpdating: root.appending(path: "pool.lock"))
+        var partial = UInt64(2).littleEndian
+        try withUnsafeBytes(of: &partial) { try counter.write(contentsOf: Data($0)) }
+        try counter.close()
+        let last = try await pool.enqueue(requestedAt: requestedAt)
+        defer { try? last.withdraw() }
+        try first.setPublication(.published)
+        #expect(try await pool.reserve(second) == nil)
+        #expect(try await pool.reserve(last) == nil)
+        let firstSlot = try #require(try await pool.reserve(first))
+        try await firstSlot.withDescriptor { _ in }
+        #expect(try await pool.reserve(last) == nil)
+        let secondSlot = try #require(try await pool.reserve(second))
+        try await secondSlot.withDescriptor { _ in }
+        let lastSlot = try #require(try await pool.reserve(last))
+        try await lastSlot.withDescriptor { _ in }
     }
 
     @Test func waiterPublicationFailuresPreserveBothFilesAndCanBeRetried() async throws {
@@ -78,7 +143,7 @@ struct HostExecutionPoolTests {
         let file = pool.directory.appending(path: waiter.identifier)
         try Data("{\"paired\":".utf8).write(to: file)
         var status = try #require(try await pool.status())
-        #expect(status.waitingJobCount == 1 && status.admissionWaitingJobCount == 1 && status.availableSlots == 0)
+        #expect(status.waitingJobCount == 1 && status.admissionWaitingJobCount == nil && status.availableSlots == 0)
         try JSONEncoder().encode(work).write(to: file)
         try Data().write(to: intake.pausedRecord(for: .simulator))
         status = try #require(try await pool.status())

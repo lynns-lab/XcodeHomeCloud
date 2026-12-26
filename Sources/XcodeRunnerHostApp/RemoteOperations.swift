@@ -368,12 +368,14 @@ final class RemoteOperations {
     fileprivate struct HostStopping: Error {}
 
     fileprivate func sendAcceptance(_ answer: HostLinkReply, for request: Pending?, localWorkload: RunnerWorkload? = nil,
+                                    onAccept: @MainActor @Sendable () -> Void = {},
                                     reply: @Sendable (HostLinkReply) async throws -> Void) async throws {
         try request?.checkWaiting()
         // Storage preparation or a worker's offer may have suspended across beginShutdown().
         guard host?.hostState != .stopping else { throw HostStopping() }
         guard try host?.isUpdatingHost() != true else { throw HostAvailability.busy }
         if let localWorkload, installation.isPaused(for: localWorkload) { throw HostAvailability.busy }
+        onAccept()
         try await reply(answer)
         if localWorkload != nil { clearLocalCandidate(request) }
         endDispatch(request, reason: "dispatchedElsewhere")
@@ -2068,8 +2070,8 @@ extension HostSettingsModel {
                                 }
                             }
                             if case .operation(.accepted) = answer {
-                                await decision("selected", selected.workload, selected.limit)
-                                try await self.operations.sendAcceptance(answer, for: request, localWorkload: selected.workload, reply: reply)
+                                try await self.operations.sendAcceptance(answer, for: request, localWorkload: selected.workload,
+                                    onAccept: { decision("selected", selected.workload, selected.limit) }, reply: reply)
                             } else {
                                 try await reply(answer)
                             }
