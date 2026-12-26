@@ -98,6 +98,12 @@ package struct SimulatorTool: Sendable {
         _ = try await call(["bootstatus", identifier, "-b"])
     }
 
+    /// The runtime build used by a booted device, excluding tool diagnostics.
+    package func runtimeBuild(of device: String) async throws -> String {
+        try await call(["getenv", device, "SIMULATOR_RUNTIME_BUILD_VERSION"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func delete(_ identifier: String) async throws {
         _ = try await call(["delete", identifier])
     }

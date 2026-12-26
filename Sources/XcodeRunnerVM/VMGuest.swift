@@ -271,7 +271,7 @@ package enum VMGuest {
         guard let entries = try templates.devices() else { return }
         let installed = try listedSimulatorRuntimes()
         let output = home.appending(path: "verified-simulators.json")
-        func requireDevice(_ identifier: String, type: String, runtime: Runtime) throws {
+        func requireDevice(_ identifier: String, type: String, runtime: Runtime) async throws {
             try execute("/usr/bin/xcrun", ["simctl", "list", "devices", "--json", "--json-output=\(output.path)"])
             let listing = try JSONDecoder().decode(SimulatorDevices.self, from: Data(contentsOf: output))
             guard !listing.devices.values.joined().contains(where: { device in entries.contains { $0.udid == device.udid } }),
@@ -285,16 +285,15 @@ package enum VMGuest {
             } else {
                 // The device list groups builds under one identifier. Read the running device when that identifier is ambiguous.
                 try execute("/usr/bin/xcrun", ["simctl", "bootstatus", identifier, "-b"])
-                actual = String(decoding: try execute("/usr/bin/xcrun", [
-                    "simctl", "getenv", identifier, "SIMULATOR_RUNTIME_BUILD_VERSION"
-                ]), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                actual = try await SimulatorTool(managingRuntimesAt: URL(filePath: "/Applications/Xcode.app/Contents/Developer"))
+                    .runtimeBuild(of: identifier)
             }
             guard actual == runtime.buildversion else {
                 throw HostSettingsError("Simulator \(identifier) resolves to iOS build \(actual), expected \(runtime.buildversion).")
             }
         }
-        func withDevice(_ identifier: String, operation: () throws -> Void) throws {
-            do { try operation() }
+        func withDevice(_ identifier: String, operation: () async throws -> Void) async throws {
+            do { try await operation() }
             catch {
                 let original = error
                 do { try execute("/usr/bin/xcrun", ["simctl", "delete", identifier]) }
@@ -317,20 +316,20 @@ package enum VMGuest {
                     templates: templates.directory, home: home,
                     developerDirectory: URL(filePath: "/Applications/Xcode.app/Contents/Developer")
                 )
-                try withDevice(created.identifier) {
+                try await withDevice(created.identifier) {
                     guard case .cloned(let identifier, let source) = created, identifier != source else {
                         throw HostSettingsError("No exact clean Simulator template for iOS \(runtime.buildversion), \(type).")
                     }
-                    try requireDevice(identifier, type: type, runtime: runtime)
+                    try await requireDevice(identifier, type: type, runtime: runtime)
                 }
                 verified += 1
                 if !testedCLI {
                     let cli = try await createVerificationSimulator(type: type, runtime: runtime, templates: templates.directory)
-                    try withDevice(cli.identifier) {
+                    try await withDevice(cli.identifier) {
                         guard cli.diagnostics.split(whereSeparator: \.isNewline).filter({ $0 == "Cloned a clean Simulator template." }).count == 1 else {
                             throw HostSettingsError("pool create-simulator did not report cloning the prepared Simulator.")
                         }
-                        try requireDevice(cli.identifier, type: type, runtime: runtime)
+                        try await requireDevice(cli.identifier, type: type, runtime: runtime)
                         try execute(runner, [
                             "test", "--local", "--package", home.appending(path: "BuildProbe").path, "--scheme", "BuildProbe",
                             "--pool-directory", home.appending(path: "pool").path,

@@ -65,6 +65,13 @@ struct SimulatorTemplateTests {
         #expect(result.identifier == Fixture.created)
     }
 
+    @Test func runtimeBuildExcludesWarningsFromSuccessfulToolOutput() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        #expect(try await fixture.tool.runtimeBuild(of: Fixture.created) == "24C64")
+        #expect(try fixture.calls() == [["getenv", Fixture.created, "SIMULATOR_RUNTIME_BUILD_VERSION"]])
+    }
+
     @Test func aCloneFailureDoesNotHideTheFailureByCreatingAnotherDevice() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -101,7 +108,11 @@ struct SimulatorTemplateTests {
             root = Path(__file__).parent
             args = sys.argv[2:]
             with (root / 'calls').open('a') as log: log.write(json.dumps(args) + '\\n')
-            if args[:2] == ['list', 'runtimes']:
+            if args[0] == 'getenv':
+                assert args[1:] == ['\(Self.created)', 'SIMULATOR_RUNTIME_BUILD_VERSION'], args
+                print('24C64')
+                print('CoreSimulator diagnostic', file=sys.stderr)
+            elif args[:2] == ['list', 'runtimes']:
                 print((root / 'runtimes.json').read_text())
             elif args[:2] == ['--set', str(root / 'Templates.noindex/Devices')]:
                 if not Path(args[1]).is_dir(): sys.exit('missing device set')
