@@ -9,6 +9,85 @@ import XcodeRunnerKit
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func knownServiceStatesKeepTheirWireNames() throws {
+        let hosts: [(HostState, String)] = [
+            (.starting, "Starting"), (.preparingStorage, "Preparing storage"),
+            (.stillPreparingStorage, "Still preparing storage"), (.waitingForStorage, "Waiting for storage"),
+            (.running, "Running"), (.needsAttention, "Needs attention"), (.stopping, "Stopping"),
+        ]
+        let runners: [(RunnerServiceState, String)] = [
+            (.starting, "Starting"), (.listening, "Listening for GitHub jobs"), (.running, "Running"),
+            (.stopped, "Stopped"), (.failed, "Needs attention"), (.individualService, "Individual service"),
+            (.paused, "Paused"), (.finishing, "Finishing a job"), (.preparingVM, "Preparing VM"),
+            (.waitingForSlot, "Waiting for a shared slot"), (.waitingForMemory, "Waiting for memory"),
+            (.waitingForJob, "Waiting for a job"), (.startingJob, "Starting job"), (.offline, "Offline"),
+            (.movingStorage, "Moving storage"), (.off, "Off"), (.waitingForRepositories, "Waiting for repositories"),
+        ]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for (state, name) in hosts {
+            #expect(try decoder.decode(HostState.self, from: encoder.encode(name)) == state)
+            #expect(try decoder.decode(String.self, from: encoder.encode(state)) == name)
+        }
+        for (state, name) in runners {
+            #expect(try decoder.decode(RunnerServiceState.self, from: encoder.encode(name)) == state)
+            #expect(try decoder.decode(String.self, from: encoder.encode(state)) == name)
+        }
+    }
+
+    @Test(arguments: ["Refreshing cache", "", " Running ", "同期中"])
+    func unknownServiceStatesKeepTheirWireNames(_ name: String) throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let wire = try encoder.encode(name)
+        let host = try decoder.decode(HostState.self, from: wire)
+        let runner = try decoder.decode(RunnerServiceState.self, from: wire)
+        #expect(host == .unknown(name))
+        #expect(runner == .unknown(name))
+        #expect(host.rawValue == name)
+        #expect(runner.rawValue == name)
+        #expect(try decoder.decode(String.self, from: encoder.encode(host)) == name)
+        #expect(try decoder.decode(String.self, from: encoder.encode(runner)) == name)
+    }
+
+    @Test func aNewerMacsStatesRemainVisibleAfterReportDecoding() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        settings.runners = [.init(directory: root, name: "Example", state: .starting, configurationError: nil)]
+        settings.publicVM = .init(repositoryID: 0, repository: nil, state: .starting,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil),
+                           slots: [.init(number: 1, state: .starting, guest: nil, error: nil)]))
+        var wire = try #require(JSONSerialization.jsonObject(with: encoder.encode(HostSettingsReport(settings))) as? [String: Any])
+        wire["hostState"] = "Refreshing storage"
+        var runners = try #require(wire["runners"] as? [[String: Any]])
+        runners[0]["state"] = "Refreshing runner"
+        wire["runners"] = runners
+        var vm = try #require(wire["publicVM"] as? [String: Any])
+        vm["state"] = "Refreshing VMs"
+        var details = try #require(vm["details"] as? [String: Any])
+        var slots = try #require(details["slots"] as? [[String: Any]])
+        slots[0]["state"] = "Refreshing guest"
+        details["slots"] = slots
+        vm["details"] = details
+        wire["publicVM"] = vm
+        let report = try decoder.decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: wire))
+        #expect(report.hostState == .unknown("Refreshing storage"))
+        #expect(report.stateTitle == "Refreshing storage")
+        #expect(report.stateSymbol == "circle")
+        #expect(report.stateTint == .secondaryLabelColor)
+        #expect(report.runners.first?.state == .unknown("Refreshing runner"))
+        #expect(report.publicVM?.state == .unknown("Refreshing VMs"))
+        #expect(report.publicVM?.availability == "Refreshing VMs")
+        #expect(report.publicVM?.details?.slots?.first?.state == .unknown("Refreshing guest"))
+        let reencoded = try #require(JSONSerialization.jsonObject(with: encoder.encode(report)) as? [String: Any])
+        #expect(NSDictionary(dictionary: reencoded).isEqual(to: wire))
+    }
+
     @Test func auditPreservesTheSettingsClientAcrossXPC() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

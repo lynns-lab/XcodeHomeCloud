@@ -1811,7 +1811,7 @@ struct HostSettingsTests {
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
                            hostSample: sampler.sample(), vmCount: 1))
         #expect(vm.availability == "0 of 1 ready")
-        vm.state = .init(rawValue: "Waiting for repositories")
+        vm.state = .waitingForRepositories
         vm.details?.slots = []
         #expect(vm.availability == "0 of 1 ready")
         vm.state = .running

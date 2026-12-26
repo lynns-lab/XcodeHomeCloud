@@ -6,7 +6,7 @@ import XcodeRunnerKit
 struct Pool: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Manage a shared execution pool and its idle Simulators.",
-        subcommands: [Status.self, Configure.self, CleanSimulators.self]
+        subcommands: [Status.self, Configure.self, CleanSimulators.self, CreateSimulator.self]
     )
 
     struct Status: AsyncParsableCommand {
@@ -66,6 +66,30 @@ struct Pool: AsyncParsableCommand {
             }
             if let warning = audit?.warning { throw ValidationError("Pool saved. " + warning) }
             try report(await pool.status(), json: json)
+        }
+    }
+
+    struct CreateSimulator: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Create a Simulator, cloning an exact clean public VM template when available.",
+            discussion: "Prints only the new UDID. Uses XCODE_RUNNER_SIMULATOR_TEMPLATES when supplied by a public VM; otherwise runs simctl create."
+        )
+
+        @Argument(help: "Name of the new Simulator.") var name: String
+        @Argument(help: "Simulator device type, as accepted by simctl create.") var deviceType: String
+        @Argument(help: "Simulator runtime identifier or bundle path, as accepted by simctl create.") var runtime: String
+
+        mutating func run() async throws {
+            let templates = ProcessInfo.processInfo.environment[SimulatorTemplates.variable].map {
+                URL(filePath: $0, relativeTo: URL.currentDirectory()).standardizedFileURL
+            }
+            let created = try await SimulatorTool.createSimulator(
+                name: name, deviceType: deviceType, runtime: runtime, templates: templates
+            )
+            if case .cloned = created {
+                try? FileHandle.standardError.write(contentsOf: Data("Cloned a clean Simulator template.\n".utf8))
+            }
+            print(created.identifier)
         }
     }
 

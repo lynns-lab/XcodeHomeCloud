@@ -853,7 +853,7 @@ final class RemoteOperations {
         }
         guard !results.isEmpty else { return }
         let archive = try await Subprocess.run(
-            .path("/usr/bin/tar"), arguments: .init(["-cf", "-", "--no-mac-metadata", "--no-xattrs", "-C", output.path(percentEncoded: false)] + results),
+            .path("/usr/bin/tar"), arguments: .init(["-czf", "-", "--no-mac-metadata", "--no-xattrs", "-C", output.path(percentEncoded: false)] + results),
             platformOptions: options, input: .none, output: .sequence, error: .discarded
         ) { execution in
             for try await buffer in execution.standardOutput {
