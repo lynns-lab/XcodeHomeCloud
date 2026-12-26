@@ -381,93 +381,230 @@ private final class RemoteOperationTerminalOutput: Sendable {
 
 /// Submits a checkout to the paired coordinator for a build or test.
 enum RemoteOperationClient {
+    /// The monitor and the operation use separate connections. Decide which answered first
+    /// before switching to the main actor to report the reply.
+    fileprivate final class Admission: Sendable {
+        private enum State { case pending, accepted, declined, interrupted(any Error) }
+        private let state = Mutex<State>(.pending)
+        let failures = AsyncStream<any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+        var accepted: Bool {
+            state.withLock { if case .accepted = $0 { true } else { false } }
+        }
+
+        func receive(from link: HostLink.Exchange) async throws -> HostLinkReply {
+            let reply = try await link.receive()
+            if case .operation(.dispatching) = reply { return reply }
+            try state.withLock { state in
+                if case .interrupted(let error) = state { throw error }
+                if case .operation(.accepted) = reply { state = .accepted }
+                else { state = .declined }
+            }
+            failures.continuation.finish()
+            return reply
+        }
+
+        func interrupt(_ error: any Error) {
+            let interrupted = state.withLock { state in
+                guard case .pending = state else { return false }
+                state = .interrupted(error)
+                return true
+            }
+            if interrupted { failures.continuation.yield(error) }
+        }
+    }
+
     /// A submitter holds its place across discovery, checkout preparation and retries. A coordinator
     /// holds one connection per runner while it routes the same submission.
     @MainActor final class SubmissionHold {
-        private var connection: Task<Void, Never>?
-        private var ready: AsyncStream<Void>?
-        private let renewals: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
-        private(set) var token: UUID?
-        private var monitored: Bool { token != nil }
-        private var failure: (any Error)?
-        private var pendingAdmission: AsyncStream<any Error>.Continuation?
-        private var retryDeadline: ContinuousClock.Instant?
-        private var retryExpiry: Task<Void, Never>?
+        private enum Connection {
+            case idle
+            case connecting(Task<Void, Never>, AsyncStream<Void>)
+            case holding(Task<Void, Never>, UUID, repositoryContextDeadline: ContinuousClock.Instant)
+            case interrupted(HostLinkError)
+            case closed(any Error)
 
-        /// A working hold tolerates a brief interruption on the separate dispatch connection.
-        /// Release the hold if the dispatch connection cannot recover within the retry window.
-        func canRetryDispatch(for timeout: Duration) -> Bool {
-            guard monitored, failure == nil else { return false }
-            let now = HostLink.clock.now
-            let deadline = retryDeadline ?? now.advanced(by: timeout)
-            guard now < deadline else { expireDispatchRetry(); return false }
-            retryDeadline = deadline
-            if retryExpiry == nil {
-                retryExpiry = Task {
-                    do { try await HostLink.clock.sleep(until: deadline, tolerance: nil) } catch { return }
-                    guard !Task.isCancelled else { return }
-                    expireDispatchRetry()
+            var monitor: Task<Void, Never>? {
+                switch self {
+                case .connecting(let task, _), .holding(let task, _, _): task
+                case .idle, .interrupted, .closed: nil
                 }
             }
+        }
+
+        private enum Retry {
+            case none
+            case waiting(until: ContinuousClock.Instant, expiry: Task<Void, Never>)
+            case suspended(until: ContinuousClock.Instant, since: ContinuousClock.Instant)
+
+            var deadline: ContinuousClock.Instant? {
+                switch self {
+                case .none: nil
+                case .waiting(let deadline, _), .suspended(let deadline, _): deadline
+                }
+            }
+        }
+
+        private enum RepositoryBinding {
+            case byName(String)
+            case pinned(RepositoryEnvironmentSelection)
+            // A lost or legacy reply leaves any name binding on the live hold only.
+            case coordinatorOnly(String)
+        }
+
+        private var binding: RepositoryBinding?
+        var repositoryEnvironment: RepositoryEnvironmentSelection? {
+            switch binding {
+            case .byName(let name), .coordinatorOnly(let name): .init(commandLine: name)
+            case .pinned(let selection): selection
+            case nil: nil
+            }
+        }
+        /// A new coordinator may be restoring GitHub. Include discovery in that hold’s allowance,
+        /// but do not charge it for time spent waiting in an earlier coordinator's queue.
+        var canWaitForRepositoryContext: Bool {
+            guard case .holding(_, _, let deadline) = connection else { return false }
+            return HostLink.clock.now < deadline
+        }
+
+        private var connection = Connection.idle
+        private var retry = Retry.none
+        private let relayKeepalives: Bool
+        private var renewals: AsyncStream<Void>.Continuation?
+        private var pendingAdmission: Admission?
+
+        init(relayKeepalives: Bool = false, repositoryEnvironment: RepositoryEnvironmentSelection? = nil) {
+            self.relayKeepalives = relayKeepalives
+            binding = repositoryEnvironment.map { $0.id == nil ? .byName($0.name) : .pinned($0) }
+        }
+
+        /// Reconnecting the hold and retrying dispatch share one deadline before acceptance.
+        func canRetryDispatch(for timeout: Duration) -> Bool {
+            if case .closed = connection { return false }
+            let now = HostLink.clock.now
+            let deadline = retry.deadline ?? now.advanced(by: timeout)
+            guard now < deadline else { expireDispatchRetry(); return false }
+            if case .waiting = retry { return true }
+            let expiry = Task {
+                do { try await HostLink.clock.sleep(until: deadline, tolerance: nil) } catch { return }
+                guard !Task.isCancelled else { return }
+                expireDispatchRetry()
+            }
+            retry = .waiting(until: deadline, expiry: expiry)
             return true
         }
 
-        /// Let the coordinator finish an acknowledged attempt. Only its admission result resets the retry deadline.
-        func didStartDispatch() {
-            retryExpiry?.cancel()
-            retryExpiry = nil
+        func discover(retryTimeout: Duration, _ lookup: @escaping @Sendable () async throws -> NWEndpoint) async throws -> NWEndpoint {
+            try prepareForConnection(retryTimeout: retryTimeout)
+            guard canRetryDispatch(for: retryTimeout), let deadline = retry.deadline else {
+                try check()
+                throw HostLinkError.timedOut
+            }
+            return try await HostLink.before(deadline, lookup)
         }
 
-        func didReachDispatch() {
-            didStartDispatch()
-            retryDeadline = nil
+        func waitToRetry() async throws {
+            let next = HostLink.clock.now + .seconds(1)
+            try await HostLink.clock.sleep(until: min(next, retry.deadline ?? next), tolerance: nil)
+        }
+
+        func bindRepository(to repositoryID: Int?) {
+            switch binding {
+            case .byName(let name), .coordinatorOnly(let name):
+                binding = repositoryID.map { .pinned(.init(name: name, id: $0)) } ?? .coordinatorOnly(name)
+            case .pinned, nil: break
+            }
+        }
+
+        func preparingWorkflow(_ prepare: @Sendable () async throws -> WorkflowInvocation) async rethrows -> WorkflowInvocation {
+            suspendRetry()
+            defer { resumeAfterWork() }
+            return try await prepare()
+        }
+
+        func didStartDispatch(repositoryID: Int?) {
+            bindRepository(to: repositoryID)
+            suspendRetry()
+        }
+
+        private func suspendRetry() {
+            if case .waiting(let deadline, let expiry) = retry {
+                expiry.cancel()
+                retry = .suspended(until: deadline, since: HostLink.clock.now)
+            }
+        }
+
+        /// Charge discovery and failed connections, not local preparation or an acknowledged selection.
+        /// A startup deferral keeps the original deadline, so repeated deferrals cannot extend it.
+        fileprivate func resumeAfterWork() {
+            guard case .suspended(let deadline, let start) = retry else { return }
+            let elapsed = start.duration(to: HostLink.clock.now)
+            if case .holding(let task, let token, let contextDeadline) = connection {
+                connection = .holding(task, token, repositoryContextDeadline: contextDeadline + elapsed)
+            }
+            retry = .none
+            _ = canRetryDispatch(for: start.duration(to: deadline))
+        }
+
+        fileprivate func didReachDispatch() {
+            if case .waiting(_, let expiry) = retry { expiry.cancel() }
+            retry = .none
         }
 
         private func expireDispatchRetry() {
+            connection.monitor?.cancel()
+            didReachDispatch()
             fail(RemoteOperationFailure("Could not reach a runner to continue waiting for an execution slot."))
-            close()
         }
 
-        init(relayKeepalives: Bool = false) {
-            renewals = relayKeepalives ? AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1)) : nil
-        }
-
-        func connect(_ id: UUID, to host: PairedMac, at endpoint: NWEndpoint) async throws -> UUID? {
+        func prepareForConnection(retryTimeout: Duration) throws {
+            try Task.checkCancellation()
+            if let deadline = retry.deadline, HostLink.clock.now >= deadline { expireDispatchRetry() }
+            if case .interrupted = connection, canRetryDispatch(for: retryTimeout) { connection = .idle }
             try check()
-            if connection == nil {
+            if case .idle = connection, case .coordinatorOnly = binding {
+                throw RemoteOperationFailure("The coordinator did not return the repository ID before disconnecting. Review the repository and start a new run.")
+            }
+        }
+
+        func connect(_ id: UUID, to host: PairedMac, at endpoint: NWEndpoint,
+                     retryTimeout: Duration = RemoteOperation.keepaliveTimeout) async throws -> UUID {
+            try prepareForConnection(retryTimeout: retryTimeout)
+            if case .idle = connection {
+                let windowEnd = retry.deadline ?? (HostLink.clock.now + retryTimeout)
                 let (stream, signal) = AsyncStream<Void>.makeStream()
-                ready = stream
-                connection = Task {
-                    defer {
-                        didReachDispatch()
-                        signal.finish()
-                        connection = nil
-                        ready = nil
-                    }
+                let task = Task {
+                    defer { signal.finish() }
                     do {
                         let acknowledge: @MainActor @Sendable (UUID) -> Void = { token in
-                            self.token = token
+                            guard case .connecting(let task, _) = self.connection else { return }
+                            self.connection = .holding(task, token, repositoryContextDeadline: windowEnd - retryTimeout / 2)
                             signal.finish()
                         }
-                        do { try await monitor(id, on: host, at: endpoint, ready: acknowledge) }
-                        catch let error as HostLinkError where !monitored && error.isConnectionFailure {
-                            // No waiter has been requested yet. Retry a failed handshake once.
-                            try await Task.sleep(for: .seconds(1))
-                            try await monitor(id, on: host, at: endpoint, ready: acknowledge)
-                        }
+                        // The caller owns discovery and the retry deadline, including the first handshake.
+                        try await monitor(id, on: host, at: endpoint, ready: acknowledge)
                     } catch {
                         if !Task.isCancelled { fail(error) }
                     }
                 }
+                connection = .connecting(task, stream)
             }
-            if let ready { for await _ in ready {} }
+            if case .connecting(_, let ready) = connection { for await _ in ready {} }
+            return try currentToken()
+        }
+
+        func currentToken() throws -> UUID {
             try check()
+            guard case .holding(_, let token, _) = connection else { throw HostLinkError.unexpectedReply }
             return token
         }
 
         private func monitor(_ id: UUID, on host: PairedMac, at endpoint: NWEndpoint,
                              ready: @escaping @MainActor @Sendable (UUID) -> Void) async throws {
-            let pulses = renewals?.stream
+            let relay = relayKeepalives ? AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1)) : nil
+            renewals = relay?.continuation
+            defer { renewals = nil }
+            let pulses = relay?.stream
             let token = UUID()
             try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString,
                                         forOperation: true) { link in
@@ -483,39 +620,59 @@ enum RemoteOperationClient {
             }
         }
 
-        func renew() { renewals?.continuation.yield() }
+        func renew() { renewals?.yield() }
 
-        private func fail(_ error: any Error) {
-            failure = error
-            pendingAdmission?.yield(error)
+        func disconnectMonitor() async {
+            let monitor = connection.monitor
+            monitor?.cancel()
+            await monitor?.value
+            if case .holding = connection { connection = .idle }
         }
 
-        /// Loss of the hold is terminal while a coordinator is still looking for a runner. Once
-        /// acceptance is received, the operation has its own connection and liveness checks.
-        func receiveAdmission(from link: HostLink.Exchange) async throws -> HostLinkReply {
+        private func fail(_ error: any Error) {
+            if case .closed = connection { return }
+            if let link = error as? HostLinkError, link.isConnectionFailure {
+                connection = .interrupted(link)
+            } else {
+                connection = .closed(error)
+            }
+            pendingAdmission?.interrupt(error)
+        }
+
+        /// The hold can expire during authentication, the first reply or runner selection.
+        fileprivate func monitoringAdmission<Value: Sendable>(
+            _ admission: Admission, exchange: @escaping @Sendable () async throws -> Value
+        ) async throws -> Value {
             try check()
-            let failures = AsyncStream<any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            pendingAdmission = failures.continuation
+            pendingAdmission = admission
             defer { pendingAdmission = nil }
-            return try await withThrowingTaskGroup(of: HostLinkReply.self) { group in
-                group.addTask { try await link.receive() }
+            return try await withThrowingTaskGroup(of: Value?.self) { group in
+                group.addTask { .some(try await exchange()) }
                 group.addTask {
-                    for await error in failures.stream { throw error }
-                    throw CancellationError()
+                    for await error in admission.failures.stream { throw error }
+                    return nil
                 }
                 defer { group.cancelAll() }
-                return try await group.next()!
+                for try await result in group {
+                    if let result { return result }
+                }
+                throw CancellationError()
             }
         }
 
         func check() throws {
             try Task.checkCancellation()
-            if let failure { throw failure }
+            switch connection {
+            case .closed(let error): throw error
+            case .interrupted(let error): throw error
+            case .idle, .connecting, .holding: return
+            }
         }
 
         func close() {
             didReachDispatch()
-            connection?.cancel()
+            connection.monitor?.cancel()
+            fail(CancellationError())
         }
     }
 
@@ -574,30 +731,38 @@ enum RemoteOperationClient {
         admissionReply: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
         body: @escaping @Sendable (HostLinkReply, HostLink.Exchange) async throws -> T
     ) async throws -> T {
-        let accepted = Mutex(false)
-        do {
-            return try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString,
-                                               version: version, forOperation: true) { link in
+        let admission = Admission()
+        @Sendable func performExchange() async throws -> T {
+            try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString,
+                                        version: version, forOperation: true) { link in
                 var response: HostLinkReply
                 do {
                     response = try await HostLink.within(HostLink.requestTimeout) {
                         try await link.send(.operation(request))
-                        return try await link.receive()
+                        return try await admission.receive(from: link)
                     }
                     await admissionReply(true)
                 } catch {
+                    // The coordinator may have resolved the name before its first reply was lost.
+                    if request.dispatches { await hold?.bindRepository(to: nil) }
                     await admissionReply(false)
                     throw error
                 }
                 // The coordinator has answered and may now contact several runners, each with its own deadline.
-                if request.dispatches, case .operation(.dispatching) = response {
-                    await hold?.didStartDispatch()
+                if request.dispatches, case .operation(.dispatching(let repositoryID)) = response {
+                    await hold?.didStartDispatch(repositoryID: repositoryID)
                     progress?.show(.selectingRunner)
-                    if let hold { response = try await hold.receiveAdmission(from: link) }
-                    else { response = try await link.receive() }
+                    response = try await admission.receive(from: link)
                 }
                 if case .operation(.dispatchInProgress) = response {
-                    throw HostAvailability.retryDispatch("The previous dispatch attempt is still in progress.")
+                    throw HostAvailability.retryDispatch("The runner is still preparing to dispatch the submission.")
+                }
+                if let hold, case .refused(let reason) = response,
+                   reason == RemoteOperations.SubmissionHoldEnded().localizedDescription {
+                    // Discovery can find a restarted listener before the old monitor closes.
+                    await hold.disconnectMonitor()
+                    await hold.resumeAfterWork()
+                    throw HostAvailability.retryDispatch(reason)
                 }
                 await hold?.didReachDispatch()
                 switch response {
@@ -607,14 +772,19 @@ enum RemoteOperationClient {
                 case .operation(.accepted): break
                 default: throw unexpected(response)
                 }
-                accepted.withLock { $0 = true }
+                try Task.checkCancellation()
                 return try await body(response, link)
             }
+        }
+        do {
+            if let hold { return try await hold.monitoringAdmission(admission, exchange: performExchange) }
+            return try await performExchange()
         } catch {
             try Task.checkCancellation()
             if case .start = request { throw error }
-            if accepted.withLock({ $0 }) || error is HostAvailability { throw error }
+            if admission.accepted || error is HostAvailability { throw error }
             if let linkError = error as? HostLinkError, linkError.isConnectionFailure {
+                await hold?.resumeAfterWork()
                 throw HostAvailability.retryDispatch(linkError.localizedDescription)
             }
             throw HostAvailability.unavailable(error.localizedDescription)
@@ -662,17 +832,23 @@ enum RemoteOperationClient {
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
-        try await hold?.check()
-        let operation = RemoteOperation(
+        let token: UUID?
+        do { token = try await hold?.currentToken() }
+        catch let error as HostLinkError where error.isConnectionFailure {
+            throw HostAvailability.retryDispatch(error.localizedDescription)
+        }
+        var operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, command: command,
             submission: submission,
-            submissionHold: await hold?.token,
+            submissionHold: token,
             githubRepository: checkout.githubRepository, repositoryEnvironment: repositoryEnvironment
         )
         let workflow = operation.workflow
         let request: RemoteOperationRequest
-        if workflow != nil { request = .workflow(operation, dispatch: true) }
-        else if automatic { request = .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) }
+        if workflow != nil {
+            operation.waitForRepositoryContext = await hold?.canWaitForRepositoryContext
+            request = .workflow(operation, dispatch: true)
+        } else if automatic { request = .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) }
         else { request = .start(operation) }
         let completedTransfer = Mutex<ReceivedResults?>(nil)
         let results: ReceivedResults
@@ -862,7 +1038,7 @@ enum RemoteOperationClient {
     static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL, includePaths: [String] = [],
         repositoryEnvironment: RepositoryEnvironmentSelection? = nil,
-        endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
         submissionID: UUID = UUID(),
         beginActivity: RunActivity.Begin = RunActivity.begin,
         exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void = { _, _ in },
@@ -890,7 +1066,7 @@ enum RemoteOperationClient {
 
     @MainActor private static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
-        endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
+        endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint,
         dispatchRetryTimeout: Duration,
         reporter: RemoteOperationProgress,
         includePaths: [String],
@@ -900,28 +1076,32 @@ enum RemoteOperationClient {
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let submission = RemoteOperation.Submission(id: submissionID, requestedAt: Date())
-        let hold = SubmissionHold()
+        let hold = SubmissionHold(repositoryEnvironment: repositoryEnvironment)
         defer { hold.close() }
         var allowRuntimeDownload = false
         while true {
-            try hold.check()
             let address: NWEndpoint
-            do { address = try await endpoint(host) }
-            catch {
+            do {
+                address = try await hold.discover(retryTimeout: dispatchRetryTimeout) { try await endpoint(host) }
+                _ = try await hold.connect(submission.id, to: host, at: address, retryTimeout: dispatchRetryTimeout)
+            } catch {
                 let linkError = (error as? NWError).map(HostLinkError.init) ?? error as? HostLinkError
                 guard let linkError, linkError.isConnectionFailure else { throw error }
-                try hold.check()
-                guard hold.canRetryDispatch(for: dispatchRetryTimeout) else { throw linkError }
-                try await HostLink.clock.sleep(for: .seconds(1))
+                guard hold.canRetryDispatch(for: dispatchRetryTimeout) else {
+                    try hold.check()
+                    throw linkError
+                }
+                try await hold.waitToRetry()
                 continue
             }
-            _ = try await hold.connect(submission.id, to: host, at: address)
             let invocation: RemoteOperation.Command
             if command.first == "workflow" {
                 guard command.count == 5, let mode = WorkflowOutput(rawValue: command[4]) else {
                     throw RemoteOperationFailure("Expected the workflow file, event and base branch.")
                 }
-                var workflow = try await checkout.workflow(file: command[1], event: command[2], base: command[3])
+                var workflow = try await hold.preparingWorkflow {
+                    try await checkout.workflow(file: command[1], event: command[2], base: command[3])
+                }
                 workflow.output = mode
                 invocation = .workflow(workflow)
             } else {
@@ -934,19 +1114,19 @@ enum RemoteOperationClient {
                 return try await run(invocation, in: checkout, on: host, at: address, outputDirectory: outputDirectory,
                                      automatic: true, submission: submission,
                                      allowRuntimeDownload: allowRuntimeDownload, hold: hold, progress: reporter, includePaths: includePaths,
-                                     repositoryEnvironment: repositoryEnvironment, warning: { reporter.finish("Warning: \($0)") }, received: received, output: output)
+                                     repositoryEnvironment: hold.repositoryEnvironment, warning: { reporter.finish("Warning: \($0)") }, received: received, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
             } catch HostAvailability.busy {
                 allowRuntimeDownload = false
                 reporter.show(.waitingForSlot)
-                try await HostLink.clock.sleep(for: .seconds(1))
+                try await hold.waitToRetry()
             } catch HostAvailability.retryDispatch(let reason) {
-                try hold.check()
                 guard hold.canRetryDispatch(for: dispatchRetryTimeout) else {
+                    try hold.check()
                     throw RemoteOperationFailure("\(host.name): \(reason)")
                 }
-                try await HostLink.clock.sleep(for: .seconds(1))
+                try await hold.waitToRetry()
             } catch HostAvailability.unavailable(let reason) {
                 throw RemoteOperationFailure("\(host.name): \(reason)")
             }

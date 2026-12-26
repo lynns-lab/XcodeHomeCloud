@@ -331,6 +331,66 @@ extension HostPairingTests {
         #expect(model.keychain.changeError != nil)
     }
 
+    @Test func stoppingWhileVerifyingARepositoryDefersTheCheckout() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
+        let verification = AsyncStream<Void>.makeStream()
+        let response = AsyncStream<Void>.makeStream()
+        defer { response.continuation.finish() }
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[]}"#),
+            .init(path: "/repositories/101", body: #"{"id":101,"full_name":"Owner/Project","private":true,"visibility":"private"}"#,
+                  beforeReply: {
+                      verification.continuation.yield()
+                      for await _ in response.stream {}
+                  })
+        ])
+        let client = await transport.client
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, githubRepository: repo, github: { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                               client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+        }, repositoryStore: { _ in MemorySecretStore() })
+        defer {
+            await host.management.shutDown()
+            await closeAuditLogs(host)
+        }
+        await host.github.restore()
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
+                                        submission: submission, submissionHold: token, githubRepository: repo.fullName,
+                                        repositoryEnvironment: .init(repo))
+        let attempt = Task {
+            defer { verification.continuation.finish() }
+            return try await admission(operation, on: shown, at: endpoint)
+        }
+        defer { attempt.cancel() }
+        for await _ in verification.stream {
+            host.hostState = .stopping
+            await host.github.shutDown()
+            response.continuation.finish()
+            break
+        }
+        guard case .dispatchInProgress = try await attempt.value else { throw HostLinkError.unexpectedReply }
+        #expect(host.hostState == .stopping)
+        #expect(try await host.pool.status()?.activeJobCount == 0)
+        // An unbound CLI selection must also be deferred until the replacement coordinator can resolve it.
+        var named = operation
+        named.repositoryEnvironment = .init(commandLine: repo.fullName)
+        guard case .dispatchInProgress = try await admission(named, on: shown, at: endpoint) else {
+            throw HostLinkError.unexpectedReply
+        }
+    }
+
     @Test func repositoryEnvironmentStaysOnTheCoordinatorUntilAnOptedInRun() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -456,12 +516,12 @@ extension HostPairingTests {
         await #expect(throws: HostSettingsError.self) { try await edit(.variable, .set("API_KEY", "shadow", replacing: false)) }
 
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
-        func run(_ name: RepositoryEnvironmentSelection?) async throws -> String {
+        func run(_ name: RepositoryEnvironmentSelection?, id: UUID = UUID()) async throws -> String {
             let log = Output()
             let output = root.appending(path: UUID().uuidString)
             _ = try await RemoteOperationClient.run(
                 ["build", "--scheme=App"], in: checkout, host: granted, outputDirectory: output, repositoryEnvironment: name,
-                endpoint: { _ in grantEndpoint }
+                endpoint: { _ in grantEndpoint }, submissionID: id
             ) { log.append($0) }
             #expect(FileManager.default.fileExists(atPath: output.appending(path: "Job/Results.xcresult").path) == (name == nil))
             return log.text
@@ -555,6 +615,11 @@ extension HostPairingTests {
         #expect(try await edit(.secret, .remove("API_KEY")).isEmpty)
         #expect(try await edit(.variable, .remove("REGION")).isEmpty)
         #expect(store.read() == nil)
+        let refusedName = UUID()
+        try host.github.saveSelection([])
+        await #expect(throws: (any Error).self) {
+            try await run(.init(commandLine: "owner/project"), id: refusedName)
+        }
         guard case .audit(let audit) = await host.answerAudit(.list(.init(category: "secrets"))) else {
             throw HostLinkError.unexpectedReply
         }
@@ -563,7 +628,7 @@ extension HostPairingTests {
         #expect(changes.allSatisfy { $0.actor == granted.id.uuidString && $0.details["store"] == "coordinator" })
         #expect(audit.events.contains { $0.event == "secrets.planningVariables" && $0.mac == paired.id.uuidString })
         let access = audit.events.filter { $0.event == "secrets.values" }
-        let rejected = try #require(access.first { $0.outcome == "refused" })
+        let rejected = try #require(access.first { $0.outcome == "refused" && $0.details["submissionID"] == refusedName.uuidString })
         let rejectedID = try #require(rejected.details["submissionID"])
         guard case .audit(let refusal) = await host.answerAudit(.list(.init(category: "submission", submissionID: rejectedID))) else {
             throw HostLinkError.unexpectedReply

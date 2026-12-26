@@ -481,7 +481,11 @@ Update the app inside the VM template as well as the host. Use the tool names on
 
 Select a Mac under **Runners** in the sidebar, or double-click its row in **All Runners**. You can also select the row and press Return.
 
-Under **Status**, turn off **Take new jobs** to let current work finish. Queued runs can use another eligible Mac. If none can take the run, it fails. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+Under **Status**, turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+
+The coordinator can still queue builds, tests and workflows from paired Macs. If every eligible Mac is paused, the command waits for one to resume. Keep the command running to hold your place, or cancel it to withdraw. A disabled queue or an incompatible destination still makes a Mac ineligible.
+
+If the coordinator restarts, the client retries the connection for up to a minute, even for commands started during the restart. It keeps the same submission ID and request time. When you use `--repository-environment`, the coordinator also confirms the repository ID. If the client loses its connection after sending the request and cannot confirm that ID, the client asks you to review the repository and start a new run. Once a runner accepts the checkout, the client no longer retries automatically.
 
 Use **All Runners** to compare slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Macs stay in the table if the coordinator stops receiving updates.
 

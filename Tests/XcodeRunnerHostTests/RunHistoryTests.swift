@@ -531,6 +531,7 @@ extension HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
         host.setPaused(true)
         let source = directory.appending(path: "Package.swift")
         try Data().write(to: source)

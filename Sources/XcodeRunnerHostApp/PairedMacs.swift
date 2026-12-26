@@ -559,6 +559,10 @@ final class PairedMacs: MacList {
     private var updates: [UUID: (endpoint: NWEndpoint, changeCount: Int?, requiresSwiftBuild: Bool, task: Task<SettingsUpdate, any Error>)] = [:]
     private var endpoints: [HostPairing.ID: NWEndpoint] = [:]
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
+
+    func isFinding(_ mac: PairedMac) -> Bool {
+        localNetworkDenial == nil && nativeStatus(of: mac.id) == .checking
+    }
     /// Every management service found, by pairing ID. A Mac advertises its new pairing before this coordinator saves it.
     private var advertised: [HostPairing.ID: NWEndpoint] = [:]
     private var advertisedMismatches: [HostPairing.ID: VersionMismatch] = [:]
@@ -1408,6 +1412,11 @@ final class PairedMacs: MacList {
         outcome = "succeeded"
     }
 
+    private func requireEndpoint(_ endpoint: NWEndpoint, of mac: PairedMac) throws {
+        guard !Task.isCancelled, !isShuttingDown else { throw CancellationError() }
+        guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
+    }
+
     private func readNativeSettings(of mac: PairedMac, at endpoint: NWEndpoint,
                                     owner: HostSettingsModel) async throws -> HostSettingsReport {
         if let mismatch = advertisedMismatches[mac.id] { throw HostLinkError.incompatible(mismatch) }
@@ -1420,8 +1429,8 @@ final class PairedMacs: MacList {
                     return try reply.settingsReport()
                 }
                 guard hostID == mac.hostID, let current = self.mac(mac.id), current.pairing == mac.pairing,
-                      endpoints[mac.id] == endpoint, let state = settings[mac.id],
-                      !Task.isCancelled else { throw CancellationError() }
+                      let state = settings[mac.id] else { throw CancellationError() }
+                try requireEndpoint(endpoint, of: mac)
                 // An edit can overtake a successful read. readStatus skips the stale snapshot.
                 // A later service report must also win over this read for grant issuance.
                 guard state.changeCount == changes else { return report }
@@ -1452,14 +1461,14 @@ final class PairedMacs: MacList {
                 // A command with its own service can start while the default package
                 // is downloading, provided the other defaults are already current.
                 let report = try await readNativeSettings(of: mac, at: endpoint, owner: owner)
-                guard !Task.isCancelled, !isShuttingDown, endpoints[mac.id] == endpoint else { throw CancellationError() }
+                try requireEndpoint(endpoint, of: mac)
                 if var desired = owner.jobOptions?.enabledEntries, let applied = report.jobOptions, report.jobOptionsReadError == nil {
                     desired.swiftBuild = applied.swiftBuild
                     if desired == applied { return (report, nil, nil) }
                 }
             }
             _ = await update.task.result
-            guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
+            try requireEndpoint(endpoint, of: mac)
         }
         guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
         let update = Task<SettingsUpdate, any Error> {
@@ -1468,7 +1477,7 @@ final class PairedMacs: MacList {
             var attempted: HostJobOptions?
             do {
                 while true {
-                    guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
+                    try requireEndpoint(endpoint, of: mac)
                     guard var desired = owner.jobOptions?.enabledEntries else {
                         throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the coordinator's job defaults.")
                     }

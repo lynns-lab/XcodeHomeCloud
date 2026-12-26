@@ -480,6 +480,15 @@ extension HostPairingTests {
         #expect(macs.status(of: mac.id) == .online)
         #expect(worker.jobOptions?.environment == [])
         #expect(macs.settingsSyncErrors().isEmpty)
+        // A dispatch may still be reading native settings on a superseded connection.
+        let previous = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
+            try await reply(.nativeSettings(await HostSettingsReport(worker), hostID: mac.hostID, generation: nil, installed: nil))
+        }
+        defer { previous.task.cancel() }
+        let failure = await #expect(throws: HostLinkError.self) {
+            try await macs.synchronizedSettings(of: mac, at: previous.endpoint)
+        }
+        #expect(failure?.isConnectionFailure == true)
         old.task.cancel()
         replacement.task.cancel()
         await worker.management.shutDown()

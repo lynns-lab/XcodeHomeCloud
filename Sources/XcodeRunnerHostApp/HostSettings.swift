@@ -633,7 +633,7 @@ final class HostSettingsModel {
         work.githubJobs = githubJobs
         work.vmJobs = vmControls?.activeSlots.count ?? 0
         let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed runners." : ""
-        return Self.quitMessage(hosted: work.message().map { $0 + relay }, client: clientJobs.quitConfirmation)
+        return Self.quitMessage(hosted: work.message(for: .quit).map { $0 + relay }, client: clientJobs.quitConfirmation)
     }
 
     static func quitMessage(hosted: String?, client: ClientJobs.QuitConfirmation?) -> String? {
