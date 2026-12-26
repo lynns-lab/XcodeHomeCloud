@@ -109,8 +109,10 @@ struct HostExecutionPoolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let pool = HostExecutionPool(directory: root)
         try await pool.configureHosted(.init(maximumConcurrentJobs: 0, vmCount: 2, shareSimulatorSlots: true))
+        #expect(throws: HostExecutionPool.ConfigurationError.self) { try pool.configurationForVMMaintenance() }
         await #expect(throws: HostExecutionPool.ConfigurationError.self) { try await pool.reserveVMForMaintenance(1) }
         try await pool.configure(maximumConcurrentJobs: 1)
+        #expect(try pool.configurationForVMMaintenance().maximumConcurrentJobs == 1)
         var verification = try await pool.reserveVMForMaintenance(1)
         #expect(verification != nil)
         try await pool.configure(maximumConcurrentJobs: 0)

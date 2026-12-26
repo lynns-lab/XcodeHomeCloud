@@ -235,6 +235,7 @@ extension VMDeployment {
            URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath().path == currentDirectory.path {
             return nil
         }
+        _ = try settings.pool.configurationForVMMaintenance()
         _ = try VMWorker.executable()
         let directory: URL
         let localRestore: VZMacOSRestoreImage?
@@ -464,9 +465,10 @@ extension VMDeployment {
         }
         func install(_ image: VZMacOSRestoreImage, runtimeBytes: Int) async throws {
             try storage.checkActive()
-            settings.vmSetup?.step = "Installing macOS"
+            settings.vmSetup?.step = "Waiting for one VM slot to install macOS"
             try await usingGuest {
                 try storage.checkActive()
+                settings.vmSetup?.step = "Installing macOS"
                 try await VMImage(root: directory).install(from: image, runtimeBytes: runtimeBytes)
             }
         }
@@ -480,8 +482,9 @@ extension VMDeployment {
         let bytes = try await runtimeBytes(for: builds, developerDirectory: "\(xcode)/Contents/Developer")
         // Prepare the large host inputs before parking any public worker.
         settings.vmSetup?.step = "Copying and verifying Xcode"
+        // The script preserves the tools disk if it cannot eject it; only own deletion after success.
+        try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
         try await VMImage.withCleanup {
-            try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
             if let restore {
@@ -507,6 +510,7 @@ extension VMDeployment {
                     try FileManager.default.removeItem(at: download)
                 }
             }
+            settings.vmSetup?.step = "Waiting for one VM slot to set up Xcode and the Actions runner"
             try await usingGuest {
                 try storage.checkActive()
                 settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
@@ -531,8 +535,10 @@ extension VMDeployment {
         try storage.checkActive()
         settings.vmSetup?.step = "Building the compiler cache"
         try await VMImage(root: directory).publishCache(usingGuest: { operation in
+            settings.vmSetup?.step = "Waiting for one VM slot to build and validate the compiler cache"
             try await usingGuest {
                 try storage.checkActive()
+                settings.vmSetup?.step = "Building and validating the compiler cache"
                 try await operation()
             }
         })

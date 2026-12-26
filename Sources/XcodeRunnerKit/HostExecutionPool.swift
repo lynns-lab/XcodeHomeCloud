@@ -596,16 +596,22 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
+    package func configurationForVMMaintenance() throws -> Configuration {
+        guard let configuration = try configuration() else {
+            throw ConfigurationError.notConfigured(directory: directory)
+        }
+        if workload == .simulator, configuration.shareSimulatorSlots == true,
+           configuration.maximumConcurrentJobs == 0 { throw ConfigurationError.disabled(directory) }
+        return configuration
+    }
+
     /// Verification uses the same guest and sharing locks even when public job admission is off.
     /// The job lock prevents a new Simulator reservation from reclaiming a verification guest.
     /// The caller has retired this slot before requesting capacity from other idle guests.
     package func reserveVMForMaintenance(_ number: Int) async throws -> VMReservation? {
         let job = try await withCoordinator { () throws -> FileHandle? in
-            guard let configuration = try configuration() else {
-                throw ConfigurationError.notConfigured(directory: directory)
-            }
+            let configuration = try configurationForVMMaintenance()
             if let jobs = try sharedVMJobs(configuration) {
-                guard configuration.maximumConcurrentJobs > 0 else { throw ConfigurationError.disabled(directory) }
                 let native = try inspectSlots(in: entryNames()).activeJobCount
                 guard native + jobs.count < configuration.maximumConcurrentJobs else { return nil }
             }
@@ -619,11 +625,8 @@ public struct HostExecutionPool: Sendable {
         while true {
             try Task.checkCancellation()
             let reservation = try await withCoordinator { () throws -> VMReservation? in
-                guard let configuration = try configuration() else {
-                    throw ConfigurationError.notConfigured(directory: directory)
-                }
+                let configuration = try configurationForVMMaintenance()
                 if let jobs = try sharedVMJobs(configuration) {
-                    guard configuration.maximumConcurrentJobs > 0 else { throw ConfigurationError.disabled(directory) }
                     let native = try inspectSlots(in: entryNames()).activeJobCount
                     let occupied = try Set(guestNumbers()).union(jobs).subtracting([number]).count
                     guard native + occupied < configuration.maximumConcurrentJobs else { return nil }
