@@ -251,8 +251,7 @@ private extension HostState {
         case .waitingForStorage, .stillPreparingStorage: "clock"
         case .needsAttention: "exclamationmark.triangle.fill"
         case .stopping: "stop.circle"
-        // A state of a newer version.
-        default: "circle"
+        case .unknown: "circle"
         }
     }
 
@@ -261,7 +260,7 @@ private extension HostState {
         case .running: .systemGreen
         case .waitingForStorage: .systemOrange
         case .needsAttention: .systemRed
-        default: .secondaryLabelColor
+        case .starting, .preparingStorage, .stillPreparingStorage, .stopping, .unknown: .secondaryLabelColor
         }
     }
 }
