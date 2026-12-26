@@ -52,7 +52,7 @@ let package = Package(
         ]),
         .target(name: "ArtifactStoreKit"),
         .target(name: "DistributionKit", dependencies: [
-            "ArtifactStoreKit", "SecretsManagerKit", "XcodeRunnerHostProtocol", "XcodeRunnerHostSupport",
+            "ArtifactStoreKit", "SecretsManagerKit", "XcodeRunnerHostProtocol", "XcodeRunnerHostSupport", "XcodeRunnerKit",
             .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
         .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),

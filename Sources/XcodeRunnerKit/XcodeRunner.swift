@@ -65,9 +65,9 @@ public struct XcodeRunner: Sendable {
         guard let executionPool else {
             return try await runManaged(action, request: request, onOutput: onOutput).get()
         }
-        let slot = await executionPool.slotOutcome(requestedAt: requestedAt) { token in
+        let slot = await executionPool.slotOutcome(requestedAt: requestedAt) { context in
             var request = request
-            request.environment[HostExecutionPool.localBuildEnvironmentKey] = token
+            if let context { request.environment = context.adding(to: request.environment) }
             return await runManaged(action, request: request, onOutput: onOutput)
         }
         let outcome: XcodeBuildOutcome

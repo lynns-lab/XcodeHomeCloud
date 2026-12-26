@@ -23,7 +23,8 @@ struct HostSettingsBridgeTests {
         settings.hostState = .running
         try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
         let updateID = UUID()
-        let result = await RunnerWorkload.macOS.pool(in: settings.pool).slotOutcome(requestedAt: Date()) { _ in
+        let result = await RunnerWorkload.macOS.pool(in: settings.pool).respectingHostUpdates(in: settings.installation.hostRoot)
+            .slotOutcome(requestedAt: Date()) { _ in
             await MainActor.run {
                 Result<Void, any Error> {
                     #expect(try settings.pauseForUpdate(updateID) == .waiting)

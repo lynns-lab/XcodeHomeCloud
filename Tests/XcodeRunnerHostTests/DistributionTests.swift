@@ -2,6 +2,7 @@ import ArtifactStoreKit
 import ComputeKit
 import CryptoKit
 @testable import DistributionKit
+import Darwin
 import Foundation
 import Network
 import SecretsManagerKit
@@ -12,6 +13,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
+@testable import XcodeRunnerCLI
 
 final class MemoryReleaseCloud: SynchronizedSecrets {
     private let items = Mutex<[UUID: (UUID, Data)]>([:])
@@ -676,9 +678,26 @@ struct DistributionTests {
     @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let contextPipe = root.appending(path: "context")
+        let releasePipe = root.appending(path: "release")
+        try #require(mkfifo(contextPipe.path, S_IRUSR | S_IWUSR) == 0)
+        try #require(mkfifo(releasePipe.path, S_IRUSR | S_IWUSR) == 0)
+        let descriptor = open(contextPipe.path, O_RDWR | O_NONBLOCK)
+        try #require(descriptor >= 0)
+        let contextInput = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let (contextOutput, contextContinuation) = AsyncStream<Data>.makeStream()
+        contextInput.readabilityHandler = { contextContinuation.yield($0.availableData) }
+        defer {
+            contextInput.readabilityHandler = nil
+            contextContinuation.finish()
+            try? contextInput.close()
+        }
         let activities = RunActivityCounter()
         var confirmation: String?
         let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: activities, script: """
+        printf '%s\\n' "$XCODE_RUNNER_REMOTE_OPERATION_LEASE" > "\(contextPipe.path)"
+        IFS= read -r released < "\(releasePipe.path)"
         app=App.xcarchive/Products/Applications/Project.app
         mkdir -p "$app"
         cat > "$app/Info.plist" <<'EOF'
@@ -706,13 +725,31 @@ struct DistributionTests {
         try await runner.pool.configureHosted(.init(vmCount: 1, shareSimulatorSlots: true))
         var guest = try await runner.pool.reserveVM(1, forJob: false)
         try #require(guest != nil)
-        _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                      mac: mac, endpoint: endpoint) {
-            // An already accepted archive keeps its execution lease when this Mac pauses.
-            #expect(guest != nil)
-            runner.setPaused(true)
-            guest = nil
+        let archive = Task {
+            try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
+                                                       mac: mac, endpoint: endpoint) {
+                // An already accepted archive keeps its execution lease when this Mac pauses.
+                #expect(guest != nil)
+                runner.setPaused(true)
+                guest = nil
+            }
         }
+        defer { archive.cancel(); _ = await archive.result }
+        var line = Data()
+        for await chunk in contextOutput {
+            line.append(chunk)
+            if line.contains(10) { break }
+        }
+        try #require(line.last == 10)
+        let context = HostExecutionContext.operation(lease: URL(filePath: String(decoding: line.dropLast(), as: UTF8.self)))
+        #expect(throws: (any Error).self) {
+            try XcodeRunnerCLI.Host.Update.requireIndependentCaller(environment: context.environment, installation: HostInstallation(homeDirectory: root.appending(path: "Other")))
+        }
+        let release = try FileHandle(forWritingTo: releasePipe)
+        try release.write(contentsOf: Data("release\n".utf8))
+        try release.close()
+        _ = try await archive.value
+        try XcodeRunnerCLI.Host.Update.requireIndependentCaller(environment: context.environment, installation: runner.installation)
         #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
         try await waitForObservation { activities.active == 0 }

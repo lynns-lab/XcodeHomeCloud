@@ -471,14 +471,18 @@ public struct HostExecutionPool: Sendable {
     ///
     /// The value is a failure only when the operation did not start.
     func slotOutcome<Value: Sendable>(
-        requestedAt: Date, operation: @Sendable (String) async -> Value
+        requestedAt: Date, operation: @Sendable (HostExecutionContext?) async -> Value
     ) async -> CleanupOutcome<Value> {
+        guard updateIntake != nil else {
+            return await slotOutcomeWithDescriptor(requestedAt: requestedAt) { _ in await operation(nil) }
+        }
         let slot = await slotOutcomeWithDescriptor(requestedAt: requestedAt) { descriptor in
             let marker: FileHandle
             let token: String
             do { (marker, token) = try await Self.openExecutionContext(slot: descriptor, kind: .localBuild) }
             catch { return CleanupOutcome<Value>(value: .failure(error)) }
-            var outcome = CleanupOutcome(value: .success(await operation(token)))
+            let context = HostExecutionContext.slot(kind: .localBuild, token: token, poolDirectory: root)
+            var outcome = CleanupOutcome(value: .success(await operation(context)))
             do { try marker.close() } catch { outcome.cleanupErrors.append(error) }
             return outcome
         }
@@ -595,20 +599,7 @@ public struct HostExecutionPool: Sendable {
         return try await withHandle(marker) { try await operation(token) }
     }
 
-    package static let localBuildEnvironmentKey = "XCODE_RUNNER_LOCAL_BUILD"
-
-    private enum ExecutionContext {
-        case gitHub, localBuild
-
-        func accepts(_ token: String) -> Bool {
-            switch self {
-            case .gitHub: UUID(uuidString: token) != nil
-            case .localBuild: token.hasPrefix("local:") && UUID(uuidString: String(token.dropFirst(6))) != nil
-            }
-        }
-    }
-
-    private static func openExecutionContext(slot: Int32, kind: ExecutionContext) async throws -> (FileHandle, String) {
+    private static func openExecutionContext(slot: Int32, kind: HostExecutionContext.SlotKind) async throws -> (FileHandle, String) {
         let file = try slotFile(slot)
         let name = file.deletingPathExtension().lastPathComponent
         // Keep the existing file and GitHub token format: installed job supervisors also read these records.
@@ -629,7 +620,7 @@ public struct HostExecutionPool: Sendable {
         try hasExecutionContext(value, kind: .gitHub)
     }
 
-    private func hasExecutionContext(_ value: String, kind: ExecutionContext) throws -> Bool {
+    private func hasExecutionContext(_ value: String, kind: HostExecutionContext.SlotKind) throws -> Bool {
         let parts = value.split(separator: ":", maxSplits: 1)
         guard parts.count == 2, Self.isSlotName(String(parts[0])), kind.accepts(String(parts[1])),
               try Self.isLocked(directory.appending(path: String(parts[0]) + ".lock")),

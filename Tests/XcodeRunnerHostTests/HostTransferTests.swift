@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Testing
 import XcodeRunnerHostSupport
-import XcodeRunnerKit
+@testable import XcodeRunnerKit
 @testable import XcodeRunnerCLI
 
 @Suite(.timeLimit(.minutes(1)))
@@ -21,15 +21,15 @@ struct HostTransferTests {
         try #require(mkfifo(release.path, S_IRUSR | S_IWUSR) == 0)
         try """
         #!/bin/sh
-        printf '%s\\n' "$XCODE_RUNNER_LOCAL_BUILD"
+        printf '%s\\n%s\\n' "$XCODE_RUNNER_LOCAL_BUILD" "$XCODE_RUNNER_EXECUTION_POOL"
         IFS= read -r released < "$RELEASE_FILE"
         """.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         var configured = XcodeRunner(executableURL: executable)
-        configured.executionPool = workload.pool(in: base)
+        configured.executionPool = workload.pool(in: base).respectingHostUpdates(in: installation.hostRoot)
         let runner = configured
         var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", outputDirectory: root.appending(path: "output"))
-        request.environment = ["RELEASE_FILE": release.path]
+        request.environment = ["RELEASE_FILE": release.path, "HOME": root.appending(path: "Other").path]
         let configuredRequest = request
         let (output, continuation) = AsyncStream<Data>.makeStream()
         let build = Task {
@@ -40,18 +40,23 @@ struct HostTransferTests {
         var line = Data()
         for await chunk in output {
             line.append(chunk)
-            if line.contains(10) { break }
+            if line.filter({ $0 == 10 }).count == 2 { break }
         }
-        try #require(line.last == 10)
-        let token = String(decoding: line.dropLast(), as: UTF8.self)
-        let environment = [HostExecutionPool.localBuildEnvironmentKey: token]
+        let fields = line.split(separator: 10, omittingEmptySubsequences: false)
+        try #require(fields.count == 3 && fields[2].isEmpty)
+        let token = String(decoding: fields[0], as: UTF8.self)
+        #expect(String(decoding: fields[1], as: UTF8.self) == base.directory.path(percentEncoded: false))
+        let environment = [HostExecutionContext.localBuildEnvironmentKey: token,
+            HostExecutionContext.poolEnvironmentKey: String(decoding: fields[1], as: UTF8.self)]
         #expect(try base.workloadForLocalBuild(token) == workload)
         #expect(try base.workloadForGitHubJob(token) == nil)
         #expect(try base.hasLocalBuildsForUpdate())
         #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: environment, installation: installation) }
-        try Host.Update.requireIndependentCaller(environment: [HostExecutionPool.localBuildEnvironmentKey: "slot-0:local:" + UUID().uuidString], installation: installation)
+        try Host.Update.requireIndependentCaller(environment: [HostExecutionContext.localBuildEnvironmentKey: "slot-0:local:" + UUID().uuidString], installation: installation)
         try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_HOST_ROOT": installation.hostRoot.path], installation: installation)
-        try Host.Update.requireIndependentCaller(environment: environment, installation: HostInstallation(homeDirectory: root.appending(path: "Other")))
+        #expect(throws: (any Error).self) {
+            try Host.Update.requireIndependentCaller(environment: environment, installation: HostInstallation(homeDirectory: root.appending(path: "Other")))
+        }
         let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"])
         var nested = XcodeRunner(executableURL: executable)
         try options.configureExecutionPools(of: &nested,
@@ -67,6 +72,47 @@ struct HostTransferTests {
         #expect(try base.workloadForLocalBuild(token) == nil)
         try Host.Update.requireIndependentCaller(environment: environment, installation: installation)
         #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test func aCustomPoolKeepsItsInheritedExecutionContext() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let managed = HostExecutionPool(directory: installation.poolDirectory).respectingHostUpdates(in: installation.hostRoot)
+        try await managed.configure(maximumConcurrentJobs: 1)
+        let custom = HostExecutionPool(directory: root.appending(path: "Custom"))
+        try await custom.configure(maximumConcurrentJobs: 1)
+        let executable = root.appending(path: "tool")
+        try "#!/bin/sh\nprintf '%s\\n%s\\n' \"$XCODE_RUNNER_LOCAL_BUILD\" \"$XCODE_RUNNER_EXECUTION_POOL\"\n"
+            .write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        var configured = XcodeRunner(executableURL: executable)
+        configured.executionPool = custom
+        let runner = configured
+        let operation = await managed.slotOutcome(requestedAt: Date()) { context in
+            do {
+                let context = try #require(context)
+                var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", outputDirectory: root.appending(path: "output"))
+                request.environment = context.environment
+                let result = try await runner.run(.build, request: request)
+                let text = try String(contentsOf: result.logURL, encoding: .utf8)
+                if case .slot(_, let token, let pool) = context {
+                    #expect(text == token + "\n" + (try #require(pool)).path(percentEncoded: false) + "\n")
+                }
+                #expect(throws: (any Error).self) { try Host.Update.requireIndependentCaller(environment: context.environment, installation: installation) }
+                return Result<Void, any Error>.success(())
+            } catch { return Result<Void, any Error>.failure(error) }
+        }
+        try operation.value.get().get()
+        #expect(operation.cleanupErrors.isEmpty)
+        let unrelated = await custom.slotOutcome(requestedAt: Date()) { context in
+            #expect(context == nil)
+            return Result<Void, any Error> {
+                try Host.Update.requireIndependentCaller(environment: context?.environment ?? [:], installation: installation)
+            }
+        }
+        try unrelated.value.get().get()
+        #expect(unrelated.cleanupErrors.isEmpty)
     }
 
     @Test(arguments: RunnerWorkload.allCases)

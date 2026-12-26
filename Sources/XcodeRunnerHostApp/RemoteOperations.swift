@@ -518,7 +518,7 @@ final class RemoteOperations {
         let output = folders.output.url
         let descriptor = folders.lease.fileDescriptor
         hostEnvironment["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
-        hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
+        hostEnvironment = HostExecutionContext.operation(lease: folders.record.appending(path: "lease")).adding(to: hostEnvironment)
         let environment = hostEnvironment
         let runner = runnerName
         let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)

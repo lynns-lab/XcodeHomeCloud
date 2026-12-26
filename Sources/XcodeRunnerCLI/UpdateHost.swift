@@ -119,14 +119,16 @@ extension Host {
         static func requireIndependentCaller(environment: [String: String] = ProcessInfo.processInfo.environment,
                                              installation: HostInstallation = .init()) throws {
             let message = "Run the host update from an independent management terminal, outside a hosted job, local build or submitted workflow. The updated runner or coordinator may need this execution to finish first."
-            if environment["XCODE_RUNNER_GITHUB_JOB"] != nil || environment[HostExecutionPool.localBuildEnvironmentKey] != nil {
-                let pool = try HostExecutionPool(directory: HostInstallation.hostedPoolDirectory(environment: environment) ?? installation.poolDirectory)
-                if let job = environment["XCODE_RUNNER_GITHUB_JOB"],
-                   try pool.workloadForGitHubJob(job) != nil { throw ValidationError(message) }
-                if let build = environment[HostExecutionPool.localBuildEnvironmentKey],
-                   try pool.workloadForLocalBuild(build) != nil { throw ValidationError(message) }
+            for context in HostExecutionContext.inherited(from: environment) {
+                switch context {
+                case .slot(let kind, let token, let directory):
+                    let pool = try HostExecutionPool(directory: directory ?? HostInstallation.hostedPoolDirectory(environment: environment) ?? installation.poolDirectory)
+                    let owner = try kind == .gitHub ? pool.workloadForGitHubJob(token) : pool.workloadForLocalBuild(token)
+                    if owner != nil { throw ValidationError(message) }
+                case .operation:
+                    if try HostInstallation.hostedOperationLease(environment: context.environment) != nil { throw ValidationError(message) }
+                }
             }
-            if try HostInstallation.hostedOperationLease(environment: environment) != nil { throw ValidationError(message) }
         }
     }
 }
