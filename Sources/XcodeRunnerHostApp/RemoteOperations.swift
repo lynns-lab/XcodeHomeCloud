@@ -335,7 +335,11 @@ final class RemoteOperations {
         if let request, request.peers[mac.id] == nil {
             request.peers[mac.id] = RemoteOperationClient.SubmissionHold(relayKeepalives: request.hold != nil)
         }
-        _ = try await macs.synchronizedSettings(of: mac, at: endpoint, for: command)
+        do { _ = try await macs.synchronizedSettings(of: mac, at: endpoint, for: command) }
+        catch HostAvailability.busy {
+            request?.peers[mac.id]?.didReachDispatch()
+            throw HostAvailability.busy
+        }
         guard let request else { return nil }
         try request.checkWaiting()
         guard let hold = request.peers[mac.id] else { throw SubmissionHoldEnded() }
@@ -1604,7 +1608,10 @@ extension HostSettingsModel {
             defer { withExtendedLifetime(activity) {} }
             if request?.dispatching == true { return try await reply(deferred) }
             try request?.checkWaiting()
-            guard try !isUpdatingHost() else { return try await reply(.operation(.busy)) }
+            guard try !isUpdatingHost() else {
+                operations.endDispatch(request, expectsRetry: true)
+                return try await reply(.operation(.busy))
+            }
             if let request {
                 request.dispatch = .offering(authorizedBy: operation.submissionHold == nil ? nil : request.hold)
             }

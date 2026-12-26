@@ -608,8 +608,8 @@ struct DistributionTests {
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
     }
 
-    @Test(arguments: [false, true])
-    func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff(restartBeforeRetry: Bool) async throws {
+    @Test(arguments: [(false, false), (true, false), (true, true)])
+    func archiveSchedulingWaitsForJobDefaultsDuringHostHandoff(restartBeforeRetry: Bool, staysOffline: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let helpers = HostPairingTests()
@@ -650,13 +650,16 @@ struct DistributionTests {
         let hold = try FileHandle(forUpdating: worker.installation.updateHandoffLock)
         defer { try? hold.close() }
         #expect(flock(hold.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let clock = ManualClock()
         let (waiting, signal) = AsyncStream<Void>.makeStream()
         let scheduled = Task {
             defer { signal.finish() }
-            return try await LocalDistributionService(settings: coordinator).schedule(run().plan,
-                tar: root.appending(path: "Source.tar.gz"), file: root.appending(path: "Result.zip")) { progress in
-                if case .waiting = progress { signal.yield(()) }
-                else { Issue.record("An archive started while its job defaults were held by an update") }
+            return try await HostLink.$clock.withValue(clock) {
+                try await LocalDistributionService(settings: coordinator).schedule(run().plan,
+                    tar: root.appending(path: "Source.tar.gz"), file: root.appending(path: "Result.zip")) { progress in
+                    if case .waiting = progress { signal.yield(()) }
+                    else { Issue.record("An archive started while its job defaults were held by an update") }
+                }
             }
         }
         defer { scheduled.cancel() }
@@ -664,7 +667,15 @@ struct DistributionTests {
         try #require(await events.next() != nil)
         if restartBeforeRetry {
             await worker.management.shutDown()
+            try await clock.waitForTimer(after: .seconds(3))
+            clock.advance(by: .seconds(3))
             #expect(await events.next() != nil, "An archive already queued at a busy worker must keep waiting while its listener restarts")
+            if staysOffline {
+                try await clock.waitForTimer(after: .seconds(3))
+                clock.advance(by: RemoteOperation.keepaliveTimeout)
+                await #expect(throws: HostSettingsError.self) { _ = try await scheduled.value }
+                return
+            }
         }
         scheduled.cancel()
         await #expect(throws: CancellationError.self) { _ = try await scheduled.value }

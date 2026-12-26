@@ -86,7 +86,7 @@ def check_xcode_platform_setup():
 def check_host_update():
     receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/update-host.py"))
     update = receiver["update"]
-    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded"):
+    for scenario in ("success", "current", "paused", "stage", "install", "health", "interrupted", "disconnected", "unconfirmed", "rollback", "bootstrapRetry", "concurrentPause", "outbound", "outboundDuringDrain", "cleanup", "pauseReplyLost", "sourceRemoved", "recover", "output", "outputAndPauseRelease", "currentUnhealthy", "waitingNeedsRecovery", "rollbackInterrupted", "releaseInterrupted", "awakeInitiallyLoaded", "teamChanged"):
         with tempfile.TemporaryDirectory(prefix="Host update ") as temporary:
             root = Path(temporary)
             home = root / "home"
@@ -225,8 +225,20 @@ def check_host_update():
                     raise BrokenPipeError("status output failed")
                 print(*args, **kwargs)
 
+            def signed(app, team=None):
+                if scenario == "teamChanged" and Path(app) == installed and team is not None:
+                    with (host / "host-update-install.lock").open("a+b") as competing:
+                        try:
+                            fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            raise AssertionError("The installed signing team was rechecked without the installation lock")
+                    raise ValueError("The installed signing team changed during candidate verification")
+                return "TEAM"
+
             with patch.dict(os.environ, HOME=str(home)), patch.dict(update.__globals__, {
-                "signature": lambda *args: "TEAM", "read_json": read, "finish_update": finish, "print": output,
+                "signature": signed, "read_json": read, "finish_update": finish, "print": output,
                 "run_update_process": lambda command, capture_output=False, check=True, **kwargs: subprocess.CompletedProcess(command, 0, stage_app(command)) if capture_output else run(command),
                 "wait_for_handoff": handoff, "wait_for_host": healthy, "release": lambda _: events.append("released"),
             }), patch.object(time, "sleep"), patch.object(subprocess, "check_output", stage_app), patch.object(subprocess, "run", run):
@@ -246,7 +258,7 @@ def check_host_update():
                 assert events == ["stage"]
             elif scenario == "current":
                 assert events == ["healthy"]
-            elif scenario == "currentUnhealthy":
+            elif scenario in ("currentUnhealthy", "teamChanged"):
                 assert events == []
             elif scenario == "recover":
                 assert events == ["healthy", ("pause", False), "healthy"]

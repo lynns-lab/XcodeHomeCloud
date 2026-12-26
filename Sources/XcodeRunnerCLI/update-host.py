@@ -383,6 +383,7 @@ def update(source, connection=None):
     # Serialize installers, without changing admission while the candidate is prepared.
     with (root / "host-update-install.lock").open("a+b") as install_lock:
         fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        signature(installed, team)
         current = read_json([tool, "host", "update", "--health"])
         if current["identity"]["protocolVersion"] != identity["protocolVersion"]:
             raise ValueError("Update the host with the existing rollout procedure before changing its protocol.")

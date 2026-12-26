@@ -15,6 +15,32 @@ private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, remove
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func handoffExpiresAnUnmonitoredSubmission() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let activities = RunActivityCounter()
+        let settings = HostLink.$clock.withValue(clock) { host(HostInstallation(homeDirectory: root), beginActivity: activities.begin) }
+        defer { await closeAuditLogs(settings) }
+        try FileManager.default.createDirectory(at: settings.installation.hostRoot, withIntermediateDirectories: true)
+        settings.hostState = .running
+        try settings.management.prepareLocalSubmission()
+        try Data(("A" + UUID().uuidString).utf8).write(to: settings.installation.updateHandoffLock)
+        let descriptor = try FileHandle(forUpdating: settings.installation.updateHandoffLock)
+        defer { try? descriptor.close() }
+        #expect(flock(descriptor.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)),
+                                        submission: .init(id: UUID(), requestedAt: .now))
+        try await settings.dispatch(operation, from: settings.management.hostID, includingManagedMacs: true, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+            guard case .operation(.busy) = answer else { throw HostLinkError.unexpectedReply }
+        })
+        #expect(activities.active == 1)
+        try await clock.waitForTimer(after: .seconds(5))
+        clock.advance(by: .seconds(5))
+        try await waitForObservation { activities.active == 0 }
+    }
+
     @Test func updateHandoffIgnoresQueuedWorkAndEndsWithItsLock() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1309,11 +1335,12 @@ struct HostSettingsBridgeTests {
         await host.managedMacs.shutDown()
     }
 
-    private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Coordinator") -> HostSettingsModel {
+    private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Coordinator",
+                      beginActivity: @escaping RunActivity.Begin = RunActivity.begin) -> HostSettingsModel {
         HostSettingsModel(
             installation: installation, github: github,
             management: HostManagement(store: MemorySecretStore(), name: name, advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .coordinator, browses: false)
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .coordinator, browses: false), beginActivity: beginActivity
         )
     }
 

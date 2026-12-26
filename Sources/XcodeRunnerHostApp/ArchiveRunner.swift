@@ -86,7 +86,14 @@ struct LocalDistributionService: DistributionService {
                 throw HostSettingsError("The coordinator stopped or the repository is no longer selected.")
             }
         }
-        var queuedMacs: Set<UUID> = []
+        var queuedMacs: [UUID: ContinuousClock.Instant] = [:]
+        func canReconnect(_ id: UUID) -> Bool {
+            guard let deadline = queuedMacs[id], HostLink.clock.now < deadline else {
+                queuedMacs[id] = nil
+                return false
+            }
+            return true
+        }
         while true {
             var busy = false
             var reasons: [String] = []
@@ -94,9 +101,9 @@ struct LocalDistributionService: DistributionService {
                 try requireDispatch()
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else {
-                        if queuedMacs.contains(mac.id) {
+                        if canReconnect(mac.id) {
                             switch peers.status(of: mac.id) {
-                            case .rejected, .incompatible: queuedMacs.remove(mac.id)
+                            case .rejected, .incompatible: queuedMacs[mac.id] = nil
                             default: busy = true
                             }
                         }
@@ -120,13 +127,16 @@ struct LocalDistributionService: DistributionService {
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
                             try progress(.building(mac.name, mac: mac.id))
                         }
-                    } catch HostAvailability.busy { queuedMacs.insert(mac.id); busy = true }
+                    } catch HostAvailability.busy {
+                        queuedMacs[mac.id] = HostLink.clock.now + RemoteOperation.keepaliveTimeout
+                        busy = true
+                    }
                     catch HostAvailability.retryDispatch(let reason) {
-                        if queuedMacs.contains(mac.id) { busy = true }
+                        if canReconnect(mac.id) { busy = true }
                         reasons.append("\(mac.name): \(reason)")
                     }
                     catch HostAvailability.unavailable(let reason) {
-                        queuedMacs.remove(mac.id)
+                        queuedMacs[mac.id] = nil
                         reasons.append("\(mac.name): \(reason)")
                     }
                 } else {
@@ -144,7 +154,7 @@ struct LocalDistributionService: DistributionService {
                 throw HostSettingsError("No private runner is available for iOS jobs. " + reasons.joined(separator: " "))
             }
             try progress(.waiting(reasons))
-            try await Task.sleep(for: .seconds(3))
+            try await HostLink.clock.sleep(for: .seconds(3))
         }
     }
 
