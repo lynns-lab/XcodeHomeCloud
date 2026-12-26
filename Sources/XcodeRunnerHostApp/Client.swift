@@ -779,7 +779,7 @@ final class ClientWindowModel {
             } else if let host, pairing.grantedHost?.hostID == coordinator.remoteHost?.hostID {
                 if inventory == nil {
                     let status = pairing.status(of: host)
-                    inventory = [RunnerMacStatus(name: coordinator.name, slots: .init(state: "unavailable", reason: status.title))]
+                    inventory = [RunnerMacStatus(name: coordinator.name, slots: .init(state: .unavailable, reason: status.title))]
                 }
                 inventory?.append(local)
             }

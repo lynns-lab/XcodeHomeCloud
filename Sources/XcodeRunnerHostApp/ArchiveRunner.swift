@@ -304,7 +304,7 @@ extension HostSettingsModel {
     }
 
     func archiveSlot() async throws -> ArchiveSlot {
-        guard !isPaused, hostState == .running, let storage = operations.storage else {
+        guard !installation.isPaused(for: .simulator), hostState == .running, let storage = operations.storage else {
             throw HostSettingsError("The runner is paused or unavailable.")
         }
         try await RemoteOperations.requireStorage(storage)
@@ -313,6 +313,7 @@ extension HostSettingsModel {
             throw HostSettingsError("The runner has no iOS job slots.")
         }
         guard let slot = try await admission.reserveAvailableSlot() else { throw HostAvailability.busy }
+        guard !installation.isPaused(for: .simulator) else { throw HostAvailability.busy }
         let developer = try distributionDeveloperDirectory()
         let service = try jobOptions?.swiftBuild?.executable(in: installation.hostRoot)
         return ArchiveSlot(reservation: slot, developer: developer, buildService: service)

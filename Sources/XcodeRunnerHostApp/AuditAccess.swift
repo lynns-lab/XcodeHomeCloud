@@ -61,12 +61,16 @@ extension HostSettingsModel {
         switch request {
         case .settings(.setPaused(let paused)):
             event = pauseEvent(paused, requester: client)
+        case .settings(.setWorkloadPaused(let paused, let workload)):
+            event = pauseEvent(paused, workload: workload, requester: client)
         case .settings(.changeVM(.setPaused(let paused), let target)):
             event = pauseEvent(paused, vm: target, requester: client)
         case .settings(let change):
             event = auditEvent("configuration." + (change.auditedField ?? "change"), category: "configuration", requester: client)
         case .macs(.setPaused(let paused, let mac)):
             event = pauseEvent(paused, requester: client, mac: mac)
+        case .macs(.setWorkloadPaused(let paused, let workload, let mac)):
+            event = pauseEvent(paused, workload: workload, requester: client, mac: mac)
         case .macs(.changePublic(.setPaused(let paused), let target, let mac)),
              .macs(.changeHostedVM(.setPaused(let paused), let target, let mac)):
             event = pauseEvent(paused, vm: target, requester: client, mac: mac)

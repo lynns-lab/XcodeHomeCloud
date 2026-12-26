@@ -9,7 +9,7 @@ struct HostSettingsServiceTests {
     private func service(at root: URL) -> HostSettingsService {
         HostSettingsService(installation: HostInstallation(homeDirectory: root), hostRequest: { request in
             if case .getVMCapacity = request { return .vmCapacity(2) }
-            return .repositories(.init(selectedRepositoryIDs: [], choices: []))
+            return .repositories(.init(selectedRepositoryIDs: [], choices: []), supportsWorkloadPauses: true)
         })
     }
 
@@ -66,7 +66,7 @@ struct HostSettingsServiceTests {
             case .setPaused:
                 throw HostSettingsError("The service is stopping.")
             default:
-                return .repositories(.init(selectedRepositoryIDs: [], choices: []))
+                return .repositories(.init(selectedRepositoryIDs: [], choices: []), supportsWorkloadPauses: true)
             }
         })
         let patch = try JSONDecoder().decode(HostSettingsUpdate.self, from: Data(#"{"scope":"runnerLabels","labels":["fast"]}"#.utf8))
@@ -92,6 +92,73 @@ struct HostSettingsServiceTests {
         let labels = try #require(stopped.settings.first)
         #expect(labels.value == .array([.string("fast")]))
         #expect(!labels.editable && labels.unavailableReason == "Service unavailable.")
+    }
+
+    @Test(arguments: RunnerWorkload.allCases)
+    func nativePauseSettingsKeepTheWholeMacPauseIndependent(_ workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let service = HostSettingsService(installation: installation, hostRequest: { request in
+            switch request {
+            case .setWorkloadPaused(let paused, let selected):
+                try installation.saveWorkloadPaused(paused, workload: selected)
+                return .saved
+            case .setPaused(let paused):
+                try installation.savePaused(paused)
+                return .saved
+            default: return .repositories(.init(selectedRepositoryIDs: [], choices: []), supportsWorkloadPauses: true)
+            }
+        })
+        let patch = try JSONDecoder().decode(HostSettingsUpdate.self, from: Data("{\"scope\":\"paused\",\"paused\":true,\"workload\":\"\(workload.commandName)\"}".utf8))
+        _ = try await service.update(patch)
+        #expect(installation.pausedWorkloads() == [workload] && !installation.isPaused())
+        _ = try await service.update(.paused(true))
+        _ = try await service.update(.paused(false, workload: workload))
+        #expect(installation.isPaused() && installation.pausedWorkloads().isEmpty)
+        let settings = await service.getSettings(scope: .paused)
+        let own = try #require(settings.settings.first { $0.key == workload.commandName + "Paused" })
+        #expect(own.value == .bool(false) && own.activeValue == .bool(true))
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(HostSettingsUpdate.self, from: Data(#"{"scope":"paused","paused":true,"workload":null}"#.utf8))
+        }
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(HostSettingsUpdate.self, from: Data(#"{"scope":"paused","paused":true,"workload":"unrecognized"}"#.utf8))
+        }
+    }
+
+    @Test func anOlderServiceKeepsWholeMacPauseEditableWithoutAdvertisingQueueEdits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let legacy = try JSONDecoder().decode(HostSettingsBridgeResponse.self, from:
+            Data(#"{"repositories":{"_0":{"selectedRepositoryIDs":[],"choices":[]}}}"#.utf8))
+        let service = HostSettingsService(installation: installation, hostRequest: { request in
+            switch request {
+            case .getRepositories: return legacy
+            case .setPaused(let value):
+                try installation.savePaused(value)
+                return .saved
+            default:
+                Issue.record("A service without workload pause support received a queue edit.")
+                throw HostSettingsError("Unsupported request.")
+            }
+        })
+        let catalog = await service.getSettings(scope: .paused)
+        let whole = try #require(catalog.settings.first { $0.key == "paused" })
+        #expect(whole.editable && whole.unavailableReason == nil)
+        let queues = catalog.settings.filter { $0.key != "paused" }
+        #expect(queues.count == 3)
+        #expect(queues.allSatisfy { !$0.editable && $0.unavailableReason?.contains("Update") == true })
+        for workload in RunnerWorkload.allCases {
+            let failure = await #expect(throws: HostSettingsError.self) {
+                try await service.update(.paused(true, workload: workload))
+            }
+            #expect(failure?.message.contains("Update") == true)
+        }
+        #expect(installation.pausedWorkloads().isEmpty && !installation.isPaused())
+        _ = try await service.update(.paused(true))
+        #expect(installation.isPaused())
     }
 
     @Test func synchronizationFailureReportsSavedRepositorySelection() async throws {

@@ -580,7 +580,7 @@ struct RunnerProvisionerTests {
         let installation = HostInstallation(homeDirectory: root)
         let directory = RunnerDirectory(url: try installation.runnersRoot().appending(path: "starting"))
         try directory.configureJobRunner(repositoryID: secondRepository.id, labels: [])
-        try reservations.begin(directory, installation: installation)
+        try reservations.begin(directory, workload: .simulator, installation: installation)
         let statuses = try await provisioner.reconcile(repositories: [], unlinked: [secondRepository], capacity: 1, token: "access-token")
         #expect(statuses.first?.busyCount == 1)
         reservations.finish(directory.url)

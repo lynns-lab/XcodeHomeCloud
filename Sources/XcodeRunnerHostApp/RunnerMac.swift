@@ -396,8 +396,8 @@ protocol RunnerMac: Sendable {
     nonisolated init() {}
 
     func contains(_ directory: URL) -> Bool { runners.contains(directory.lastPathComponent) }
-    func begin(_ directory: RunnerDirectory, installation: HostInstallation) throws {
-        guard !installation.isPaused(), try directory.isHosted(), try !directory.isRemoved(),
+    func begin(_ directory: RunnerDirectory, workload: RunnerWorkload, installation: HostInstallation) throws {
+        guard !installation.isPaused(for: workload), try directory.isHosted(), try !directory.isRemoved(),
               try directory.unregisteringRepository() == nil else { throw CancellationError() }
         runners.insert(directory.name)
     }

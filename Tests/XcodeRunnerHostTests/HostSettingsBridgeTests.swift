@@ -120,12 +120,13 @@ struct HostSettingsBridgeTests {
         let (server, bridge) = serve(settings)
         defer { server.stop() }
 
-        guard case .repositories(let before, _) = try await bridge.request(.getRepositories) else {
+        guard case .repositories(let before, _, let supportsWorkloadPauses) = try await bridge.request(.getRepositories) else {
             throw HostLinkError.unexpectedReply
         }
+        #expect(supportsWorkloadPauses == true)
         #expect(before.selectedRepositoryIDs == [1, 2])
         #expect(before.choices.map(\.fullName) == ["owner/First", "owner/Second"])
-        guard case .repositories(let updated, let error) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1])) else {
+        guard case .repositories(let updated, let error, _) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1])) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(updated.selectedRepositoryIDs == [1])
@@ -342,8 +343,8 @@ struct HostSettingsBridgeTests {
         )
         var shared = try #require(dedicated.publicVM)
         shared.details?.hosted = true
-        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "available", available: 3))
-        let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown"), publicVM: shared)
+        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .available, available: 3))
+        let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .unknown), publicVM: shared)
         let merged = runner.withNativeCapacity(from: [capacity])
         #expect(merged.slots == capacity.slots && merged.publicVM == shared)
         var polledVM = merged
@@ -352,7 +353,7 @@ struct HostSettingsBridgeTests {
         #expect(merged.withNativeCapacity(from: [polledVM]).publicVM?.state == .waitingForMemory)
         #expect(polledVM.withNativeCapacity(from: [merged]).publicVM?.state == .waitingForMemory)
         #expect(capacity.withNativeCapacity(from: [polledVM]).publicVM == nil)
-        let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown", reason: "Timeout"))
+        let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .unknown, reason: "Timeout"))
         #expect(merged.withNativeCapacity(from: [failed]).publicVM?.state == .offline)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
         let group = HostControl.Runners.Group(host: "Coordinator", runnerMacs: [merged], error: "One peer was unreachable.")

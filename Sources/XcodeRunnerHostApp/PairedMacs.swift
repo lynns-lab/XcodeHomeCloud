@@ -148,6 +148,7 @@ final class PairedMacSettings {
     private(set) var isChangingPause = false
     /// Why the Mac refused to pause or resume, or why it did not confirm the change.
     private(set) var pauseError: String?
+    private(set) var workloadPauseErrors: [RunnerWorkload: String] = [:]
     private(set) var isRestarting = false
     /// Why the Mac refused to restart, or why it did not confirm that it restarts.
     private(set) var restartError: String?
@@ -313,7 +314,7 @@ final class PairedMacSettings {
     /// Pauses or resumes the Mac.
     ///
     /// - Parameter send: Sends the change and displays the Mac’s updated settings.
-    func setPaused(_ isPaused: Bool, on macName: String, send: (Bool) async throws -> Void) async {
+    func setPaused(_ isPaused: Bool, workload: RunnerWorkload? = nil, on macName: String, send: (Bool) async throws -> Void) async {
         guard report != nil || publicVM != nil, !isChangingPause else { return }
         isChangingPause = true
         beginChange()
@@ -322,10 +323,18 @@ final class PairedMacSettings {
             endChange()
         }
         do {
+            if workload != nil {
+                guard let report else { throw HostSettingsError("\(macName) has no native queue settings.") }
+                guard report.pausedWorkloads != nil else {
+                    throw HostSettingsError("Update XcodeHomeRunner on \(macName) to pause individual workloads.")
+                }
+            }
             try await send(isPaused)
-            pauseError = nil
+            if let workload { workloadPauseErrors[workload] = nil }
+            else { pauseError = nil }
         } catch {
-            pauseError = Self.changeFailure(error, on: macName)
+            if let workload { workloadPauseErrors[workload] = Self.changeFailure(error, on: macName) }
+            else { pauseError = Self.changeFailure(error, on: macName) }
         }
     }
 
@@ -1726,6 +1735,22 @@ final class PairedMacs: MacList {
         }
     }
 
+    func setWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload, of id: HostPairing.ID) async {
+        guard let mac = mac(id), let settings = settings[id] else { return }
+        await settings.setPaused(isPaused, workload: workload, on: mac.name) { value in
+            try await AuditOperation.$current.withValue(AuditOperation.current ?? .init()) {
+                let event = self.managingHost?.pauseEvent(value, workload: workload, mac: id)
+                do {
+                    settings.show(try await self.requestSettings(.setWorkloadPaused(value, workload: workload), from: mac))
+                    self.managingHost?.recordRemotePause(event)
+                } catch {
+                    self.managingHost?.recordRemotePause(event, error: error)
+                    throw error
+                }
+            }
+        }
+    }
+
     func prepareVM(_ setup: VMSetupRequest, on id: HostPairing.ID) async throws {
         _ = try await relay(.prepareVM(setup), to: id)
     }
@@ -1776,6 +1801,12 @@ final class PairedMacs: MacList {
         }
         settings.beginChange()
         defer { settings.endChange() }
+        if case .setWorkloadPaused = request {
+            guard let report = settings.report else { throw HostSettingsError("\(mac.name) has no native queue settings.") }
+            guard report.pausedWorkloads != nil else {
+                throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to pause individual workloads.")
+            }
+        }
         let report = try await requestSettings(request, from: mac)
         settings.show(report)
         return report
@@ -2109,7 +2140,7 @@ final class PairedMacs: MacList {
                     guard case .runnerSlots(let slots, let vm) = reply else { throw HostLinkError.unexpectedReply }
                     return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots, publicVM: vm)
                 } catch {
-                    let slots = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
+                    let slots = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
                     return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
                 }
             }
@@ -2195,7 +2226,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .prepareVM, .changePublic, .changeHostedVM, .configureRunner, .configureSharedRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
+            case .prepareVM, .changePublic, .changeHostedVM, .configureRunner, .configureSharedRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .setWorkloadPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

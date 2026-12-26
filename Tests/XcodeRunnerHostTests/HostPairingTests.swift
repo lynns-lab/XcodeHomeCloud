@@ -865,7 +865,7 @@ struct HostPairingTests {
         let runner = UUID()
         let fails = Mutex(false)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
-            var slots = RunnerSlots(state: "paused")
+            var slots = RunnerSlots(state: .paused)
             switch request {
             case .settings(.read):
                 try await reply(await coordinator.answer(.read))
@@ -876,7 +876,7 @@ struct HostPairingTests {
             case .macs(.remove): return try await reply(.refused("Could not remove Runner"))
             case .macs(.listRunners):
                 if fails.withLock({ $0 }) { return try await reply(.refused("Capacity unavailable")) }
-                slots = RunnerSlots(state: "unknown", reason: "Timed out")
+                slots = RunnerSlots(state: .unknown, reason: "Timed out")
             case .runs: return try await reply(.runs(RunReport(runs: [])))
             default: throw HostLinkError.unexpectedReply
             }

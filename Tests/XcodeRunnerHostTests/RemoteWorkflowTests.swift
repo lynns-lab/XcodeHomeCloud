@@ -655,6 +655,14 @@ extension HostPairingTests {
             #expect(try Data(contentsOf: plans) == initial)
             host.operations.storage = storage
             host.hostState = .running
+            host.setWorkloadPaused(true, workload: .checks)
+            guard case .busy = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            let pausedPlans = try Data(contentsOf: plans)
+            guard case .busy = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            #expect(try Data(contentsOf: plans) == pausedPlans)
+            host.setWorkloadPaused(false, workload: .checks)
+            guard case .accepted = try await admission(pending, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+            #expect(try Data(contentsOf: plans).count > pausedPlans.count)
         }
         @Sendable func run(_ event: String) async throws -> String {
             let output = Output()
@@ -858,7 +866,7 @@ extension HostPairingTests {
         }
         #expect(inventory.macs.isEmpty)
         #expect(inventory.runnerMacs == [
-            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)),
+            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: .available, available: 3, limit: 3, active: 0, waiting: 0)),
         ])
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         #expect(checkout.directory == "App/Empty")

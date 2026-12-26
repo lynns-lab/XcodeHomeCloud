@@ -195,6 +195,12 @@ extension HostPairingTests {
         }
         defer { server.task.cancel() }
         try await HostLink.exchange(with: server.endpoint, key: key, identity: "listener") { link in
+            await #expect(throws: CancellationError.self) {
+                try await job.acknowledge(over: link, root: dedicatedRoot, beforeReceipt: {
+                    #expect(selected.isInstalled(in: dedicatedRoot))
+                    throw CancellationError()
+                })
+            }
             try await job.acknowledge(over: link, root: dedicatedRoot)
             try await job.acknowledge(over: link, root: dedicatedRoot)
         }

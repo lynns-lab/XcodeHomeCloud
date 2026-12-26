@@ -15,6 +15,41 @@ import XcodeRunnerVM
 
 extension HostPairingTests {
     @Test(arguments: [false, true])
+    func nativeQueuePausesReachTheSelectedRunnerDirectlyAndThroughTheCoordinator(relayed: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer { await closeAuditLogs(coordinator, runner) }
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let mac = try await pair(coordinator.managedMacs, with: runner.management)
+        let shown = try await pair(client, with: coordinator.management, access: .admin)
+        defer {
+            await runner.management.shutDown()
+            await coordinator.management.shutDown()
+            await coordinator.managedMacs.shutDown()
+            await client.shutDown()
+        }
+        try await waitForObservation { runner.management.managementPort != nil && coordinator.management.ports[shown.id] != nil }
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        await client.checkStatus(of: shown.id, at: try local(coordinator.management.ports[shown.id]))
+        let macs: any MacList = relayed ? client.macsManaged(by: shown.id) : coordinator.managedMacs
+        let settings = try #require(macs.settings(of: mac.id))
+        for workload in RunnerWorkload.allCases {
+            await macs.setWorkloadPaused(true, workload: workload, of: mac.id)
+            #expect(settings.workloadPauseErrors[workload] == nil)
+            #expect(settings.report?.pausedWorkloads?.contains(workload) == true)
+            #expect(runner.installation.pausedWorkloads().contains(workload))
+            #expect(!runner.isPaused && coordinator.pausedWorkloads.isEmpty)
+        }
+        await macs.setPaused(true, of: mac.id)
+        await macs.setWorkloadPaused(false, workload: .macOS, of: mac.id)
+        #expect(runner.isPaused && runner.pausedWorkloads == [.simulator, .checks])
+        await macs.setPaused(false, of: mac.id)
+        #expect(!runner.isPaused && settings.report?.pausedWorkloads == [.simulator, .checks])
+    }
+
+    @Test(arguments: [false, true])
     func savingALimitPreservesUnreadRunnerSettings(paired: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

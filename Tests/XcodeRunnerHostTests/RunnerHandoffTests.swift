@@ -331,6 +331,43 @@ extension HostPairingTests {
         #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: start.advanced(by: .seconds(60))) == [[1: a, 2: b]])
     }
 
+    @Test(arguments: RunnerWorkload.allCases, [false, true])
+    func nativePauseIsCheckedBeforeHandingTheJobToTheRunner(workload: RunnerWorkload, afterPreparing: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1, kind: workload)
+        let slot = NativeRunnerSlot(service: UUID(), workload: workload, number: 0, coordinator: nil, folders: [1: folder])
+        defer { slot.release(on: host) }
+        let dispatch = try #require(host.github.native[workload])
+        let (base, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        let intake = GitHubJobDispatch.Intake(set: base.set, trace: base.trace, authorize: {
+            if afterPreparing { host.setWorkloadPaused(true, workload: workload) }
+            return nil
+        })
+        try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
+        dispatch.open(intake)
+        let other: RunnerWorkload = workload == .checks ? .simulator : .checks
+        host.setWorkloadPaused(true, workload: other)
+        let requestsBeforePreparing = await transport.requests.count
+        await #expect(throws: CancellationError.self) {
+            _ = try await slot.receive(on: host) { prepared in
+                #expect(prepared == folder)
+                if !afterPreparing { host.setWorkloadPaused(true, workload: workload) }
+            }
+        }
+        #expect(await transport.requests.count == requestsBeforePreparing + (afterPreparing ? 2 : 0))
+        slot.release(on: host)
+        #expect(!host.github.reservations.contains(folder.directory.url))
+        #expect(try await workload.pool(in: host.pool).status()?.activeJobCount == 0)
+        await #expect(throws: CancellationError.self) { _ = try await slot.claim(1, on: host) }
+        host.setWorkloadPaused(false, workload: workload)
+        #expect(host.installation.isPaused(for: other))
+        #expect(try await slot.claim(1, on: host) == folder.target)
+    }
+
     @Test func nativeCoordinatorClaimsItsFolderAndStopsOnlyAnUnusedRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

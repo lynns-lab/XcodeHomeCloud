@@ -50,10 +50,11 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])
     case setPaused(Bool)
+    case setWorkloadPaused(Bool, workload: RunnerWorkload)
 }
 
 package enum HostSettingsBridgeResponse: Codable, Sendable {
-    case repositories(HostGitHubRepositorySettings, synchronizationError: String? = nil)
+    case repositories(HostGitHubRepositorySettings, synchronizationError: String? = nil, supportsWorkloadPauses: Bool? = nil)
     case rejectedSelection(HostGitHubRepositorySettings, reason: String)
     case saved
     case cleanupFailed(String)

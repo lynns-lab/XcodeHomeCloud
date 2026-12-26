@@ -625,8 +625,13 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) runs builds only for a paired Mac."))
                             return
                         }
-                        guard await !settings.isPaused else {
-                            try await reply(.refused("\(self.name) is paused and takes no new jobs."))
+                        let pauseReason: @Sendable () async -> String = {
+                            await settings.installation.isPaused()
+                                ? "\(self.name) is paused and takes no new jobs."
+                                : "The \(build.workload.commandName) queue on \(self.name) is paused and takes no new jobs."
+                        }
+                        guard await !settings.installation.isPaused(for: build.workload) else {
+                            try await reply(.refused(pauseReason()))
                             return
                         }
                         if let reason = await settings.macOSTestUnavailableReason(for: build) {
@@ -640,7 +645,14 @@ final class HostManagement {
                         do {
                             try await settings.operations.run(operation, for: pairing.id, workload: build.workload,
                                                               jobStorage: settings.jobStorage(for: build.workload, command: operation.command),
-                                                              cacheRepositoryID: cacheRepositoryID, next: next, reply: send)
+                                                              cacheRepositoryID: cacheRepositoryID, next: next, reply: { answer in
+                                if case .operation(.accepted) = answer {
+                                    guard await !settings.installation.isPaused(for: build.workload) else {
+                                        throw HostAvailability.unavailable(await pauseReason())
+                                    }
+                                }
+                                try await send(answer)
+                            })
                             await history.interrupt(run.id)
                         } catch HostAvailability.unavailable(let reason) {
                             try await send(.refused(reason))

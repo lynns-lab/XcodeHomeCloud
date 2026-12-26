@@ -70,13 +70,13 @@ struct Host: AsyncParsableCommand {
     }
 
     struct Pause: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Take no new jobs.")
+        static let configuration = CommandConfiguration(abstract: "Pause managed jobs with --scope all, public, simulator, macos, or checks.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["pause"] + arguments) }
     }
 
     struct Resume: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Take jobs again after a pause.")
+        static let configuration = CommandConfiguration(abstract: "Resume managed jobs with --scope all, public, simulator, macos, or checks.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["resume"] + arguments) }
     }

@@ -561,7 +561,7 @@ extension NativeReport {
     }
 
     func claim(_ id: Int, on host: HostSettingsModel) async throws -> RunnerTarget {
-        guard let folder = folders[id], !host.isPaused,
+        guard let folder = folders[id], !host.installation.isPaused(for: offer.workload),
               let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
         try Task.checkCancellation()
         let directory = folder.directory
@@ -571,10 +571,10 @@ extension NativeReport {
             try Task.checkCancellation()
             guard mounted.volumeUUID == host.macOSStorage?.volumeUUID else { throw CancellationError() }
         }
-        guard !host.isPaused, host.xcodeStorageAccess.allowsGitHubJobs(offer.workload),
+        guard host.xcodeStorageAccess.allowsGitHubJobs(offer.workload),
               try directory.jobRegistration() == folder.registration,
               !host.github.reservations.contains(directory.url) else { throw CancellationError() }
-        try host.github.reservations.begin(directory, installation: host.installation)
+        try host.github.reservations.begin(directory, workload: offer.workload, installation: host.installation)
         selected = folder
         reservation = slot
         if let mounted {
@@ -604,29 +604,35 @@ extension NativeReport {
     }
 
     func receive(on host: HostSettingsModel, validate: @escaping @MainActor @Sendable (NativeRunnerFolder) async throws -> Void) async throws -> GitHubRunnerJob {
+        let intake = host.installation.intake
+        let workload = offer.workload
+        let beforeReceipt: @Sendable () throws -> Void = {
+            guard !intake.isPaused(for: workload) else { throw CancellationError() }
+        }
         let prepare: @MainActor @Sendable (Int) async throws -> RunnerTarget = { id in
             let target = try await self.claim(id, on: host)
             if let folder = self.selected { try await validate(folder) }
+            try beforeReceipt()
             return target
         }
         if let coordinator {
             return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
-                try await self.receive(over: link, root: host.installation.hostRoot, prepare: prepare)
+                try await self.receive(over: link, root: host.installation.hostRoot, beforeReceipt: beforeReceipt, prepare: prepare)
             }
         }
         let location = GitHubJobDispatch.Slot(mac: host.management.hostID, number: offer.number)
-        return try await host.github.native[offer.workload]!.offer(location, pinned: nil, native: offer, prepare: prepare) { _ in }
+        return try await host.github.native[offer.workload]!.offer(location, pinned: nil, native: offer, prepare: prepare) { _ in try beforeReceipt() }
     }
 
     func receive(over link: HostLink.Exchange, root: URL = HostInstallation().hostRoot,
-                 prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
+                 beforeReceipt: @escaping @Sendable () throws -> Void = {}, prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
         try await link.send(.nativeReady(offer))
         guard case .prepareNative(let repository) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
         let target = try await prepare(repository)
         return try await HostLink.within(PairedMacs.changeTimeout) {
             try await link.send(.nativePrepared(target))
             guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
-            try await job.acknowledge(over: link, root: root)
+            try await job.acknowledge(over: link, root: root, beforeReceipt: beforeReceipt)
             return job
         }
     }
@@ -1265,11 +1271,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let running = settings.github.reservations.contains(runner.url)
             let folder = current[runner.url] ?? slots.values.flatMap(\.values).compactMap(\.selected).first { $0.directory == runner }
             var problem = problems[runner.url] ?? failures[runner.url]?.message
+            let paused = folder.map { settings.installation.isPaused(for: $0.workload) } ?? settings.isPaused
             var state: RunnerServiceState = .starting
             if running {
-                state = settings.isPaused ? .finishing : .running
+                state = paused ? .finishing : .running
             } else if individual.contains(runner.url) { state = .individualService }
-            else if settings.isPaused || disabled.contains(runner.url) { state = .paused }
+            else if paused || disabled.contains(runner.url) { state = .paused }
             else if let folder {
                 let id = folder.registration.repositoryID
                 problem = plan.errors[folder.workload]?[id] ?? connectionProblem ?? problem
@@ -1328,7 +1335,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let idle = folders.values.filter {
                 $0.workload == kind && !settings.github.reservations.contains($0.directory.url)
             }
-            let choices = NativeRunnerSlot.choices(idle, status: status, failures: failures)
+            let choices = settings.installation.isPaused(for: kind) ? [] : NativeRunnerSlot.choices(idle, status: status, failures: failures)
             var index = 0
             for number in 0..<(status?.configuration.maximumConcurrentJobs ?? 0) {
                 let previous = slots[kind]?[number]

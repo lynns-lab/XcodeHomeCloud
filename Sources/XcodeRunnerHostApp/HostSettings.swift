@@ -390,6 +390,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
+    /// Missing on hosts that cannot pause native queues independently. Empty means no independent queue pauses.
+    var pausedWorkloads: Set<RunnerWorkload>?
     /// Only a change reply carries the previous safe fields, observed by the Mac that applied the edit.
     var previousAuditValues: [String: String]?
     let runnerLabels: [String]
@@ -444,6 +446,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         } else { vmError = settings.vmError }
         hostState = settings.hostState
         isPaused = settings.isPaused
+        pausedWorkloads = settings.pausedWorkloads
         runnerLabels = settings.runnerLabels
         runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels
@@ -757,7 +760,9 @@ final class HostSettingsModel {
         }
     }
     private(set) var isPaused: Bool
+    private(set) var pausedWorkloads: Set<RunnerWorkload>
     private(set) var pauseError: String?
+    private(set) var workloadPauseErrors: [RunnerWorkload: String] = [:]
     var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = [] {
         didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels, wasUnreadable: runnerLabelsReadError != nil) }
@@ -985,6 +990,7 @@ final class HostSettingsModel {
         }
         self.installation = installation
         self.isPaused = installation.isPaused()
+        self.pausedWorkloads = installation.pausedWorkloads()
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
         self.listInstalledXcodes = installedXcodes
@@ -1114,7 +1120,10 @@ final class HostSettingsModel {
 
     /// Reads the record again, which can change outside this window as the saved storage folder and Xcode can. The
     /// scan of the runner services calls this, because reading the pool's status can wait for another process.
-    func refreshPause() { isPaused = installation.isPaused() }
+    func refreshPause() {
+        isPaused = installation.isPaused()
+        pausedWorkloads = installation.pausedWorkloads()
+    }
 
     /// Pauses or resumes this Mac from its own window.
     func setPaused(_ isPaused: Bool) {
@@ -1123,6 +1132,30 @@ final class HostSettingsModel {
             pauseError = nil
         } catch {
             pauseError = error.localizedDescription
+        }
+    }
+
+    func setWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload) {
+        do {
+            try saveWorkloadPaused(isPaused, workload: workload, requester: nil, source: "app")
+            workloadPauseErrors[workload] = nil
+        } catch { workloadPauseErrors[workload] = error.localizedDescription }
+    }
+
+    private func saveWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload,
+                                    requester: UUID?, source: String) throws(HostSettingsError) {
+        let event = pauseEvent(isPaused, workload: workload, requester: requester, source: source)
+        var saved = false
+        defer { recordPause(event, succeeded: saved) }
+        guard hostState != .stopping, !hasAcceptedRestart else {
+            throw HostSettingsError("\(HostPane.macName) cannot change queue admission now. Try again in a moment.")
+        }
+        do {
+            try installation.saveWorkloadPaused(isPaused, workload: workload)
+            refreshPause()
+            saved = true
+        } catch {
+            throw HostSettingsError("Could not change \(workload.commandName) admission on \(HostPane.macName): \(error.localizedDescription)")
         }
     }
 
@@ -1137,7 +1170,7 @@ final class HostSettingsModel {
         }
         do {
             try installation.savePaused(isPaused)
-            self.isPaused = isPaused
+            refreshPause()
             saved = true
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")
@@ -1398,7 +1431,7 @@ final class HostSettingsModel {
         startRunnerSlotSample()
     }
 
-    private var sampledSlots = RunnerSlots(state: "unknown", available: nil, reason: "No runner slot report.")
+    private var sampledSlots = RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.")
     @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
@@ -1427,7 +1460,7 @@ final class HostSettingsModel {
             }
             return sample.forHost(self)
         } catch {
-            let unavailable = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
+            let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
             if !Task.isCancelled, slotRead != nil { sampledSlots = unavailable }
             return unavailable.forHost(self)
         }
@@ -1523,6 +1556,8 @@ final class HostSettingsModel {
                 previous = try await saveJobOptions(options)
                 managedMacs.distributeJobOptions()
             case .setPaused(let isPaused): try savePaused(isPaused, requester: requester, source: "service")
+            case .setWorkloadPaused(let isPaused, let workload):
+                try saveWorkloadPaused(isPaused, workload: workload, requester: requester, source: "service")
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
             case .restart:
                 guard vmControls?.activeSlots.isEmpty != false else {

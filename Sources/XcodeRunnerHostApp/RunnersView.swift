@@ -24,7 +24,12 @@ struct RunnersView: View {
 extension RunnerSlots.Workload {
     var capacity: String {
         let slots = limit == 0 ? "Off" : "\(active + (sharedVMJobs ?? 0)) of \(limit)"
-        return waiting > 0 ? "\(slots) · \(waiting) waiting" : slots
+        let usage = waiting > 0 ? "\(slots) · \(waiting) waiting" : slots
+        return switch admission {
+        case .paused: "Paused · \(usage)"
+        case .unknown(let value): "\(value) · \(usage)"
+        case .accepting, nil: usage
+        }
     }
 }
 
@@ -73,7 +78,7 @@ private struct RunnerTable: View {
                     .accessibilityHint(reason)
             } else {
                 Text(work.capacity).monospacedDigit().help(work.capacity)
-                    .foregroundStyle(work.limit == 0 ? .secondary : .primary)
+                    .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
             }
         }
     }

@@ -2,14 +2,103 @@ import XcodeRunnerKit
 
 /// A Mac's reported capacity for a new Xcode job. A job's Xcode and destination are checked at dispatch.
 public struct RunnerSlots: Codable, Equatable, Sendable {
+    package enum State: RawRepresentable, Codable, Equatable, Sendable {
+        case available, busy, paused, unavailable, unknown
+        case unrecognized(String)
+
+        package init(rawValue: String) {
+            self = switch rawValue {
+            case "available": .available
+            case "busy": .busy
+            case "paused": .paused
+            case "unavailable": .unavailable
+            case "unknown": .unknown
+            default: .unrecognized(rawValue)
+            }
+        }
+
+        package var rawValue: String {
+            switch self {
+            case .available: "available"
+            case .busy: "busy"
+            case .paused: "paused"
+            case .unavailable: "unavailable"
+            case .unknown: "unknown"
+            case .unrecognized(let value): value
+            }
+        }
+
+        package init(from decoder: any Decoder) throws {
+            self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+        }
+
+        package func encode(to encoder: any Encoder) throws {
+            var value = encoder.singleValueContainer()
+            try value.encode(rawValue)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status = "state"
+        case available, limit, active, waiting, reason, workloads
+    }
+
     public struct Workload: Codable, Equatable, Sendable, Identifiable {
+        /// Whether queue policy permits new managed jobs when a slot is available.
+        public enum Admission: RawRepresentable, Codable, Equatable, Sendable {
+            case accepting, paused
+            case unknown(String)
+
+            public init(rawValue: String) {
+                self = switch rawValue {
+                case "accepting": .accepting
+                case "paused": .paused
+                default: .unknown(rawValue)
+                }
+            }
+
+            public var rawValue: String {
+                switch self {
+                case .accepting: "accepting"
+                case .paused: "paused"
+                case .unknown(let value): value
+                }
+            }
+
+            public init(from decoder: any Decoder) throws {
+                self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+            }
+
+            public func encode(to encoder: any Encoder) throws {
+                var value = encoder.singleValueContainer()
+                try value.encode(rawValue)
+            }
+        }
+
         public let id: String
         public let limit: Int
         public let active: Int
         public let waiting: Int
         /// Why the Mac cannot take some jobs even when this workload has free slots.
         public package(set) var reason: String?
+        /// Missing in reports from older hosts. Pausing does not change the saved limit or running-job counts.
+        public package(set) var admission: Admission?
         package var sharedVMJobs: Int?
+
+        package init(id: String, limit: Int, active: Int, waiting: Int, reason: String? = nil,
+                     admission: Admission? = nil, sharedVMJobs: Int? = nil) {
+            self.id = id
+            self.limit = limit
+            self.active = active
+            self.waiting = waiting
+            self.reason = reason
+            self.admission = admission
+            self.sharedVMJobs = sharedVMJobs
+        }
+
+        package var available: Int {
+            admission == .paused ? 0 : max(0, limit - active - (sharedVMJobs ?? 0) - waiting)
+        }
 
         public var name: String {
             switch RunnerWorkload(rawValue: id) {
@@ -21,7 +110,12 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         }
 
         public var summary: String {
-            let counts = Self.summary(limit: limit, active: active, waiting: waiting, sharedVMJobs: sharedVMJobs)
+            let usage = Self.summary(limit: limit, active: active, waiting: waiting, sharedVMJobs: sharedVMJobs)
+            let counts: String = switch admission {
+            case .paused: "Paused · \(usage)"
+            case .unknown(let value): "\(value) · \(usage)"
+            case .accepting, nil: usage
+            }
             return reason.map { "\(counts) · \($0)" } ?? counts
         }
 
@@ -38,9 +132,9 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public var activity: String { activity(includingSharedVMs: true) }
 
     package func activity(includingSharedVMs: Bool) -> String {
-        guard state == "available" || state == "busy" || state == "paused" else { return summary }
+        guard status == .available || status == .busy || status == .paused else { return summary }
         var parts: [String] = []
-        if state == "paused" { parts.append("Paused") }
+        if status == .paused { parts.append("Paused") }
         let shared = workloads?.first(where: { $0.id == RunnerWorkload.simulator.rawValue })?.sharedVMJobs ?? 0
         if let active = active.map({ $0 + (includingSharedVMs ? shared : 0) }), active > 0 || (waiting ?? 0) > 0 {
             parts.append("\(active) running")
@@ -54,26 +148,28 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     }
 
     public var summary: String {
-        switch state {
-        case "available":
+        switch status {
+        case .available:
             if let available { return "\(available) free" }
-        case "busy":
+        case .busy:
             if limit == 0 { return "Disabled" }
-        case "unavailable", "unknown":
+        case .unavailable, .unknown:
             if let reason { return reason }
-        default: break
+        case .paused: break
+        case .unrecognized(let value): return value
         }
         return state.capitalized
     }
-    public let state: String
+    public var state: String { status.rawValue }
+    package let status: State
     public let available: Int?
     public let limit: Int?
     public let active: Int?
     public let waiting: Int?
     public let reason: String?
 
-    package init(state: String, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil, workloads: [Workload]? = nil) {
-        self.state = state
+    package init(state: State, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil, workloads: [Workload]? = nil) {
+        status = state
         self.available = available
         self.limit = limit
         self.active = active
@@ -88,14 +184,14 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         let active = workloads?.reduce(0) { $0 + $1.activeJobCount }
         let waiting = workloads?.reduce(0) { $0 + $1.waitingJobCount }
         if let storageError {
-            self.init(state: "unavailable", limit: limit, active: active, waiting: waiting, reason: storageError)
+            self.init(state: .unavailable, limit: limit, active: active, waiting: waiting, reason: storageError)
         } else if let workloads {
             let free = workloads.reduce(0) { count, status in
                 count + max(0, status.freeSlots - status.waitingJobCount)
             }
-            self.init(state: free > 0 ? "available" : "busy", available: free, limit: limit, active: active, waiting: waiting)
+            self.init(state: free > 0 ? .available : .busy, available: free, limit: limit, active: active, waiting: waiting)
         } else {
-            self.init(state: "unknown", available: nil, reason: poolError ?? "No pool status.")
+            self.init(state: .unknown, available: nil, reason: poolError ?? "No pool status.")
         }
         if let pool, !additional.isEmpty {
             self.workloads = RunnerWorkload.allCases.compactMap { kind in

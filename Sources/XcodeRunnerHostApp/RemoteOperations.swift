@@ -211,12 +211,12 @@ final class RemoteOperations {
     fileprivate func reserve(_ operation: RemoteOperation, eligibility: Eligibility, pending request: Pending?,
                              in pool: HostExecutionPool, workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
         guard let request, let submission = operation.submission else {
-            guard host?.isPaused != true else { return nil }
+            guard !installation.isPaused(for: workload) else { return nil }
             return try await pool.reserveAvailableSlot()
         }
         // Preserve the waiter's place across a pause without taking a slot.
         let waiter = try await enqueue(submission, eligibility: eligibility, for: request, in: pool, workload: workload)
-        guard host?.isPaused != true else { return nil }
+        guard !installation.isPaused(for: workload) else { return nil }
         if let reserved = try await pool.reserve(waiter) {
             request.local = nil
             timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
@@ -1842,7 +1842,7 @@ extension HostSettingsModel {
                             decision("preparingStorage", local.workload, limit)
                             admission.consider(.initializing)
                             continue
-                        case .queued where !waitingForStorage && isPaused && limit != nil:
+                        case .queued where !waitingForStorage && installation.isPaused(for: local.workload) && limit != nil:
                             decision("runnerPaused", local.workload, limit)
                             admission.consider(.busy)
                             continue
@@ -1885,7 +1885,7 @@ extension HostSettingsModel {
                 guard let limit else { throw HostExecutionPool.ConfigurationError.notConfigured(directory: selectedPool.directory) }
                 guard let reservation = try await operations.reserve(operation, eligibility: eligibility, pending: request,
                                                                       in: selectedPool, workload: workload) else {
-                    decision(isPaused ? "runnerPaused" : "busy", workload, limit)
+                    decision(installation.isPaused(for: workload) ? "runnerPaused" : "busy", workload, limit)
                     admission.consider(.busy)
                     continue
                 }
@@ -1917,7 +1917,7 @@ extension HostSettingsModel {
                     try await reservation.withDescriptor { descriptor in
                         let values = try await loadValues(on: nil)
                         try await request?.checkWaiting()
-                        guard await !self.isPaused else { throw HostAvailability.busy }
+                        guard await !self.installation.isPaused(for: selected.workload) else { throw HostAvailability.busy }
                         try await self.operations.run(operation, for: client, workload: selected.workload,
                                                        jobStorage: self.jobStorage(for: selected.workload, command: operation.command),
                                                        slot: (descriptor, reservation),
@@ -1932,7 +1932,7 @@ extension HostSettingsModel {
                                 }
                             }
                             if case .operation(.accepted) = answer {
-                                guard await !self.isPaused else { throw HostAvailability.busy }
+                                guard await !self.installation.isPaused(for: selected.workload) else { throw HostAvailability.busy }
                                 await decision("selected", selected.workload, selected.limit)
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
                             } else {

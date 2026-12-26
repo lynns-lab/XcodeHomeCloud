@@ -517,6 +517,50 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test(arguments: [RunnerWorkload.simulator, .macOS])
+    func independentlyPausedQueuesKeepPairedSubmissionsWaiting(workload: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let physicalPool = root.appending(path: "SharedPool")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: physicalPool, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: installation.poolDirectory, withDestinationURL: physicalPool)
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer {
+            await host.management.shutDown()
+            await closeAuditLogs(host)
+        }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let destination = workload == .simulator ? "platform=iOS Simulator" : "platform=macOS"
+        let invocation = XcodeInvocation(.build, arguments: ["--destination=\(destination)"])
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
+                                        submission: submission, submissionHold: token)
+        host.setWorkloadPaused(true, workload: workload)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        let pool = workload.pool(in: host.pool)
+        let status = try #require(try await pool.status())
+        #expect(status.waitingJobCount == 1 && status.activeJobCount == 0)
+        let other: RunnerWorkload = workload == .simulator ? .macOS : .simulator
+        let free = try #require(try await other.pool(in: host.pool).reserveAvailableSlot())
+        try await free.withDescriptor { _ in }
+        // A reader opening the physical path still uses the writer's host root for the older paused waiter.
+        let physical = workload.pool(in: HostExecutionPool(directory: physicalPool))
+        let local = try await physical.enqueue(requestedAt: submission.requestedAt.addingTimeInterval(1))
+        defer { try? local.withdraw() }
+        let step = try #require(try await physical.reserve(local))
+        try await step.withDescriptor { _ in }
+        host.setPaused(true)
+        host.setWorkloadPaused(false, workload: workload)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        host.setPaused(false)
+        guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+    }
+
     enum QueuedAction: CaseIterable { case resume, restartWorker, cancel, restartCoordinator }
 
     @Test(arguments: QueuedAction.allCases)

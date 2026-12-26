@@ -8,6 +8,19 @@ package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
     case macOS = "xcode-runnerkit-macos"
     case checks = "xcode-runnerkit-checks"
 
+    package var commandName: String {
+        switch self {
+        case .simulator: "simulator"
+        case .macOS: "macos"
+        case .checks: "checks"
+        }
+    }
+
+    package init?(commandName: String) {
+        guard let workload = Self.allCases.first(where: { $0.commandName == commandName }) else { return nil }
+        self = workload
+    }
+
     package init(labels: [String]) {
         self = labels.compactMap { Self(rawValue: $0.lowercased()) }.first ?? .simulator
     }
@@ -51,6 +64,18 @@ package struct RunnerIntake: Codable, Sendable {
 
     package var isPaused: Bool { FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false)) }
 
+    package func pausedRecord(for workload: RunnerWorkload) -> URL {
+        hostRoot.appending(path: "paused-" + workload.commandName)
+    }
+
+    package var pausedWorkloads: Set<RunnerWorkload> {
+        Set(RunnerWorkload.allCases.filter { FileManager.default.fileExists(atPath: pausedRecord(for: $0).path(percentEncoded: false)) })
+    }
+
+    package func isPaused(for workload: RunnerWorkload) -> Bool {
+        isPaused || FileManager.default.fileExists(atPath: pausedRecord(for: workload).path(percentEncoded: false))
+    }
+
     /// A command can open the same Pool through a different symlink. Only the writer knows which host admitted it.
     package enum Work: Codable, Sendable {
         case continuingWork
@@ -59,7 +84,7 @@ package struct RunnerIntake: Codable, Sendable {
         var isPaused: Bool {
             switch self {
             case .continuingWork: false
-            case .paired(_, let intake): intake.isPaused
+            case .paired(let workload, let intake): intake.isPaused(for: workload)
             }
         }
     }

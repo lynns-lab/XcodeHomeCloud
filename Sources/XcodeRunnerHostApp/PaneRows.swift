@@ -52,7 +52,7 @@ extension HostSettingsReport {
     var stateTint: NSColor { showsPaused ? .secondaryLabelColor : hostState.tint }
 
     var overviewStatus: RunnerStatus {
-        if poolError != nil || runnerSlots.poolNeedsSetup || (hostState == .running && runnerSlots.state == "unavailable") {
+        if poolError != nil || runnerSlots.poolNeedsSetup || (hostState == .running && runnerSlots.status == .unavailable) {
             return .needsAttention(nil)
         }
         if let warning = runnerSlots.capacityWarning(in: self) { return .needsAttention(warning) }
@@ -60,7 +60,7 @@ extension HostSettingsReport {
     }
 
     var runnerUnavailableReason: String? {
-        guard runnerSlots.state == "unknown" || runnerSlots.state == "unavailable",
+        guard runnerSlots.status == .unknown || runnerSlots.status == .unavailable,
               !runnerSlots.poolNeedsSetup, !runnerSlots.isChecking(in: self),
               runnerSlots.reason != stateTitle else { return nil }
         if runnerSlots.repeatsPoolError(poolError) { return nil }
@@ -94,19 +94,19 @@ extension HostSettingsReport {
 private extension RunnerSlots {
     // The wire format uses "unknown" for a pending read, an unconfigured pool and a failed read.
     func isChecking(in report: HostSettingsReport?) -> Bool {
-        state == "unknown" && report?.hasLoadedPoolStatus == false && reason == "No runner slot report."
+        status == .unknown && report?.hasLoadedPoolStatus == false && reason == "No runner slot report."
     }
 
-    var poolNeedsSetup: Bool { state == "unknown" && reason == "No pool status." }
+    var poolNeedsSetup: Bool { status == .unknown && reason == "No pool status." }
 
     func repeatsPoolError(_ error: String?) -> Bool {
         // The settings report adds context to the same underlying error returned by the slot probe.
-        guard state == "unknown", let reason, let error else { return false }
+        guard status == .unknown, let reason, let error else { return false }
         return error == reason || error.hasSuffix(": \(reason)")
     }
 
     func capacityWarning(in report: HostSettingsReport?) -> String? {
-        guard state == "unknown", !isChecking(in: report) else { return nil }
+        guard status == .unknown, !isChecking(in: report) else { return nil }
         return poolNeedsSetup ? HostSettingsReport.poolSetupMessage : "Could not check runner capacity."
     }
 }
@@ -168,9 +168,9 @@ struct RunnerActivity {
         guard let slots, sample?.isDedicatedVM != true else { return nil }
         var parts: [String] = []
         // A saved pause can mask a service that is still starting.
-        if let report, report.hostState != .running, slots.state == "unavailable" || slots.state == "paused" {
+        if let report, report.hostState != .running, slots.status == .unavailable || slots.status == .paused {
             if serviceWarning == nil { parts.append(report.stateTitle) }
-        } else if slots.state == "paused" {
+        } else if slots.status == .paused {
             parts.append("Paused")
         }
         if slots.workloads == nil, let active = slots.active, let limit = slots.limit, let waiting = slots.waiting {
@@ -221,7 +221,7 @@ struct RunnerActivity {
         for message in report?.jobWarnings ?? [] { add(message) }
         for message in vm?.warnings ?? [] { add(message) }
         for message in resourceWarnings { add(message) }
-        if let slots, slots.state == "unavailable", sample?.isDedicatedVM != true,
+        if let slots, slots.status == .unavailable, sample?.isDedicatedVM != true,
            report?.hostState == .running || (report == nil && connection == .online) {
             add(slots.activity)
         }

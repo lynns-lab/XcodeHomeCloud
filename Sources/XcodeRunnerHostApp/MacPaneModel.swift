@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import XcodeRunnerKit
 
 /// Whether a paired Mac answers and, while it does not, when its settings were last read.
 struct MacConnection {
@@ -183,6 +184,17 @@ final class MacPaneModel: PaneSaving {
         switch source {
         case .thisMac(let settings): settings.setPaused(isPaused)
         case .listed(let macs, let id): Task { await macs.setPaused(isPaused, of: id) }
+        }
+    }
+
+    func workloadPauseError(_ workload: RunnerWorkload) -> String? {
+        thisMac?.workloadPauseErrors[workload] ?? paired?.workloadPauseErrors[workload]
+    }
+
+    func setWorkloadPaused(_ isPaused: Bool, workload: RunnerWorkload) {
+        switch source {
+        case .thisMac(let settings): settings.setWorkloadPaused(isPaused, workload: workload)
+        case .listed(let macs, let id): Task { await macs.setWorkloadPaused(isPaused, workload: workload, of: id) }
         }
     }
 
