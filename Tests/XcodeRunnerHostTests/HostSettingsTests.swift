@@ -2492,6 +2492,30 @@ struct HostSettingsTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func poolRefreshPreservesTheLastStorageFailureUntilANewProbeSucceeds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(path: "Active"))
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        #expect((await host.readRunnerSlots()).status == .available)
+        try FileManager.default.removeItem(at: storage.workDirectory)
+        let unavailable = await host.readRunnerSlots()
+        #expect(unavailable.status == .unavailable && unavailable.reason?.contains("storage") == true)
+        host.setWorkloadPaused(true, workload: .checks)
+        #expect(host.runnerSlots.status == .unavailable && host.runnerSlots.reason == unavailable.reason)
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        await host.refreshPoolStatus()
+        #expect(host.poolStatus?.configuration.maximumConcurrentJobs == 3)
+        #expect(host.runnerDraft.pool.capacityInput == "3")
+        #expect(host.runnerSlots.status == .unavailable && host.runnerSlots.reason == unavailable.reason)
+        try FileManager.default.createDirectory(at: storage.workDirectory, withIntermediateDirectories: true)
+        #expect((await host.readRunnerSlots()).status == .available)
+    }
+
     @Test func runnerNameComesFromRegistrationAndReportsReadFailures() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "installation")

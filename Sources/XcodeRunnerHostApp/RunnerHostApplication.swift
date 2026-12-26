@@ -1228,7 +1228,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func reconcile() async throws {
-        try settings.refreshPause()
+        do { try settings.refreshPause() }
+        catch {
+            // The saved policy is already enforced. Publication failures have their own pause
+            // error and must not withdraw offers from unrelated native queues.
+            print("XcodeHomeRunner could not update queued job visibility: \(error.localizedDescription)")
+        }
         guard let root else { return }
         try await requireJobStorage()
         let scan = try RunnerDirectory.scan(root)

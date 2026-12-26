@@ -140,10 +140,17 @@ extension HostPairingTests {
         try Data("keep".utf8).write(to: collision)
         host.setWorkloadPaused(true, workload: .macOS)
         #expect(host.pausedWorkloads == [.macOS] && host.workloadPauseErrors[.macOS]?.contains("saved") == true)
+        #expect(host.pauseError?.contains("saved") == true && host.runnerScanError == nil)
+        await host.audit.flush()
+        guard case .audit(let changes) = await host.answerAudit(.list(.init(category: "configuration"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(changes.events.contains { $0.event == "runner.pause" && $0.details["workload"] == "macos" && $0.outcome == "succeeded" })
         #expect(try Data(contentsOf: collision) == Data("keep".utf8))
         try FileManager.default.removeItem(at: collision)
         host.setWorkloadPaused(true, workload: .macOS)
         #expect(host.workloadPauseErrors[.macOS] == nil)
+        #expect(host.pauseError == nil)
         #expect(host.runnerSlots.waiting == 1 && host.runnerSlots.available == 1)
         #expect(host.poolStatus?.waitingJobCount == 1 && host.poolStatus?.availableSlots == 1)
         #expect(HostSettingsReport(host).jobSummary == "0 running · 1 waiting · Limit 1")

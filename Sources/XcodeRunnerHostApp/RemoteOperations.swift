@@ -2016,8 +2016,10 @@ extension HostSettingsModel {
                 admission.consider(.unavailable([error.localizedDescription]))
                 selected = nil
             }
-            if selected == nil { decision(localWithdrawalReason, nil, nil) }
-            operations.clearLocalCandidate(request, reason: localWithdrawalReason)
+            if selected == nil {
+                decision(localWithdrawalReason, nil, nil)
+                operations.clearLocalCandidate(request, reason: localWithdrawalReason)
+            }
             if let selected {
                 let reservation = selected.reservation
                 expectsRetry = true

@@ -774,7 +774,9 @@ final class HostSettingsModel {
     var savedPaused: Bool { pause == .paused }
     var isPaused: Bool { pause != .accepting }
     private(set) var pausedWorkloads: Set<RunnerWorkload>
-    private(set) var pauseError: String?
+    private var pauseChangeError: String?
+    private var pausePublicationError: String?
+    var pauseError: String? { pauseChangeError ?? pausePublicationError }
     private(set) var workloadPauseErrors: [RunnerWorkload: String] = [:]
     var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = [] {
@@ -1152,8 +1154,10 @@ final class HostSettingsModel {
         pausedWorkloads = installation.pausedWorkloads()
         do {
             let changed = try operations.refreshWaiterPublication()
+            pausePublicationError = nil
             if changed || previous != pause || previousWorkloads != pausedWorkloads { admissionQueueDidChange() }
         } catch {
+            pausePublicationError = error.localizedDescription
             admissionQueueDidChange()
             throw error
         }
@@ -1163,9 +1167,9 @@ final class HostSettingsModel {
     func setPaused(_ isPaused: Bool) {
         do {
             try savePaused(isPaused, requester: nil, source: "app")
-            pauseError = nil
+            pauseChangeError = nil
         } catch {
-            pauseError = error.localizedDescription
+            pauseChangeError = error.localizedDescription
         }
     }
 
@@ -1186,8 +1190,8 @@ final class HostSettingsModel {
         }
         do {
             try installation.saveWorkloadPaused(isPaused, workload: workload)
-            try refreshPause()
             saved = true
+            try refreshPause()
         } catch {
             throw HostSettingsError("Could not change \(workload.commandName) admission on \(HostPane.macName): \(error.localizedDescription)")
         }
@@ -1231,8 +1235,8 @@ final class HostSettingsModel {
         }
         do {
             try installation.savePaused(isPaused)
-            try refreshPause()
             saved = true
+            try refreshPause()
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")
         }
@@ -1481,7 +1485,7 @@ final class HostSettingsModel {
         refreshStorageSelection()
         refreshXcodes()
         refreshBuildService()
-        _ = await readRunnerSlots()
+        refreshAdmissionSnapshot()
         if poolError == nil { runnerDraft.pool.update(from: poolStatus?.configuration) }
     }
 
@@ -1504,17 +1508,24 @@ final class HostSettingsModel {
     }
 
     private func refreshAdmissionSnapshot() {
-        do { applyAdmissionSnapshot(try pool.currentWorkloadStatuses(), storageError: storageError) }
+        do { applyAdmissionSnapshot(try pool.currentWorkloadStatuses(), storageError: runnerStorageStatus.error ?? storageError) }
         catch { admissionSnapshotFailed(error) }
     }
 
     func admissionQueueDidChange() {
-        slotSampleGeneration &+= 1
         refreshAdmissionSnapshot()
     }
 
     private var sampledSlots = RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.")
-    @ObservationIgnored private var slotSampleGeneration: UInt64 = 0
+    private enum RunnerStorageStatus {
+        case unchecked, available, unavailable(String)
+
+        var error: String? {
+            if case .unavailable(let error) = self { return error }
+            return nil
+        }
+    }
+    @ObservationIgnored private var runnerStorageStatus = RunnerStorageStatus.unchecked
     @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
@@ -1544,22 +1555,20 @@ final class HostSettingsModel {
             return sample.forHost(self)
         } catch {
             let unavailable = RunnerSlots(state: .unknown, available: nil, reason: error.localizedDescription)
-            if !Task.isCancelled, slotRead != nil { sampledSlots = unavailable }
+            if !Task.isCancelled, slotRead != nil {
+                runnerStorageStatus = .unavailable(error.localizedDescription)
+                sampledSlots = unavailable
+            }
             return unavailable.forHost(self)
         }
     }
 
     private func startRunnerSlotSample() {
         guard slotRead == nil else { return }
-        let generation = slotSampleGeneration
         slotRead = Task {
             let storageError = await readRunnerStorageError()
-            do {
-                let statuses = try await pool.workloadStatuses()
-                if generation == slotSampleGeneration { applyAdmissionSnapshot(statuses, storageError: storageError) }
-            } catch {
-                if generation == slotSampleGeneration { admissionSnapshotFailed(error) }
-            }
+            runnerStorageStatus = storageError.map(RunnerStorageStatus.unavailable) ?? .available
+            refreshAdmissionSnapshot()
             slotRead = nil
             for reader in slotReaders.values {
                 reader.yield(sampledSlots)

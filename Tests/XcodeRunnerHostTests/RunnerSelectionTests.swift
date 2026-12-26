@@ -519,6 +519,54 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func aPauseBeforeAcceptanceKeepsTheOriginalWaiterAndItsTimeline() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer { await host.management.shutDown(); await closeAuditLogs(host) }
+        let logs = host.installation.logsDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+                                        command: .xcode(.init(.build, arguments: ["--destination=platform=iOS Simulator"])),
+                                        submission: submission, submissionHold: token)
+        var occupied = try await host.pool.reserveAvailableSlot()
+        try #require(occupied != nil)
+        guard case .busy = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        let directory = host.pool.directory
+        let original = try #require(try FileManager.default.contentsOfDirectory(atPath: directory.path).first { $0.hasPrefix("waiter-") })
+        let younger = try await host.pool.enqueue(requestedAt: submission.requestedAt)
+        defer { try? younger.withdraw() }
+        occupied = nil
+        let attempted = Mutex(false)
+        try await host.dispatch(operation, from: shown.id, includingManagedMacs: true, allowRuntimeDownload: false,
+            next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                if case .operation(.dispatching) = answer { return }
+                if case .operation(.busy) = answer { return }
+                guard case .operation(.accepted) = answer else { throw HostLinkError.unexpectedReply }
+                attempted.withLock { $0 = true }
+                #expect(FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+                await host.setWorkloadPaused(true, workload: .simulator)
+                throw HostAvailability.busy
+            })
+        #expect(attempted.withLock { $0 })
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: "retained-" + original).path))
+        #expect((try await host.pool.status())?.waitingJobCount == 2)
+        host.setWorkloadPaused(false, workload: .simulator)
+        #expect(try await host.pool.reserve(younger) == nil)
+        guard case .accepted = try await admission(operation, on: shown, at: endpoint) else { throw HostLinkError.unexpectedReply }
+        await host.operations.timeline.flush()
+        let log = logs.appending(path: "github-job-timeline.jsonl")
+        let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").filter { $0.contains(submission.id.uuidString) }
+        #expect(entries.filter { $0.contains("\"event\":\"admissionQueued\"") }.count == 1)
+        #expect(!entries.contains { $0.contains("\"event\":\"admissionEnded\"") && $0.contains("runnerUnavailable") })
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "claimed-" + original).path))
+    }
+
     @Test(arguments: [RunnerWorkload.simulator, .macOS])
     func independentlyPausedQueuesKeepPairedSubmissionsWaiting(workload: RunnerWorkload) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
