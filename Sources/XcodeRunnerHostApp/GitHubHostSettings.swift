@@ -1850,7 +1850,9 @@ extension GitHubHostSettings {
     }
 
     func publicPlan(for mac: UUID) -> PublicRunnerPlan {
-        dispatch.plan(selectedPublicRepositories, for: mac)
+        var plan = dispatch.plan(selectedPublicRepositories, for: mac)
+        plan.isRestoringRepositories = !hasRestored ? true : nil
+        return plan
     }
 
     func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {

@@ -69,6 +69,7 @@ struct PublicRunnerPlan: Codable, Sendable {
     let errors: [Int: String]
     let completed: Set<UUID>
     let withdrawn: Set<UUID>
+    var isRestoringRepositories: Bool? = nil
 }
 
 /// One listener per repository. A reservation counts against demand during JIT creation, too.

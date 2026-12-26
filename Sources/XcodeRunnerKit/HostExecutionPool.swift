@@ -59,6 +59,29 @@ package struct RunnerIntake: Codable, Sendable {
         case paired(RunnerWorkload, intake: RunnerIntake)
         case standalone(RunnerIntake)
 
+        // Older pool users treat standalone waiters as continuing work. Keep that case on
+        // disk and extend its container; only updated readers apply the update pause.
+        private enum Record: Codable {
+            case continuingWork(intake: RunnerIntake? = nil)
+            case paired(RunnerWorkload, intake: RunnerIntake)
+        }
+
+        package init(from decoder: any Decoder) throws {
+            switch try Record(from: decoder) {
+            case .continuingWork(let intake): self = intake.map(Self.standalone) ?? .continuingWork
+            case .paired(let workload, let intake): self = .paired(workload, intake: intake)
+            }
+        }
+
+        package func encode(to encoder: any Encoder) throws {
+            let record: Record = switch self {
+            case .continuingWork: .continuingWork()
+            case .standalone(let intake): .continuingWork(intake: intake)
+            case .paired(let workload, let intake): .paired(workload, intake: intake)
+            }
+            try record.encode(to: encoder)
+        }
+
         var isPaused: Bool {
             switch self {
             case .continuingWork: false

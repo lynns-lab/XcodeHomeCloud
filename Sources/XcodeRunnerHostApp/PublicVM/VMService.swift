@@ -97,6 +97,7 @@ final class PublicRunnerControls {
     var incompatibleCoordinator = false
     var coordinatorChanged = false
     private(set) var plan: PublicRunnerPlan?
+    var hasLoadedRepositories: Bool { plan != nil && plan?.isRestoringRepositories != true }
     var repositoryIDs: Set<Int> { Set(repositories.map(\.id)) }
     var waitingForMemory: Bool { memoryPressure == 4 }
 
@@ -617,9 +618,9 @@ extension VMImage {
             let reports = slots.compactMap(\.report)
             let states = reports.map(\.state)
             let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForMemory, .waitingForSlot]
-            let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.repositoryIDs.isEmpty
+            let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.hasLoadedRepositories && controls.repositoryIDs.isEmpty
                 ? .waitingForRepositories : .preparingVM)
-            let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
+            let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil && controls.hasLoadedRepositories ? controls.repositories.map { repository in
                 let active = slots.filter { $0.number <= controls.vmCount }
                 return .init(id: repository.id, fullName: repository.fullName,
                              error: controls.plan?.errors[repository.id],

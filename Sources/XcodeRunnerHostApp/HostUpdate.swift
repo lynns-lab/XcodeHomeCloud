@@ -126,7 +126,8 @@ extension HostSettingsModel {
             let configuration = try pool.configuration()
             let idleGuests = (vmControls?.activeGuestSlots ?? []).subtracting(vmControls?.activeSlots ?? [])
             let capacity = VMReconciliation(count: min(vmControls?.vmCount ?? 0, configuration?.vmCount ?? 0),
-                                            paused: vmControls?.isPaused != false, hasRepositories: vmControls?.repositories.isEmpty == false,
+                                            paused: vmControls?.isPaused != false,
+                                            hasRepositories: vmControls?.hasLoadedRepositories == false || vmControls?.repositories.isEmpty == false,
                                             sharedSimulatorLimit: configuration?.shareSimulatorSlots == true ? configuration?.maximumConcurrentJobs : nil,
                                             idleGuests: idleGuests.count)
             if !capacity.blockedSlots(publicSlots, excluding: reconcilingSlots).isEmpty {
@@ -134,11 +135,6 @@ extension HostSettingsModel {
             }
         }
         let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()
-        if isPaused, updatePauseID == nil, restoredLocalAssignments,
-           pools.values.allSatisfy({ $0.activeJobCount == 0 }), (vmControls?.activeGuestWorkers ?? 0) == 0,
-           (vmControls?.pendingFinishReports ?? 0) == 0, nativeFinishReports == 0 {
-            throw HostSettingsError("Restored local GitHub assignments need reconciliation. Resume this Mac so it can retire its previous runner slots before updating.")
-        }
         var work = InterruptedWork()
         let report = activeRuns
         for run in report.runs { work.include(run) }

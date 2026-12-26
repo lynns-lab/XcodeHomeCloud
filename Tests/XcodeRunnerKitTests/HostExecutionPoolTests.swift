@@ -26,6 +26,23 @@ struct HostExecutionPoolTests {
         let continuation = try await continuingPool.enqueue(requestedAt: .now)
         defer { try? local.withdraw(); try? paired.withdraw(); try? continuation.withdraw() }
         let intake = RunnerIntake(hostRoot: root)
+        enum PreviousWork: Decodable {
+            case continuingWork
+            case paired(RunnerWorkload, intake: RunnerIntake)
+        }
+        let waiterRecords = try FileManager.default.contentsOfDirectory(at: pool.directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("waiter-") }
+        var continuingRecords = 0
+        var pairedRecords = 0
+        for record in waiterRecords {
+            let data = try Data(contentsOf: record)
+            if data.isEmpty { continue }
+            switch try JSONDecoder().decode(PreviousWork.self, from: data) {
+            case .continuingWork: continuingRecords += 1
+            case .paired: pairedRecords += 1
+            }
+        }
+        #expect(continuingRecords == 1 && pairedRecords == 1)
         try Data().write(to: intake.pausedRecord)
         try Data(UUID().uuidString.utf8).write(to: intake.updatePauseRecord)
         let running = try await base.workloadStatusesForUpdate()

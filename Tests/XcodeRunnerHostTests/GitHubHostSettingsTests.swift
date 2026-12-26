@@ -117,12 +117,14 @@ struct GitHubHostSettingsTests {
         let auth = GitHubAuthentication(clientID: "app", client: client, store: store)
         let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                                         client: client, authentication: auth)
+        #expect(github.publicPlan(for: UUID()).isRestoringRepositories == true)
         try store.write(Data())
         github.startRestoring()
         await github.restore()
         #expect(github.account == nil && github.errorMessage != nil)
         #expect(github.report.hasRestored && !github.report.isBusy && github.canReloadRepositories)
         #expect(github.isRestoringRepositories)
+        #expect(github.publicPlan(for: UUID()).isRestoringRepositories != true)
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
@@ -152,6 +154,7 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.count == 1)
         #expect(github.errorMessage == nil)
         #expect(!github.isRestoringRepositories)
+        #expect(github.publicPlan(for: UUID()).isRestoringRepositories != true)
         await github.shutDown()
     }
 

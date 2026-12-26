@@ -15,6 +15,27 @@ private enum FailedVMImageChange: CaseIterable { case abandoned, renamed, remove
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func aPausedHostWaitsForNativeRegistrationRetirement() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.setPaused(true)
+        let saved = """
+        {"running":[{"mac":"\(settings.management.hostID)","number":0},
+         {"id":"\(UUID())","repository":1,"runner":9,"deliveredAt":0,"service":"\(UUID())"}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: settings.installation.hostRoot.appending(path: RunnerWorkload.checks.rawValue + "-runners.json"))
+        let jobs = try #require(settings.github.native[.checks])
+        try jobs.restore(in: settings.installation.hostRoot)
+        #expect(try await settings.updateStatus().pending["restoredLocalAssignments"] == 1)
+        _ = try await settings.github.nativePlan(.init(service: UUID(), labels: [:]), from: settings.management.hostID)
+        #expect(jobs.activeAssignmentCount == 0)
+        #expect(try settings.pauseForUpdate(UUID()) == .acquired)
+    }
+
     @Test func handoffExpiresAnUnmonitoredSubmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -331,6 +352,31 @@ struct HostSettingsBridgeTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
+    @Test func initialVMRepositoryRestorationIsNotAnEmptySelection() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        defer { await closeAuditLogs(settings) }
+        settings.hostState = .running
+        settings.maximumVMCount = 1
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let controls = PublicRunnerControls(installation: settings.installation)
+        controls.attach(to: settings, count: 1)
+        settings.vmControls = controls
+        let saved = """
+        {"running":[{"mac":"\(settings.management.hostID)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        try settings.github.dispatch.restore(in: root)
+        #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        controls.update(.init(repositories: [], listening: [], readySlots: [], errors: [:], completed: [], withdrawn: [], isRestoringRepositories: true))
+        #expect(try await settings.updateStatus().pending["githubAssignments"] == 1)
+        controls.update(.init(repositories: [], listening: [], readySlots: [], errors: [:], completed: [], withdrawn: []))
+        await #expect(throws: HostSettingsError.self) { _ = try await settings.updateStatus() }
+    }
+
+    @available(macOS 27, *)
     @Test(arguments: FailedVMImageChange.allCases)
     private func verificationCleanupFailureStaysWithTheImage(change: FailedVMImageChange) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -435,7 +481,8 @@ struct HostSettingsBridgeTests {
         settings.vmControls = controls
         for (slot, paused, sharedLimit, count, emptyRepositories) in [(1, true, nil as Int?, 1, false), (2, false, nil, 1, false), (1, false, 0, 1, false), (1, false, nil, 1, true), (2, false, 1, 2, false)] {
             try await settings.pool.configureHosted(.init(maximumConcurrentJobs: sharedLimit ?? 1, vmCount: count, shareSimulatorSlots: sharedLimit != nil))
-            controls.updateRepositories(emptyRepositories ? [] : [.init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public")])
+            controls.update(.init(repositories: emptyRepositories ? [] : [.init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public")],
+                                  listening: [], readySlots: [], errors: [:], completed: [], withdrawn: []))
             let saved = """
             {"running":[{"mac":"\(deploymentID)","number":\(slot)},{"id":"\(UUID())","repository":1,"runner":9}],
              "removals":{},"scaleSets":{"1":"coordinator"}}
