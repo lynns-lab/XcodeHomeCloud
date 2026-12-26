@@ -831,7 +831,7 @@ final class HostSettingsModel {
     private(set) var writes: Set<RunnerSetting> = []
     var configurationOperations = 0
     var configurationWorkForUpdate: Int {
-        configurationOperations + writes.count + management.pairingWorkForUpdate + managedMacs.pairingWorkForUpdate
+        configurationOperations + writes.count + management.pairingWorkForUpdate + managedMacs.pairingWorkForUpdate + managedMacs.configurationWorkForUpdate
     }
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []

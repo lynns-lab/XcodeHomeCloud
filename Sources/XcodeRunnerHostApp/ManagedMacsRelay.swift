@@ -337,6 +337,9 @@ final class ManagedMacsRelay {
 
         var registrationsChanged = false
         do {
+            if request.isChange {
+                try host.requireConfigurationAdmission()
+            }
             switch request {
             case .listRunners:
                 async let peers = macs.readRunnerSlots()

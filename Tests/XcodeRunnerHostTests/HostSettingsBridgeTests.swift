@@ -619,6 +619,10 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
         defer { await closeAuditLogs(settings) }
+        let images = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup/Images")
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        for name in [".DS_Store", UUID().uuidString] { try Data("unrelated".utf8).write(to: images.appending(path: name)) }
+        #expect(try await settings.updateStatus().pending["cleanupRecords"] == 0)
         let record = settings.installation.hostRoot.appending(path: "RemoteOperationCleanup").appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
         let lease = open(record.appending(path: "lease").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)

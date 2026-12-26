@@ -79,6 +79,7 @@ final class PairedMacSettings {
     )
     @ObservationIgnored private var pendingChange: Pending?
     @ObservationIgnored private var pendingCheck: Pending?
+    var pendingConfigurationCount: Int { (pendingChange == nil ? 0 : 1) + (pendingCheck == nil ? 0 : 1) }
 
     var awaitingPublicChange: Bool { pendingChange != nil || pendingCheck != nil }
 
@@ -554,6 +555,8 @@ final class PairedMacs: MacList {
     private(set) var isPairing = false
     private var activePairingRemovals = 0
     var pairingWorkForUpdate: Int { (isPairing ? 1 : 0) + activePairingRemovals }
+    private var settingRequests = 0
+    var configurationWorkForUpdate: Int { settingRequests + settings.values.reduce(0) { $0 + $1.pendingConfigurationCount } }
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
@@ -1748,6 +1751,7 @@ final class PairedMacs: MacList {
     }
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
+        try managingHost?.requireConfigurationAdmission()
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
         try await AuditOperation.$current.withValue(AuditOperation.current ?? .init()) {
             var event: AuditEvent?
@@ -1891,6 +1895,11 @@ final class PairedMacs: MacList {
                 try await requestSettings(request, from: mac, at: endpoint)
             }
         }
+        if request.isChange {
+            try managingHost?.requireConfigurationAdmission()
+            settingRequests += 1
+        }
+        defer { if request.isChange { settingRequests -= 1 } }
         do {
             guard let endpoint = endpoint ?? endpoints[mac.id] else { throw notFound(mac) }
             let command: HostLinkRequest = managingHost != nil && request.isChange

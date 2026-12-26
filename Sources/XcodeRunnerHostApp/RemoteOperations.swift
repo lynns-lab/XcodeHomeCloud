@@ -1174,13 +1174,24 @@ private actor RemoteOperationStorage {
         imageUUID.map { records.appending(path: "Images").appending(component: $0) } ?? records
     }
 
+    private func imageReceiptDirectories() throws -> [URL] {
+        let images: [URL]
+        do { images = try files.contentsOfDirectory(at: records.appending(path: "Images"), includingPropertiesForKeys: [.isDirectoryKey]) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
+        return try images.filter { image in
+            guard UUID(uuidString: image.lastPathComponent) != nil else { return false }
+            do { return try image.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true }
+            catch CocoaError.fileReadNoSuchFile { return false }
+        }
+    }
+
     func pendingCleanupForUpdate(allowDeferred: Bool) throws -> Int {
         func entries(_ directory: URL) throws -> [URL] {
             do { return try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
             catch CocoaError.fileReadNoSuchFile { return [] }
         }
         var receipts = try entries(records).filter { UUID(uuidString: $0.lastPathComponent) != nil }
-        for image in try entries(records.appending(path: "Images")) {
+        for image in try imageReceiptDirectories() {
             receipts += try entries(image).filter { UUID(uuidString: $0.lastPathComponent) != nil }
         }
         if !allowDeferred {
@@ -1198,14 +1209,13 @@ private actor RemoteOperationStorage {
     }
 
     func hasImageReceipts(for uuid: String? = nil) throws -> Bool {
-        let directory = uuid.map { records(for: $0) } ?? records.appending(path: "Images")
+        guard let uuid else {
+            return try imageReceiptDirectories().contains { try hasImageReceipts(for: $0.lastPathComponent) }
+        }
+        let directory = records(for: uuid)
         do {
             let entries = try files.contentsOfDirectory(atPath: directory.path)
-            return try entries.contains { name in
-                guard UUID(uuidString: name) != nil else { return false }
-                if uuid != nil { return true }
-                return try hasImageReceipts(for: name)
-            }
+            return entries.contains { UUID(uuidString: $0) != nil }
         } catch CocoaError.fileReadNoSuchFile { return false }
     }
 

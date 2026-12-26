@@ -12,6 +12,83 @@ import XcodeRunnerVM
 
 extension HostPairingTests {
     @Test(arguments: [false, true])
+    func hostUpdateWaitsForManagedPublicEdits(relayed: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        host.hostState = .running
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        let state = try #require(host.managedMacs.settings(of: mac.id))
+        var sampler = RunnerMetricSampler()
+        var details = PublicRunnerStatus.Details(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+            hostSample: sampler.sample(), isPaused: false, vmCount: 1)
+        state.show(publicVM: .init(repositoryID: 0, repository: nil, state: .waitingForJob, details: details))
+        let target = try #require(state.publicVM?.target)
+        let id = UUID()
+        #expect(try host.pauseForUpdate(id) == .acquired)
+        try Data(("P" + id.uuidString).utf8).write(to: host.installation.updateHandoffLock)
+        let handoff = try FileHandle(forUpdating: host.installation.updateHandoffLock)
+        defer { try? handoff.close() }
+        #expect(flock(handoff.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        let clock = ManualClock()
+        let edit = Task {
+            try await HostLink.$clock.withValue(clock) {
+                if relayed {
+                    let result = await host.managedMacsRelay.answer(.changePublic(.setPaused(true), target: target, mac: mac.id), from: nil, on: host)
+                    guard case .macs = result.reply else { throw HostLinkError.unexpectedReply }
+                } else { try await host.managedMacs.changePublic(.setPaused(true), target: target, of: mac.id) }
+            }
+        }
+        defer { edit.cancel(); _ = await edit.result }
+        try await clock.waitForTimer(after: PairedMacs.settingsInterval * 6)
+        let waiting = try await host.updateStatus(confirming: id)
+        #expect(waiting.pending["configuration"] == 1 && !waiting.ready)
+        #expect(try !host.isUpdatingHost())
+        let change = try #require(state.publicRunnerChange(nativeRepositoryIDs: nil))
+        details.isPaused = true
+        details.receipt = .init(id: change.id, error: nil)
+        try await host.managedMacs.answerPackageRequest(.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: []),
+            from: mac.pairing, reply: { _ in }, next: { .packageEnd })
+        try await edit.value
+        #expect(try await host.updateStatus(confirming: id).ready)
+        #expect(try host.isUpdatingHost())
+        let denied = await host.managedMacsRelay.answer(.changePublic(.setPaused(false), target: target, mac: mac.id), from: nil, on: host)
+        guard case .refused(let reason) = denied.reply else { throw HostLinkError.unexpectedReply }
+        #expect(reason.contains("updated"))
+        await #expect(throws: HostSettingsError.self) { try await host.managedMacs.changePublic(.setPaused(false), target: target, of: mac.id) }
+        await #expect(throws: HostSettingsError.self) { _ = try await host.managedMacs.relay(.setPaused(false), to: mac.id) }
+        #expect(state.pendingConfigurationCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func hostUpdateReportsTerminalWorkerConnections(incompatible: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        let saved = """
+        {"running":[{"mac":"\(mac.id)","number":1},{"id":"\(UUID())","repository":1,"runner":9}],
+         "removals":{},"scaleSets":{"1":"coordinator"}}
+        """
+        try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
+        try Data(saved.utf8).write(to: host.installation.hostRoot.appending(path: "PublicVMRunners.json"))
+        let (server, endpoint) = try await listener(key: incompatible ? mac.pairing.symmetricKey : .init(data: Data(repeating: 9, count: 32)),
+            identity: mac.id.uuidString, version: incompatible ? HostLink.version - 1 : HostLink.version) { _, _, _ in throw HostLinkError.unexpectedReply }
+        defer { server.cancel() }
+        await host.managedMacs.checkStatus(of: mac.id, at: endpoint)
+        do {
+            _ = try await host.updateStatus()
+            Issue.record("A terminal worker connection left its assignment waiting indefinitely")
+        } catch { #expect(error.localizedDescription.contains(incompatible ? "incompatible" : "pairing was rejected")) }
+    }
+
+    @Test(arguments: [false, true])
     func coordinatorUpdateReportsDisabledRestoredRemoteVMSlots(liveAssignment: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -351,6 +351,11 @@ def candidate_recovery_location(paths, inode):
 @contextmanager
 def staged_app(installer, source, may_remove=lambda: True):
     path = Path(run_update_process(["/bin/bash", installer, "--stage-only", source], capture_output=True).stdout.removesuffix("\n"))
+    applications = Path.home() / "Applications"
+    if (not path.is_absolute() or path.name != "XcodeHomeRunner.app"
+            or not path.parent.name.startswith(".runner-host.") or path.parent.name == ".runner-host."
+            or path.parent.parent.resolve() != applications.resolve()):
+        raise ValueError("The installer did not return an absolute staged app inside Applications/.runner-host.*.")
     try:
         yield path
     finally:

@@ -294,6 +294,27 @@ def check_host_update():
                     if scenario != "rollback":
                         assert "previous host was restored" in str(failure)
 
+    with tempfile.TemporaryDirectory(prefix="Invalid host staging ") as temporary:
+        home = Path(temporary)
+        removed = []
+        with patch.dict(os.environ, HOME=str(home)), patch.object(shutil, "rmtree", removed.append):
+            for output in ("", ".", "/", "/tmp/XcodeHomeRunner.app", str(home / "Applications/XcodeHomeRunner.app")):
+                with patch.dict(receiver["staged_app"].__wrapped__.__globals__, {
+                    "run_update_process": lambda *args, **kwargs: subprocess.CompletedProcess([], 0, output)
+                }):
+                    try:
+                        with receiver["staged_app"]("installer", "app"):
+                            raise AssertionError("An invalid staging path entered the cleanup scope")
+                    except ValueError:
+                        pass
+        assert not removed, removed
+        with patch.dict(os.environ, HOME=str(home), SHELLOPTS="noexec"):
+            try:
+                with receiver["staged_app"](str(scripts / "install-runner-host.sh"), str(home / "app")):
+                    raise AssertionError("Bash noexec produced no staging path")
+            except ValueError:
+                pass
+
     waiting = receiver["wait_for_handoff"]
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)

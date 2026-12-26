@@ -95,7 +95,15 @@ extension HostSettingsModel {
             throw HostSettingsError("Complete or retry the pending VM storage move before updating: " + error)
         }
         for sample in remoteCapacity {
-            guard let mac = sample.id, managedMacs.status(of: mac) == .online else { continue }
+            guard let mac = sample.id else { continue }
+            switch managedMacs.status(of: mac) {
+            case .rejected:
+                throw HostSettingsError("GitHub assignments on \(sample.name) need reconciliation because its pairing was rejected. Restore its pairing before updating.")
+            case .incompatible:
+                throw HostSettingsError("GitHub assignments on \(sample.name) need reconciliation because its app protocol is incompatible. Install a compatible app before updating.")
+            case .online: break
+            default: continue
+            }
             let nativeQueues = github.native.compactMap { kind, jobs in jobs.assignedSlots(on: mac).isEmpty ? nil : kind.rawValue }.sorted()
             if !nativeQueues.isEmpty, sample.isDedicatedVM {
                 throw HostSettingsError("Native GitHub assignments on \(sample.name) cannot finish while it runs a dedicated VM service (\(nativeQueues.joined(separator: ", "))). Restore its native service to reconcile those runner registrations before updating.")
