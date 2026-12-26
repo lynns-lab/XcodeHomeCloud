@@ -449,35 +449,35 @@ extension VMDeployment {
         ])
         if !builds.isEmpty { settings.vmSetup?.step = "Checking the selected iOS Simulator runtimes" }
         let bytes = try await runtimeBytes(for: builds, developerDirectory: "\(xcode)/Contents/Developer")
-        if let restore {
-            try await install(restore, runtimeBytes: bytes)
-        } else {
-            settings.vmSetup?.step = "Downloading macOS from Apple"
-            let latest = try await VZMacOSRestoreImage.latestSupported
-            let (url, response) = try await URLSession.shared.download(from: latest.url)
-            let ipsw = directory.appending(path: "Restore.ipsw")
-            var download = url
-            try await VMImage.withCleanup {
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                    throw HostSettingsError("Could not download the macOS restore image.")
-                }
-                try storage.checkActive()
-                try await stageDownload(url, at: ipsw)
-                download = ipsw
-                try storage.checkActive()
-                let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
-                try await install(image, runtimeBytes: bytes)
-            } cleanup: {
-                if download == ipsw { try storage.checkActive() }
-                try FileManager.default.removeItem(at: download)
-            }
-        }
-        try Task.checkCancellation()
+        // Prepare the large host inputs before parking any public worker.
         settings.vmSetup?.step = "Copying and verifying Xcode"
         try await VMImage.withCleanup {
             try await run(.path("/bin/bash"), [scripts.appending(path: "make-public-tools.sh").path, xcode, tools.path])
             settings.vmSetup?.step = "Downloading and verifying the Actions runner"
             try await run(.path("/bin/bash"), [scripts.appending(path: "provision-public-vm.sh").path, "--prepare-runner", runner.path])
+            if let restore {
+                try await install(restore, runtimeBytes: bytes)
+            } else {
+                settings.vmSetup?.step = "Downloading macOS from Apple"
+                let latest = try await VZMacOSRestoreImage.latestSupported
+                let (url, response) = try await URLSession.shared.download(from: latest.url)
+                let ipsw = directory.appending(path: "Restore.ipsw")
+                var download = url
+                try await VMImage.withCleanup {
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                        throw HostSettingsError("Could not download the macOS restore image.")
+                    }
+                    try storage.checkActive()
+                    try await stageDownload(url, at: ipsw)
+                    download = ipsw
+                    try storage.checkActive()
+                    let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
+                    try await install(image, runtimeBytes: bytes)
+                } cleanup: {
+                    if download == ipsw { try storage.checkActive() }
+                    try FileManager.default.removeItem(at: download)
+                }
+            }
             try await usingGuest {
                 try storage.checkActive()
                 settings.vmSetup?.step = builds.isEmpty ? "Setting up Xcode and the Actions runner in the guest"
