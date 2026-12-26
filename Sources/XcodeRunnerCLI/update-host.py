@@ -27,6 +27,7 @@ class UpdatePhase(Enum):
     PREPARED = "prepared"
     INSTALLING = "installing"
     VERIFYING = "verifying"
+    FINALIZING = "finalizing"
     VERIFIED = "verified"
     RESTORING = "restoring"
     RESTORED = "restored"
@@ -38,7 +39,11 @@ class UpdatePhase(Enum):
 
     @property
     def may_release_pause(self):
-        return self in (self.PREPARED, self.VERIFIED, self.RESTORED)
+        return self in (self.PREPARED, self.FINALIZING, self.VERIFIED, self.RESTORED)
+
+    @property
+    def may_remove_stage(self):
+        return self not in (self.RECOVERY_REQUIRED, self.FINALIZING)
 
 
 class SSHConnectionState(Enum):
@@ -381,7 +386,7 @@ def candidate_recovery_location(paths, inode):
         if path is None:
             continue
         try:
-            if path.stat().st_ino == inode:
+            if path.lstat().st_ino == inode:
                 return f"The selected candidate remains at {path}."
         except FileNotFoundError:
             continue
@@ -398,14 +403,19 @@ def staged_app(installer, source, may_remove=lambda: True):
             or not path.parent.name.startswith(".runner-host.") or path.parent.name == ".runner-host."
             or path.parent.parent.resolve() != applications.resolve()):
         raise ValueError("The installer did not return an absolute staged app inside Applications/.runner-host.*.")
+    failure = None
     try:
         yield path
+    except BaseException as error:
+        failure = error
+        raise
     finally:
         try:
             if may_remove() and path.parent.exists():
                 shutil.rmtree(path.parent)
         except OSError as error:
-            print(f"Could not remove the update staging folder {path.parent}: {error}", file=sys.stderr)
+            original = f"Host update failed: {failure}. " if failure is not None else ""
+            raise RuntimeError(original + f"Could not remove the update staging folder {path.parent}: {error}") from error
 
 
 def agent_loaded(service):
@@ -500,15 +510,17 @@ def update(source, connection=None):
         setup = source / "Contents/Resources/HostSetup"
         installer = setup / "install-runner-host.sh"
         phase = UpdatePhase.PREPARED
-        with staged_app(installer, source, may_remove=lambda: phase != UpdatePhase.RECOVERY_REQUIRED) as stage:
+        with staged_app(installer, source, may_remove=lambda: phase.may_remove_stage) as stage:
             signature(stage, team)
             staged_tool = cli(stage)
-            candidate_inode = stage.stat().st_ino
+            candidate_entry = stage.lstat()
+            candidate_inode = candidate_entry.st_ino
             if read_json([staged_tool, "host", "update", "--identity"]) != identity:
                 raise ValueError("The staged app changed during preparation.")
             setup = stage / "Contents/Resources/HostSetup"
             installer = setup / "install-runner-host.sh"
             stop_script = (setup / "stop-runner-service.py").read_text()
+            exchange_script = (setup / "host-app-exchange.py").read_text()
             previous = applications / "XcodeHomeRunner.previous.app"
             domain = f"gui/{os.getuid()}"
             plist = Path.home() / f"Library/LaunchAgents/{IDENTIFIER}.plist"
@@ -524,12 +536,12 @@ def update(source, connection=None):
                 old_link = os.readlink(link)
             except FileNotFoundError:
                 old_link = None
-            old_inode = installed.stat().st_ino
+            original_entry = installed.lstat()
+            original_target = installed.resolve(strict=True)
             hold = None
             phase = UpdatePhase.PREPARED
             update_id = str(uuid.uuid4())
             failure = None
-            failed_app = None
             with ExitStack() as recovery:
                 try:
                     # Prepare real settings before pause. Failed or cancelled preparation never stops the host.
@@ -571,6 +583,9 @@ def update(source, connection=None):
                     wait_for_host(cli(installed), identity, wait_while_preparing=True)
                     if connection is not None:
                         connection.check()
+                    phase = UpdatePhase.FINALIZING
+                    run_update_process(["/usr/bin/python3", "-c", exchange_script, "retain", str(stage), str(previous),
+                                        json.dumps(str(original_target))], capture_output=True, pass_fds=protected_fds)
                     phase = UpdatePhase.VERIFIED
                     print("Updated the running host to " + identity["executableIdentity"] + ".", flush=True)
                 except BaseException as error:
@@ -578,6 +593,9 @@ def update(source, connection=None):
                     if connection is not None:
                         connection.cancel()
                     failure = error
+                    if phase == UpdatePhase.FINALIZING:
+                        raise RuntimeError(f"The replacement host is running and verified, but retaining its previous app failed: {error}. "
+                                           f"Keep {stage.parent} until its backup and cleanup are complete. The previous app path is {previous}.") from error
                     if isinstance(error, UpdateProcessStillRunning):
                         status = ("Local execution remains paused; inspect the host installation before retrying. "
                                   if phase.requires_rollback else
@@ -590,11 +608,9 @@ def update(source, connection=None):
                         try:
                             run_update_process(["/usr/bin/python3", "-c", stop_script, f"{domain}/{IDENTIFIER}",
                                                 "--ownership-lock", str(root / "runner-host.lock")], pass_fds=protected_fds)
-                            if previous.exists() and previous.stat().st_ino == old_inode:
-                                failed_app = installed.with_name(".XcodeHomeRunner.failed-" + str(os.getpid()) + ".app")
-                                if installed.exists():
-                                    os.replace(installed, failed_app)
-                                os.replace(previous, installed)
+                            run_update_process(["/usr/bin/python3", "-c", exchange_script, "restore", str(stage), str(installed),
+                                                json.dumps([original_entry.st_dev, original_entry.st_ino]),
+                                                json.dumps([candidate_entry.st_dev, candidate_entry.st_ino])], pass_fds=protected_fds)
                             restore_configuration(saved_files, link, old_link)
                             if not awake_was_loaded:
                                 result = run_update_process(["/bin/launchctl", "bootout", awake_service], check=False, pass_fds=protected_fds)
@@ -611,13 +627,8 @@ def update(source, connection=None):
                         except BaseException as rollback:
                             phase = UpdatePhase.RECOVERY_REQUIRED
                             raise RuntimeError(f"Host update failed: {error}. Restoring the previous host also failed: {rollback}. "
-                                               f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Inspect {installed} and {previous}. "
-                                               + candidate_recovery_location([stage, failed_app, installed], candidate_inode)) from error
-                        if failed_app is not None and failed_app.exists():
-                            try:
-                                shutil.rmtree(failed_app)
-                            except OSError as cleanup:
-                                raise RuntimeError(f"Host update failed; the previous host was restored: {error}. Could not remove {failed_app}: {cleanup}") from error
+                                               f"Local execution remains paused; a responsive coordinator can continue forwarding after the handoff is released. Keep {installed} and {stage}. "
+                                               + candidate_recovery_location([stage, installed], candidate_inode)) from error
                         raise RuntimeError(f"Host update failed; the previous host was restored: {error}") from error
                     if phase == UpdatePhase.PREPARED:
                         try:

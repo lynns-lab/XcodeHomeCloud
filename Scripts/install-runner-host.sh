@@ -121,20 +121,13 @@ bootstrap_host() {
 }
 reloaded=0
 app="$applications/XcodeHomeRunner.app"
-if [[ "$mode" != stage ]]; then
-    resolved_app=$(python3 - "$app" <<'PY'
+resolved_app=$(python3 - "$app" <<'PYTARGET'
 from pathlib import Path
 import json, sys
-
 app = Path(sys.argv[1])
-previous = app.with_name("XcodeHomeRunner.previous.app")
-# The replacement removes this directory. A symlinked running app must not live inside it.
-if app.exists() and previous.is_dir() and not previous.is_symlink() and app.resolve().is_relative_to(previous.resolve()):
-    sys.exit(f"Move the installed app out of the rollback bundle before installing: {app} -> {app.resolve()}")
 print(json.dumps(str(app.resolve()) if app.exists() else None))
-PY
+PYTARGET
 )
-fi
 if [[ "$mode" == install || "$mode" == stage ]]; then
     staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
 fi
@@ -148,7 +141,8 @@ if [[ "$mode" == stage ]]; then
 fi
 # Prepare actual settings while the current service and app are still in place.
 # --stage-only and the existing --install-staged retain their initial-rollout behavior.
-if [[ "$mode" == prepare ]]; then trap - EXIT; fi
+if [[ "$mode" == prepare || "$mode" == activate ]]; then trap - EXIT; fi
+app_exchange_script=$(cat "$script_directory/host-app-exchange.py")
 if [[ "$mode" != activate ]]; then
 python3 - "$app" "$host_root" <<'PY'
 from pathlib import Path
@@ -235,22 +229,9 @@ if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
         exit "$status"
     fi
 fi
-if [[ -d "$app" ]]; then
-    rm -rf "$applications/XcodeHomeRunner.previous.app"
-    python3 - "$app" "$applications/XcodeHomeRunner.previous.app" "$resolved_app" <<'PY'
-from pathlib import Path
-import json, os, sys
-
-app, previous = map(Path, sys.argv[1:3])
-if app.is_symlink():
-    # The original alias can traverse previous itself, which the replacement has just removed.
-    previous.symlink_to(json.loads(sys.argv[3]), target_is_directory=True)
-    app.unlink()
-else:
-    os.replace(app, previous)
-PY
-fi
-mv "$staging/XcodeHomeRunner.app" "$app"
+# Keep both entries until startup is verified. In update mode the receiver owns this staging slot.
+trap - EXIT
+python3 -c "$app_exchange_script" exchange "$staging/XcodeHomeRunner.app" "$app"
 
 awake="$domain/dev.lynnswap.XcodeRunnerKit.awake"
 if ! launchctl print "$awake" >/dev/null 2>&1; then
@@ -261,7 +242,16 @@ if bootstrap_host "$plist" "$reloaded"; then
     :
 else
     status=$?
-    echo "Installed $app and $plist, but service startup failed." >&2
+    echo "Installed $app and $plist, but service startup failed; the previous app entry remains at $staging/XcodeHomeRunner.app." >&2
     exit "$status"
 fi
-printf 'Installed %s; service %s/%s\n' "$app" "$domain" "$identifier"
+if [[ "$mode" != activate ]]; then
+    if [[ -e "$staging/XcodeHomeRunner.app" || -L "$staging/XcodeHomeRunner.app" ]]; then
+        if ! python3 -c "$app_exchange_script" retain "$staging/XcodeHomeRunner.app" "$applications/XcodeHomeRunner.previous.app" "$resolved_app" >/dev/null; then
+            echo "The replacement service started, but its previous app entry remains at $staging/XcodeHomeRunner.app; finish retaining that backup before removing this folder." >&2
+            exit 1
+        fi
+    fi
+    rm -rf "$staging"
+fi
+printf 'Installed %s; service %s/%s\n'  "$app" "$domain" "$identifier"
