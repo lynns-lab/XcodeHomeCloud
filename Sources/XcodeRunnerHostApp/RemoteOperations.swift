@@ -143,7 +143,7 @@ final class RemoteOperations {
             waiter = local.waiter
         } else {
             clearLocalWaiter(request, reason: "poolChanged")
-            waiter = try await pool.enqueue(requestedAt: submission.requestedAt)
+            waiter = try await pool.enqueue(requestedAt: submission.requestedAt, pairedWorkload: workload)
             do { try request.checkWaiting() }
             catch {
                 withdraw(waiter)

@@ -125,6 +125,7 @@ extension HostSettingsModel {
             "runtimeInstallations": simulatorRuntimes.activeCount,
             "nativeStorage": nativeStorageWorkForUpdate,
             "configuration": configurationWorkForUpdate + github.configurationWorkForUpdate,
+            "packageTransfers": github.activePackageTransfers,
         ]
         // A whole operation can begin and end while the filesystem scan is suspended.
         if operationRevision != operations.updateActivityRevision { pending["operationChanges"] = 1 }

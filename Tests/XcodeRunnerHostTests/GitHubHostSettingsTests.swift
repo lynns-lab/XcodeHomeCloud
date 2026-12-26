@@ -67,6 +67,32 @@ struct GitHubHostSettingsTests {
         #expect(try await host.updateStatus().pending["configuration"] == 0)
     }
 
+    @Test func hostUpdateWaitsForPackageTransfers() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); release.continuation.finish() }
+        let fetch = PackageFetch(repository: "owner/Package", operation: .refs, protocolV2: true, gzip: false)
+        let transfer = Task {
+            try await github.servePackage(fetch, reply: { reply in
+                if case .completed = reply {
+                    entered.continuation.finish()
+                    for await _ in release.stream {}
+                }
+            }, next: { .packageEnd })
+        }
+        for await _ in entered.stream {}
+        #expect(try await host.updateStatus().pending["packageTransfers"] == 1)
+        release.continuation.finish()
+        try await transfer.value
+        #expect(try await host.updateStatus().pending["packageTransfers"] == 0)
+    }
+
     @Test func packageRelayStartsWithoutRepositorySettings() async throws {
         struct RelaySettings: Decodable {
             let origin: URL

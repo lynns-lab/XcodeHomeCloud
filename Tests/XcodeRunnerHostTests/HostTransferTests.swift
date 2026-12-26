@@ -89,4 +89,19 @@ struct HostTransferTests {
         }
     }
 
+    @Test func closedInputReportsTransferFailure() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = root.appending(path: "candidate.zip")
+        try Data(repeating: 0, count: 1024 * 1024).write(to: payload)
+        let archive = try FileHandle(forReadingFrom: payload)
+        defer { try? archive.close() }
+        let signals = AsyncStream<Int32>.makeStream()
+        defer { signals.continuation.finish() }
+        await #expect(throws: (any Error).self) {
+            _ = try await HostTransfer.runUpdate("/usr/bin/python3", ["-c", "import os,signal; os.close(0); signal.pause()"], archive: archive, interrupts: signals.stream)
+        }
+    }
+
 }

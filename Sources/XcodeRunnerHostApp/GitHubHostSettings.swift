@@ -216,6 +216,7 @@ final class GitHubHostSettings {
     private var isShuttingDown = false
     var storageIsReady = false
     private var configurationOperations = 0
+    private(set) var activePackageTransfers = 0
     var configurationWorkForUpdate: Int {
         (isBusy || isLoadingRepositories ? 1 : 0) + configurationOperations
     }
@@ -2002,6 +2003,9 @@ extension GitHubHostSettings {
         _ fetch: PackageFetch, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest
     ) async throws {
+        try requireConfigurationAdmission()
+        activePackageTransfers += 1
+        defer { activePackageTransfers -= 1 }
         if let packageAccess, !(await packageAccess.isRunning) { await preparePackageAccess() }
         guard management?.coordinator == nil, Checkout.validRepository(fetch.repository) else {
             throw HostSettingsError("The coordinator cannot process this package request.")

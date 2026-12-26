@@ -421,7 +421,7 @@ struct BuildOptions: ParsableArguments {
                 runner.executionPool = try selected.configuration() == nil ? base : selected
             }
         }
-        if local, host == nil, let execution = runner.executionPool {
+        if host == nil, let execution = runner.executionPool {
             let installation = HostInstallation()
             let base = HostExecutionPool(directory: installation.poolDirectory)
             let hostedPools = [base] + RunnerWorkload.allCases.map { $0.pool(in: base) }

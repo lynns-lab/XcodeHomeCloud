@@ -19,6 +19,21 @@ enum HostTransfer {
     }
 
     private static let archiveReceipt = Data([0] + Array("XHR_ARCHIVE_RECEIVED".utf8) + [0])
+    private static let brokenPipeSignal = Mutex((users: 0, previous: nil as sig_t?))
+
+    private static func retainBrokenPipeHandling() {
+        brokenPipeSignal.withLock { state in
+            if state.users == 0 { state.previous = signal(SIGPIPE, SIG_IGN) }
+            state.users += 1
+        }
+    }
+
+    private static func releaseBrokenPipeHandling() {
+        brokenPipeSignal.withLock { state in
+            state.users -= 1
+            if state.users == 0 { signal(SIGPIPE, state.previous); state.previous = nil }
+        }
+    }
 
     private enum UpdateEvent: Sendable {
         case interrupted(Int32)
@@ -38,11 +53,9 @@ enum HostTransfer {
         output: FileHandle? = nil, interrupts: AsyncStream<Int32>
     ) async throws -> Int32 {
         let sink = output ?? .standardOutput
-        let previousSIGPIPE = fcntl(sink.fileDescriptor, F_GETNOSIGPIPE)
-        guard previousSIGPIPE >= 0, fcntl(sink.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
-            throw POSIXError(.init(rawValue: errno) ?? .EIO)
-        }
-        defer { _ = fcntl(sink.fileDescriptor, F_SETNOSIGPIPE, previousSIGPIPE) }
+        // Subprocess owns its input descriptor. Keep both input and progress failures throwable.
+        retainBrokenPipeHandling()
+        defer { releaseBrokenPipeHandling() }
         let (events, continuation) = AsyncStream<UpdateEvent>.makeStream()
         let uploadFinished = AsyncStream<Void>.makeStream()
         let outputFailure = Mutex<(any Error)?>(nil)
