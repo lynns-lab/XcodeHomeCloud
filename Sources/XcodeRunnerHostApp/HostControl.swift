@@ -550,8 +550,37 @@ struct HostControl: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "github",
             abstract: "Connect the coordinator to GitHub and check its account, repositories, and runners.",
-            subcommands: [Status.self, Connect.self, Cancel.self, Disconnect.self, Reload.self]
+            subcommands: [Status.self, Connect.self, Cancel.self, Disconnect.self, Reload.self, IdleJobs.self]
         )
+
+        struct IdleJobs: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(abstract: "Read or replace the coordinator’s idle workflow schedule.")
+            @OptionGroup var host: LocalHostOption
+            @Option(help: "Replace the schedule with a JSON file. Use - for stdin.") var apply: String?
+            @Option(help: "Clear this dispatch UUID after confirming on GitHub that no job is running.") var acknowledge: String?
+
+            @MainActor func run() async throws {
+                let destination = try host.destination()
+                let report = try await HostControl.github(.idleJobs(nil), on: destination)
+                guard let current = report.idleJobs else {
+                    throw HostControl.unexpectedAnswer
+                }
+                guard apply != nil || acknowledge != nil else { return try HostControl.write(current) }
+                guard let login = report.accountLogin else { throw GitHubError.notSignedIn }
+                var schedule = current.state.schedule
+                if let apply {
+                    let data = try apply == "-" ? FileHandle.standardInput.readToEnd() ?? Data() : Data(contentsOf: URL(filePath: apply))
+                    schedule = try JSONDecoder().decode(IdleSchedule.self, from: data)
+                }
+                let id = acknowledge.flatMap(UUID.init(uuidString:))
+                if acknowledge != nil && id == nil { throw ValidationError("Specify the active dispatch UUID.") }
+                let edit = IdleJobEdit(login: login, schedule: schedule, acknowledge: id)
+                guard let updated = try await HostControl.github(.idleJobs(edit), on: destination).idleJobs else {
+                    throw HostControl.unexpectedAnswer
+                }
+                try HostControl.write(updated)
+            }
+        }
 
         struct Status: AsyncParsableCommand {
             static let configuration = CommandConfiguration(

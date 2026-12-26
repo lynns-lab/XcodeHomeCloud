@@ -16,6 +16,7 @@ struct GitHubHostConfiguration: Codable, Equatable {
     var repositories: [GitHubRepository] = []
     var viewOnly: Set<Int> = []
     var cacheBranches: [Int: String]?
+    var idleJobs: IdleJobState?
     /// Repositories that left the selection while this Mac still had their runners.
     var unlinkedRepositories: [GitHubRepository] = []
 
@@ -261,6 +262,8 @@ final class GitHubHostSettings {
     private var isShuttingDown = false
     var storageIsReady = false
     private var configurationOperations = 0
+    @ObservationIgnored private var idleStatus = "Waiting for the coordinator."
+    @ObservationIgnored private var checkingIdleJobs = false
     private(set) var activePackageTransfers = 0
     var configurationWorkForUpdate: Int {
         (isBusy || isLoadingRepositories ? 1 : 0) + configurationOperations
@@ -746,6 +749,10 @@ final class GitHubHostSettings {
                 await reloadRepositories()
             case .setCacheBranch(let repository, let login, let branch):
                 try await setCacheBranch(branch, repository: repository, login: login)
+            case .idleJobs(let edit):
+                var response = report
+                response.idleJobs = try idleJobs(edit)
+                return .github(response)
             case .editRepositories(let edits):
                 try beginSelectionUpdate(edits.applying(to: report))
             case .selectRepositoriesWithPrivateRunners(let selectedIDs):
@@ -2144,5 +2151,155 @@ extension GitHubHostSettings {
         try await reply(.completed)
         request.httpBody = try await fetch.receiveBody(next: next)
         try await fetch.sendResponse(to: request, reply: reply)
+    }
+}
+
+extension GitHubHostSettings {
+    func idleJobs(_ edit: IdleJobEdit? = nil) throws -> IdleJobReport {
+        guard management?.coordinator == nil else { throw HostSettingsError("Configure idle jobs on the coordinator.") }
+        var state = configuration.idleJobs ?? IdleJobState()
+        if let edit {
+            guard let account, edit.login == account.login else { throw GitHubError.authenticationChanged }
+            try edit.schedule.validate()
+            if edit.schedule.enabled {
+                for job in edit.schedule.workflows {
+                    guard compilerScope(repository: job.repository, isPublic: nil) != nil else {
+                        throw HostSettingsError("Select repository \(job.repository) on this coordinator first.")
+                    }
+                }
+            }
+            if let id = edit.acknowledge {
+                guard !checkingIdleJobs, state.active?.id == id else {
+                    throw HostSettingsError("Refresh idle jobs and check the current dispatch.")
+                }
+                state.active = nil
+            }
+            if state.schedule.workflows != edit.schedule.workflows {
+                state.last = nil
+                state.result = nil
+            }
+            state.schedule = edit.schedule
+            state.accountID = account.id
+            try updateConfiguration { $0.idleJobs = state }
+            if edit.acknowledge != nil {
+                management?.settings?.audit.idleActivity.backgroundRun = nil
+                management?.settings?.audit.idleActivity.busy(at: .now)
+            }
+            management?.settings?.recordChange("github.idleJobs")
+            idleStatus = "Waiting for the next pool check."
+        }
+        let status = state.active == nil && !state.schedule.enabled ? "Disabled" : idleStatus
+        return IdleJobReport(state: state, status: status)
+    }
+
+    private func idleRepository(_ id: Int) throws -> GitHubRepository {
+        guard let repo = repositories.first(where: { $0.id == id }),
+              try signingRepository(id, publicVM: !repo.allowsNativeRunner) == repo else {
+            throw HostSettingsError("Reload the selected GitHub repository \(id).")
+        }
+        return repo
+    }
+
+    private func canRunIdleWorkflow(_ job: IdleWorkflow) -> Bool {
+        guard let repo = try? idleRepository(job.repository) else { return false }
+        let queues = repo.allowsNativeRunner ? Array(native.values) : [dispatch]
+        return queues.contains { $0.canOfferIdleWork(in: repo.id) }
+    }
+
+    func checkIdleJobs(now: () -> Date = { .now }) async {
+        guard let host = management?.settings, management?.coordinator == nil, !checkingIdleJobs, !isShuttingDown,
+              let state = configuration.idleJobs, state.schedule.enabled || state.active != nil else { return }
+        checkingIdleJobs = true
+        defer { checkingIdleJobs = false }
+        let activity = host.audit.idleActivity
+        if host.hasClientWork { activity.busy(at: now()) }
+        do {
+            if let active = state.active {
+                guard let run = active.runID else {
+                    idleStatus = "Delivery unconfirmed. Check GitHub Actions before clearing this dispatch."
+                    return
+                }
+                activity.backgroundRun = run
+                let repo = try idleRepository(active.workflow.repository)
+                let response = try await authorize(repo.id, scope: RepositoryScope(repo), accepting: false) { token in
+                    try await client.workflowState(run, repository: repo.id, accessToken: token)
+                }
+                guard response.status == "completed" else {
+                    idleStatus = "Run \(run) is \(response.status)."
+                    return
+                }
+                try updateConfiguration {
+                    $0.idleJobs?.last = active
+                    $0.idleJobs?.result = response.conclusion
+                    $0.idleJobs?.active = nil
+                }
+                if response.conclusion != "success" { activity.busy(at: now()) }
+                idleStatus = "Run \(run) completed (\(response.conclusion ?? "unknown"))."
+                return
+            }
+            let schedule = state.schedule
+            guard state.accountID == account?.id else { throw GitHubError.authenticationChanged }
+            guard schedule.contains(now()) else {
+                idleStatus = "Outside the scheduled hours (Japan time)."
+                return
+            }
+            guard host.hostState == .running, !host.isPaused, !isBusy, try !host.isUpdatingHost() else {
+                idleStatus = "Waiting for the coordinator to accept jobs."
+                return
+            }
+            if await host.poolHasWork() {
+                // GitHub can finish the workflow while its last runner is still cleaning up.
+                // Identified foreground jobs keep updating the clock through audit events.
+                if activity.backgroundRun == nil || host.hasClientWork { activity.busy(at: now()) }
+                idleStatus = "Waiting for all runners and queues to clear."
+                return
+            }
+            activity.backgroundRun = nil
+            let ready = activity.lastWork.addingTimeInterval(Double(schedule.quietMinutes) * 60)
+            guard now() >= ready else {
+                idleStatus = "Waiting for \(schedule.quietMinutes) quiet minutes across all runners."
+                return
+            }
+            guard let job = schedule.next(after: state.last?.workflow, available: canRunIdleWorkflow) else {
+                idleStatus = "Waiting for an eligible runner and an active repository."
+                return
+            }
+            let repo = try idleRepository(job.repository)
+            var attempt = IdleJobState.Dispatch(workflow: job)
+            configurationOperations += 1
+            defer { configurationOperations -= 1 }
+            try await authorize(repo.id, scope: RepositoryScope(repo), accepting: false) { token in
+                try Task.checkCancellation()
+                // Sign-in renewal and remote slot reads can both suspend while new work arrives.
+                guard configuration.idleJobs == state, state.accountID == account?.id, management?.coordinator == nil,
+                      host.hostState == .running, !host.isPaused, !isShuttingDown, try !host.isUpdatingHost(),
+                      schedule.contains(now()), !host.hasPoolDemand, canRunIdleWorkflow(job),
+                      activity.lastWork.addingTimeInterval(Double(schedule.quietMinutes) * 60) <= now() else { return }
+                // Commit intent first. A lost POST response must never turn into a second dispatch.
+                try updateConfiguration { $0.idleJobs?.active = attempt }
+                idleStatus = "Submitting \(job.file)…"
+                do {
+                    attempt.runID = try await client.dispatchWorkflow(repository: repo.id, file: job.file, ref: job.ref,
+                                                                     inputs: job.inputs, accessToken: token)
+                } catch GitHubError.response(let status, let message) where [400, 401, 403, 404, 422, 429].contains(status) {
+                    // The authentication layer can renew a rejected token once.
+                    try updateConfiguration {
+                        $0.idleJobs?.active = nil
+                        if status != 401 {
+                            $0.idleJobs?.last = attempt
+                            $0.idleJobs?.result = "HTTP \(status): \(message)"
+                        }
+                    }
+                    throw GitHubError.response(status: status, message: message)
+                }
+                activity.backgroundRun = attempt.runID
+                try updateConfiguration { $0.idleJobs?.active = attempt }
+                host.recordChange("github.idleDispatch", operation: attempt.id, repository: repo.id)
+                idleStatus = "Submitted \(job.file)."
+            }
+        } catch {
+            activity.busy(at: now())
+            idleStatus = error.localizedDescription
+        }
     }
 }

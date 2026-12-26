@@ -1,10 +1,13 @@
 import ComputeKit
 import SwiftUI
 import XcodeRunnerKit
+import XcodeRunnerHostProtocol
+import XcodeRunnerGitHub
 
 struct RunnersView: View {
     let model: ClientWindowModel
     let coordinator: CoordinatorSource
+    @State private var showingIdleJobs = false
 
     var body: some View {
         Group {
@@ -17,6 +20,14 @@ struct RunnersView: View {
             } else {
                 ContentUnavailableView("Runner status unavailable", systemImage: "network.slash")
             }
+        }
+        .safeAreaInset(edge: .bottom, alignment: .trailing) {
+            if coordinator.canAdminister, coordinator.github?.accountLogin != nil {
+                Button("Idle Jobs…") { showingIdleJobs = true }.padding()
+            }
+        }
+        .sheet(isPresented: $showingIdleJobs) {
+            IdleJobsView(coordinator: coordinator)
         }
     }
 }
@@ -111,6 +122,140 @@ private struct RunnerWarning: View {
         .accessibilityLabel(warning)
         .popover(isPresented: $showing) {
             Text(warning).textSelection(.enabled).frame(width: 300).padding()
+        }
+    }
+}
+
+private struct IdleJobsView: View {
+    let coordinator: CoordinatorSource
+    @Environment(\.dismiss) private var dismiss
+    @State private var schedule = IdleSchedule()
+    @State private var entries: [Entry] = []
+    @State private var report: IdleJobReport?
+    @State private var login: String?
+    @State private var error: String?
+    @State private var saving = false
+    @State private var confirming = false
+
+    private struct Entry: Identifiable {
+        let id = UUID()
+        var job: IdleWorkflow
+        var inputs: String
+
+        init(_ job: IdleWorkflow) throws {
+            self.job = job
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            inputs = String(decoding: try encoder.encode(job.inputs), as: UTF8.self)
+        }
+
+        func workflow() throws -> IdleWorkflow {
+            var value = job
+            do { value.inputs = try JSONDecoder().decode([String: String].self, from: Data(inputs.utf8)) }
+            catch { throw HostSettingsError("Enter inputs for \(job.file) as a JSON object with string values.") }
+            return value
+        }
+    }
+
+    private var repositories: [GitHubRepository] {
+        guard let github = coordinator.github else { return [] }
+        return github.environmentRepositories(in: .privateRunners) + github.environmentRepositories(in: .publicRunners)
+    }
+
+    var body: some View {
+        Form {
+            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if let report {
+                Section("Idle Jobs") {
+                    Toggle("Run workflows when all runners are quiet", isOn: $schedule.enabled)
+                    Stepper("Start at \(schedule.startHour):00 JST", value: $schedule.startHour, in: 0...23)
+                    Stepper("Stop submitting at \(schedule.endHour):00 JST", value: $schedule.endHour, in: 0...24)
+                    TextField("Quiet period (minutes)", value: $schedule.quietMinutes, format: .number)
+                    LabeledContent("Status", value: report.status)
+                    if let last = report.state.last, let id = last.runID {
+                        LabeledContent("Last run", value: "\(last.workflow.file) #\(id) · \(report.state.result ?? "unknown")")
+                    }
+                    if let active = report.state.active {
+                        LabeledContent("Current workflow", value: active.workflow.file)
+                        Button("Clear Dispatch…", role: .destructive) { confirming = true }
+                            .confirmationDialog("Have you verified that this run is no longer active on GitHub?", isPresented: $confirming) {
+                                Button("Clear Dispatch and Save", role: .destructive) { save(acknowledge: active.id) }
+                            }
+                    }
+                    Button("Refresh Status") { Task { await read() } }
+                }
+                ForEach($entries) { $entry in
+                    Section("Workflow") {
+                        Picker("Repository", selection: $entry.job.repository) {
+                            ForEach(repositories) { repo in Text(repo.fullName).tag(repo.id) }
+                            if !repositories.contains(where: { $0.id == entry.job.repository }) {
+                                Text("Unavailable (\(entry.job.repository))").tag(entry.job.repository)
+                            }
+                        }
+                        TextField("Workflow file", text: $entry.job.file, prompt: Text("checks.yml"))
+                        TextField("Git ref", text: $entry.job.ref)
+                        TextField("Inputs (JSON)", text: $entry.inputs, axis: .vertical)
+                        Button("Remove Workflow", role: .destructive) {
+                            let id = entry.id
+                            entries.removeAll { $0.id == id }
+                        }
+                    }
+                }
+                Section {
+                    Button("Add Workflow") {
+                        guard let repo = repositories.first else { return }
+                        do { entries.append(try Entry(.init(repository: repo.id, file: "", ref: "main", inputs: [:]))) }
+                        catch { self.error = error.localizedDescription }
+                    }
+                    .disabled(repositories.isEmpty)
+                } footer: {
+                    Text("The coordinator runs one workflow at a time in list order. Inputs are stored in plain text. Keep secrets in GitHub.")
+                }
+            } else if error == nil { ProgressView() }
+        }
+        .formStyle(.grouped)
+        .frame(width: 540, height: 560)
+        .disabled(saving)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+            ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(saving || report == nil) }
+        }
+        .task { await read() }
+    }
+
+    private func request(_ edit: IdleJobEdit?) async throws -> IdleJobReport {
+        switch coordinator {
+        case .local(let settings): return try settings.github.idleJobs(edit)
+        case .remote(let hosts, let host):
+            guard case .github(let response) = try await hosts.clientReply(.github(.idleJobs(edit)), from: host),
+                  let current = response.idleJobs else { throw HostLinkError.unexpectedReply }
+            return current
+        }
+    }
+
+    private func read() async {
+        do {
+            let current = try await request(nil)
+            if report == nil {
+                login = coordinator.github?.accountLogin
+                schedule = current.state.schedule
+                entries = try schedule.workflows.map(Entry.init)
+            }
+            report = current
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func save(acknowledge: UUID? = nil) {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                guard let login else { throw GitHubError.notSignedIn }
+                schedule.workflows = try entries.map { try $0.workflow() }
+                _ = try await request(IdleJobEdit(login: login, schedule: schedule, acknowledge: acknowledge))
+                dismiss()
+            } catch { self.error = error.localizedDescription }
         }
     }
 }

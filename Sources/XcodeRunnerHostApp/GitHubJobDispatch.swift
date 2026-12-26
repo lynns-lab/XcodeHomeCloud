@@ -248,6 +248,17 @@ final class GitHubJobDispatch {
 
     private var waiting: [Waiting] = []
     var activeAssignmentCount: Int { active.count }
+
+    var hasJobDemand: Bool {
+        !active.isEmpty || intakes.values.contains { intake in
+            !intake.pending.isEmpty || (intake.assigned ?? 0) > 0 || (intake.statistics?.totalAvailableJobs ?? 0) > 0
+        }
+    }
+
+    func canOfferIdleWork(in repository: Int) -> Bool {
+        guard let intake = intakes[repository], intake.failure == nil, !intake.set.hasStaleRoutingLabels else { return false }
+        return available(for: repository) > 0
+    }
     /// Retirement already in progress no longer needs another offer from the worker slot.
     var assignedMacs: Set<UUID> { Set(active.compactMap { $0.value.removal == nil ? $0.key.mac : nil }) }
     func assignedSlots(on mac: UUID) -> Set<Int> {

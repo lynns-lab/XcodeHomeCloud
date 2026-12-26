@@ -488,7 +488,6 @@ struct GitHubClient: Sendable {
             let protected: Bool
             let commit: Commit
         }
-        struct Receipt: Decodable { let workflow_run_id: Int64 }
         let root = "repositories/\(grant.repository.id)"
         let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
         let repo: Repository = try await api(path: root, accessToken: accessToken, cachePolicy: fresh)
@@ -503,14 +502,22 @@ struct GitHubClient: Sendable {
         guard branch.name.utf8.elementsEqual(grant.branch.utf8), branch.protected else {
             throw HostSettingsError("Protect the default branch before authorizing this key.")
         }
-        let url = URL(string: "https://api.github.com/")!.appending(path: "\(root)/actions/workflows/\(grant.workflow)/dispatches")
+        let id = try await dispatchWorkflow(repository: grant.repository.id, file: grant.workflow, ref: grant.branch,
+                                            inputs: ["request_id": requestID.uuidString], accessToken: accessToken)
+        return AuthorizationRun(id: id, sha: branch.commit.sha)
+    }
+
+    func dispatchWorkflow(repository: Int, file: String, ref: String, inputs: [String: String], accessToken: String) async throws -> Int64 {
+        struct Receipt: Decodable { let workflow_run_id: Int64 }
+        let url = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/actions/workflows")
+            .appending(component: file).appending(path: "dispatches")
         var post = apiRequest(url: url, accessToken: accessToken)
         post.httpMethod = "POST"
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        post.httpBody = try JSONSerialization.data(withJSONObject: ["ref": grant.branch, "inputs": ["request_id": requestID.uuidString]])
+        post.httpBody = try JSONSerialization.data(withJSONObject: ["ref": ref, "inputs": inputs])
         let (data, _) = try await request(post)
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
-        return AuthorizationRun(id: receipt.workflow_run_id, sha: branch.commit.sha)
+        return receipt.workflow_run_id
     }
 
     func cancelAuthorization(_ run: AuthorizationRun, repository: Int, accessToken: String) async throws {
@@ -529,10 +536,17 @@ struct GitHubClient: Sendable {
     }
 
     func authorizationState(_ run: AuthorizationRun, repository: Int, accessToken: String) async throws -> String {
-        struct Run: Decodable { let status: String }
-        let state: Run = try await api(path: "repositories/\(repository)/actions/runs/\(run.id)", accessToken: accessToken,
-                                       cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
-        return state.status
+        try await workflowState(run.id, repository: repository, accessToken: accessToken).status
+    }
+
+    struct WorkflowState: Decodable {
+        let status: String
+        let conclusion: String?
+    }
+
+    func workflowState(_ id: Int64, repository: Int, accessToken: String) async throws -> WorkflowState {
+        try await api(path: "repositories/\(repository)/actions/runs/\(id)", accessToken: accessToken,
+                      cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
     }
 
     func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, owner: Int, runner: Int,

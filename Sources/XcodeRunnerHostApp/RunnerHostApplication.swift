@@ -791,6 +791,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var volumeMonitoring: Task<Void, Never>?
     private var jobListeners: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
+    private var idleJobs: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
     private var compilationCacheMaintenance: Task<Void, Never>?
     private var storageTask: (task: Task<Void, Never>, completion: AsyncStream<Void>)?
@@ -917,6 +918,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 githubMonitoring = Task {
                     await settings.github.restore()
+                    guard !Task.isCancelled else { return }
+                    idleJobs = Task {
+                        while !Task.isCancelled {
+                            await settings.github.checkIdleJobs()
+                            do { try await Task.sleep(for: .seconds(15)) } catch { break }
+                        }
+                    }
                     while !Task.isCancelled {
                         await settings.github.preparePackageAccess()
                         guard !Task.isCancelled else { break }
@@ -1112,6 +1120,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         volumeMonitoring?.cancel()
         jobListeners?.cancel()
         githubMonitoring?.cancel()
+        idleJobs?.cancel()
         remoteOperationMaintenance?.cancel()
         compilationCacheMaintenance?.cancel()
         storageTask?.task.cancel()
@@ -1154,6 +1163,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             await reporting?.value
             await simulatorMaintenance?.value
             await githubMonitoring?.value
+            await idleJobs?.value
             await remoteOperationMaintenance?.value
             await compilationCacheMaintenance?.value
             for slot in slots.values.flatMap(\.values) { await slot.task?.value }
