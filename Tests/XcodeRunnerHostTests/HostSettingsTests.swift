@@ -941,6 +941,49 @@ struct HostSettingsTests {
     }
 
     @available(macOS 27, *)
+    @Test func replacementReselectsTheFirstFinishedJobBeforeItsOriginalSlotRetires() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        defer { await closeAuditLogs(host) }
+        host.maximumVMCount = 2
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 2)
+        controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+        let first = PublicVMSlot(1, controls: controls)
+        let second = PublicVMSlot(2, controls: controls)
+        try await first.claim(7, name: "owner/App")
+        try await second.claim(7, name: "owner/App")
+        defer { first.release(); second.release() }
+        controls.replacement.begin()
+        defer { controls.replacement.end() }
+        let worker = Task {
+            for await selected in Observations({ controls.replacement.reservedSlot }) where selected == 1 {
+                try await controls.replacement.park(1)
+            }
+        }
+        defer { worker.cancel() }
+        let verification = Task {
+            try await VMDeployment.withReplacementGuest(in: host, controls: controls, coordinator: nil, memoryPressure: { 0 }) {
+                #expect(controls.replacement.reservedSlot == 1)
+                #expect(controls.activeSlots == [2])
+            }
+        }
+        defer { verification.cancel() }
+        try await waitForObservation { controls.replacement.reservedSlot == 2 }
+        first.release()
+        try await withTaskCancellationHandler {
+            try await verification.value
+        } onCancel: { verification.cancel() }
+        // Slot 2 still owns its running assignment and never acknowledged parking.
+        #expect(controls.activeSlots == [2])
+        controls.replacement.end()
+        worker.cancel()
+        _ = await worker.result
+    }
+
+    @available(macOS 27, *)
     @Test func replacementGuestScopesReselectAfterTheOperatorReducesTheVMCount() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1240,6 +1283,18 @@ struct HostSettingsTests {
             #expect(HostSettingsReport(settings).activeJobsForRestart == 0)
         }
         #endif
+        // A new public image uses a new sample session; edits captured from the old image must be refused.
+        sampler = RunnerMetricSampler()
+        settings.publicVM?.details?.hostSample = sampler.sample()
+        let current = try #require(settings.publicVM?.target)
+        #expect(current != target)
+        let previousReceipt = controls.receipt
+        await #expect(throws: HostSettingsError.self) {
+            try await settings.changeVM(.saveStorage(directory: root.appending(path: "Other").path), target: target)
+        }
+        #expect(controls.receipt == previousReceipt)
+        try await settings.changeVM(.setPaused(false), target: current)
+
         try await settings.pool.configureHosted(.init(vmCount: 0))
         #expect(controls.vmCount == 1)
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }

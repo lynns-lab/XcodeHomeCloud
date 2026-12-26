@@ -56,7 +56,9 @@ final class PublicRunnerControls {
     }
     func slotForImageReplacement(upTo capacity: Int) -> Int {
         let count = max(1, min(replacementSlotCapacity, capacity))
-        return (1...count).first { !activeSlots.contains($0) } ?? count
+        let retained = replacement.reservedSlot.flatMap { $0 <= count ? $0 : nil }
+        if let retained, !activeSlots.contains(retained) { return retained }
+        return (1...count).first { !activeSlots.contains($0) } ?? retained ?? count
     }
     var vmPauseFile: URL { installation.hostRoot.appending(path: "public-vm-paused") }
     func attach(to settings: HostSettingsModel, count: Int) {
@@ -467,21 +469,6 @@ extension VMImage {
             settings.vmControls = controls
             settings.vmError = nil
         }
-        let replacement = Task {
-            guard let settings, let deployment else { return }
-            await VMDeployment.watchForReplacement(settings, deployment: deployment, coordinator: coordinator, controls: controls) { prepared in
-                storage = prepared.storage
-                image = prepared.image
-                controls.storage = prepared.storage
-            }
-        }
-        defer {
-            replacement.cancel()
-            settings?.maximumVMCount = 0
-            settings?.vmControls = nil
-            settings?.publicVM = nil
-        }
-
         var sampler = RunnerMetricSampler()
         var history = RunnerMetricHistory()
         history.append(sampler.sample())
@@ -510,36 +497,63 @@ extension VMImage {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        @MainActor func report() -> PublicRunnerStatus? {
+            guard let sample = history.samples.last else { return nil }
+            let usage = volumeSample?.folder == storage.directory ? volumeSample : nil
+            let disk = usage?.disk?.recent
+            let reports = slots.compactMap(\.report)
+            let states = reports.map(\.state)
+            let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory, .waitingForSlot]
+            let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
+                ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
+            let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
+                let active = slots.filter { $0.number <= controls.vmCount }
+                return .init(id: repository.id, fullName: repository.fullName,
+                             error: controls.plan?.errors[repository.id],
+                             readyCount: active.filter { $0.isReady(for: repository.id) }.count)
+            } : nil
+            let details = PublicRunnerStatus.Details(
+                cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
+                volumeUUID: disk?.volumeUUID,
+                guest: reports.compactMap(\.guest).first, hostSample: sample,
+                isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
+                vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
+            )
+            let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
+            return .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
+                         repository: repositoryID == nil ? PublicRunnerStatus.poolTitle(repositories ?? []) : name,
+                         state: controls.reportedState(current), details: details)
+        }
+        let replacement = Task {
+            guard let settings, let deployment else { return }
+            await VMDeployment.watchForReplacement(settings, deployment: deployment, coordinator: coordinator, controls: controls) { prepared in
+                storage = prepared.storage
+                image = prepared.image
+                controls.storage = prepared.storage
+                settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
+                // Public image edits use this sample session. A new generation invalidates old edits.
+                sampler = RunnerMetricSampler()
+                history.append(sampler.sample())
+                controls.memoryPressure = history.samples.last?.memory?.pressure
+                volumeSample = nil
+                settings.publicVM = report()
+            }
+        }
+        defer {
+            replacement.cancel()
+            settings?.maximumVMCount = 0
+            settings?.vmControls = nil
+            settings?.publicVM = nil
+        }
+
         let updates = Task {
             var delivered: RunnerMetricSample.SampleClock?
-            while !Task.isCancelled, let sample = history.samples.last {
-                let usage = volumeSample?.folder == storage.directory ? volumeSample : nil
-                let disk = usage?.disk?.recent
-                let reports = slots.compactMap(\.report)
-                let states = reports.map(\.state)
-                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory, .waitingForSlot]
-                let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
-                    ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
-                let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
-                    let active = slots.filter { $0.number <= controls.vmCount }
-                    return .init(id: repository.id, fullName: repository.fullName,
-                                 error: controls.plan?.errors[repository.id],
-                                 readyCount: active.filter { $0.isReady(for: repository.id) }.count)
-                } : nil
-                let details = PublicRunnerStatus.Details(
-                    cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
-                    volumeUUID: disk?.volumeUUID,
-                    guest: reports.compactMap(\.guest).first, hostSample: sample,
-                    isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
-                )
-                let reported = controls.reportedState(current)
+            while !Task.isCancelled {
+                guard let status = report(), let details = status.details else { return }
+                let reported = status.state
                 do {
                     if let settings {
-                        let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
-                        settings.publicVM = .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
-                                                  repository: repositoryID == nil ? PublicRunnerStatus.poolTitle(repositories ?? []) : name,
-                                                  state: reported, details: details)
+                        settings.publicVM = status
                         try await Task.sleep(for: PairedMacs.settingsInterval)
                         continue
                     }
@@ -549,7 +563,7 @@ extension VMImage {
                     ))
                     guard case .publicRunnerPlan(let plan, let change) = reply else { throw HostLinkError.unexpectedReply }
                     controls.update(plan)
-                    delivered = sample.clock
+                    delivered = details.hostSample.clock
                     if let change {
                         let repeated = controls.receipt?.id == change.id
                         await controls.apply(change)

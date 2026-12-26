@@ -399,16 +399,17 @@ extension VMDeployment {
             try Task.checkCancellation()
             guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
             let capacity = try replacementSlotCapacity(in: settings, controls: controls)
-            let retained = controls.replacement.reservedSlot.flatMap { $0 <= capacity ? $0 : nil }
-            let number = retained ?? controls.slotForImageReplacement(upTo: capacity)
+            let number = controls.slotForImageReplacement(upTo: capacity)
             controls.replacement.reserve(number)
             try await controls.replacement.waitForParkedSlot {
-                settings.management.coordinator == coordinator && !controls.incompatibleCoordinator && number <= controls.replacementSlotCapacity
+                settings.management.coordinator == coordinator && !controls.incompatibleCoordinator &&
+                    number <= controls.replacementSlotCapacity && number == controls.slotForImageReplacement(upTo: capacity)
             }
             let outcome = try await withGuestCapacity(in: settings, number: number,
                                                       acceptsSlot: {
                                                           guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
-                                                          return number <= (try replacementSlotCapacity(in: settings, controls: controls))
+                                                          let capacity = try replacementSlotCapacity(in: settings, controls: controls)
+                                                          return number <= capacity && number == controls.slotForImageReplacement(upTo: capacity)
                                                       },
                                                       memoryPressure: memoryPressure, operation: operation)
             if outcome == .performed { return }

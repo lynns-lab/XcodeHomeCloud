@@ -615,8 +615,10 @@ public struct HostExecutionPool: Sendable {
         let job = try await withCoordinator { () throws -> FileHandle? in
             let configuration = try configurationForVMMaintenance()
             if let jobs = try sharedVMJobs(configuration) {
-                let native = try inspectSlots(in: entryNames()).activeJobCount
-                guard native + jobs.count < configuration.maximumConcurrentJobs else { return nil }
+                let entries = try entryNames()
+                let native = try inspectSlots(in: entries).activeJobCount
+                let waiting = try inspectWaiters(in: entries, removingAbandoned: true).count
+                guard native + jobs.count + waiting < configuration.maximumConcurrentJobs else { return nil }
             }
             let job = try Self.open(directory.appending(path: "vm-job-\(number).lock"))
             guard try Self.tryLock(job) else { return nil }

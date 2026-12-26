@@ -105,6 +105,31 @@ struct HostExecutionPoolTests {
         #expect(try pool.configuration()?.vmCount == 0)
     }
 
+    @Test func imageVerificationLeavesSharedCapacityForAlreadyQueuedSimulatorJobs() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 0, shareSimulatorSlots: true))
+        var verification = try await pool.reserveVMForMaintenance(1)
+        #expect(verification != nil)
+        let waiting = try await pool.enqueue(requestedAt: .now)
+        #expect(try await pool.reserve(waiting) == nil)
+        verification = nil
+        // A second physical guest must not take the free capacity before this existing request can poll.
+        #expect(try await pool.reserveVMForMaintenance(1) == nil)
+        let native = try #require(try await pool.reserve(waiting))
+        try await native.withDescriptor { _ in
+            let competing = try await pool.reserveVMForMaintenance(1)
+            #expect(competing == nil)
+        }
+        // An eligible waiter uses only its share; it does not disable spare maintenance capacity.
+        try await pool.configure(maximumConcurrentJobs: 3)
+        let next = try await pool.enqueue(requestedAt: .now)
+        defer { withExtendedLifetime(next) {} }
+        let spare = try await pool.reserveVMForMaintenance(1)
+        #expect(spare != nil)
+    }
+
     @Test func imageVerificationRefusesDisabledSharingAndObservesLiveLimitChanges() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
