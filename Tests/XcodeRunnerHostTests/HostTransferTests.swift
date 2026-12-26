@@ -55,6 +55,37 @@ struct HostTransferTests {
         #expect(try installation.updatePauseID() == nil)
     }
 
+    @Test(arguments: [false, true])
+    func expiredHostedWorkUsesFreshUpdateAwareAdmission(workflow: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let base = HostExecutionPool(directory: installation.poolDirectory)
+        try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let marker = RunnerIntake(hostRoot: installation.hostRoot).updatePauseRecord
+        try Data(UUID().uuidString.utf8).write(to: marker)
+        let host = (poolDirectory: installation.poolDirectory, hostRoot: installation.hostRoot, isWorkflow: workflow)
+        let token = try await RunnerWorkload.macOS.pool(in: base).withSlotDescriptor { descriptor in
+            try await HostExecutionPool.withGitHubJob(slot: descriptor) { token in
+                let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=iOS Simulator"])
+                var continuation = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))
+                try options.configureExecutionPools(of: &continuation, host: host, environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
+                let pool = try #require(continuation.executionPool)
+                let slot = try #require(try await pool.reserveAvailableSlot())
+                try await slot.withDescriptor { _ in }
+                return token
+            }
+        }
+        let options = try BuildOptions.parse(["--local", "--scheme", "Fixture", "--destination", "platform=macOS"])
+        var fresh = XcodeRunner(executableURL: URL(filePath: "/usr/bin/true"))
+        try options.configureExecutionPools(of: &fresh, host: host, environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
+        let selected = try #require(fresh.executionPool)
+        #expect(try await selected.reserveAvailableSlot() == nil)
+        try FileManager.default.removeItem(at: marker)
+        let slot = try #require(try await selected.reserveAvailableSlot())
+        try await slot.withDescriptor { _ in }
+    }
+
     @Test(arguments: Route.allCases)
     func cancellationWaitsForReceiverRecovery(_ route: Route) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

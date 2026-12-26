@@ -1,5 +1,4 @@
 import ArgumentParser
-import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -125,17 +124,7 @@ extension Host {
                 .workloadForGitHubJob(job) != nil {
                 throw ValidationError(message)
             }
-            if let path = environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {
-                let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-                if descriptor < 0 {
-                    if errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                } else {
-                    defer { close(descriptor) }
-                    var query = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
-                    guard fcntl(descriptor, F_GETLK, &query) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                    if query.l_type != F_UNLCK { throw ValidationError(message) }
-                }
-            }
+            if try HostInstallation.hostedOperationLease(environment: environment) != nil { throw ValidationError(message) }
         }
     }
 }

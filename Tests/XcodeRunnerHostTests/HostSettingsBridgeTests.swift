@@ -235,9 +235,10 @@ struct HostSettingsBridgeTests {
         #expect(try settings.isUpdatingHost())
         try settings.management.prepareLocalSubmission()
         let operatorID = CoordinatorSource.local(settings).submitterID
-        if case .refused(let reason) = settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) {
-            #expect(reason.contains("updated"))
-        } else { Issue.record("A new distribution request was admitted during handoff") }
+        try await settings.keyJobs.reply(UUID(), request: .distribution(.list), client: operatorID, on: settings) { response in
+            if case .refused(let reason) = response { #expect(reason.contains("updated")) }
+            else { Issue.record("A new distribution request was admitted during handoff") }
+        }
         do {
             _ = try await settings.distribution.answer(.upload(UUID(), .standard), from: operatorID, settings: settings)
             Issue.record("A local upload was admitted during handoff")

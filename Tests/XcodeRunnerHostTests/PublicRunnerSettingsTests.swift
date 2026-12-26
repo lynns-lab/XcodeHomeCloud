@@ -64,6 +64,8 @@ extension HostPairingTests {
         host.hostState = .running
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 0))
         let mac = try await pair(host.managedMacs, with: worker.management)
+        try await waitForObservation { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
         let state = try #require(host.managedMacs.settings(of: mac.id))
         var sampler = RunnerMetricSampler()
         var details = PublicRunnerStatus.Details(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,

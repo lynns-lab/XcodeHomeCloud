@@ -565,10 +565,10 @@ final class HostManagement {
                         try await reply(self.accessReply(request, from: pairing))
                     case .keyRequest(let id, let request):
                         guard role == .client, let settings = await self.settings else { return try await reply(.refused("Pair this Mac with the coordinator first.")) }
-                        try await reply(settings.keyJobs.reply(id, request: request, client: pairing.id, on: settings))
+                        try await settings.keyJobs.reply(id, request: request, client: pairing.id, on: settings, send: reply)
                     case .cancelPreparation(let id):
                         guard role == .client, let settings = await self.settings else { return try await reply(.refused("Pair this Mac with the coordinator first.")) }
-                        try await reply(settings.keyJobs.cancelPreparation(id, client: pairing.id, on: settings))
+                        try await settings.keyJobs.cancelPreparation(id, client: pairing.id, on: settings, send: reply)
                     case .cancelKeyJob(let id):
                         guard role == .client, let settings = await self.settings else { return try await reply(.refused("Pair this Mac with the coordinator first.")) }
                         do {
@@ -817,7 +817,9 @@ final class HostManagement {
         decide(request.id, .failure(PairingRefusal("\(name) did not allow the pairing.")))
     }
 
-    var outboundSubmissionsForUpdate: Int { clientPairing?.clientJobs.activeJobs.count ?? 0 }
+    var outboundSubmissionsForUpdate: Int {
+        (clientPairing?.clientJobs.activeJobs.count ?? 0) + (clientPairing?.outgoingActionsForUpdate ?? 0)
+    }
 
     var stopManagementConsequence: String {
         let pairing = "This Mac will become a coordinator. Its current coordinator won’t be able to reconnect until you pair the Macs again."

@@ -40,6 +40,8 @@ Both the running and candidate app must support this update API, use the same pa
 
 The manual installer and `host update` share `host-update-install.lock`. A concurrent installer fails before stopping the service or replacing the app. Administrative automation that already holds this lock can pass its open descriptor with `XCODE_RUNNER_HOST_INSTALL_LOCK_FD` and inherit that descriptor into the installer process; the installer checks that it refers to this host’s lock. Staging and signature-only verification do not acquire this lock. Staging does not initialize or change the storage selection.
 
+Requests sent from this Mac's window also finish before replacement, including signing, archive preparation and uploads that do not create a local run. A coordinator retains a completed authorization reply until its transport send succeeds; a failed send keeps the result available within the existing 15-minute retry window. Disconnected clients cannot keep a completed reply pending beyond that window. New commands without a live GitHub reservation, submitted-operation lease or inherited reserved slot use fresh admission, so stale hosted environment values cannot bypass the update pause.
+
 ## Service status JSON
 
 `host status` and `host status --mac NAME` report the target’s fields at the top level, including `.runners`, `.runnerSlots` and `.activeStorageDirectory`. Check `.status` and `.readAt` on a managed runner because an offline Mac may have a cached report. Missing `.runners` means the count is unknown. An empty array means the Mac reported no services. Scripts that support older clients can read `(.settings // .)` in jq.

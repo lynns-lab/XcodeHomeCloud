@@ -555,8 +555,9 @@ final class PairedMacs: MacList {
     private(set) var isPairing = false
     private var activePairingRemovals = 0
     var pairingWorkForUpdate: Int { (isPairing ? 1 : 0) + activePairingRemovals }
-    private var settingRequests = 0
-    var configurationWorkForUpdate: Int { settingRequests + settings.values.reduce(0) { $0 + $1.pendingConfigurationCount } }
+    private var outgoingActions: Set<UUID> = []
+    var outgoingActionsForUpdate: Int { outgoingActions.count }
+    var configurationWorkForUpdate: Int { outgoingActions.count + settings.values.reduce(0) { $0 + $1.pendingConfigurationCount } }
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
@@ -1811,31 +1812,54 @@ final class PairedMacs: MacList {
         _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout
     ) async throws -> HostLinkReply {
         if let mismatch = advertisedMismatches[mac.id] { throw HostLinkError.incompatible(mismatch) }
+        if request.requiresReplyBeforeHostUpdate {
+            let id: UUID
+            switch request {
+            case .keyRequest(let request, _), .cancelPreparation(let request): id = request
+            default: id = UUID()
+            }
+            return try await withOutgoingAction(id) {
+                try await HostLink.send(request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
+                                        timeout: timeout)
+            }
+        }
         return try await HostLink.send(
             request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
             timeout: timeout
         )
     }
 
+    private func withOutgoingAction<Result: Sendable>(_ id: UUID, operation: @MainActor () async throws -> Result) async throws -> Result {
+        let owns = !outgoingActions.contains(id)
+        if owns {
+            try (managingHost ?? clientJobs.localService?.settings)?.requireConfigurationAdmission()
+            outgoingActions.insert(id)
+        }
+        defer { if owns { outgoingActions.remove(id) } }
+        return try await operation()
+    }
+
     func keyReply(_ action: KeyRequest, on host: PairedMac) async throws -> HostLinkReply {
         let id = UUID()
-        try Task.checkCancellation()
-        // Obtain the receipt even if Cancel is pressed while the request is in flight.
-        var result = try await Task { try await clientReply(.keyRequest(id, action), from: host) }.value
-        do {
-            while case .pendingKeyRequest(let pending) = result {
-                guard id == pending else { throw HostLinkError.unexpectedReply }
-                try await Task.sleep(for: .seconds(1))
-                result = try await clientReply(.keyRequest(id, nil), from: host)
-            }
-            return result
-        } catch where Task.isCancelled {
-            switch action {
-            case .distribution(.prepare), .distribution(.start):
-                let reply = try await Task { try await clientReply(.cancelPreparation(id), from: host) }.value
-                if case .distribution = reply { return reply }
-                throw CancellationError()
-            default: throw error
+        return try await withOutgoingAction(id) {
+            try Task.checkCancellation()
+            // Obtain the receipt even if Cancel is pressed while the request is in flight.
+            var result = try await Task { try await clientReply(.keyRequest(id, action), from: host) }.value
+            do {
+                while case .pendingKeyRequest(let pending) = result {
+                    guard id == pending else { throw HostLinkError.unexpectedReply }
+                    try await HostLink.clock.sleep(for: .seconds(1))
+                    result = try await clientReply(.keyRequest(id, nil), from: host)
+                }
+                return result
+            } catch where Task.isCancelled {
+                switch action {
+                case .distribution(.prepare), .distribution(.start):
+                    let reply = try await Task { try await clientReply(.cancelPreparation(id), from: host) }.value
+                    if case .distribution = reply { return reply }
+                    throw CancellationError()
+                default: throw error
+                }
             }
         }
     }
@@ -1895,11 +1919,6 @@ final class PairedMacs: MacList {
                 try await requestSettings(request, from: mac, at: endpoint)
             }
         }
-        if request.isChange {
-            try managingHost?.requireConfigurationAdmission()
-            settingRequests += 1
-        }
-        defer { if request.isChange { settingRequests -= 1 } }
         do {
             guard let endpoint = endpoint ?? endpoints[mac.id] else { throw notFound(mac) }
             let command: HostLinkRequest = managingHost != nil && request.isChange
@@ -2226,6 +2245,16 @@ private extension HostLinkReply {
 }
 
 extension HostLinkRequest {
+    fileprivate var requiresReplyBeforeHostUpdate: Bool {
+        if requiresAdmin { return true }
+        switch self {
+        case .keyRequest, .cancelPreparation, .cancelKeyJob, .access(.set), .applySettings: return true
+        case .distribution(let request):
+            switch request { case .list, .output: return false; default: return true }
+        default: return false
+        }
+    }
+
     /// How long a paired Mac has to answer the request. A Mac answers a read at once, and a change once it applied
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
