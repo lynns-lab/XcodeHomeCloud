@@ -294,6 +294,8 @@ final class GitHubJobDispatch {
             guard let current = try await intake.set.currentStatistics() else { throw GitHubError.invalidResponse }
             guard intakes[intake.repository] === intake, !intake.processingMessage, intake.lastPoll == poll else { continue }
             if current.totalAssignedJobs == 0 && current.totalAvailableJobs == 0 && (current.totalAcquiredJobs ?? 0) == 0 {
+                intake.statistics = current
+                intake.offers.removeAll()
                 intake.acquired.removeAll()
             }
         }
@@ -579,7 +581,7 @@ final class GitHubJobDispatch {
     }
 
     func receive(_ events: [GitHubRunnerScaleSet.Offer], statistics: GitHubRunnerScaleSet.Statistics,
-                 pollID: UUID?, in intake: Intake) throws {
+                 pollID: UUID?, in intake: Intake, acquired: [Int64] = []) throws {
         let runs = active.values.filter { $0.repository == intake.repository }
         let now = self.now()
         // Message bodies can be truncated or repeated. Use their identities only for priority and tracking.
@@ -636,6 +638,8 @@ final class GitHubJobDispatch {
             }
         }
         intake.statistics = statistics
+        // The message statistics predate the acquisition of offers in this message.
+        intake.acquiredRequests(acquired)
         intake.lastPoll = pollID
         reconcileDemand(in: intake, pollID: pollID)
     }

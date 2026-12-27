@@ -577,7 +577,8 @@ struct HostControl: AsyncParsableCommand {
                 }
                 let id = acknowledge.flatMap(UUID.init(uuidString:))
                 if acknowledge != nil && id == nil { throw ValidationError("Specify the active dispatch UUID.") }
-                let edit = IdleJobEdit(login: login, schedule: schedule, acknowledge: id)
+                let edit = IdleJobEdit(login: login, schedule: schedule, acknowledge: id,
+                                       original: apply == nil ? nil : current.state.schedule)
                 guard let updated = try await HostControl.github(.idleJobs(edit), on: destination).idleJobs else {
                     throw HostControl.unexpectedAnswer
                 }

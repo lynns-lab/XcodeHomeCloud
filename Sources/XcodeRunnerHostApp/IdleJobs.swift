@@ -62,6 +62,7 @@ struct IdleJobEdit: Codable, Sendable {
     let login: String
     let schedule: IdleSchedule?
     var acknowledge: UUID?
+    var original: IdleSchedule?
 }
 
 struct IdleJobReport: Codable, Equatable, Sendable {
@@ -100,6 +101,7 @@ struct IdleJobReport: Codable, Equatable, Sendable {
 
 extension RunnerMacStatus {
     func hasIdleJobConflict(native: Int = 0, guests: Set<Int> = []) -> Bool {
+        if slots.hasClientWork == true { return true }
         if !isDedicatedVM {
             guard slots.admissionReadError == nil, let active = slots.active, let waiting = slots.waiting,
                   active <= native, waiting == 0 else { return true }
@@ -121,7 +123,7 @@ extension HostSettingsModel {
     var hasClientWork: Bool {
         let report = activeRuns
         return !report.runs.isEmpty || report.distributions?.isEmpty == false ||
-            operations.activeOperations > 0 || operations.activeForwardings > 0 || operations.activeCleanup > 0 ||
+            operations.hasPendingSubmissions || operations.activeOperations > 0 || operations.activeForwardings > 0 || operations.activeCleanup > 0 ||
             management.outboundSubmissionsForUpdate > 0 || !runsFromCoordinator.isEmpty ||
             distribution.activeRequestCount > 0 || archivesFromCoordinator > 0 || distribution.preparingArchiveCount() > 0 ||
             keyJobs.activeCount > 0 || keyJobs.pendingRequestCount > 0

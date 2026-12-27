@@ -130,6 +130,7 @@ private struct IdleJobsView: View {
     let coordinator: CoordinatorSource
     @Environment(\.dismiss) private var dismiss
     @State private var schedule = IdleSchedule()
+    @State private var original: IdleSchedule?
     @State private var entries: [Entry] = []
     @State private var report: IdleJobReport?
     @State private var login: String?
@@ -244,6 +245,7 @@ private struct IdleJobsView: View {
             let current = try await request(nil)
             if report == nil {
                 login = coordinator.github?.accountLogin
+                original = current.state.schedule
                 schedule = current.state.schedule
                 entries = try schedule.workflows.map(Entry.init)
             }
@@ -263,7 +265,7 @@ private struct IdleJobsView: View {
                     error = nil
                 } else {
                     schedule.workflows = try entries.map { try $0.workflow() }
-                    _ = try await request(IdleJobEdit(login: login, schedule: schedule))
+                    _ = try await request(IdleJobEdit(login: login, schedule: schedule, original: original))
                     dismiss()
                 }
             } catch { self.error = error.localizedDescription }

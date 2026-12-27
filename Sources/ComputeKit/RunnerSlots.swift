@@ -47,7 +47,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case status = "state"
-        case available, limit, active, waiting, reason, workloads, sharedSimulatorLimit, lastAdmission, admissionReadError
+        case available, limit, active, waiting, reason, workloads, sharedSimulatorLimit, lastAdmission, admissionReadError, hasClientWork
     }
 
     public struct Workload: Codable, Equatable, Sendable, Identifiable {
@@ -195,6 +195,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public let waiting: Int?
     package var lastAdmission: Date?
     package var admissionReadError: String?
+    package var hasClientWork: Bool?
     package var occupiedSlots: Int? {
         let shared = workloads?.first(where: { $0.id == RunnerWorkload.simulator.rawValue })?.sharedVMJobs ?? 0
         return active.map { $0 + shared }

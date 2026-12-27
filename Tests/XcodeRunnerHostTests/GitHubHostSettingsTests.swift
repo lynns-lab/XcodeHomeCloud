@@ -415,8 +415,7 @@ struct GitHubHostSettingsTests {
                                category: "dispatch", event: "dispatch.jobStarted", outcome: "running", details: ["githubRunID": "200"]))
         let offered = #"[{"messageType":"JobAvailable","runnerRequestId":90,"workflowRunId":200}]"#
         try github.dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(offered.utf8)),
-                                    statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake)
-        intake.acquiredRequests([90])
+                                    statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake, acquired: [90])
         #expect(!github.dispatch.hasJobDemand(excluding: 200))
         #expect(github.dispatch.hasJobDemand())
         try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0, totalAcquiredJobs: 0),
@@ -444,6 +443,9 @@ struct GitHubHostSettingsTests {
         revised.workflows.reverse()
         let replacement = try github.idleJobs(.init(login: "owner", schedule: revised))
         #expect(replacement.state.active?.index == nil)
+        #expect(throws: HostSettingsError.self) {
+            _ = try github.idleJobs(.init(login: "owner", schedule: edit.schedule, original: edit.schedule))
+        }
         let cleared = try github.idleJobs(.init(login: "owner", schedule: nil, acknowledge: pending.id))
         #expect(cleared.state.schedule == revised)
         #expect(cleared.state.active == nil)

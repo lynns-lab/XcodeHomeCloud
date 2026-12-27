@@ -2160,6 +2160,9 @@ extension GitHubHostSettings {
         var state = configuration.idleJobs ?? IdleJobState()
         if let edit {
             guard let account, edit.login == account.login else { throw GitHubError.authenticationChanged }
+            if let original = edit.original, original != state.schedule {
+                throw HostSettingsError("Another administrator changed idle jobs. Reopen the schedule before saving.")
+            }
             let wasEnabled = state.schedule.enabled
             let schedule = edit.schedule ?? state.schedule
             if edit.schedule != nil { try schedule.validate() }

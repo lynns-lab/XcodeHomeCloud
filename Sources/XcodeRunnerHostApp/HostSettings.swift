@@ -1670,7 +1670,18 @@ final class HostSettingsModel {
     }
     private var capacityObservation = CapacityObservation.current
 
-    var runnerSlots: RunnerSlots { sampledSlots.forHost(self) }
+    private var lastAdmission: Date?
+    private var admissionReadError: String?
+
+    var runnerSlots: RunnerSlots { reportedSlots(sampledSlots) }
+
+    private func reportedSlots(_ sample: RunnerSlots) -> RunnerSlots {
+        var result = sample.forHost(self)
+        result.lastAdmission = lastAdmission
+        result.admissionReadError = admissionReadError
+        result.hasClientWork = hasClientWork ? true : nil
+        return result
+    }
 
     private func readRunnerStorageError() async -> String? {
         guard let storage = operations.storage else { return "Storage unavailable." }
@@ -1698,11 +1709,7 @@ final class HostSettingsModel {
                 }
                 // Policy and waiter publication may change after yield, before this actor resumes.
                 guard sample.generation == poolSampleGeneration else { continue }
-                var result = sample.slots.forHost(self)
-                do { result.lastAdmission = try await pool.latestAdmission() }
-                catch { result.admissionReadError = error.localizedDescription }
-                guard sample.generation == poolSampleGeneration else { continue }
-                return result
+                return reportedSlots(sample.slots)
             } catch {
                 if !Task.isCancelled {
                     let required = capacityObservation.minimum.map { $0.merging(minimum) } ?? minimum
@@ -1729,6 +1736,10 @@ final class HostSettingsModel {
                 async let pool = readPoolSnapshot(minimum: minimum.pool)
                 let storageSample = await storage
                 guard let poolSample = await pool else { break }
+                do {
+                    lastAdmission = try await self.pool.latestAdmission()
+                    admissionReadError = nil
+                } catch { admissionReadError = error.localizedDescription }
                 let sample = RunnerSlotMinimum(pool: poolSample, storage: storageSample)
                 if let minimum = capacityObservation.minimum, sample.hasReached(minimum),
                    poolAppliedSample?.generation == poolSampleGeneration { capacityObservation = .current }
