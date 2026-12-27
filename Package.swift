@@ -144,6 +144,7 @@ let package = Package(
             name: "XcodeRunnerHostTests",
             dependencies: [
                 .product(name: "CryptoExtras", package: "swift-crypto"),
+                .product(name: "Subprocess", package: "swift-subprocess"),
                 "CompilerCacheKit", "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
                 "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerCLI", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
                 "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",

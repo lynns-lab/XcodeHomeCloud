@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Subprocess
 import Testing
 import XcodeRunnerHostSupport
 @testable import XcodeRunnerKit
@@ -200,6 +201,31 @@ struct HostTransferTests {
         try Host.Update.requireIndependentCaller(environment: ["XCODE_RUNNER_GITHUB_JOB": token], installation: installation)
         try Host.Update.requireIndependentCaller(environment: [:], installation: installation)
         #expect(try installation.updatePauseID() == nil)
+    }
+
+    @Test func onlyTheWorkerInheritsTheSlotEvenAfterALaunchFailure() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let reservation = try #require(try await pool.reserveAvailableSlot())
+        try await reservation.withDescriptor { slot in
+            let file = FileHandle(fileDescriptor: slot, closeOnDealloc: false)
+            try file.write(contentsOf: Data("worker".utf8))
+            try file.seek(toOffset: 0)
+            let reader = Subprocess.Configuration(executable: .path("/bin/cat"), arguments: ["/dev/fd/\(slot)"])
+            let missing = Subprocess.Configuration(executable: .path(.init(root.appending(path: "missing").path)))
+            await #expect(throws: SubprocessError.self) {
+                _ = try await missing.run(inheritingSlot: slot, input: .none, output: .discarded, error: .discarded) { _ in }
+            }
+            #expect(fcntl(slot, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK))
+            let worker = try await reader.run(inheritingSlot: slot, input: .none, output: .string(limit: 16), error: .discarded) { _ in
+                #expect(fcntl(slot, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK))
+            }
+            #expect(worker.standardOutput == "worker")
+            let other = try await Subprocess.run(reader, output: .discarded)
+            #expect(!other.terminationStatus.isSuccess)
+        }
     }
 
     @Test func hostUpdateMustNotWaitForItsSubmittedOperationLease() throws {

@@ -78,7 +78,7 @@ extension ReleaseIdentity {
                 if image { args.append("--preserve-metadata=identifier") }
                 else { args += ["--options", "runtime", "--preserve-metadata=identifier,entitlements"] }
                 var options = PlatformOptions()
-                if let lease { options.inheritRemoteOperation(lease) }
+                if let lease { options.inheritHostDescriptors(lease) }
                 let result = try await Subprocess.run(.path("/usr/bin/codesign"), arguments: .init(args + [target.path]),
                     environment: .custom(["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]),
                     workingDirectory: .init(keychain.deletingLastPathComponent().path), platformOptions: options,
@@ -125,7 +125,7 @@ struct ReleaseSigner {
 
     private var options: PlatformOptions {
         var options = PlatformOptions()
-        options.inheritRemoteOperation(lease)
+        options.inheritHostDescriptors(lease)
         return options
     }
 

@@ -19,31 +19,57 @@ package struct ArchiveTools {
         self.lease = lease
     }
 
-    private func command(_ executable: String, _ arguments: [String], step: String, archiveStep: Bool = false,
-                         capture: Bool = false, inheriting descriptor: Int32? = nil, buildService: URL? = nil) async throws -> String {
-        if archiveStep { try Task.checkCancellation() }
+    private enum Command {
+        case archiveFiles
+        case build(slot: Int32, service: URL?)
+        case upload(key: Int32)
+        case standard
+
+        var isArchiveStep: Bool {
+            switch self {
+            case .archiveFiles, .build: true
+            case .upload, .standard: false
+            }
+        }
+    }
+
+    private func command(_ executable: String, _ arguments: [String], step: String, kind: Command = .standard,
+                         capture: Bool = false) async throws -> String {
+        if kind.isArchiveStep { try Task.checkCancellation() }
         let log = root.appending(path: "build.log")
-        let fd = open(log.path, (archiveStep ? O_RDWR : O_WRONLY) | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
+        let fd = open(log.path, (kind.isArchiveStep ? O_RDWR : O_WRONLY) | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
         environment = try HostExecutionContext(operationLease: lease).adding(to: environment)
         if let developer { environment["DEVELOPER_DIR"] = developer }
-        if let buildService { environment["SWBBUILDSERVICE_PATH"] = buildService.path(percentEncoded: false) }
         var platform = PlatformOptions()
-        platform.inheritRemoteOperation(lease, slot: descriptor)
-        if archiveStep {
+        let slot: Int32?
+        switch kind {
+        case .build(let descriptor, let service):
+            slot = descriptor
+            if let service { environment["SWBBUILDSERVICE_PATH"] = service.path(percentEncoded: false) }
+            platform.inheritHostDescriptors(lease)
+        case .upload(let key):
+            slot = nil
+            platform.inheritHostDescriptors(lease, key)
+        case .archiveFiles, .standard:
+            slot = nil
+            platform.inheritHostDescriptors(lease)
+        }
+        if kind.isArchiveStep {
             platform.createSession = true
             platform.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
         }
-        let process = try await Subprocess.run(.path(.init(executable)), arguments: .init(arguments),
+        let tool = Subprocess.Configuration(executable: .path(.init(executable)), arguments: .init(arguments),
             environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
-            workingDirectory: .init(root.path), platformOptions: platform,
+            workingDirectory: .init(root.path), platformOptions: platform)
+        let process = try await tool.run(inheritingSlot: slot, input: .none,
             output: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false),
-            error: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false))
+            error: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false)) { _ in }
         guard process.terminationStatus.isSuccess else {
             let message = "\(step) failed (\(process.terminationStatus)). Check the \(NSUserName()) account’s Xcode and signing settings."
-            guard archiveStep, !Task.isCancelled else { throw HostSettingsError(message) }
+            guard kind.isArchiveStep, !Task.isCancelled else { throw HostSettingsError(message) }
             var failure = ArchiveFailure(HostSettingsError(message))
             do {
                 failure.output = try Self.output(of: step, from: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
@@ -103,11 +129,11 @@ package struct ArchiveTools {
                          buildService: URL? = nil) async throws {
         let checkout = root.appending(path: "Source")
         try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
-        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout", archiveStep: true)
+        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout", kind: .archiveFiles)
         let args = try Self.buildArguments(job, source: checkout, root: root)
-        _ = try await command(xcodebuild, args, step: "Archive", archiveStep: true, inheriting: slot, buildService: buildService)
+        _ = try await command(xcodebuild, args, step: "Archive", kind: .build(slot: slot, service: buildService))
         try await verify(job, applications: archiveURL.appending(path: "Products/Applications"), signed: false)
-        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive", archiveStep: true)
+        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive", kind: .archiveFiles)
     }
 
     func verify(_ job: ArchiveJob, applications: URL, signed: Bool) async throws {
@@ -177,7 +203,7 @@ package struct ArchiveTools {
         try await willSend()
         _ = try await command("/usr/bin/xcrun", ["altool", "--upload-package", ipa.path,
             "--p8-file-path", "/dev/fd/\(key.fileDescriptor)", "--api-key", credentials.key,
-            "--api-issuer", credentials.issuer.uuidString.lowercased()], step: "Upload", inheriting: key.fileDescriptor)
+            "--api-issuer", credentials.issuer.uuidString.lowercased()], step: "Upload", kind: .upload(key: key.fileDescriptor))
     }
 
     static func authenticationFile(_ data: Data) throws -> FileHandle {

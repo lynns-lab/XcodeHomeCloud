@@ -677,7 +677,7 @@ final class RemoteOperations {
                     try Task.checkCancellation()
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: jobEnvironment,
-                        values: values, slot: slot?.reservation, lease: descriptor, runner: runner, processes: processes, reply: reply
+                        values: values, slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
@@ -873,7 +873,7 @@ final class RemoteOperations {
 
     @concurrent private nonisolated static func unpackCheckout(at checkout: URL, archive: URL, lease: Int32) async throws {
         var options = PlatformOptions()
-        options.inheritRemoteOperation(lease)
+        options.inheritHostDescriptors(lease)
         let unpacking = try await Subprocess.run(
             .path("/usr/bin/tar"),
             arguments: ["-xf", archive.path(percentEncoded: false), "-C", checkout.path(percentEncoded: false)],
@@ -969,7 +969,7 @@ final class RemoteOperations {
 
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String],
-        values: RepositoryValues?, slot: HostExecutionPool.Reservation?,
+        values: RepositoryValues?, slot: Int32?,
         lease: Int32, runner: String, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
@@ -989,14 +989,17 @@ final class RemoteOperations {
             var environment = environment
             if values != nil { environment["XCODE_RUNNER_REPOSITORY_INPUT"] = "1" }
             let input = try values.map { Array(try JSONEncoder().encode($0)) } ?? []
-            options.inheritRemoteOperation(lease, slot: try slot?.prepareForWorkerInheritance())
-            command = try await Subprocess.run(
-                .path(.init(tool.path(percentEncoded: false))), arguments: .init(arguments),
+            options.inheritHostDescriptors(lease)
+            let worker = Subprocess.Configuration(
+                executable: .path(.init(tool.path(percentEncoded: false))), arguments: .init(arguments),
                 environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map {
                     (Environment.Key(stringLiteral: $0.key), Optional($0.value))
                 })),
                 workingDirectory: .init(directory.path(percentEncoded: false)),
-                platformOptions: options, input: .array(input), output: .sequence, error: .combinedWithOutput
+                platformOptions: options
+            )
+            command = try await worker.run(
+                inheritingSlot: slot, input: .array(input), output: .sequence, error: .combinedWithOutput
             ) { execution in
                 await processes.watch(execution.processIdentifier.value)
                 try Task.checkCancellation()

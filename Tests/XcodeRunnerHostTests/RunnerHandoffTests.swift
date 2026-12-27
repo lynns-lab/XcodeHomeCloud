@@ -518,7 +518,8 @@ extension HostPairingTests {
         defer { stop.finish() }
         let run = Task {
             try await slot.run(withdrawn: { dispatch.plan([], for: host.management.hostID).withdrawn.contains(job.id) },
-                               worker: { false }, observed: { Issue.record("No worker has started") }) { _ in
+                               worker: { false }, observed: { Issue.record("No worker has started") }) { descriptor in
+                #expect(fcntl(descriptor, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK))
                 signal.yield()
                 for await _ in running {}
                 try Task.checkCancellation()
@@ -588,8 +589,8 @@ extension HostPairingTests {
         #expect(waiting.withLock { $0 })
         #expect(!runner.github.reservations.contains(folder.directory.url))
         #expect(NativeRunnerSlot.choices([folder], status: idle, failures: failures).isEmpty)
-        // Another process may still hold an inherited descriptor. A new job must be able to take the slot.
-        try await runner.pool.withSlot {}
+        let next = try #require(try await runner.pool.reserveAvailableSlot())
+        try await next.withDescriptor { _ in }
     }
 
     enum NativeRunnerExit: CaseIterable { case unused, ranJob, withdrawn, cancelled }
