@@ -707,9 +707,17 @@ enum HostLink {
         return Data(bytes as DispatchData)
     }
 
-    // A TLS close can return a short final buffer. Check its length before interpreting a header.
+    // A send or receive can finish as the task is cancelled. Starting the next one can
+    // ask Network to start the connection again during teardown.
+    private static func write(_ bytes: Data, on connection: NetworkConnection<TLS>) async throws {
+        try Task.checkCancellation()
+        try await connection.send(bytes)
+    }
+
     private static func read(_ count: Int, on connection: NetworkConnection<TLS>) async throws -> Data {
+        try Task.checkCancellation()
         let bytes = try await connection.receive(exactly: count).content
+        // A TLS close can return a short final buffer. Check its length before interpreting a header.
         guard bytes.count == count else { throw NWError.posix(.ECONNRESET) }
         return bytes
     }
@@ -732,7 +740,7 @@ enum HostLink {
             // The first send/receive starts TLS. The exporter is available once that completes.
             let hello = Data([1])
             switch local {
-            case .client: try await connection.send(hello)
+            case .client: try await write(hello, on: connection)
             case .server:
                 guard try await read(hello.count, on: connection) == hello else { throw HostLinkError.rejected }
             }
@@ -740,12 +748,12 @@ enum HostLink {
             let remote: Peer = local == .client ? .server : .client
             let input = local.proofInput(binding: binding, identity: identity)
             let proof = Data(HMAC<SHA256>.authenticationCode(for: input, using: key))
-            if local == .server { try await connection.send(proof) }
+            if local == .server { try await write(proof, on: connection) }
             let received = try await read(proof.count, on: connection)
             guard HMAC<SHA256>.isValidAuthenticationCode(
                 received, authenticating: remote.proofInput(binding: binding, identity: identity), using: key
             ) else { throw HostLinkError.rejected }
-            if local == .client { try await connection.send(proof) }
+            if local == .client { try await write(proof, on: connection) }
 
             let greetings = Messages<Greeting, Greeting>(connection: connection, limit: 128)
             let own = Greeting(version: version)
@@ -798,7 +806,7 @@ enum HostLink {
         func send(_ message: Outgoing, isChunk: Bool = false) async throws {
             let bytes = try HostLink.payload(message, binary: binaryChunks && isChunk, limit: limit)
             let header = withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { Data($0) }
-            try await connection.send(header + bytes)
+            try await write(header + bytes, on: connection)
         }
 
         func receive() async throws -> Incoming {

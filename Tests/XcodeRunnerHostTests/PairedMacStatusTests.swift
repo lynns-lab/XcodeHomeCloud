@@ -533,9 +533,9 @@ extension HostPairingTests {
         _ = NSApplication.shared
         ClientSplitViewController(model: opened).openRun(notification)
         await client.checkStatus(of: shown.id, at: endpoint)
-        try await waitUntil { opened.panes?.localRunner == original.id }
+        try await waitForObservation { opened.panes?.localRunner == original.id }
         #expect(opened.browser.selection == .submitted(.mac(notification)))
-        try await waitUntil { model.panes?.localRunner == original.id && model.browser.report != nil }
+        try await waitForObservation { model.panes?.localRunner == original.id && model.browser.report != nil }
         let panes = try #require(model.panes)
         #expect(panes.runner(original.id) === pane)
         #expect(panes.runner(sibling.id) !== pane && !panes.runner(sibling.id).canChooseFiles)
@@ -544,7 +544,7 @@ extension HostPairingTests {
         #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
         #expect(model.shownPane == .settings(.managedMac(original.id)))
         client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
-        try await waitUntil { model.browser.failure != nil }
+        try await waitForObservation { model.browser.failure != nil }
         #expect(model.browser.report != nil && !panes.mac.isOnline)
         #expect(pane.canSave && pane.connection == nil)
         runner.sampleResources()
@@ -557,18 +557,21 @@ extension HostPairingTests {
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
         client.browsingStateChanged(.ready)
         await client.checkStatus(of: shown.id, at: endpoint)
-        try await waitUntil { model.browser.failure == nil && panes.mac.isOnline }
+        try await waitForObservation { model.browser.failure == nil && panes.mac.isOnline }
         #expect(model.panes?.runner(original.id) === pane)
         #expect(!pane.hasEdits)
 
         await runner.management.stopManagement()
-        try await waitUntil { model.panes?.mac === pane }
+        try await waitForObservation { model.panes?.mac === pane }
         await host.managedMacs.remove(original.id)
         let replacement = try await pair(host.managedMacs, with: runner.management)
         #expect(replacement.id != original.id)
         #expect(!model.showingPairedHost)
         await client.refresh(shown.id)
-        try await waitUntil { model.panes?.localRunner == replacement.id }
+        try await waitForObservation {
+            model.panes?.localRunner == replacement.id && model.browser.report != nil &&
+                model.runnerSamples?.contains { $0.id == replacement.id } == true
+        }
         #expect(model.panes?.runner(replacement.id) === pane)
         #expect(model.panes?.runner(sibling.id) !== pane)
         #expect(model.shownPane == .settings(.managedMac(replacement.id)))
