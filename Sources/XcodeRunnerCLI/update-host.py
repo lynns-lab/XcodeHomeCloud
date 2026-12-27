@@ -486,7 +486,7 @@ def update(source, connection=None):
                             status = read_json([staged_tool, "host", "update", "--status"], timeout=45)
                             if not waiting_for_execution:
                                 pending = {name: count for name, count in status["pending"].items() if count}
-                                print("Waiting for existing work that needs execution: " + json.dumps(pending, sort_keys=True), flush=True)
+                                print("Waiting for existing work before pausing execution: " + json.dumps(pending, sort_keys=True), flush=True)
                                 waiting_for_execution = True
                             time.sleep(0.25)
                             continue
@@ -499,7 +499,7 @@ def update(source, connection=None):
                         except ExecutionDependency:
                             finish_update(staged_tool, update_id)
                             update_id = str(uuid.uuid4())
-                            # Local submissions need execution available in order to finish.
+                            # Keep execution available until the coordinator can try the handoff again.
                             time.sleep(0.25)
                     # The handoff lock prevents transfers in both the old and replacement service.
                     protected_fds = (install_lock.fileno(), hold.fileno())

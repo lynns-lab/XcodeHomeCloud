@@ -713,7 +713,11 @@ extension HostPairingTests {
         #expect(flock(handoff, LOCK_UN) == 0)
         let job = try await waiting
         #expect(dispatch.activeAssignmentCount == 1)
-        #expect(try await host.updateStatus().pending["githubAssignments"] == 1)
+        let update = try await host.updateStatus()
+        #expect(update.pending["githubAssignments"] == 1)
+        #expect(update.readiness == .waitingForExecution)
+        #expect(try host.pauseForUpdate(UUID()) == .waiting)
+        #expect(try host.installation.updatePauseID() == nil)
         #expect(job.repositoryID == 1 && job.runnerID == 9)
         try dispatch.restore(in: root)
         await dispatch.reconnect(mac.id, service: service)
@@ -1015,6 +1019,8 @@ extension HostPairingTests {
         defer { await slot.stopFinishRetry() }
         let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
         let job = try await dispatch.offer(first, pinned: nil) { _ in }
+        #expect(try host.pauseForUpdate(UUID()) == .waiting)
+        #expect(try host.installation.updatePauseID() == nil)
         let failure = "The guest Actions listener ended with status 4."
         var attempts = 0
         let usage = try #require(CompilationCacheUsage(hits: 1, cacheableTasks: 3))

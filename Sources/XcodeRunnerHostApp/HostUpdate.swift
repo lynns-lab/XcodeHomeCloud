@@ -69,13 +69,9 @@ extension HostSettingsModel {
         try github.restoreJobQueuesForUpdate()
         let operationRevision = operations.updateActivityRevision
         let cleanup = try await operations.pendingCleanupForUpdate(allowDeferred: operations.activeOperations != 0 || operations.activeCleanup != 0)
-        let publicID = try publicVMPairingForUpdate()
-        let localIDs: Set<UUID> = [publicID, management.hostID]
-        let assignedMacs = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
-        let remoteAssignments = assignedMacs.subtracting(localIDs)
-        let nativeAssignments = github.native.values.reduce(into: Set<UUID>()) { $0.formUnion($1.assignedMacs) }.subtracting(localIDs)
-        let remoteCapacity = remoteAssignments.isEmpty ? [] : await managedMacs.readRunnerSlotsForUpdate(native: nativeAssignments,
-            publicVM: github.dispatch.assignedMacs.subtracting(localIDs))
+        let assigned = try assignmentsForUpdate()
+        let remoteCapacity = assigned.remoteMacs.isEmpty ? [] : await managedMacs.readRunnerSlotsForUpdate(
+            native: assigned.native, publicVM: assigned.publicVM)
         let pools = try await pool.workloadStatusesForUpdate()
         let requestedStorage = try installation.withStorageLockIfAvailable {
             UpdateStorageSelection.selected(try installation.requestedStorageDirectory())
@@ -157,15 +153,15 @@ extension HostSettingsModel {
                 throw HostSettingsError("Public VM assignments on \(sample.name), slots \(blocked.sorted().map(String.init).joined(separator: ", ")), need reconciliation. Resume public VMs, select their repositories, enable their previous slots and make shared Simulator capacity available before updating the coordinator.")
             }
         }
-        let members = Set(managedMacs.macs.map(\.id)).union(localIDs)
-        let currentAssignments = github.native.values.reduce(into: github.dispatch.assignedMacs) { $0.formUnion($1.assignedMacs) }
-        if !currentAssignments.subtracting(members).isEmpty {
+        // The coordinator can assign or finish work while fetching remote capacity.
+        let current = try assignmentsForUpdate()
+        if !current.remoteMacs.isSubset(of: managedMacs.macs.map(\.id)) {
             if let error = managedMacs.pairingMessage ?? management.errorMessage {
                 throw HostSettingsError("Could not match outstanding GitHub assignments to paired Macs: \(error) Restore the pairings and reconcile their runner registrations before updating.")
             }
             throw HostSettingsError("GitHub assignments belong to removed pairings. Reconcile their runner registrations before updating.")
         }
-        let publicSlots = github.dispatch.assignedSlots(on: publicID)
+        let publicSlots = github.dispatch.assignedSlots(on: current.localVM)
         let reconcilingSlots = (vmControls?.activeGuestSlots ?? []).union(vmControls?.finishingSlots ?? [])
         let unreconciledSlots = publicSlots.subtracting(reconcilingSlots)
         if !unreconciledSlots.isEmpty, let reason = Self.publicVMUnavailableReason {
@@ -190,7 +186,6 @@ extension HostSettingsModel {
                                     Set(completionFailures).sorted().joined(separator: " ") +
                                     " Restore a compatible coordinator pairing and let completion reporting finish before updating.")
         }
-        let restoredLocalAssignments = try hasRestoredLocalAssignmentsForUpdate()
         var work = InterruptedWork()
         let report = activeRuns
         for run in report.runs { work.include(run) }
@@ -199,7 +194,7 @@ extension HostSettingsModel {
             "nativeJobs": pools.values.reduce(0) { $0 + $1.activeJobCount },
             "githubReservations": github.reservations.count,
             "githubAssignments": github.jobQueues.reduce(0) { $0 + $1.activeAssignmentCount },
-            "restoredLocalAssignments": restoredLocalAssignments ? 1 : 0,
+            "restoredLocalAssignments": current.restoredLocal ? 1 : 0,
             "nativeFinishReports": nativeFinishReports,
             "clientOperations": operations.activeOperations,
             "outboundSubmissions": management.outboundSubmissionsForUpdate,
@@ -226,7 +221,7 @@ extension HostSettingsModel {
         // A whole operation can begin and end while the filesystem scan is suspended.
         if operationRevision != operations.updateActivityRevision { pending["operationChanges"] = 1 }
         if case .busy = requestedStorage { pending["storageConfiguration"] = 1 }
-        var readiness: HostUpdateReadiness = try updateNeedsExecution() ? .waitingForExecution
+        var readiness: HostUpdateReadiness = try updateNeedsExecution(current) ? .waitingForExecution
             : isPaused && pending.values.allSatisfy { $0 == 0 } ? .ready : .draining
         if let id, readiness == .ready, try !commitIdleHandoff(id) {
             pending["storageConfiguration"] = 1
@@ -250,9 +245,17 @@ extension HostSettingsModel {
     func updateNeedsExecution() throws -> Bool {
         try management.restorePairingsIfNeeded()
         try github.restoreJobQueuesForUpdate()
+        return try updateNeedsExecution(assignmentsForUpdate())
+    }
+
+    private func updateNeedsExecution(_ assignments: UpdateAssignments) throws -> Bool {
+        // Pausing the coordinator cannot drain another Mac. A queued request has no assigned runner.
+        if !assignments.remoteMacs.isEmpty || operations.history.unfinishedRuns.contains(where: { $0.runnerID != nil }) {
+            return true
+        }
         return try management.outboundSubmissionsForUpdate != 0 || archivesFromCoordinator != 0 || keyJobs.activeCount != 0 || keyJobs.pendingRequestCount != 0 ||
             distribution.activeRequestCount != 0 || distribution.preparingArchiveCount() != 0 || distribution.ledger.runs.contains { $0.stage == .building } ||
-            hasRestoredLocalAssignmentsForUpdate() || pool.hasLocalBuildsForUpdate()
+            assignments.restoredLocal || pool.hasLocalBuildsForUpdate()
     }
 
     private func publicVMPairingForUpdate() throws -> UUID {
@@ -265,10 +268,23 @@ extension HostSettingsModel {
         return management.hostID
     }
 
-    private func hasRestoredLocalAssignmentsForUpdate() throws -> Bool {
-        let publicID = try publicVMPairingForUpdate()
-        return github.native.values.contains { $0.hasRestoredAssignments(on: management.hostID) } ||
-            github.dispatch.hasRestoredAssignments(on: publicID)
+    private struct UpdateAssignments {
+        let localVM: UUID
+        let restoredLocal: Bool
+        let native: Set<UUID>
+        let publicVM: Set<UUID>
+
+        var remoteMacs: Set<UUID> { native.union(publicVM) }
+    }
+
+    private func assignmentsForUpdate() throws -> UpdateAssignments {
+        let localVM = try publicVMPairingForUpdate()
+        let local: Set<UUID> = [management.hostID, localVM]
+        let native = github.native.values.reduce(into: Set<UUID>()) { $0.formUnion($1.assignedMacs) }
+        let restoredLocal = github.native.values.contains { $0.hasRestoredAssignments(on: management.hostID) } ||
+            github.dispatch.hasRestoredAssignments(on: localVM)
+        return UpdateAssignments(localVM: localVM, restoredLocal: restoredLocal, native: native.subtracting(local),
+                                 publicVM: github.dispatch.assignedMacs.subtracting(local))
     }
 
     private var canRecoverVMGuestCleanupForUpdate: Bool {

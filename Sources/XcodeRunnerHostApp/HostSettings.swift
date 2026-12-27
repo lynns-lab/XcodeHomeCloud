@@ -1248,7 +1248,7 @@ final class HostSettingsModel {
         nativeStorageTasks + (hostState == .running ? 0 : 1) + (writes.contains(.storage) ? 1 : 0)
     }
 
-    /// Wait before pausing work that still needs this Mac to execute an authorization or a window submission.
+    /// Keep this Mac available while a remote assignment or a request that needs execution blocks replacement.
     func pauseForUpdate(_ id: UUID) throws -> HostUpdatePause {
         guard !finishedHostUpdates.contains(id) else { throw HostSettingsError("This host update request has already finished.") }
         recoverVMGuestCleanupForUpdate()
