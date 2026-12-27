@@ -263,7 +263,7 @@ struct DistributionTests {
         var denyTransfer = false
         var refuse = false
         var observeProgress: (() -> Void)?
-        var archive: ((ArchivePlan, URL) async throws -> String)?
+        var archive: ((ArchivePlan, URL, @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String)?
         var onRead: (() -> Void)?
         func latest(_ environment: SigningEnvironment, client: UUID) async throws -> Int {
             onRead?()
@@ -272,13 +272,13 @@ struct DistributionTests {
         func build(_ plan: ArchivePlan, to file: URL,
                    progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
             builds += 1
+            if let archive { return try await archive(plan, file, progress) }
             try progress(.waiting(["Studio is offline."]))
             observeProgress?()
             try await wait(at: .waiting)
             try progress(.building("Private Mac"))
             observeProgress?()
             try await wait(at: .building)
-            if let archive { return try await archive(plan, file) }
             try Data(plan.commit.utf8).write(to: file, options: .withoutOverwriting)
             return try await ArtifactStore.digest(file)
         }
@@ -699,8 +699,24 @@ struct DistributionTests {
         let ledger = DistributionLedger(environments: [environment()])
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
         let service = Service()
-        service.pause = .building
         let coordinator = DistributionManager(root: root, service: service)
+        let scheduler = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(scheduler) }
+        scheduler.distribution = coordinator
+        let (started, collecting) = AsyncStream<Void>.makeStream()
+        let (transfer, finish) = AsyncStream<Void>.makeStream()
+        defer {
+            finish.finish()
+            service.archive = nil
+        }
+        service.archive = { _, _, progress in
+            try progress(.building("Private Mac"))
+            #expect(scheduler.jobsPerMac == [scheduler.management.hostID: 1])
+            try progress(.collecting)
+            collecting.yield(())
+            for await _ in transfer {}
+            throw CancellationError()
+        }
         let host = Host()
         let id = UUID()
         host.paired = [id]
@@ -736,12 +752,15 @@ struct DistributionTests {
         _ = try await client.distribution(.start(plan), on: mac, beginActivity: activities.begin)
         let settings = try #require(client.settings(of: mac.id))
         #expect(settings.lastRuns.distributions?.map(\.id) == [plan.id])
-        try await waitUntil { service.paused }
+        var results = started.makeAsyncIterator()
+        try #require(await results.next() != nil)
         _ = try await client.distribution(.list, on: mac, beginActivity: activities.begin)
         #expect(settings.lastRuns.distributions?.first?.runner == "Private Mac")
         #expect(activities.started == 2 && activities.active == 0)
         #expect(host.activities.started == 2 && host.activities.active == 1)
+        #expect(scheduler.jobsPerMac.isEmpty)
         await coordinator.shutdown()
+        #expect(scheduler.jobsPerMac.isEmpty)
         #expect(host.activities.active == 0)
         _ = try await client.distribution(.list, on: mac, beginActivity: activities.begin)
         #expect(settings.lastRuns.distributions?.isEmpty == true)
@@ -801,9 +820,15 @@ struct DistributionTests {
         try await runner.pool.configureHosted(.init(vmCount: 1, shareSimulatorSlots: true))
         var guest = try await runner.pool.reserveVM(1, forJob: false)
         try #require(guest != nil)
+        var collecting = false
         let archive = Task {
             try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                       mac: mac, endpoint: endpoint) {
+                                                       mac: mac, endpoint: endpoint) { progress in
+                if case .collecting = progress {
+                    #expect(!collecting)
+                    collecting = true
+                    return
+                }
                 // An already accepted archive keeps its execution lease when its queue pauses.
                 #expect(guest != nil)
                 if pausesWholeMac { runner.setPaused(true) }
@@ -826,6 +851,7 @@ struct DistributionTests {
         try release.write(contentsOf: Data("release\n".utf8))
         try release.close()
         _ = try await archive.value
+        #expect(collecting)
         try XcodeRunnerCLI.Host.Update.requireIndependentCaller(environment: context.environment, installation: runner.installation)
         #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
@@ -994,7 +1020,7 @@ struct DistributionTests {
                 }
             } else {
                 _ = try await LocalDistributionService.remote(job, source: source, to: root.appending(path: "result"),
-                                                              mac: mac, endpoint: endpoint) {}
+                                                              mac: mac, endpoint: endpoint) { _ in }
             }
         }
         defer { build.cancel() }
@@ -1045,7 +1071,7 @@ struct DistributionTests {
         let build = Task {
             defer { ended = .now }
             return try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                              mac: mac, endpoint: endpoint, cancellationTimeout: timeout) {}
+                                                              mac: mac, endpoint: endpoint, cancellationTimeout: timeout) { _ in }
         }
         defer { build.cancel() }
         try await waitUntil { receivedChunk || ended != nil }
@@ -1138,9 +1164,10 @@ struct DistributionTests {
         let client = UUID()
         host.paired = [client]
         let service = Service()
-        service.archive = { plan, result in
-            try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) {
+        service.archive = { plan, result, progress in
+            try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) { event in
                 #expect(host.activities.active == 1 && runnerActivity.active == 1)
+                try progress(event)
             }
         }
         let coordinator = DistributionManager(root: root, service: service)
@@ -1210,7 +1237,7 @@ struct DistributionTests {
         }
         do {
             _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                          mac: mac, endpoint: endpoint) {}
+                                                          mac: mac, endpoint: endpoint) { _ in }
             Issue.record("The failing archive succeeded")
         } catch let failure as ArchiveFailure {
             #expect(failure.message.contains("Archive failed"))

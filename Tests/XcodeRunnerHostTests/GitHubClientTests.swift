@@ -949,6 +949,46 @@ struct GitHubClientTests {
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }
 
+    @MainActor private func nextAssignment(_ slots: [GitHubJobDispatch.Slot], in dispatch: GitHubJobDispatch,
+                                           for intake: GitHubJobDispatch.Intake) async throws -> GitHubJobDispatch.Slot? {
+        let (selected, choice) = AsyncStream<GitHubJobDispatch.Slot>.makeStream()
+        let offers = slots.map { slot in
+            Task.immediate {
+                try await offer(slot, to: dispatch) { _ in choice.yield(slot) }
+            }
+        }
+        defer { for task in offers { task.cancel() } }
+        try #require(dispatch.capacity(for: intake.repository) == slots.count)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        var choices = selected.makeAsyncIterator()
+        return await choices.next()
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func coordinatorAccountsForPairedBuildsWhenRankingOffers(_ native: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let dispatch = native ? try #require(host.github.native[.macOS]) : host.github.dispatch
+        let (intake, _) = try await publicIntake(1, at: root, runners: [9])
+        defer { await intake.trace.timeline.flush() }
+        dispatch.open(intake)
+        let localVM = UUID()
+        host.vmControls = PublicRunnerControls(installation: host.installation, pairingID: localVM)
+        let busy = GitHubJobDispatch.Slot(mac: native ? host.management.hostID : localVM, number: 1)
+        let idle = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        dispatch.runnerOrder = { [busy.mac, idle.mac] }
+        let history = host.operations.history
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        let id = history.begin(HostRun(operation: operation, client: HostPairing(id: UUID(), name: "Client", key: Data())))
+        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "Local")), for: id)
+        history.record(.operation(.output(Data(), startedOn: "Local")), for: id)
+        defer { history.interrupt(id) }
+
+        #expect(try await nextAssignment([busy, idle], in: dispatch, for: intake) == idle)
+    }
+
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [nil, 90, 180] as [TimeInterval?], [false, true])
     func coordinatorAccountsForOtherJobsOnTheSameMac(idleSeconds: TimeInterval?, native: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -975,17 +1015,7 @@ struct GitHubClientTests {
                               .init(job: key, mac: idle.mac, startedAt: end - idleSeconds, exitedAt: end)])
         }
         _ = try await offer(busy, to: dispatch) { _ in }
-        let (selected, choice) = AsyncStream<GitHubJobDispatch.Slot>.makeStream()
-        let offers = [spare, idle].map { slot in
-            Task.immediate {
-                try await offer(slot, to: dispatch) { _ in choice.yield(slot) }
-            }
-        }
-        defer { for task in offers { task.cancel() } }
-        try #require(dispatch.capacity(for: 2) == 2)
-        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: b)
-        var choices = selected.makeAsyncIterator()
-        #expect(await choices.next() == (idleSeconds == 180 ? spare : idle))
+        #expect(try await nextAssignment([spare, idle], in: dispatch, for: b) == (idleSeconds == 180 ? spare : idle))
         _ = await durations.warning()
     }
 

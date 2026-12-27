@@ -276,11 +276,21 @@ extension HostPairingTests {
         #expect(estimates.seconds == [coordinator: 40, peer.id: 5, other: 37.5])
         let unknown = durations.estimates(for: job("New"))
         #expect(unknown.seconds.isEmpty)
-        #expect(unknown.ordered([nil, peer], coordinator: coordinator)[0]?.id == peer.id)
+        #expect(RunnerRanking([coordinator, peer.id], estimates: unknown, jobsPerMac: [:]).orderedIndices == [1, 0])
         let newMac = UUID()
-        #expect(unknown.ordered([nil, peer], coordinator: newMac)[0] == nil)
-        #expect(unknown.ordered([peer, nil], coordinator: newMac)[0]?.id == peer.id)
+        #expect(RunnerRanking([newMac, peer.id], estimates: unknown, jobsPerMac: [:]).orderedIndices == [0, 1])
+        #expect(RunnerRanking([peer.id, newMac], estimates: unknown, jobsPerMac: [:]).orderedIndices == [0, 1])
+        let build = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let history = host.operations.history
+        let id = history.begin(HostRun(operation: build, client: HostPairing(id: UUID(), name: "Client", key: Data())))
         #expect(host.operations.archiveOrder(peers: [peer], coordinator: coordinator)[0]?.id == peer.id)
+        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: peer.name)), for: id, runnerID: peer.id)
+        // Sharing the faster Mac ties its estimate with the coordinator. The next turn starts on the peer.
+        #expect(host.operations.archiveOrder(peers: [peer], coordinator: coordinator)[0]?.id == peer.id)
+        #expect(host.operations.archiveOrder(peers: [peer], coordinator: coordinator)[0] == nil)
+        history.record(.operation(.exited(0)), for: id)
+        #expect(host.jobsPerMac.isEmpty)
+        history.record(.operation(.finished()), for: id)
         await host.operations.history.flush()
     }
 
@@ -1403,8 +1413,12 @@ extension HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test(arguments: [false, true])
-    func directRunsPreferTheFastestAvailableRunner(full: Bool) async throws {
+    enum FastRunnerLoad: CaseIterable {
+        case idle, full, sharing
+    }
+
+    @Test(arguments: FastRunnerLoad.allCases)
+    func directRunsPreferTheFastestAvailableRunner(_ activity: FastRunnerLoad) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
@@ -1426,7 +1440,23 @@ extension HostPairingTests {
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                         submission: submission, submissionHold: token)
         recordBuilds(operation, on: host, fasterRunner: paired.id)
-        if full {
+        if activity == .sharing {
+            let (intake, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+            defer { await intake.trace.timeline.flush() }
+            let dispatch = host.github.dispatch
+            dispatch.open(intake)
+            _ = try await dispatch.offer(.init(mac: paired.id, number: 1), pinned: nil) { _ in }
+            let build = RemoteOperation(repository: "Other", name: "Other", directory: "", command: .xcode(.init(.build)))
+            let history = host.operations.history
+            let id = history.begin(HostRun(operation: build, client: HostPairing(id: UUID(), name: "Client", key: Data())))
+            history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "Fast")), for: id, runnerID: paired.id)
+            defer { history.interrupt(id) }
+            let result = try await admission(operation, on: shown, at: endpoint)
+            guard case .accepted(_, _, "Managed") = result else {
+                Issue.record("Expected the idle Mac while the faster one handles two jobs, got \(result)")
+                return
+            }
+        } else if activity == .full {
             try await worker.pool.withSlot {
                 let result = try await admission(operation, on: shown, at: endpoint)
                 guard case .accepted(_, _, "Managed") = result else {
@@ -1447,9 +1477,13 @@ extension HostPairingTests {
         await host.management.shutDown()
         let query = AuditQuery(event: "submission.candidate", submissionID: submission.id.uuidString)
         guard case .audit(let page) = await host.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
-        let fast = try #require(page.events.first { $0.mac == paired.id.uuidString })
-        #expect(fast.details["rank"] == "0" && fast.details["basis"] == "measured")
-        #expect(fast.reason == (full ? "busy" : "selected"))
-        #expect(page.events.contains { $0.reason == "selected" && $0.mac == (full ? "coordinator" : paired.id.uuidString) })
+        let selected = try #require(page.events.first { $0.reason == "selected" })
+        #expect(selected.mac == (activity == .idle ? paired.id.uuidString : "coordinator"))
+        let first = try #require(page.events.first { $0.details["rank"] == "0" })
+        #expect(first.details["basis"] == "measured")
+        #expect(first.details["activeOnMac"] == "0")
+        #expect(first.details["weightedEstimate"] == first.details["estimate"])
+        #expect(first.mac == (activity == .sharing ? "coordinator" : paired.id.uuidString))
+        #expect(first.reason == (activity == .full ? "busy" : "selected"))
     }
 }

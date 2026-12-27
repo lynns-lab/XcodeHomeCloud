@@ -505,11 +505,10 @@ final class GitHubJobDispatch {
         return withdrawn
     }
 
-    // Native jobs and VMs share the Mac's CPU and disk. Count reservations
-    // before pickup so simultaneous arrivals can spread out across Macs.
-    private var jobsPerMac: [UUID: Int] {
+    // Include reservations before pickup so simultaneous arrivals can spread out across Macs.
+    static func reservationsByMac(in queues: [GitHubJobDispatch]) -> [UUID: Int] {
         var counts: [UUID: Int] = [:]
-        for queue in host?.github.jobQueues ?? [self] {
+        for queue in queues {
             let withdrawn = queue.withdrawals(at: queue.now())
             for (slot, run) in queue.active where !run.completed && run.removal == nil && !withdrawn.contains(run.id) {
                 counts[slot.mac, default: 0] += 1
@@ -610,7 +609,7 @@ final class GitHubJobDispatch {
             return
         }
         defer { for intake in intakes.values { recordWait(intake) } }
-        lazy var running = jobsPerMac
+        lazy var running = host?.jobsPerMac ?? Self.reservationsByMac(in: [self])
         lazy var measurements = durations?.estimates(route: workload == nil ? .publicVM : .runner)
         while !waiting.isEmpty {
             let candidates = intakes.values.filter { intake in
@@ -637,14 +636,10 @@ final class GitHubJobDispatch {
                     (order.firstIndex(of: waiting[$1].slot.mac) ?? order.count)
                 }
             }
-            let estimates = eligible.count > 1 ? measurements : nil
-            let times = estimates?.ratios ?? [:]
-            let fallback = eligible.compactMap { times[waiting[$0].slot.mac] }.min() ?? 1
-            func cost(_ mac: UUID) -> Double {
-                (times[mac] ?? fallback) * Double(1 + running[mac, default: 0])
-            }
             let options = waiting
-            let ranked = eligible.sorted { cost(options[$0].slot.mac) < cost(options[$1].slot.mac) }
+            let ranking = RunnerRanking(eligible.map { options[$0].slot.mac },
+                                        estimates: eligible.count > 1 ? measurements ?? .init() : .init(), jobsPerMac: running)
+            let ranked = ranking.orderedIndices.map { eligible[$0] }
             guard let index = ranked.first else { return }
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
@@ -654,17 +649,13 @@ final class GitHubJobDispatch {
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
             }
             if audit != nil {
-                let order = eligible.map { options[$0].slot.mac }
-                let fastest = cost(offer.slot.mac)
+                let fastest = ranking.cost(offer.slot.mac)
                 for candidate in options.indices {
                     let slot = options[candidate].slot
                     let rank = ranked.firstIndex(of: candidate)
-                    var fields = (estimates ?? .init()).auditFields(for: slot.mac, rotation: order, rank: rank ?? -1, slots: nil, xcode: nil)
+                    var fields = ranking.auditFields(for: slot.mac, rank: rank ?? -1, slots: nil, xcode: nil)
                     fields["available"] = String(eligible.count { options[$0].slot.mac == slot.mac })
                     fields["capacity"] = "offered"
-                    fields["activeOnMac"] = String(running[slot.mac, default: 0])
-                    fields["weightedEstimate"] = String(cost(slot.mac))
-                    if times[slot.mac] == nil { fields["fallback"] = String(fallback) }
                     fields["labels"] = labels[slot.mac]?[intake.repository]?.sorted().joined(separator: ",")
                     fields["tieBreak"] = runnerOrder == nil ? "offerOrder" : "rotation"
                     let reason: String
@@ -673,8 +664,8 @@ final class GitHubJobDispatch {
                         else { reason = options[candidate].repositories?.contains(intake.repository) == false ? "repository" : "labels" }
                     } else if rank == nil { reason = "previousPickupFailure" }
                     else if eligible.count == 1 { reason = "onlyEligible" }
-                    else if cost(slot.mac) > fastest { reason = "slower" }
-                    else if eligible.count(where: { cost(options[$0].slot.mac) == fastest }) > 1 {
+                    else if ranking.cost(slot.mac) > fastest { reason = "slower" }
+                    else if eligible.count(where: { ranking.cost(options[$0].slot.mac) == fastest }) > 1 {
                         reason = runnerOrder == nil ? "offerOrder" : "rotation"
                     } else { reason = "fastest" }
                     observe("candidate", candidate == index ? "selected" : "excluded", run: run, slot: slot,

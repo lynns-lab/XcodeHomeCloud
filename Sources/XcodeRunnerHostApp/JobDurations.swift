@@ -25,14 +25,7 @@ final class JobDurations {
         var sampleCounts: [UUID: Int] = [:]
         var comparisons: [UUID: Int] = [:]
 
-        func ordered(_ runners: [PairedMac?], coordinator: UUID) -> [PairedMac?] {
-            let times = seconds.isEmpty ? ratios : seconds
-            let fastest = runners.compactMap { times[$0?.id ?? coordinator] }.min() ?? 0
-            // Preserve the rotation among ties, including Macs with no basis for comparison.
-            return runners.enumerated().sorted {
-                (times[$0.element?.id ?? coordinator] ?? fastest, $0.offset) < (times[$1.element?.id ?? coordinator] ?? fastest, $1.offset)
-            }.map(\.element)
-        }
+        var times: [UUID: TimeInterval] { seconds.isEmpty ? ratios : seconds }
     }
 
     private let file: URL
@@ -166,5 +159,29 @@ final class JobDurations {
         let sorted = values.sorted()
         let middle = sorted.count / 2
         return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+    }
+}
+
+/// Rank only the candidates offered by the caller. Admission and retry decisions stay with each queue.
+struct RunnerRanking {
+    let rotation: [UUID]
+    let estimates: JobDurations.Estimates
+    let jobsPerMac: [UUID: Int]
+    let fallback: Double
+
+    init(_ rotation: [UUID], estimates: JobDurations.Estimates, jobsPerMac: [UUID: Int]) {
+        self.rotation = rotation
+        self.estimates = estimates
+        self.jobsPerMac = jobsPerMac
+        // An unmeasured Mac stays in the rotation. With no measurements, compare the job counts alone.
+        fallback = rotation.compactMap { estimates.times[$0] }.min() ?? 1
+    }
+
+    func cost(_ mac: UUID) -> Double {
+        (estimates.times[mac] ?? fallback) * Double(1 + jobsPerMac[mac, default: 0])
+    }
+
+    var orderedIndices: [Int] {
+        rotation.indices.sorted { cost(rotation[$0]) < cost(rotation[$1]) }
     }
 }
