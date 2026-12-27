@@ -214,6 +214,7 @@ enum GitHubRequest: Codable, Sendable {
     case selectRepositoriesWithPrivateRunners(Set<Int>)
     case editRepositories(RepositoryEdits)
     case setCacheBranch(repository: Int, login: String, branch: String?)
+    case idleJobs(IdleJobEdit?)
     /// Reconciles the coordinator's current saved selection without writing repositories from a paired Mac's last read.
     case retryPrivateRunnerRegistration
 

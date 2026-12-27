@@ -342,6 +342,122 @@ struct GitHubHostSettingsTests {
         """
     }
 
+    @Test func idleJobsObserveTheWholePool() throws {
+        let start = try Date("2027-01-01T02:00:00+09:00", strategy: .iso8601)
+        let schedule = IdleSchedule()
+        #expect(!schedule.contains(start.addingTimeInterval(-1)))
+        #expect(schedule.contains(start))
+        #expect(!schedule.contains(start.addingTimeInterval(6 * 3600)))
+        let free = RunnerMacStatus(name: "A", slots: .init(state: .available, available: 1, active: 0, waiting: 0))
+        let busy = RunnerMacStatus(name: "B", slots: .init(state: .available, available: 1, active: 1, waiting: 0))
+        let queued = RunnerMacStatus(name: "C", slots: .init(state: .busy, waiting: 1))
+        let vm = RunnerMacStatus(name: "D", slots: free.slots, publicVM: .init(repositoryID: 1, repository: nil, state: .startingJob))
+        #expect(!free.hasIdleJobConflict())
+        #expect(!busy.hasIdleJobConflict(native: 1))
+        let unreadable = RunnerMacStatus(name: "E", slots: .init(state: .paused))
+        for other in [busy, queued, vm, unreadable] {
+            #expect(other.hasIdleJobConflict())
+        }
+        #expect(HostLinkRequest.github(.idleJobs(nil)).requiresAdmin)
+    }
+
+    @Test func idleJobsContinueAfterTheQuietPeriod() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}]}"#
+        let path = "/repositories/1/actions/workflows/mutations.yml/dispatches"
+        let (github, transport) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: [
+            .init(path: path, body: #"{"workflow_run_id":200}"#),
+            .init(path: "/repositories/1/actions/runs/200", body: #"{"status":"in_progress"}"#),
+            .init(path: "/repositories/1/actions/runs/200", body: #"{"status":"completed","conclusion":"success"}"#),
+            .init(path: path, body: "{}")
+        ])
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        host.hostState = .running
+        let slots = await host.readRunnerSlots()
+        try #require(slots.active == 0 && slots.waiting == 0)
+        let (intake, _) = try await publicIntake(1, at: root, runners: [])
+        github.dispatch.open(intake)
+        let offer = Task { try await github.dispatch.offer(.init(mac: UUID(), number: 1), pinned: 1) { _ in } }
+        defer { offer.cancel(); _ = await offer.result }
+        try await waitUntil { github.dispatch.canOfferIdleWork(in: 1) }
+        let jobs = ["api", "runtime"].map { IdleWorkflow(repository: 1, file: "mutations.yml", ref: "main", inputs: ["profile": $0]) }
+        let repeated = IdleSchedule(workflows: [jobs[0], jobs[0], jobs[1]])
+        let next = repeated.next(after: 1) { _ in true }
+        #expect(next == 2)
+        let edit = IdleJobEdit(login: "owner", schedule: IdleSchedule(enabled: true, startHour: 0, endHour: 24, workflows: jobs))
+        _ = try github.idleJobs(edit)
+        let start = host.audit.idleActivity.lastWork
+        #expect(!github.dispatch.canOfferIdleWork(in: 1, labels: ["ios-simulator-27.3"]))
+        intake.acquiredRequests([77, 78])
+        let body = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
+        try github.dispatch.receive(events, statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+        #expect(github.dispatch.hasJobDemand())
+        #expect(Array(intake.acquired.keys) == [78])
+        try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0, totalAcquiredJobs: 0),
+                                    pollID: nil, in: intake)
+        #expect(!github.dispatch.hasJobDemand())
+        try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake)
+        await github.checkIdleJobs { start.addingTimeInterval(600) }
+        #expect(try github.idleJobs().state.active == nil)
+        try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        let quiet = start.addingTimeInterval(600)
+        await github.checkIdleJobs { quiet.addingTimeInterval(599) }
+        #expect(try github.idleJobs().state.active == nil)
+        await github.checkIdleJobs { quiet.addingTimeInterval(600) }
+        let record = HostInstallation(homeDirectory: root).hostRoot.appending(path: "github-host.json")
+        #expect(try GitHubHostConfiguration.load(from: record).idleJobs?.active?.runID == 200)
+        host.audit.record(.init(occurredAt: quiet.addingTimeInterval(610), actor: "system", source: "runner", mac: "remote",
+                               category: "dispatch", event: "dispatch.jobStarted", outcome: "running", details: ["githubRunID": "200"]))
+        let offered = #"[{"messageType":"JobAvailable","runnerRequestId":90,"workflowRunId":200}]"#
+        try github.dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(offered.utf8)),
+                                    statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake, acquired: [90])
+        #expect(!github.dispatch.hasJobDemand(excluding: 200))
+        #expect(github.dispatch.hasJobDemand())
+        try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0, totalAcquiredJobs: 0),
+                                    pollID: UUID(), in: intake)
+        #expect(host.audit.idleActivity.lastWork == quiet)
+        try await host.pool.withSlot {
+            await github.checkIdleJobs { quiet.addingTimeInterval(615) }
+        }
+        let afterLocalBuild = await host.readRunnerSlots()
+        #expect(afterLocalBuild.lastAdmission != nil)
+        #expect(host.audit.idleActivity.lastWork == quiet.addingTimeInterval(615))
+        #expect(try github.idleJobs().state.active?.runID == 200)
+        host.audit.record(.init(occurredAt: quiet.addingTimeInterval(620), actor: "developer", source: "client", mac: "other",
+                               category: "submission", event: "submission.finished", outcome: "success"))
+        await github.checkIdleJobs { quiet.addingTimeInterval(630) }
+        await github.checkIdleJobs { quiet.addingTimeInterval(1219) }
+        #expect(try github.idleJobs().state.active == nil)
+        await github.checkIdleJobs { quiet.addingTimeInterval(1220) }
+        let pending = try #require(try github.idleJobs().state.active)
+        #expect(pending.workflow == jobs[1])
+        #expect(pending.runID == nil)
+        await github.checkIdleJobs { quiet.addingTimeInterval(2000) }
+        #expect(try GitHubHostConfiguration.load(from: record).idleJobs?.active == pending)
+        var revised = try #require(edit.schedule)
+        revised.workflows.reverse()
+        let replacement = try github.idleJobs(.init(login: "owner", schedule: revised))
+        #expect(replacement.state.active?.index == nil)
+        #expect(throws: HostSettingsError.self) {
+            _ = try github.idleJobs(.init(login: "owner", schedule: edit.schedule, original: edit.schedule))
+        }
+        let cleared = try github.idleJobs(.init(login: "owner", schedule: nil, acknowledge: pending.id))
+        #expect(cleared.state.schedule == revised)
+        #expect(cleared.state.active == nil)
+        github.dispatch.close(intake)
+        #expect(!github.idleQueuesReady)
+        let posts = await transport.requests.filter { $0.httpMethod == "POST" }
+        #expect(posts.count == 2)
+        #expect(try posts.map { try JSONDecoder().decode(IdleInputs.self, from: #require($0.httpBody)).inputs["profile"] } == ["api", "runtime"])
+    }
+
+    private struct IdleInputs: Decodable { let inputs: [String: String] }
+
     @Test func onlyOverlappingLookupsShareTheRunCheck() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -27,6 +27,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     struct Statistics: Decodable, Sendable {
         let totalAssignedJobs: Int
         let totalAvailableJobs: Int?
+        var totalAcquiredJobs: Int?
     }
 
     struct Offer: Decodable, Sendable {
@@ -339,11 +340,15 @@ package struct GitHubRunnerScaleSet: Sendable {
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
             // GitHub can offer work while all slots are busy. Only the assignment count requests runners.
             let available = events.filter { $0.messageType == "JobAvailable" }.compactMap(\.runnerRequestId)
-            if !hasStaleRoutingLabels && !available.isEmpty { try await acquire(available) }
+            // A message can reserve work before GitHub supplies the assignment counts.
+            intake.processingMessage = true
+            var acquired: [Int64] = []
+            if !hasStaleRoutingLabels && !available.isEmpty { acquired = try await acquire(available) }
             var statistics = message.statistics
             if statistics == nil { statistics = try await currentStatistics() }
             guard let statistics else { throw GitHubError.invalidResponse }
-            try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake)
+            try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake, acquired: acquired)
+            intake.processingMessage = false
             try await acknowledge(message.messageId)
             last = message.messageId
         }
@@ -481,12 +486,13 @@ package struct GitHubRunnerScaleSet: Sendable {
         return state.statistics
     }
 
-    private func acquire(_ jobs: [Int64]) async throws {
-        let _: Listing<Int64> = try await queue.perform { session in
+    private func acquire(_ jobs: [Int64]) async throws -> [Int64] {
+        let acquired: Listing<Int64> = try await queue.perform { session in
             return try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
                 authorization: "Bearer " + session.messageQueueAccessToken,
                 body: JSONEncoder().encode(jobs), transport: transport)
         }
+        return acquired.value
     }
 
     func configuration(name: String, workFolder: String) async throws -> JIT {

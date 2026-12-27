@@ -135,7 +135,12 @@ final class RemoteOperations {
         }
     }
     // A superseded connection can still reference the request after its last valid hold ends.
-    private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
+    private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:] {
+        didSet {
+            if oldValue.isEmpty != pending.isEmpty { host?.audit.idleActivity.busy(at: .now) }
+        }
+    }
+    var hasPendingSubmissions: Bool { !pending.isEmpty }
 
     func refreshWaiterPublication() throws(HostSettingsError) -> Bool {
         var failures: [String] = []
@@ -1684,8 +1689,15 @@ extension HostSettingsModel {
             let (request, activity) = try operations.resumeDispatch(operation, from: client)
             defer { withExtendedLifetime(activity) {} }
             if request?.dispatching == true { return try await reply(deferred) }
-            try request?.checkWaiting()
-            guard try !isUpdatingHost() else {
+            let updating: Bool
+            do {
+                try request?.checkWaiting()
+                updating = try isUpdatingHost()
+            } catch {
+                operations.endDispatch(request)
+                throw error
+            }
+            guard !updating else {
                 operations.endDispatch(request, expectsRetry: true)
                 return try await reply(.operation(.busy))
             }

@@ -286,6 +286,32 @@ The list also refreshes when you open it or choose **View → Refresh** (⌘R). 
 
 **Other** appears for internal repositories, repositories with unverified visibility and runner registrations whose repositories are no longer listed. If the repository is still listed, its registration stays in that repository’s pane. Click a warning in the toolbar for problems that affect the list, or a message on a row for details about that repository.
 
+### Run workflows during quiet hours
+
+An administrator can open **Runners → Idle Jobs** on the coordinator or an updated paired Mac. Select a repository, enter a workflow filename and Git ref, and add any inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. For private repositories, copy the job’s `runs-on` labels into **Runs-on labels**, separated by commas. In JSON, use a `runsOn` array such as `["xcode-runnerkit-simulator", "xcode-27.3"]`. Public jobs use the public VM queue. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
+
+The default window runs from 02:00 until 08:00 Japan time. The coordinator waits for ten quiet minutes across the pool. It checks GitHub demand and reservations, client submissions, native slots and public VM jobs. It skips workflows without a matching runner offer. The coordinator holds new dispatches when a configured queue disconnects or a native runner cannot report capacity. Updated runners report the latest local slot admission. On older runners, a direct `--local` build can start and finish between capacity checks without being observed.
+
+The coordinator submits one workflow at a time and moves through the list repeatedly. An ordinary job restarts the quiet period. The current workflow can finish when ordinary work arrives, the window closes or you turn off idle jobs. After a restart, the coordinator checks the recorded run on GitHub before submitting more work.
+
+To inspect the schedule, current run and last result, run `xcode-runner host github idle-jobs`. To replace the schedule, use the numeric repository ID from `xcode-runner host github status` and your workflow's inputs.
+
+```sh
+xcode-runner host github idle-jobs --apply - <<'JSON'
+{
+  "enabled": true,
+  "startHour": 2,
+  "endHour": 8,
+  "quietMinutes": 10,
+  "workflows": [
+    {"repository": 123, "file": "checks.yml", "ref": "main", "inputs": {"scope": "idle"}}
+  ]
+}
+JSON
+```
+
+If the dispatch response was lost, check GitHub Actions for a queued or running workflow. Once you have confirmed the workflow is no longer active, choose **Clear Dispatch** or run `xcode-runner host github idle-jobs --acknowledge UUID` with the dispatch ID from `state.active.id`. The coordinator waits for a new quiet period.
+
 ### Configure a workflow
 
 Under **Jobs** on each runner, set the limits for **Simulator jobs**, **macOS builds and tests**, and **Short checks**. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.

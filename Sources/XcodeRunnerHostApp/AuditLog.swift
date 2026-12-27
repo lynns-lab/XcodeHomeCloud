@@ -765,7 +765,15 @@ private actor AuditStore {
 final class AuditLog {
     private let store: AuditStore
     private var pending: Task<Void, Never>?
-    func receive(_ events: [AuditEvent]) async throws { try await store.receive(events) }
+    let idleActivity = IdleActivity()
+
+    func receive(_ events: [AuditEvent]) async throws {
+        for var event in events {
+            event.occurredAt = min(event.occurredAt, .now)
+            idleActivity.observe(event)
+        }
+        try await store.receive(events)
+    }
 
     func identify(_ jobs: [ActionJob], repository: Int, run: Int64, attempt: Int?) {
         let previous = pending
@@ -792,6 +800,7 @@ final class AuditLog {
 
     /// Synchronous controls enqueue in action order. Reads and shutdown wait for preceding writes.
     func record(_ event: AuditEvent) {
+        idleActivity.observe(event)
         let previous = pending
         pending = Task { [store] in
             await previous?.value

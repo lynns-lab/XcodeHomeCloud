@@ -1,3 +1,4 @@
+import Foundation
 import XcodeRunnerKit
 
 /// A Mac's reported capacity for a new Xcode job. A job's Xcode and destination are checked at dispatch.
@@ -46,7 +47,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case status = "state"
-        case available, limit, active, waiting, reason, workloads, sharedSimulatorLimit
+        case available, limit, active, waiting, reason, workloads, sharedSimulatorLimit, lastAdmission, admissionReadError, hasClientWork
     }
 
     public struct Workload: Codable, Equatable, Sendable, Identifiable {
@@ -192,6 +193,9 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public let limit: Int?
     public let active: Int?
     public let waiting: Int?
+    package var lastAdmission: Date?
+    package var admissionReadError: String?
+    package var hasClientWork: Bool?
     package var occupiedSlots: Int? {
         let shared = workloads?.first(where: { $0.id == RunnerWorkload.simulator.rawValue })?.sharedVMJobs ?? 0
         return active.map { $0 + shared }

@@ -98,6 +98,8 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let ownerSettings: [String: URL]
     let changedVisibility: Set<Int>
     var cacheBranches: [Int: String]?
+    // Only populated for an explicit administrator request.
+    var idleJobs: IdleJobReport?
 
     func repositories(in scope: RepositoryScope) -> [GitHubRepository] {
         selectableRepositories.filter { RepositoryScope($0) == scope }

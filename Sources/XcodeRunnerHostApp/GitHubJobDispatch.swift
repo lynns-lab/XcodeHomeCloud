@@ -102,10 +102,31 @@ final class GitHubJobDispatch {
         let authorize: @MainActor () async throws -> VMNetworkPolicy?
         var failure: (any Error)?
         fileprivate let routingLabels: Set<String>
-        fileprivate var statistics: GitHubRunnerScaleSet.Statistics?
+        fileprivate var statistics: GitHubRunnerScaleSet.Statistics? {
+            didSet {
+                if statistics?.totalAcquiredJobs == 0 { acquired.removeAll() }
+            }
+        }
         fileprivate var assigned: Int? { statistics?.totalAssignedJobs }
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
+        var processingMessage = false
+        var acquired: [Int64: Int64?] = [:]
+        fileprivate var offers: [Int64: Int64] = [:]
+
+        fileprivate func hasOffers(excluding runID: Int64?) -> Bool {
+            guard let runID else {
+                return !acquired.isEmpty || (statistics?.totalAvailableJobs ?? 0) > 0 || (statistics?.totalAcquiredJobs ?? 0) > 0
+            }
+            let available = offers.values.count { $0 == runID }
+            let claimed = acquired.values.count { $0 == runID }
+            return acquired.count > claimed || (statistics?.totalAvailableJobs ?? 0) > available ||
+                (statistics?.totalAcquiredJobs ?? 0) > claimed
+        }
+
+        func acquiredRequests(_ requests: [Int64]) {
+            for request in requests { acquired.updateValue(offers[request], forKey: request) }
+        }
         @ObservationIgnored fileprivate var waitingFor: [String: String]?
         var repository: Int { trace.repositoryID }
 
@@ -135,8 +156,10 @@ final class GitHubJobDispatch {
     private struct JobIdentity: Codable {
         let jobID: UUID?
         let requestID: Int64?
+        let workflowRunID: Int64?
 
         init(_ event: GitHubRunnerScaleSet.Offer) {
+            workflowRunID = event.details?.workflowRunId
             jobID = event.details?.jobId
             requestID = event.runnerRequestId
         }
@@ -184,6 +207,7 @@ final class GitHubJobDispatch {
         var runner: Int?
         var history: PickupRetry
         var pickedUp: JobIdentity?
+        var workflowRunID: Int64? { pickedUp?.workflowRunID ?? demand.event?.details?.workflowRunId }
         var completed = false
         var observedFields: [String: [String: String]] = [:]
         var deliveredAt: Date?
@@ -248,6 +272,44 @@ final class GitHubJobDispatch {
 
     private var waiting: [Waiting] = []
     var activeAssignmentCount: Int { active.count }
+
+    func listening(in repository: Int) -> Bool {
+        guard let intake = intakes[repository] else { return false }
+        return intake.failure == nil
+    }
+
+    func hasJobDemand(excluding runID: Int64? = nil) -> Bool {
+        if active.values.contains(where: { runID == nil || $0.workflowRunID != runID }) { return true }
+        return intakes.values.contains { intake in
+            intake.processingMessage || intake.hasOffers(excluding: runID) ||
+                intake.pending.contains { runID == nil || $0.event?.details?.workflowRunId != runID }
+        }
+    }
+
+    /// Count-only assignment messages can be followed by a withdrawal without a request ID.
+    func refreshIdleDemand() async throws {
+        for intake in intakes.values where !intake.acquired.isEmpty && !intake.processingMessage &&
+            intake.statistics?.totalAcquiredJobs == nil && intake.assigned == 0 {
+            let poll = intake.lastPoll
+            guard let current = try await intake.set.currentStatistics() else { throw GitHubError.invalidResponse }
+            guard intakes[intake.repository] === intake, !intake.processingMessage, intake.lastPoll == poll else { continue }
+            if current.totalAssignedJobs == 0 && current.totalAvailableJobs == 0 && (current.totalAcquiredJobs ?? 0) == 0 {
+                intake.statistics = current
+                intake.offers.removeAll()
+                intake.acquired.removeAll()
+            }
+        }
+    }
+
+    func slots(for runID: Int64, on mac: UUID) -> Set<Int> {
+        Set(active.compactMap { $0.key.mac == mac && $0.value.workflowRunID == runID ? $0.key.number : nil })
+    }
+
+    func canOfferIdleWork(in repository: Int, labels: [String] = []) -> Bool {
+        guard let intake = intakes[repository], intake.failure == nil, !intake.set.hasStaleRoutingLabels,
+              labels.allSatisfy({ intake.routingLabels.contains($0.lowercased()) }) else { return false }
+        return available(for: repository) > 0
+    }
     /// Retirement already in progress no longer needs another offer from the worker slot.
     var assignedMacs: Set<UUID> { Set(active.compactMap { $0.value.removal == nil ? $0.key.mac : nil }) }
     func assignedSlots(on mac: UUID) -> Set<Int> {
@@ -519,7 +581,7 @@ final class GitHubJobDispatch {
     }
 
     func receive(_ events: [GitHubRunnerScaleSet.Offer], statistics: GitHubRunnerScaleSet.Statistics,
-                 pollID: UUID?, in intake: Intake) throws {
+                 pollID: UUID?, in intake: Intake, acquired: [Int64] = []) throws {
         let runs = active.values.filter { $0.repository == intake.repository }
         let now = self.now()
         // Message bodies can be truncated or repeated. Use their identities only for priority and tracking.
@@ -566,7 +628,18 @@ final class GitHubJobDispatch {
             registrationsChanged = true
         }
         if registrationsChanged { try saveRegistrations() }
+        intake.offers.removeAll(keepingCapacity: true)
+        for event in events {
+            guard let request = event.runnerRequestId else { continue }
+            if event.messageType == "JobAvailable" {
+                intake.offers[request] = event.details?.workflowRunId
+            } else if ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
+                intake.acquired.removeValue(forKey: request)
+            }
+        }
         intake.statistics = statistics
+        // The message statistics predate the acquisition of offers in this message.
+        intake.acquiredRequests(acquired)
         intake.lastPoll = pollID
         reconcileDemand(in: intake, pollID: pollID)
     }
@@ -574,6 +647,11 @@ final class GitHubJobDispatch {
     private func reconcileDemand(in intake: Intake, pollID: UUID? = nil) {
         let now = self.now()
         let missing = max(0, (intake.assigned ?? 0) - runningCount(for: intake.repository))
+        if let activity = audit?.idleActivity {
+            if missing > intake.pending.count || intake.hasOffers(excluding: activity.backgroundRun) {
+                activity.busy(at: now)
+            }
+        }
         intake.pending.sort { $0.time < $1.time }
         intake.pending = Array(intake.pending.prefix(missing))
         while intake.pending.count < missing {
