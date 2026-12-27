@@ -432,11 +432,12 @@ struct GitHubHostSettingsTests {
         #expect(pending.runID == nil)
         await github.checkIdleJobs { quiet.addingTimeInterval(2000) }
         #expect(try GitHubHostConfiguration.load(from: record).idleJobs?.active == pending)
-        var revised = edit.schedule
+        var revised = try #require(edit.schedule)
         revised.workflows.reverse()
         let replacement = try github.idleJobs(.init(login: "owner", schedule: revised))
         #expect(replacement.state.active?.index == nil)
-        let cleared = try github.idleJobs(.init(login: "owner", schedule: revised, acknowledge: pending.id))
+        let cleared = try github.idleJobs(.init(login: "owner", schedule: nil, acknowledge: pending.id))
+        #expect(cleared.state.schedule == revised)
         #expect(cleared.state.active == nil)
         github.dispatch.close(intake)
         #expect(!github.idleQueuesReady)

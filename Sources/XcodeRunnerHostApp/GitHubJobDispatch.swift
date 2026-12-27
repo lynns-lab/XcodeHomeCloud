@@ -102,7 +102,11 @@ final class GitHubJobDispatch {
         let authorize: @MainActor () async throws -> VMNetworkPolicy?
         var failure: (any Error)?
         fileprivate let routingLabels: Set<String>
-        fileprivate var statistics: GitHubRunnerScaleSet.Statistics?
+        fileprivate var statistics: GitHubRunnerScaleSet.Statistics? {
+            didSet {
+                if statistics?.totalAcquiredJobs == 0 { acquired.removeAll() }
+            }
+        }
         fileprivate var assigned: Int? { statistics?.totalAssignedJobs }
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
@@ -595,12 +599,8 @@ final class GitHubJobDispatch {
             registrationsChanged = true
         }
         if registrationsChanged { try saveRegistrations() }
-        if statistics.totalAcquiredJobs == 0 {
-            intake.acquired.removeAll()
-        } else {
-            for event in events where ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
-                if let request = event.runnerRequestId { intake.acquired.remove(request) }
-            }
+        for event in events where ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
+            if let request = event.runnerRequestId { intake.acquired.remove(request) }
         }
         intake.statistics = statistics
         intake.lastPoll = pollID
@@ -610,6 +610,11 @@ final class GitHubJobDispatch {
     private func reconcileDemand(in intake: Intake, pollID: UUID? = nil) {
         let now = self.now()
         let missing = max(0, (intake.assigned ?? 0) - runningCount(for: intake.repository))
+        if let activity = audit?.idleActivity {
+            let unknown = missing > intake.pending.count || (intake.statistics?.totalAvailableJobs ?? 0) > 0 ||
+                (intake.statistics?.totalAcquiredJobs ?? 0) > 0
+            if unknown { activity.busy(at: now) }
+        }
         intake.pending.sort { $0.time < $1.time }
         intake.pending = Array(intake.pending.prefix(missing))
         while intake.pending.count < missing {

@@ -176,14 +176,15 @@ private struct IdleJobsView: View {
                     Stepper("Stop submitting at \(schedule.endHour):00 JST", value: $schedule.endHour, in: 0...24)
                     TextField("Quiet period (minutes)", value: $schedule.quietMinutes, format: .number)
                     LabeledContent("Status", value: report.status)
-                    if let last = report.state.last, let id = last.runID {
-                        LabeledContent("Last run", value: "\(last.workflow.file) #\(id) · \(report.state.result ?? "unknown")")
+                    if let last = report.state.last {
+                        let run = last.runID.map { " #\($0)" } ?? ""
+                        LabeledContent("Last result", value: "\(last.workflow.file)\(run) · \(report.state.result ?? "unknown")")
                     }
                     if let active = report.state.active {
                         LabeledContent("Current workflow", value: active.workflow.file)
                         Button("Clear Dispatch…", role: .destructive) { confirming = true }
                             .confirmationDialog("Have you verified that this run is no longer active on GitHub?", isPresented: $confirming) {
-                                Button("Clear Dispatch and Save", role: .destructive) { save(acknowledge: active.id) }
+                                Button("Clear Dispatch", role: .destructive) { save(acknowledge: active.id) }
                             }
                     }
                     Button("Refresh Status") { Task { await read() } }
@@ -257,9 +258,14 @@ private struct IdleJobsView: View {
             defer { saving = false }
             do {
                 guard let login else { throw GitHubError.notSignedIn }
-                schedule.workflows = try entries.map { try $0.workflow() }
-                _ = try await request(IdleJobEdit(login: login, schedule: schedule, acknowledge: acknowledge))
-                dismiss()
+                if let acknowledge {
+                    report = try await request(IdleJobEdit(login: login, schedule: nil, acknowledge: acknowledge))
+                    error = nil
+                } else {
+                    schedule.workflows = try entries.map { try $0.workflow() }
+                    _ = try await request(IdleJobEdit(login: login, schedule: schedule))
+                    dismiss()
+                }
             } catch { self.error = error.localizedDescription }
         }
     }

@@ -60,7 +60,7 @@ struct IdleJobState: Codable, Equatable, Sendable {
 
 struct IdleJobEdit: Codable, Sendable {
     let login: String
-    let schedule: IdleSchedule
+    let schedule: IdleSchedule?
     var acknowledge: UUID?
 }
 
@@ -73,6 +73,14 @@ struct IdleJobReport: Codable, Equatable, Sendable {
 @MainActor final class IdleActivity {
     private(set) var lastWork = Date.now
     var backgroundRun: Int64?
+    private var admissions: [UUID: Date] = [:]
+
+    func observeAdmission(_ date: Date?, on mac: UUID) {
+        let value = date ?? .distantPast
+        if let previous = admissions.updateValue(value, forKey: mac), value != previous {
+            busy(at: .now)
+        }
+    }
 
     func busy(at date: Date) { lastWork = max(lastWork, date) }
 
@@ -134,9 +142,7 @@ extension HostSettingsModel {
         guard !managedMacs.pairingsUnavailable, Set(remote.compactMap(\.id)) == Set(managedMacs.macs.map(\.id)) else { return true }
         // A local CLI build can acquire and release its slot between these reads.
         for mac in [own] + remote {
-            if let admission = mac.slots.lastAdmission, admission > audit.idleActivity.lastWork {
-                audit.idleActivity.busy(at: .now)
-            }
+            audit.idleActivity.observeAdmission(mac.slots.lastAdmission, on: mac.id ?? management.hostID)
         }
         if hasClientWork || !github.idleQueuesReady || github.jobQueues.contains(where: { $0.hasJobDemand(excluding: runID) }) { return true }
         guard let runID else { return hasPoolDemand || ([own] + remote).contains { $0.hasIdleJobConflict() } }

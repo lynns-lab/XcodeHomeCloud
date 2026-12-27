@@ -567,7 +567,10 @@ struct HostControl: AsyncParsableCommand {
                 }
                 guard apply != nil || acknowledge != nil else { return try HostControl.write(current) }
                 guard let login = report.accountLogin else { throw GitHubError.notSignedIn }
-                var schedule = current.state.schedule
+                guard apply == nil || acknowledge == nil else {
+                    throw ValidationError("Clear the dispatch separately from changing the schedule.")
+                }
+                var schedule: IdleSchedule?
                 if let apply {
                     let data = try apply == "-" ? FileHandle.standardInput.readToEnd() ?? Data() : Data(contentsOf: URL(filePath: apply))
                     schedule = try JSONDecoder().decode(IdleSchedule.self, from: data)

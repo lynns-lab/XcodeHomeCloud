@@ -149,7 +149,7 @@ struct GitHubClient: Sendable {
             return (data, response)
         }
 
-        private func observe(_ response: HTTPURLResponse, data: Data, repository: Int) throws {
+        func observe(_ response: HTTPURLResponse, data: Data, repository: Int) throws {
             if accountDelay > 0, now().timeIntervalSince(resumeAfter) >= accountDelay / 2,
                (200..<300).contains(response.statusCode) || response.statusCode == 304 {
                 accountDelay = 0
@@ -507,7 +507,8 @@ struct GitHubClient: Sendable {
         return AuthorizationRun(id: id, sha: branch.commit.sha)
     }
 
-    func dispatchWorkflow(repository: Int, file: String, ref: String, inputs: [String: String], accessToken: String) async throws -> Int64 {
+    func dispatchWorkflow(repository: Int, file: String, ref: String, inputs: [String: String], accessToken: String,
+                          quota: QueueQuota? = nil) async throws -> Int64 {
         struct Receipt: Decodable { let workflow_run_id: Int64 }
         let url = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/actions/workflows")
             .appending(component: file).appending(path: "dispatches")
@@ -515,7 +516,8 @@ struct GitHubClient: Sendable {
         post.httpMethod = "POST"
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
         post.httpBody = try JSONSerialization.data(withJSONObject: ["ref": ref, "inputs": inputs])
-        let (data, _) = try await request(post)
+        let source = quota.map { ReadSource(quota: $0, repository: repository) }
+        let (data, _) = try await request(post, source: source)
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
         return receipt.workflow_run_id
     }
@@ -1205,9 +1207,10 @@ struct GitHubClient: Sendable {
 
     private struct Failure: Decodable { let message: String }
 
-    private func request(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func request(_ request: URLRequest, source: ReadSource? = nil) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await transport(request)
         guard let response = response as? HTTPURLResponse else { throw GitHubError.invalidResponse }
+        if let source { try await source.quota.observe(response, data: data, repository: source.repository) }
         try Self.checkStatus(response, data: data)
         return (data, response)
     }

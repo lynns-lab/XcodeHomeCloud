@@ -2160,9 +2160,10 @@ extension GitHubHostSettings {
         var state = configuration.idleJobs ?? IdleJobState()
         if let edit {
             guard let account, edit.login == account.login else { throw GitHubError.authenticationChanged }
-            try edit.schedule.validate()
-            if edit.schedule.enabled && (edit.schedule != state.schedule || state.accountID != account.id) {
-                for job in edit.schedule.workflows {
+            let schedule = edit.schedule ?? state.schedule
+            if edit.schedule != nil { try schedule.validate() }
+            if edit.schedule != nil && schedule.enabled && (schedule != state.schedule || state.accountID != account.id) {
+                for job in schedule.workflows {
                     if try idleRepository(job.repository).allowsNativeRunner, job.runsOn?.isEmpty != false {
                         throw HostSettingsError("Enter the private workflow’s runs-on labels, including its runner queue.")
                     }
@@ -2172,18 +2173,20 @@ extension GitHubHostSettings {
                 }
             }
             if let id = edit.acknowledge {
-                guard !checkingIdleJobs, state.active?.id == id else {
+                guard edit.schedule == nil, !checkingIdleJobs, state.active?.id == id else {
                     throw HostSettingsError("Refresh idle jobs and check the current dispatch.")
                 }
                 state.active = nil
             }
-            if state.schedule.workflows != edit.schedule.workflows {
+            if state.schedule.workflows != schedule.workflows {
                 state.last = nil
                 state.active?.index = nil
                 state.result = nil
             }
-            state.schedule = edit.schedule
-            state.accountID = account.id
+            if edit.schedule != nil {
+                state.schedule = schedule
+                state.accountID = account.id
+            }
             try updateConfiguration { $0.idleJobs = state }
             if edit.acknowledge != nil {
                 management?.settings?.audit.idleActivity.backgroundRun = nil
@@ -2282,6 +2285,9 @@ extension GitHubHostSettings {
                 idleStatus = "Waiting for an eligible runner and an active repository."
                 return
             }
+            guard let account else { throw GitHubError.notSignedIn }
+            let quota = quota(for: account.id)
+            try await quota.check()
             let job = schedule.workflows[index]
             let repo = try idleRepository(job.repository)
             var attempt = IdleJobState.Dispatch(index: index, workflow: job)
@@ -2294,8 +2300,9 @@ extension GitHubHostSettings {
                     activity.busy(at: now())
                     return
                 }
+                try await quota.check()
                 try Task.checkCancellation()
-                guard configuration.idleJobs == state, state.accountID == account?.id, management?.coordinator == nil,
+                guard configuration.idleJobs == state, state.accountID == self.account?.id, management?.coordinator == nil,
                       host.hostState == .running, !host.isPaused, !isShuttingDown, try !host.isUpdatingHost(),
                       schedule.contains(now()), !host.hasPoolDemand, canRunIdleWorkflow(job),
                       activity.lastWork.addingTimeInterval(Double(schedule.quietMinutes) * 60) <= now() else { return }
@@ -2304,7 +2311,10 @@ extension GitHubHostSettings {
                 idleStatus = "Submitting \(job.file)…"
                 do {
                     attempt.runID = try await client.dispatchWorkflow(repository: repo.id, file: job.file, ref: job.ref,
-                                                                     inputs: job.inputs, accessToken: token)
+                                                                     inputs: job.inputs, accessToken: token, quota: quota)
+                } catch let pause as GitHubClient.QueueQuota.Pause {
+                    try updateConfiguration { $0.idleJobs?.active = nil }
+                    throw pause
                 } catch GitHubError.response(let status, let message) where [400, 401, 403, 404, 422, 429].contains(status) {
                     // The authentication layer can renew a rejected token once.
                     try updateConfiguration {
