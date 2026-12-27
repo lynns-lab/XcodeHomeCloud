@@ -7,6 +7,7 @@ struct IdleWorkflow: Codable, Equatable, Sendable {
     var file: String
     var ref: String
     var inputs: [String: String]
+    var runsOn: [String]?
 }
 
 struct IdleSchedule: Codable, Equatable, Sendable {
@@ -35,15 +36,17 @@ struct IdleSchedule: Codable, Equatable, Sendable {
         return startHour < endHour ? (startHour..<endHour).contains(hour) : hour >= startHour || hour < endHour
     }
 
-    func next(after last: IdleWorkflow?, available: (IdleWorkflow) -> Bool) -> IdleWorkflow? {
-        let start = last.flatMap { workflows.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
-        return workflows[start...].first(where: available) ?? workflows[..<start].first(where: available)
+    func next(after last: Int?, available: (IdleWorkflow) -> Bool) -> Int? {
+        let start = last.flatMap { workflows.indices.contains($0) ? $0 + 1 : nil } ?? 0
+        return workflows.indices[start...].first { available(workflows[$0]) }
+            ?? workflows.indices[..<start].first { available(workflows[$0]) }
     }
 }
 
 struct IdleJobState: Codable, Equatable, Sendable {
     struct Dispatch: Codable, Equatable, Sendable {
         var id = UUID()
+        let index: Int
         let workflow: IdleWorkflow
         var runID: Int64?
     }
@@ -90,9 +93,9 @@ struct IdleJobReport: Codable, Equatable, Sendable {
 }
 
 extension RunnerMacStatus {
-    var hasIdleJobConflict: Bool {
-        if (slots.active ?? 0) > 0 || (slots.waiting ?? 0) > 0 { return true }
+    func hasIdleJobConflict(native: Int = 0, guests: Set<Int> = []) -> Bool {
         if !isDedicatedVM {
+            guard let active = slots.active, let waiting = slots.waiting, active <= native, waiting == 0 else { return true }
             switch slots.status {
             case .unknown, .stale, .refreshing, .unrecognized: return true
             default: break
@@ -100,7 +103,10 @@ extension RunnerMacStatus {
         }
         guard let publicVM else { return false }
         let occupied: Set<RunnerServiceState> = [.startingJob, .running, .finishing]
-        return occupied.contains(publicVM.state) || publicVM.details?.slots?.contains { occupied.contains($0.state) } == true
+        if let slots = publicVM.details?.slots, !slots.isEmpty {
+            return slots.contains { occupied.contains($0.state) && !guests.contains($0.number) }
+        }
+        return occupied.contains(publicVM.state) && guests.isEmpty
     }
 }
 
@@ -116,13 +122,25 @@ extension HostSettingsModel {
 
     var hasPoolDemand: Bool {
         hasClientWork || github.reservations.count > 0 || nativeFinishReports > 0 ||
-            (vmControls?.pendingFinishReports ?? 0) > 0 || github.jobQueues.contains(where: \.hasJobDemand)
+            (vmControls?.pendingFinishReports ?? 0) > 0 || managedMacs.pairingsUnavailable ||
+            github.jobQueues.contains { $0.hasJobDemand() }
     }
 
-    func poolHasWork() async -> Bool {
+    func poolHasWork(excluding runID: Int64?) async -> Bool {
+        let members = Set(managedMacs.macs.map(\.id))
         async let local = readRunnerSlots()
-        let remote = await managedMacs.readRunnerSlots(for: Set(managedMacs.macs.map(\.id)))
+        let remote = await managedMacs.readRunnerSlots(for: members)
         let own = RunnerMacStatus(name: management.name, slots: await local, publicVM: publicVM)
-        return own.hasIdleJobConflict || remote.contains(where: \.hasIdleJobConflict) || hasPoolDemand
+        guard !managedMacs.pairingsUnavailable, Set(remote.compactMap(\.id)) == Set(managedMacs.macs.map(\.id)) else { return true }
+        if hasClientWork || github.jobQueues.contains(where: { $0.hasJobDemand(excluding: runID) }) { return true }
+        guard let runID else { return hasPoolDemand || ([own] + remote).contains { $0.hasIdleJobConflict() } }
+        for mac in [own] + remote {
+            let id = mac.id ?? management.hostID
+            let native = github.native.values.reduce(0) { $0 + $1.slots(for: runID, on: id).count }
+            let guests = github.dispatch.slots(for: runID, on: id)
+            if mac.id == nil, github.reservations.count > native { return true }
+            if mac.hasIdleJobConflict(native: native, guests: guests) { return true }
+        }
+        return false
     }
 }

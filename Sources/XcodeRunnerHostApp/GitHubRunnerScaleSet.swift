@@ -339,7 +339,11 @@ package struct GitHubRunnerScaleSet: Sendable {
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
             // GitHub can offer work while all slots are busy. Only the assignment count requests runners.
             let available = events.filter { $0.messageType == "JobAvailable" }.compactMap(\.runnerRequestId)
-            if !hasStaleRoutingLabels && !available.isEmpty { try await acquire(available) }
+            // JobAvailable can precede the statistics update that reflects acquisition.
+            intake.acquiring = !available.isEmpty
+            if !hasStaleRoutingLabels && !available.isEmpty {
+                intake.acquiring = try await acquire(available)
+            }
             var statistics = message.statistics
             if statistics == nil { statistics = try await currentStatistics() }
             guard let statistics else { throw GitHubError.invalidResponse }
@@ -481,12 +485,13 @@ package struct GitHubRunnerScaleSet: Sendable {
         return state.statistics
     }
 
-    private func acquire(_ jobs: [Int64]) async throws {
-        let _: Listing<Int64> = try await queue.perform { session in
+    private func acquire(_ jobs: [Int64]) async throws -> Bool {
+        let acquired: Listing<Int64> = try await queue.perform { session in
             return try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
                 authorization: "Bearer " + session.messageQueueAccessToken,
                 body: JSONEncoder().encode(jobs), transport: transport)
         }
+        return !acquired.value.isEmpty
     }
 
     func configuration(name: String, workFolder: String) async throws -> JIT {

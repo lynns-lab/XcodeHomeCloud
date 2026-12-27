@@ -288,7 +288,7 @@ The list also refreshes when you open it or choose **View → Refresh** (⌘R). 
 
 ### Run workflows during quiet hours
 
-An administrator can open **Runners → Idle Jobs** on the coordinator or an updated paired Mac. Select a repository, enter a workflow filename and Git ref, and add any inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
+An administrator can open **Runners → Idle Jobs** on the coordinator or an updated paired Mac. Select a repository, enter a workflow filename and Git ref, and add any inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. For private repositories, copy the job’s `runs-on` labels into **Runs-on labels**, separated by commas. In JSON, use a `runsOn` array such as `["xcode-runnerkit-simulator", "xcode-27.3"]`. Public jobs use the public VM queue. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
 
 The default window runs from 02:00 until 08:00 Japan time. The coordinator waits for ten quiet minutes across the pool. It checks GitHub demand and reservations, client submissions, native slots and public VM jobs. It skips workflows without a matching runner offer. A runner that cannot report native capacity prevents a new start.
 

@@ -106,6 +106,7 @@ final class GitHubJobDispatch {
         fileprivate var assigned: Int? { statistics?.totalAssignedJobs }
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
+        var acquiring = false
         @ObservationIgnored fileprivate var waitingFor: [String: String]?
         var repository: Int { trace.repositoryID }
 
@@ -135,8 +136,10 @@ final class GitHubJobDispatch {
     private struct JobIdentity: Codable {
         let jobID: UUID?
         let requestID: Int64?
+        let workflowRunID: Int64?
 
         init(_ event: GitHubRunnerScaleSet.Offer) {
+            workflowRunID = event.details?.workflowRunId
             jobID = event.details?.jobId
             requestID = event.runnerRequestId
         }
@@ -184,6 +187,7 @@ final class GitHubJobDispatch {
         var runner: Int?
         var history: PickupRetry
         var pickedUp: JobIdentity?
+        var workflowRunID: Int64? { pickedUp?.workflowRunID ?? demand.event?.details?.workflowRunId }
         var completed = false
         var observedFields: [String: [String: String]] = [:]
         var deliveredAt: Date?
@@ -249,14 +253,21 @@ final class GitHubJobDispatch {
     private var waiting: [Waiting] = []
     var activeAssignmentCount: Int { active.count }
 
-    var hasJobDemand: Bool {
-        !active.isEmpty || intakes.values.contains { intake in
-            !intake.pending.isEmpty || (intake.assigned ?? 0) > 0 || (intake.statistics?.totalAvailableJobs ?? 0) > 0
+    func hasJobDemand(excluding runID: Int64? = nil) -> Bool {
+        if active.values.contains(where: { runID == nil || $0.workflowRunID != runID }) { return true }
+        return intakes.values.contains { intake in
+            intake.acquiring || (intake.statistics?.totalAvailableJobs ?? 0) > 0 ||
+                intake.pending.contains { runID == nil || $0.event?.details?.workflowRunId != runID }
         }
     }
 
-    func canOfferIdleWork(in repository: Int) -> Bool {
-        guard let intake = intakes[repository], intake.failure == nil, !intake.set.hasStaleRoutingLabels else { return false }
+    func slots(for runID: Int64, on mac: UUID) -> Set<Int> {
+        Set(active.compactMap { $0.key.mac == mac && $0.value.workflowRunID == runID ? $0.key.number : nil })
+    }
+
+    func canOfferIdleWork(in repository: Int, labels: [String] = []) -> Bool {
+        guard let intake = intakes[repository], intake.failure == nil, !intake.set.hasStaleRoutingLabels,
+              labels.allSatisfy({ intake.routingLabels.contains($0.lowercased()) }) else { return false }
         return available(for: repository) > 0
     }
     /// Retirement already in progress no longer needs another offer from the worker slot.

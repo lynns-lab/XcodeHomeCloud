@@ -544,9 +544,13 @@ struct GitHubClient: Sendable {
         let conclusion: String?
     }
 
-    func workflowState(_ id: Int64, repository: Int, accessToken: String) async throws -> WorkflowState {
-        try await api(path: "repositories/\(repository)/actions/runs/\(id)", accessToken: accessToken,
-                      cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+    func workflowState(_ id: Int64, repository: Int, accessToken: String, quota: QueueQuota? = nil) async throws -> WorkflowState {
+        let url = URL(string: "https://api.github.com/repositories/\(repository)/actions/runs/\(id)")!
+        let source = quota.map { ReadSource(quota: $0, repository: repository) }
+        return try await page(url, accessToken: accessToken, source: source,
+                              cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, previous: nil) {
+            try JSONDecoder().decode(WorkflowState.self, from: $0)
+        }.contents
     }
 
     func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, owner: Int, runner: Int,

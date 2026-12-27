@@ -348,13 +348,15 @@ struct GitHubHostSettingsTests {
         #expect(!schedule.contains(start.addingTimeInterval(-1)))
         #expect(schedule.contains(start))
         #expect(!schedule.contains(start.addingTimeInterval(6 * 3600)))
-        let free = RunnerMacStatus(name: "A", slots: .init(state: .available, available: 1, active: 0))
-        let busy = RunnerMacStatus(name: "B", slots: .init(state: .available, available: 1, active: 1))
+        let free = RunnerMacStatus(name: "A", slots: .init(state: .available, available: 1, active: 0, waiting: 0))
+        let busy = RunnerMacStatus(name: "B", slots: .init(state: .available, available: 1, active: 1, waiting: 0))
         let queued = RunnerMacStatus(name: "C", slots: .init(state: .busy, waiting: 1))
         let vm = RunnerMacStatus(name: "D", slots: free.slots, publicVM: .init(repositoryID: 1, repository: nil, state: .startingJob))
-        #expect(!free.hasIdleJobConflict)
-        for other in [busy, queued, vm] {
-            #expect(other.hasIdleJobConflict)
+        #expect(!free.hasIdleJobConflict())
+        #expect(!busy.hasIdleJobConflict(native: 1))
+        let unreadable = RunnerMacStatus(name: "E", slots: .init(state: .paused))
+        for other in [busy, queued, vm, unreadable] {
+            #expect(other.hasIdleJobConflict())
         }
         #expect(HostLinkRequest.github(.idleJobs(nil)).requiresAdmin)
     }
@@ -372,16 +374,24 @@ struct GitHubHostSettingsTests {
         ])
         let host = try coordinator(at: root, github: github)
         defer { await closeAuditLogs(host) }
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        try await host.pool.configure(maximumConcurrentJobs: 1)
         host.hostState = .running
+        let slots = await host.readRunnerSlots()
+        try #require(slots.active == 0 && slots.waiting == 0)
         let (intake, _) = try await publicIntake(1, at: root, runners: [])
         github.dispatch.open(intake)
         let offer = Task { try await github.dispatch.offer(.init(mac: UUID(), number: 1), pinned: 1) { _ in } }
         defer { offer.cancel(); _ = await offer.result }
         try await waitUntil { github.dispatch.canOfferIdleWork(in: 1) }
         let jobs = ["api", "runtime"].map { IdleWorkflow(repository: 1, file: "mutations.yml", ref: "main", inputs: ["profile": $0]) }
+        let repeated = IdleSchedule(workflows: [jobs[0], jobs[0], jobs[1]])
+        let next = repeated.next(after: 1) { _ in true }
+        #expect(next == 2)
         let edit = IdleJobEdit(login: "owner", schedule: IdleSchedule(enabled: true, startHour: 0, endHour: 24, workflows: jobs))
         _ = try github.idleJobs(edit)
         let start = host.audit.idleActivity.lastWork
+        #expect(!github.dispatch.canOfferIdleWork(in: 1, labels: ["ios-simulator-27.3"]))
         try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake)
         await github.checkIdleJobs { start.addingTimeInterval(600) }
         #expect(try github.idleJobs().state.active == nil)
@@ -395,7 +405,10 @@ struct GitHubHostSettingsTests {
         host.audit.record(.init(occurredAt: quiet.addingTimeInterval(610), actor: "system", source: "runner", mac: "remote",
                                category: "dispatch", event: "dispatch.jobStarted", outcome: "running", details: ["githubRunID": "200"]))
         #expect(host.audit.idleActivity.lastWork == quiet)
-        await github.checkIdleJobs { quiet.addingTimeInterval(615) }
+        try await host.pool.withSlot {
+            await github.checkIdleJobs { quiet.addingTimeInterval(615) }
+        }
+        #expect(host.audit.idleActivity.lastWork == quiet.addingTimeInterval(615))
         #expect(try github.idleJobs().state.active?.runID == 200)
         host.audit.record(.init(occurredAt: quiet.addingTimeInterval(620), actor: "developer", source: "client", mac: "other",
                                category: "submission", event: "submission.finished", outcome: "success"))

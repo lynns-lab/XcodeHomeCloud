@@ -141,9 +141,11 @@ private struct IdleJobsView: View {
         let id = UUID()
         var job: IdleWorkflow
         var inputs: String
+        var labels: String
 
         init(_ job: IdleWorkflow) throws {
             self.job = job
+            labels = job.runsOn?.joined(separator: ", ") ?? ""
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             inputs = String(decoding: try encoder.encode(job.inputs), as: UTF8.self)
@@ -151,6 +153,7 @@ private struct IdleJobsView: View {
 
         func workflow() throws -> IdleWorkflow {
             var value = job
+            value.runsOn = labels.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             do { value.inputs = try JSONDecoder().decode([String: String].self, from: Data(inputs.utf8)) }
             catch { throw HostSettingsError("Enter inputs for \(job.file) as a JSON object with string values.") }
             return value
@@ -194,6 +197,7 @@ private struct IdleJobsView: View {
                         }
                         TextField("Workflow file", text: $entry.job.file, prompt: Text("checks.yml"))
                         TextField("Git ref", text: $entry.job.ref)
+                        TextField("Runs-on labels", text: $entry.labels, prompt: Text("Private queues, comma-separated"))
                         TextField("Inputs (JSON)", text: $entry.inputs, axis: .vertical)
                         Button("Remove Workflow", role: .destructive) {
                             let id = entry.id

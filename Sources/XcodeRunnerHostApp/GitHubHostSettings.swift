@@ -2161,8 +2161,11 @@ extension GitHubHostSettings {
         if let edit {
             guard let account, edit.login == account.login else { throw GitHubError.authenticationChanged }
             try edit.schedule.validate()
-            if edit.schedule.enabled {
+            if edit.schedule.enabled && (edit.schedule != state.schedule || state.accountID != account.id) {
                 for job in edit.schedule.workflows {
+                    if try idleRepository(job.repository).allowsNativeRunner, job.runsOn?.isEmpty != false {
+                        throw HostSettingsError("Enter the private workflow’s runs-on labels, including its runner queue.")
+                    }
                     guard compilerScope(repository: job.repository, isPublic: nil) != nil else {
                         throw HostSettingsError("Select repository \(job.repository) on this coordinator first.")
                     }
@@ -2202,8 +2205,9 @@ extension GitHubHostSettings {
 
     private func canRunIdleWorkflow(_ job: IdleWorkflow) -> Bool {
         guard let repo = try? idleRepository(job.repository) else { return false }
-        let queues = repo.allowsNativeRunner ? Array(native.values) : [dispatch]
-        return queues.contains { $0.canOfferIdleWork(in: repo.id) }
+        let labels = job.runsOn ?? []
+        let queue = repo.allowsNativeRunner ? native[RunnerWorkload(labels: labels)] : dispatch
+        return queue?.canOfferIdleWork(in: repo.id, labels: labels) == true
     }
 
     func checkIdleJobs(now: () -> Date = { .now }) async {
@@ -2212,17 +2216,22 @@ extension GitHubHostSettings {
         checkingIdleJobs = true
         defer { checkingIdleJobs = false }
         let activity = host.audit.idleActivity
-        if host.hasClientWork { activity.busy(at: now()) }
+        let runID = state.active?.runID ?? activity.backgroundRun
+        activity.backgroundRun = runID
+        let busy = await host.poolHasWork(excluding: runID)
+        if busy { activity.busy(at: now()) }
+        guard configuration.idleJobs == state, !Task.isCancelled, !isShuttingDown else { return }
         do {
             if let active = state.active {
                 guard let run = active.runID else {
                     idleStatus = "Delivery unconfirmed. Check GitHub Actions before clearing this dispatch."
                     return
                 }
-                activity.backgroundRun = run
+                guard let account else { throw GitHubError.notSignedIn }
+                let quota = quota(for: account.id)
                 let repo = try idleRepository(active.workflow.repository)
                 let response = try await authorize(repo.id, scope: RepositoryScope(repo), accepting: false) { token in
-                    try await client.workflowState(run, repository: repo.id, accessToken: token)
+                    try await client.workflowState(run, repository: repo.id, accessToken: token, quota: quota)
                 }
                 guard response.status == "completed" else {
                     idleStatus = "Run \(run) is \(response.status)."
@@ -2247,10 +2256,7 @@ extension GitHubHostSettings {
                 idleStatus = "Waiting for the coordinator to accept jobs."
                 return
             }
-            if await host.poolHasWork() {
-                // GitHub can finish the workflow while its last runner is still cleaning up.
-                // Identified foreground jobs keep updating the clock through audit events.
-                if activity.backgroundRun == nil || host.hasClientWork { activity.busy(at: now()) }
+            if busy || host.hasPoolDemand {
                 idleStatus = "Waiting for all runners and queues to clear."
                 return
             }
@@ -2260,12 +2266,13 @@ extension GitHubHostSettings {
                 idleStatus = "Waiting for \(schedule.quietMinutes) quiet minutes across all runners."
                 return
             }
-            guard let job = schedule.next(after: state.last?.workflow, available: canRunIdleWorkflow) else {
+            guard let index = schedule.next(after: state.last?.index, available: canRunIdleWorkflow) else {
                 idleStatus = "Waiting for an eligible runner and an active repository."
                 return
             }
+            let job = schedule.workflows[index]
             let repo = try idleRepository(job.repository)
-            var attempt = IdleJobState.Dispatch(workflow: job)
+            var attempt = IdleJobState.Dispatch(index: index, workflow: job)
             configurationOperations += 1
             defer { configurationOperations -= 1 }
             try await authorize(repo.id, scope: RepositoryScope(repo), accepting: false) { token in
@@ -2297,6 +2304,8 @@ extension GitHubHostSettings {
                 host.recordChange("github.idleDispatch", operation: attempt.id, repository: repo.id)
                 idleStatus = "Submitted \(job.file)."
             }
+        } catch let pause as GitHubClient.QueueQuota.Pause {
+            idleStatus = "GitHub API paused until \(pause.until.formatted())."
         } catch {
             activity.busy(at: now())
             idleStatus = error.localizedDescription
