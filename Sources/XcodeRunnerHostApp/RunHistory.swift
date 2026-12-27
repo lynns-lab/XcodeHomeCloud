@@ -211,6 +211,28 @@ struct InterruptedWork {
 }
 
 extension HostSettingsModel {
+    /// Count assignments from the coordinator. A slot report can already include those same jobs.
+    var jobsPerMac: [UUID: Int] {
+        var counts = GitHubJobDispatch.reservationsByMac(in: github.jobQueues)
+        let local = management.hostID
+        for run in operations.history.unfinishedRuns {
+            switch run.state {
+            case .transferring, .running: counts[run.runnerID ?? local, default: 0] += 1
+            case .queued, .collecting, .succeeded, .failed, .interrupted: break
+            }
+        }
+        if case .building(_, let mac) = distribution.archiveProgress {
+            counts[mac ?? local, default: 0] += 1
+        }
+        // A local VM installed before native pairing keeps its original identifier.
+        if let vm = vmControls?.pairingID, vm != local {
+            let total = counts[local, default: 0] + counts[vm, default: 0]
+            counts[local] = total
+            counts[vm] = total
+        }
+        return counts
+    }
+
     func runReport(for client: UUID? = nil) async -> RunReport {
         var report = await operations.history.report()
         report.authorizations = keyJobs.statuses(for: client ?? management.hostID)

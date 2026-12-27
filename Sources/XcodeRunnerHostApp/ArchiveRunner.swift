@@ -122,10 +122,12 @@ struct LocalDistributionService: DistributionService {
                             throw HostAvailability.unavailable(error.localizedDescription)
                         }
                         try requireDispatch()
-                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
-                            try requireDispatch()
-                            guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
-                            try progress(.building(mac.name, mac: mac.id))
+                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) { event in
+                            if case .building = event {
+                                try requireDispatch()
+                                guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
+                            }
+                            try progress(event)
                         }
                     } catch HostAvailability.busy {
                         queuedMacs[mac.id] = HostLink.clock.now + RemoteOperation.keepaliveTimeout
@@ -147,6 +149,7 @@ struct LocalDistributionService: DistributionService {
                     try requireDispatch()
                     try progress(.building(HostPane.macName))
                     try await settings.runArchive(job, slot: slot, source: tar, result: file)
+                    try progress(.collecting)
                     return try await ArtifactStore.digest(file)
                 }
             }
@@ -160,7 +163,7 @@ struct LocalDistributionService: DistributionService {
 
     static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
                        cancellationTimeout: Duration = HostLink.requestTimeout + .seconds(60),
-                       beforeTransfer: @escaping @MainActor @Sendable () throws -> Void) async throws -> String {
+                       progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
         enum Phase: Equatable {
             case requesting, running, cancelling(Task<Void, any Error>)
 
@@ -186,7 +189,7 @@ struct LocalDistributionService: DistributionService {
                 default: throw HostLinkError.unexpectedReply
                 }
                 phase.withLock { $0 = .running }
-                try await beforeTransfer()
+                try await progress(.building(mac.name, mac: mac.id))
                 do {
                     try await ArtifactStore.stream(source) { data in
                         if phase.withLock({ $0.cancellationTimer != nil }) { throw CancellationError() }
@@ -198,7 +201,7 @@ struct LocalDistributionService: DistributionService {
                 }
                 return try await withThrowingTaskGroup(of: String.self) { group in
                     defer { group.cancelAll() }
-                    group.addTask { try await receive(link, to: result) }
+                    group.addTask { try await receive(link, to: result, progress: progress) }
                     group.addTask {
                         for await _ in cancel.stream {
                             try await link.send(.distribution(.cancel(job.runID)))
@@ -242,20 +245,26 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    private nonisolated static func receive(_ link: HostLink.Exchange, to result: URL) async throws -> String {
+    private nonisolated static func receive(
+        _ link: HostLink.Exchange, to result: URL, progress: @MainActor @Sendable (ArchiveProgress) throws -> Void
+    ) async throws -> String {
         let output = try ArtifactStore.output(result)
         defer { try? output.close() }
-        while true {
-            switch try await link.receive() {
-            case .archiveEvent(.bytes(let bytes)): try output.write(contentsOf: bytes)
-            case .archiveEvent(.finished(let digest, let failure)):
-                if let failure { throw failure }
-                try output.synchronize()
-                guard let digest, try await ArtifactStore.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
-                return digest
-            case .refused(let reason): throw HostSettingsError(reason)
-            default: throw HostLinkError.unexpectedReply
-            }
+        var response = try await link.receive()
+        // The worker releases its execution slot before sending the archive.
+        if case .archiveEvent(.bytes) = response { try await progress(.collecting) }
+        while case .archiveEvent(.bytes(let bytes)) = response {
+            try output.write(contentsOf: bytes)
+            response = try await link.receive()
+        }
+        switch response {
+        case .archiveEvent(.finished(let digest, let failure)):
+            if let failure { throw failure }
+            try output.synchronize()
+            guard let digest, try await ArtifactStore.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
+            return digest
+        case .refused(let reason): throw HostSettingsError(reason)
+        default: throw HostLinkError.unexpectedReply
         }
     }
 

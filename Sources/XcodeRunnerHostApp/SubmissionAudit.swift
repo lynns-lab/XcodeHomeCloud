@@ -123,16 +123,16 @@ final class SubmissionAudit {
     }
 }
 
-extension JobDurations.Estimates {
-    func auditFields(for id: UUID, rotation: [UUID], rank: Int, slots: RunnerSlots?, xcode: String?) -> [String: String] {
-        let times = seconds.isEmpty ? ratios : seconds
-        let best = rotation.compactMap { times[$0] }.min()
+extension RunnerRanking {
+    func auditFields(for id: UUID, rank: Int, slots: RunnerSlots?, xcode: String?) -> [String: String] {
+        let estimate = estimates.times[id]
         var fields = ["rank": String(rank), "rotation": String(rotation.firstIndex(of: id) ?? rank),
-                      "samples": String(sampleCounts[id] ?? 0), "comparisons": String(comparisons[id] ?? 0),
-                      "tieBreak": "rotation", "unit": seconds.isEmpty ? "ratio" : "seconds"]
-        fields["estimate"] = times[id].map { String($0) }
-        fields["basis"] = times[id] == nil ? "missing" : seconds.isEmpty || sampleCounts[id] == nil ? "relative" : "measured"
-        if times[id] == nil { fields["fallback"] = best.map { String($0) } ?? "0" }
+                      "samples": String(estimates.sampleCounts[id] ?? 0), "comparisons": String(estimates.comparisons[id] ?? 0),
+                      "tieBreak": "rotation", "unit": estimates.seconds.isEmpty ? "ratio" : "seconds",
+                      "activeOnMac": String(jobsPerMac[id, default: 0]), "weightedEstimate": String(cost(id))]
+        fields["estimate"] = estimate.map { String($0) }
+        fields["basis"] = estimate == nil ? "missing" : estimates.seconds.isEmpty || estimates.sampleCounts[id] == nil ? "relative" : "measured"
+        if estimate == nil { fields["fallback"] = String(fallback) }
         fields["xcode"] = xcode
         fields["capacity"] = slots?.state ?? "unknown"
         fields["available"] = slots?.available.map(String.init)

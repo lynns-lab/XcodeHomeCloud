@@ -268,7 +268,8 @@ package final class DistributionManager {
     private(set) var readFailure: String?
     private(set) var warning: String?
     package var issue: String? { readFailure ?? setupWarning ?? warning }
-    @ObservationIgnored private var active: (id: UUID, client: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var active: (id: UUID, client: UUID, archive: ArchiveProgress?, task: Task<Void, Never>)?
+    package var archiveProgress: ArchiveProgress? { active?.archive }
     @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
     @ObservationIgnored private var postUpload: [UUID: Task<Void, Never>] = [:]
@@ -677,7 +678,7 @@ package final class DistributionManager {
             endActivity()
             throw error
         }
-        active = (run.id, client, Task { [self] in
+        active = (run.id, client, nil, Task { [self] in
             defer {
                 active = nil
                 cancelling = false
@@ -713,8 +714,10 @@ package final class DistributionManager {
                 try await authorize(env)
                 try Task.checkCancellation()
                 let path = try await artifacts().archive(for: run.id)
+                defer { active?.archive = nil }
                 let digest = try await service.build(run.plan, to: path) { progress in
                     try Task.checkCancellation()
+                    self.active?.archive = progress
                     switch progress {
                     case .waiting(let reasons):
                         guard reasons != run.waitingReasons else { return }
@@ -723,6 +726,8 @@ package final class DistributionManager {
                         run.waitingReasons = nil
                         run.runner = runner
                         return try self.store(run, runner: id)
+                    case .collecting:
+                        return
                     }
                     try self.store(run)
                 }

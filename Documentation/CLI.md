@@ -134,7 +134,7 @@ xcode-runner host audit trace --dispatch 11111111-1111-1111-1111-111111111111 --
 xcode-runner host audit trace --github-run 123456 --attempt 2 --json
 ```
 
-A reservation records either an assignment or count-only demand. Check candidate slots, labels, relative times, sample counts, fallback and rotation. Follow pickup timeouts through `previousDispatchID`. The job that starts on a one-job runner can differ from the initial demand. Compare `demandRunID` and `demandJobID` with the actual `githubRunID` and `scaleSetJobID`. The numeric `actionsJobID` is a separate identifier.
+A reservation records either an assignment or count-only demand. Check the slots, labels and [runner ranking](#how-the-coordinator-ranks-macs) in `dispatch.candidate`. Follow pickup timeouts through `previousDispatchID`. The job that starts on a one-job runner can differ from the initial demand. Compare `demandRunID` and `demandJobID` with the actual `githubRunID` and `scaleSetJobID`. The numeric `actionsJobID` is a separate identifier.
 
 The coordinator uses GitHub start messages and its existing Actions reads to resolve attempts. When GitHub has not confirmed the attempt, the filtered trace reports a gap. Omit `--attempt` to inspect all observed attempts. The absence of a match does not establish that no job ran.
 
@@ -146,7 +146,17 @@ For each dispatch, inspect `runner.received`, `runner.launched`, `runner.workerO
 
 Copy the submission ID from the Runs detail or the CLI's standard error. Run `xcode-runner host audit trace --submission ID --json`. If two Macs used the same ID, add `--client PAIRING_ID`. The summary describes the latest attempt. Earlier refusals, interrupted attempts and cleanup warnings remain in the event list.
 
-Check `submission.candidate` for ranking, capacity and the reason for each exclusion or selection. Estimates use recent successful runs or relative speeds. Macs without an estimate share the best candidate time, or zero when no estimates exist. Rotation breaks ties. Compare `submission.exit` with `submission.finished` before concluding that a successful process also returned its results.
+Check `submission.candidate` for ranking, capacity and the reason for each exclusion or selection. Compare `submission.exit` with `submission.finished` before concluding that a successful process also returned its results.
+
+### How the coordinator ranks Macs
+
+For paired runs, archives and GitHub jobs, the coordinator tries the Mac with the lowest `weightedEstimate` first. A busy Mac can still win if its past runs were fast enough. The runner decides whether it can start the job.
+
+In `submission.candidate` and `dispatch.candidate`, read the fields together.
+
+- `estimate` uses recent successful runs. Check `unit` for seconds or a relative time. A Mac without an estimate uses the best candidate estimate as its `fallback`. If no candidate has an estimate, the fallback is 1.
+- `activeOnMac` counts native and public VM reservations from GitHub, paired jobs transferring their checkout or running, and archives assigned to the Mac. Waiting requests, result downloads and uploads do not count.
+- `weightedEstimate` multiplies the estimate or fallback by `1 + activeOnMac`. With no estimates, this favors the Mac with fewer assignments. The `tieBreak` field identifies rotation or offer order when scores match.
 
 ### Trace an archive or TestFlight upload
 

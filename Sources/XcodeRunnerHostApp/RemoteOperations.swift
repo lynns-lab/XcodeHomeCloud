@@ -190,7 +190,10 @@ final class RemoteOperations {
     }
 
     func archiveOrder(peers: [PairedMac], coordinator: UUID) -> [PairedMac?] {
-        history.durations.estimates().ordered(runnerOrder(for: nil, peers: peers), coordinator: coordinator)
+        let rotation = runnerOrder(for: nil, peers: peers)
+        let ranking = RunnerRanking(rotation.map { $0?.id ?? coordinator }, estimates: history.durations.estimates(),
+                                    jobsPerMac: host?.jobsPerMac ?? [:])
+        return ranking.orderedIndices.map { rotation[$0] }
     }
 
     /// nil represents this Mac. Retries keep their turn while a submission waits for capacity.
@@ -1859,8 +1862,9 @@ extension HostSettingsModel {
         let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
         let rotation = operations.runnerOrder(for: request, peers: peers)
-        let order = estimates.ordered(rotation, coordinator: management.hostID)
-        let ids = rotation.map { $0?.id ?? management.hostID }
+        let ranking = RunnerRanking(rotation.map { $0?.id ?? management.hostID }, estimates: estimates,
+                                    jobsPerMac: includingManagedMacs ? jobsPerMac : [:])
+        let order = ranking.orderedIndices.map { rotation[$0] }
         let ranked = order.map { $0?.id.uuidString ?? "coordinator" }.joined(separator: ",")
         for (rank, runner) in order.enumerated() {
             try request?.checkWaiting()
@@ -1870,8 +1874,7 @@ extension HostSettingsModel {
                 let slots = runner == nil ? self.runnerSlots : report?.runnerSlots
                 let xcode = runner == nil ? installedXcodes.first { $0.developerDirectory == savedDeveloperDirectory }?.name :
                     report?.auditValues("xcode")["xcode"]
-                var fields = estimates.auditFields(for: runner?.id ?? management.hostID, rotation: ids, rank: rank,
-                                                   slots: slots, xcode: xcode)
+                var fields = ranking.auditFields(for: runner?.id ?? management.hostID, rank: rank, slots: slots, xcode: xcode)
                 fields["order"] = ranked
                 fields["admissionWorkload"] = workload?.rawValue
                 fields["admissionLimit"] = limit.map(String.init)
