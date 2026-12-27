@@ -576,7 +576,7 @@ extension HostPairingTests {
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
         let token = try await hold.connect(submission.id, to: shown, at: endpoint)
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
-                                        command: .xcode(.init(.build, arguments: ["--destination=platform=iOS Simulator"])),
+                                        command: .xcode(.init(.build, arguments: ["--destination=generic/platform=iOS Simulator"])),
                                         submission: submission, submissionHold: token)
         var occupied = try await host.pool.reserveAvailableSlot()
         try #require(occupied != nil)
@@ -637,7 +637,7 @@ extension HostPairingTests {
         defer { hold.close() }
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let token = try await hold.connect(submission.id, to: shown, at: endpoint)
-        let destination = workload == .simulator ? "platform=iOS Simulator" : "platform=macOS"
+        let destination = workload == .simulator ? "generic/platform=iOS Simulator" : "platform=macOS"
         let invocation = XcodeInvocation(.build, arguments: ["--destination=\(destination)"])
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(invocation),
                                         submission: submission, submissionHold: token)
