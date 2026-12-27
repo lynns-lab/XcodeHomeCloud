@@ -1454,6 +1454,23 @@ struct HostPairingTests {
         #expect(Set([id(), id(machine: 2), id(volume: "B"), id(volume: nil), id(home: "/Users/other")]).count == 5)
     }
 
+    @Test(arguments: [false, true])
+    func cancellingBeforeIOLeavesTheConnectionUnstarted(sending: Bool) async throws {
+        let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
+        defer { await management.shutDown() }
+        let client = pairingConnection(to: try await waitToPair(management))
+        let operation = Task {
+            if sending {
+                try await client.send(.reveal(nonce: Data()))
+            } else {
+                _ = try await client.receive()
+            }
+        }
+        operation.cancel()
+        await #expect(throws: CancellationError.self) { try await operation.value }
+        #expect(client.connection.state == .setup)
+    }
+
     @Test func pairingRejectsAnOversizedMessageBeforeReadingItsBody() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
         let client = pairingConnection(to: try await waitToPair(management))
