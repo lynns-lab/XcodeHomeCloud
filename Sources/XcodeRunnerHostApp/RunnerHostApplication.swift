@@ -178,6 +178,7 @@ public enum RunnerHostApplication {
                 guard fcntl(ownership, F_GETFD) >= 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
+                try HostExecutionPool.SlotInheritance.localOnly.apply(to: slot)
                 let service = RunnerService(directory: URL(filePath: directory), parent: parent, ownership: ownership, slot: slot)
                 service.start(reportingTo: options.listenerStatusDescriptor)
                 withExtendedLifetime(service) { dispatchMain() }
@@ -266,17 +267,6 @@ private func startInstalledHost(_ label: String) -> Bool {
     return launchctl.terminationStatus == 0
 }
 
-private extension Subprocess.PlatformOptions {
-    mutating func inheritOwnership(_ descriptors: Int32...) {
-        preSpawnProcessConfigurator = { _, actions in
-            for descriptor in descriptors {
-                let code = posix_spawn_file_actions_addinherit_np(&actions, descriptor)
-                if code != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
-            }
-        }
-    }
-}
-
 // The helper exits with EXIT_FAILURE for both signals and marker release errors.
 // Preserve each observation independently on its private datagram socket.
 enum ListenerReport {
@@ -350,7 +340,8 @@ private final class RunnerService {
             do {
                 try Task.checkCancellation()
                 var options = Subprocess.PlatformOptions()
-                options.inheritOwnership(ownership, slot)
+                let slot = self.slot
+                options.inheritHostDescriptors(ownership)
                 options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(35))]
                 let serviceOptions = options
                 let directory = self.directory
@@ -358,15 +349,15 @@ private final class RunnerService {
                 let result = try await HostExecutionPool.withGitHubJob(slot: slot) { job in
                     let environment = HostExecutionContext.slot(kind: .gitHub, token: job, poolDirectory: pool)
                         .adding(to: ["ACTIONS_RUNNER_SVC": "1"])
-                    let result = try await Subprocess.run(
-                        .path("/bin/bash"),
+                    let listener = Subprocess.Configuration(
+                        executable: .path("/bin/bash"),
                         arguments: .init([directory.appending(path: "runsvc.sh").path]),
                         environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map { (.init(stringLiteral: $0.key), .init($0.value)) })),
                         workingDirectory: .init(directory.path(percentEncoded: false)),
-                        platformOptions: serviceOptions,
-                        input: .none,
-                        output: .currentStandardOutput,
-                        error: .currentStandardError
+                        platformOptions: serviceOptions
+                    )
+                    let result = try await listener.run(
+                        inheritingSlot: slot, input: .none, output: .currentStandardOutput, error: .currentStandardError
                     ) { _ in
                         if let descriptor { ListenerReport.launched.send(to: descriptor) }
                     }.terminationStatus
@@ -565,7 +556,7 @@ extension NativeReport {
 
     func claim(_ id: Int, on host: HostSettingsModel) async throws -> RunnerTarget {
         guard try !host.isUpdatingHost(), let folder = folders[id], !host.installation.isPaused(for: offer.workload),
-              let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot(for: .worker) else { throw CancellationError() }
+              let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
         try Task.checkCancellation()
         let directory = folder.directory
         let mounted = offer.workload == .macOS ? host.macOSStorage : nil
@@ -1594,12 +1585,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 for socket in sockets { close(socket) }
             }
         }
-        if reporting {
-            audit.statusDescriptor = sockets[0]
-            options.inheritOwnership(lockDescriptor, slot, sockets[1])
-        } else {
-            options.inheritOwnership(lockDescriptor, slot)
-        }
+        if reporting { audit.statusDescriptor = sockets[0] }
+        options.inheritHostDescriptors(lockDescriptor, reporting ? sockets[1] : nil)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
         if let jobStorage {
@@ -1646,8 +1633,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         jobEnvironment["XCODE_HOME_SIGNING_SOCKET"] = signing
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }
-        let result = try await Subprocess.run(
-            .path(.init(executable.path(percentEncoded: false))),
+        let helper = Subprocess.Configuration(
+            executable: .path(.init(executable.path(percentEncoded: false))),
             arguments: .init([
                 "--service-directory", directory.path(percentEncoded: false),
                 "--parent-process-id", String(getpid()),
@@ -1658,8 +1645,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 (Subprocess.Environment.Key(stringLiteral: $0.key), Optional($0.value))
             })),
             workingDirectory: .init(directory.path(percentEncoded: false)),
-            platformOptions: options,
-            input: .none,
+            platformOptions: options
+        )
+        let result = try await helper.run(
+            inheritingSlot: slot, input: .none,
             output: .fileDescriptor(.init(rawValue: descriptor), closeAfterSpawningProcess: false),
             error: .fileDescriptor(.init(rawValue: descriptor), closeAfterSpawningProcess: false)
         ) { execution in

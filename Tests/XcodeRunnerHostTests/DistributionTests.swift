@@ -1039,13 +1039,15 @@ struct DistributionTests {
             }
         } else { Issue.record("The cancelled archive succeeded") }
         try await waitUntil { processes.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
-        try await waitUntil { try await runner.pool.status()?.activeJobCount == 0 }
         // The runner releases its slot before it finishes sending the archive or the failure.
         try await waitForObservation { activities.active == 0 }
+        #expect(try await runner.pool.status()?.activeJobCount == 0)
         #expect(activities.started == 1)
         #expect(!runner.management.stopManagementConsequence.contains("will stop"))
         let next = try await runner.archiveSlot()
-        try await next.reservation.withDescriptor { _ in }
+        try await next.reservation.withDescriptor { descriptor in
+            #expect(fcntl(descriptor, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK))
+        }
     }
 
     @Test func remoteCancellationTimesOutWhenTheRunnerStopsReadingTheCheckout() async throws {

@@ -517,7 +517,7 @@ public struct HostExecutionPool: Sendable {
         try await withLocalSlot { _ in try await operation() }
     }
 
-    /// Only the current process holds this slot. Reserve a worker slot to pass it to a child.
+    /// Only the current process holds this slot.
     package func withLocalSlot<Result: Sendable>(
         requestedAt: Date = Date(), waiting job: WaitingJob? = nil,
         _ operation: @Sendable (Int32) async throws -> Result
@@ -592,7 +592,7 @@ public struct HostExecutionPool: Sendable {
             let slot: Reservation?
             do {
                 try Task.checkCancellation()
-                slot = try await claimSlot(for: waiter, owner: .local)
+                slot = try await claimSlot(for: waiter)
                 if slot == nil { try await Task.sleep(for: .milliseconds(100)) }
             } catch {
                 return CleanupOutcome(value: .failure(error))
@@ -610,11 +610,16 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// A worker must be able to keep its slot after the host exits. Other pool locks
-    /// must not survive their owner, even while an unrelated child is between fork and exec.
-    package enum SlotOwner: Sendable {
-        case local
+    /// Darwin drops close-on-fork descriptors before applying even explicit spawn actions.
+    /// Permit inheritance only for the worker launch, then protect the parent's copy again.
+    package enum SlotInheritance: Sendable {
+        case localOnly
         case worker
+
+        package func apply(to descriptor: Int32) throws {
+            let flags = self == .localOnly ? FD_CLOEXEC | FD_CLOFORK : FD_CLOEXEC
+            guard fcntl(descriptor, F_SETFD, flags) == 0 else { throw HostExecutionPool.posixError() }
+        }
     }
 
     /// An execution slot held while a runner receives a checkout and runs the CLI.
@@ -634,13 +639,6 @@ public struct HostExecutionPool: Sendable {
 
         package func withDescriptor(_ operation: @Sendable (Int32) async throws -> Void) async throws {
             try await HostExecutionPool.withHandle(handle) { try await operation(handle.fileDescriptor) }
-        }
-
-        /// Keep preparation private to the host until the worker is about to inherit its slot.
-        package func prepareForWorkerInheritance() throws -> Int32 {
-            let descriptor = handle.fileDescriptor
-            guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else { throw HostExecutionPool.posixError() }
-            return descriptor
         }
     }
 
@@ -700,12 +698,12 @@ public struct HostExecutionPool: Sendable {
     /// Paired acceptance keeps ownership until the client receives its receipt, so a failed
     /// attempt can return the original waiter to its original place.
     package func reserve(_ job: WaitingJob, preservingWaiter: Bool = false) async throws -> Reservation? {
-        try await claimSlot(for: job.waiter, owner: .local, preservingWaiter: preservingWaiter)
+        try await claimSlot(for: job.waiter, preservingWaiter: preservingWaiter)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.
-    package func reserveAvailableSlot(for owner: SlotOwner = .local) async throws -> Reservation? {
-        try await claimSlot(for: nil, owner: owner)
+    package func reserveAvailableSlot() async throws -> Reservation? {
+        try await claimSlot(for: nil)
     }
 
     /// The official runner closes unrelated descriptors before starting workflow steps. Its supervisor
@@ -805,9 +803,8 @@ public struct HostExecutionPool: Sendable {
               let index = Int(name.dropFirst(5).dropLast(5)), index >= 0, name == "slot-\(index).lock" else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0, fcntl(descriptor, F_SETFD, FD_CLOEXEC | FD_CLOFORK) == 0 else {
-            throw Self.posixError()
-        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw Self.posixError() }
+        try SlotInheritance.localOnly.apply(to: descriptor)
     }
 
     // The runner owns the guest lock through teardown, including boot and idle time. The job
@@ -903,7 +900,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func claimSlot(for waiter: Waiter?, owner: SlotOwner, preservingWaiter: Bool = false) async throws -> Reservation? {
+    private func claimSlot(for waiter: Waiter?, preservingWaiter: Bool = false) async throws -> Reservation? {
         // A full pool or an earlier waiter does not need another turn at the
         // coordinator. Repeat the admission decision under the lock before claiming.
         if let waiter {
@@ -928,7 +925,7 @@ public struct HostExecutionPool: Sendable {
             if let waiter {
                 guard waiters.prefix(free).contains(where: { $0.url.lastPathComponent == waiter.url.lastPathComponent }) else { return nil }
             } else if waiters.count >= free { return nil }
-            let handle = try Self.open(directory.appending(path: "slot-\(slots.availableIndex).lock"), owner: owner)
+            let handle = try Self.open(directory.appending(path: "slot-\(slots.availableIndex).lock"))
             do {
                 if try Self.tryLock(handle) {
                     if let waiter {
@@ -1182,8 +1179,8 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private static func open(_ url: URL, create: Bool = true, owner: SlotOwner = .local) throws -> FileHandle {
-        let flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0) | (owner == .local ? O_CLOFORK : 0)
+    private static func open(_ url: URL, create: Bool = true) throws -> FileHandle {
+        let flags = O_RDWR | O_CLOEXEC | O_CLOFORK | (create ? O_CREAT : 0)
         let descriptor = Darwin.open(url.path(percentEncoded: false), flags, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw posixError() }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -1280,7 +1277,7 @@ public struct HostExecutionCleanupFailure: Error, LocalizedError {
         self.cleanupErrors = cleanupErrors
     }
 
-    init(operationError: (any Error)?, cleanupError: any Error) {
+    package init(operationError: (any Error)?, cleanupError: any Error) {
         self.init(operationError: operationError, cleanupErrors: [cleanupError])
     }
 
