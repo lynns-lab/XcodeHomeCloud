@@ -972,6 +972,23 @@ public struct HostExecutionPool: Sendable {
     }
 
     /// The coordinator lock serializes appends and rotation across the runner and standalone CLI processes.
+    private var admissionsFile: URL { directory.appending(path: "slot-admissions.jsonl") }
+
+    /// Includes commands that use the pool directly without submitting a run to the host.
+    @concurrent package func latestAdmission() async throws -> Date? {
+        var latest: Date?
+        for kind in RunnerWorkload.allCases {
+            let url = kind.pool(in: self).admissionsFile
+            do {
+                if let date = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                   date > (latest ?? .distantPast) { latest = date }
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                continue
+            }
+        }
+        return latest
+    }
+
     private func recordSlot(for waiter: Waiter, index: Int) {
         struct Admission: Encodable {
             let requestedAt: Date
@@ -980,7 +997,7 @@ public struct HostExecutionPool: Sendable {
             let slot: Int
             let reason = "oldestEligible"
         }
-        let url = directory.appending(path: "slot-admissions.jsonl")
+        let url = admissionsFile
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .custom { date, encoder in

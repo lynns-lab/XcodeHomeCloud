@@ -1698,7 +1698,11 @@ final class HostSettingsModel {
                 }
                 // Policy and waiter publication may change after yield, before this actor resumes.
                 guard sample.generation == poolSampleGeneration else { continue }
-                return sample.slots.forHost(self)
+                var result = sample.slots.forHost(self)
+                do { result.lastAdmission = try await pool.latestAdmission() }
+                catch { result.admissionReadError = error.localizedDescription }
+                guard sample.generation == poolSampleGeneration else { continue }
+                return result
             } catch {
                 if !Task.isCancelled {
                     let required = capacityObservation.minimum.map { $0.merging(minimum) } ?? minimum

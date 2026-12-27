@@ -2179,6 +2179,7 @@ extension GitHubHostSettings {
             }
             if state.schedule.workflows != edit.schedule.workflows {
                 state.last = nil
+                state.active?.index = nil
                 state.result = nil
             }
             state.schedule = edit.schedule
@@ -2203,9 +2204,19 @@ extension GitHubHostSettings {
         return repo
     }
 
+    var idleQueuesReady: Bool {
+        jobQueues.allSatisfy { queue in
+            operations(for: queue).allSatisfy { repository, operation in
+                if case .listen = operation { return queue.listening(in: repository) }
+                return true
+            }
+        }
+    }
+
     private func canRunIdleWorkflow(_ job: IdleWorkflow) -> Bool {
         guard let repo = try? idleRepository(job.repository) else { return false }
         let labels = job.runsOn ?? []
+        if repo.allowsNativeRunner && labels.isEmpty { return false }
         let queue = repo.allowsNativeRunner ? native[RunnerWorkload(labels: labels)] : dispatch
         return queue?.canOfferIdleWork(in: repo.id, labels: labels) == true
     }
@@ -2278,6 +2289,11 @@ extension GitHubHostSettings {
             try await authorize(repo.id, scope: RepositoryScope(repo), accepting: false) { token in
                 try Task.checkCancellation()
                 // Sign-in renewal and remote slot reads can both suspend while new work arrives.
+                if await host.poolHasWork(excluding: nil) {
+                    activity.busy(at: now())
+                    return
+                }
+                try Task.checkCancellation()
                 guard configuration.idleJobs == state, state.accountID == account?.id, management?.coordinator == nil,
                       host.hostState == .running, !host.isPaused, !isShuttingDown, try !host.isUpdatingHost(),
                       schedule.contains(now()), !host.hasPoolDemand, canRunIdleWorkflow(job),
@@ -2293,14 +2309,16 @@ extension GitHubHostSettings {
                     try updateConfiguration {
                         $0.idleJobs?.active = nil
                         if status != 401 {
-                            $0.idleJobs?.last = attempt
+                            if $0.idleJobs?.schedule.workflows == state.schedule.workflows {
+                                $0.idleJobs?.last = attempt
+                            }
                             $0.idleJobs?.result = "HTTP \(status): \(message)"
                         }
                     }
                     throw GitHubError.response(status: status, message: message)
                 }
                 activity.backgroundRun = attempt.runID
-                try updateConfiguration { $0.idleJobs?.active = attempt }
+                try updateConfiguration { $0.idleJobs?.active?.runID = attempt.runID }
                 host.recordChange("github.idleDispatch", operation: attempt.id, repository: repo.id)
                 idleStatus = "Submitted \(job.file)."
             }

@@ -408,6 +408,8 @@ struct GitHubHostSettingsTests {
         try await host.pool.withSlot {
             await github.checkIdleJobs { quiet.addingTimeInterval(615) }
         }
+        let afterLocalBuild = await host.readRunnerSlots()
+        #expect(afterLocalBuild.lastAdmission != nil)
         #expect(host.audit.idleActivity.lastWork == quiet.addingTimeInterval(615))
         #expect(try github.idleJobs().state.active?.runID == 200)
         host.audit.record(.init(occurredAt: quiet.addingTimeInterval(620), actor: "developer", source: "client", mac: "other",
@@ -421,6 +423,14 @@ struct GitHubHostSettingsTests {
         #expect(pending.runID == nil)
         await github.checkIdleJobs { quiet.addingTimeInterval(2000) }
         #expect(try GitHubHostConfiguration.load(from: record).idleJobs?.active == pending)
+        var revised = edit.schedule
+        revised.workflows.reverse()
+        let replacement = try github.idleJobs(.init(login: "owner", schedule: revised))
+        #expect(replacement.state.active?.index == nil)
+        let cleared = try github.idleJobs(.init(login: "owner", schedule: revised, acknowledge: pending.id))
+        #expect(cleared.state.active == nil)
+        github.dispatch.close(intake)
+        #expect(!github.idleQueuesReady)
         let posts = await transport.requests.filter { $0.httpMethod == "POST" }
         #expect(posts.count == 2)
         #expect(try posts.map { try JSONDecoder().decode(IdleInputs.self, from: #require($0.httpBody)).inputs["profile"] } == ["api", "runtime"])

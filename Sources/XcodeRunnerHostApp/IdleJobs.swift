@@ -46,7 +46,7 @@ struct IdleSchedule: Codable, Equatable, Sendable {
 struct IdleJobState: Codable, Equatable, Sendable {
     struct Dispatch: Codable, Equatable, Sendable {
         var id = UUID()
-        let index: Int
+        var index: Int?
         let workflow: IdleWorkflow
         var runID: Int64?
     }
@@ -82,8 +82,7 @@ struct IdleJobReport: Codable, Equatable, Sendable {
             guard ["dispatch.assigned", "dispatch.reserved", "dispatch.jobStarted", "dispatch.jobCompleted",
                    "dispatch.released"].contains(event.event) else { return }
             let run = event.details["githubRunID"] ?? event.details["demandRunID"]
-            // Count-only reservations get their actual identity at pickup.
-            if let backgroundRun, run == nil || run == String(backgroundRun) { return }
+            if let backgroundRun, run == String(backgroundRun) { return }
         case "submission": break
         case "distribution" where event.source != "system": break
         default: return
@@ -95,7 +94,8 @@ struct IdleJobReport: Codable, Equatable, Sendable {
 extension RunnerMacStatus {
     func hasIdleJobConflict(native: Int = 0, guests: Set<Int> = []) -> Bool {
         if !isDedicatedVM {
-            guard let active = slots.active, let waiting = slots.waiting, active <= native, waiting == 0 else { return true }
+            guard slots.admissionReadError == nil, let active = slots.active, let waiting = slots.waiting,
+                  active <= native, waiting == 0 else { return true }
             switch slots.status {
             case .unknown, .stale, .refreshing, .unrecognized: return true
             default: break
@@ -121,7 +121,7 @@ extension HostSettingsModel {
     }
 
     var hasPoolDemand: Bool {
-        hasClientWork || github.reservations.count > 0 || nativeFinishReports > 0 ||
+        hasClientWork || !github.idleQueuesReady || github.reservations.count > 0 || nativeFinishReports > 0 ||
             (vmControls?.pendingFinishReports ?? 0) > 0 || managedMacs.pairingsUnavailable ||
             github.jobQueues.contains { $0.hasJobDemand() }
     }
@@ -132,7 +132,13 @@ extension HostSettingsModel {
         let remote = await managedMacs.readRunnerSlots(for: members)
         let own = RunnerMacStatus(name: management.name, slots: await local, publicVM: publicVM)
         guard !managedMacs.pairingsUnavailable, Set(remote.compactMap(\.id)) == Set(managedMacs.macs.map(\.id)) else { return true }
-        if hasClientWork || github.jobQueues.contains(where: { $0.hasJobDemand(excluding: runID) }) { return true }
+        // A local CLI build can acquire and release its slot between these reads.
+        for mac in [own] + remote {
+            if let admission = mac.slots.lastAdmission, admission > audit.idleActivity.lastWork {
+                audit.idleActivity.busy(at: .now)
+            }
+        }
+        if hasClientWork || !github.idleQueuesReady || github.jobQueues.contains(where: { $0.hasJobDemand(excluding: runID) }) { return true }
         guard let runID else { return hasPoolDemand || ([own] + remote).contains { $0.hasIdleJobConflict() } }
         for mac in [own] + remote {
             let id = mac.id ?? management.hostID

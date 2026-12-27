@@ -253,6 +253,11 @@ final class GitHubJobDispatch {
     private var waiting: [Waiting] = []
     var activeAssignmentCount: Int { active.count }
 
+    func listening(in repository: Int) -> Bool {
+        guard let intake = intakes[repository] else { return false }
+        return intake.failure == nil
+    }
+
     func hasJobDemand(excluding runID: Int64? = nil) -> Bool {
         if active.values.contains(where: { runID == nil || $0.workflowRunID != runID }) { return true }
         return intakes.values.contains { intake in
@@ -1020,6 +1025,7 @@ extension GitHubJobDispatch {
             fields["pollID"] = fields["pollID"] ?? demand.pollID?.uuidString
         }
         if let run {
+            if fields["githubRunID"] == nil { fields["githubRunID"] = run.workflowRunID.map(String.init) }
             fields["dispatchID"] = run.id.uuidString
             fields["attemptID"] = run.id.uuidString
             fields["previousDispatchID"] = run.previousDispatch?.uuidString
