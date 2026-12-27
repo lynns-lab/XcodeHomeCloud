@@ -111,7 +111,22 @@ final class GitHubJobDispatch {
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
         var processingMessage = false
-        var acquired: Set<Int64> = []
+        var acquired: [Int64: Int64?] = [:]
+        fileprivate var offers: [Int64: Int64] = [:]
+
+        fileprivate func hasOffers(excluding runID: Int64?) -> Bool {
+            guard let runID else {
+                return !acquired.isEmpty || (statistics?.totalAvailableJobs ?? 0) > 0 || (statistics?.totalAcquiredJobs ?? 0) > 0
+            }
+            let available = offers.values.count { $0 == runID }
+            let claimed = acquired.values.count { $0 == runID }
+            return acquired.count > claimed || (statistics?.totalAvailableJobs ?? 0) > available ||
+                (statistics?.totalAcquiredJobs ?? 0) > claimed
+        }
+
+        func acquiredRequests(_ requests: [Int64]) {
+            for request in requests { acquired.updateValue(offers[request], forKey: request) }
+        }
         @ObservationIgnored fileprivate var waitingFor: [String: String]?
         var repository: Int { trace.repositoryID }
 
@@ -266,9 +281,21 @@ final class GitHubJobDispatch {
     func hasJobDemand(excluding runID: Int64? = nil) -> Bool {
         if active.values.contains(where: { runID == nil || $0.workflowRunID != runID }) { return true }
         return intakes.values.contains { intake in
-            intake.processingMessage || !intake.acquired.isEmpty || (intake.statistics?.totalAcquiredJobs ?? 0) > 0 ||
-                (intake.statistics?.totalAvailableJobs ?? 0) > 0 ||
+            intake.processingMessage || intake.hasOffers(excluding: runID) ||
                 intake.pending.contains { runID == nil || $0.event?.details?.workflowRunId != runID }
+        }
+    }
+
+    /// Count-only assignment messages can be followed by a withdrawal without a request ID.
+    func refreshIdleDemand() async throws {
+        for intake in intakes.values where !intake.acquired.isEmpty && !intake.processingMessage &&
+            intake.statistics?.totalAcquiredJobs == nil && intake.assigned == 0 {
+            let poll = intake.lastPoll
+            guard let current = try await intake.set.currentStatistics() else { throw GitHubError.invalidResponse }
+            guard intakes[intake.repository] === intake, !intake.processingMessage, intake.lastPoll == poll else { continue }
+            if current.totalAssignedJobs == 0 && current.totalAvailableJobs == 0 && (current.totalAcquiredJobs ?? 0) == 0 {
+                intake.acquired.removeAll()
+            }
         }
     }
 
@@ -599,8 +626,14 @@ final class GitHubJobDispatch {
             registrationsChanged = true
         }
         if registrationsChanged { try saveRegistrations() }
-        for event in events where ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
-            if let request = event.runnerRequestId { intake.acquired.remove(request) }
+        intake.offers.removeAll(keepingCapacity: true)
+        for event in events {
+            guard let request = event.runnerRequestId else { continue }
+            if event.messageType == "JobAvailable" {
+                intake.offers[request] = event.details?.workflowRunId
+            } else if ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
+                intake.acquired.removeValue(forKey: request)
+            }
         }
         intake.statistics = statistics
         intake.lastPoll = pollID
@@ -611,9 +644,9 @@ final class GitHubJobDispatch {
         let now = self.now()
         let missing = max(0, (intake.assigned ?? 0) - runningCount(for: intake.repository))
         if let activity = audit?.idleActivity {
-            let unknown = missing > intake.pending.count || (intake.statistics?.totalAvailableJobs ?? 0) > 0 ||
-                (intake.statistics?.totalAcquiredJobs ?? 0) > 0
-            if unknown { activity.busy(at: now) }
+            if missing > intake.pending.count || intake.hasOffers(excluding: activity.backgroundRun) {
+                activity.busy(at: now)
+            }
         }
         intake.pending.sort { $0.time < $1.time }
         intake.pending = Array(intake.pending.prefix(missing))

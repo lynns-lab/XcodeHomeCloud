@@ -392,12 +392,12 @@ struct GitHubHostSettingsTests {
         _ = try github.idleJobs(edit)
         let start = host.audit.idleActivity.lastWork
         #expect(!github.dispatch.canOfferIdleWork(in: 1, labels: ["ios-simulator-27.3"]))
-        intake.acquired = [77, 78]
+        intake.acquiredRequests([77, 78])
         let body = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
         let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
         try github.dispatch.receive(events, statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
         #expect(github.dispatch.hasJobDemand())
-        #expect(intake.acquired == [78])
+        #expect(Array(intake.acquired.keys) == [78])
         try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0, totalAcquiredJobs: 0),
                                     pollID: nil, in: intake)
         #expect(!github.dispatch.hasJobDemand())
@@ -413,6 +413,14 @@ struct GitHubHostSettingsTests {
         #expect(try GitHubHostConfiguration.load(from: record).idleJobs?.active?.runID == 200)
         host.audit.record(.init(occurredAt: quiet.addingTimeInterval(610), actor: "system", source: "runner", mac: "remote",
                                category: "dispatch", event: "dispatch.jobStarted", outcome: "running", details: ["githubRunID": "200"]))
+        let offered = #"[{"messageType":"JobAvailable","runnerRequestId":90,"workflowRunId":200}]"#
+        try github.dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(offered.utf8)),
+                                    statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake)
+        intake.acquiredRequests([90])
+        #expect(!github.dispatch.hasJobDemand(excluding: 200))
+        #expect(github.dispatch.hasJobDemand())
+        try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0, totalAcquiredJobs: 0),
+                                    pollID: UUID(), in: intake)
         #expect(host.audit.idleActivity.lastWork == quiet)
         try await host.pool.withSlot {
             await github.checkIdleJobs { quiet.addingTimeInterval(615) }

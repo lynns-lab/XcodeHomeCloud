@@ -349,7 +349,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             guard let statistics else { throw GitHubError.invalidResponse }
             try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake)
             // The message statistics predate acquisition of offers from this message.
-            intake.acquired.formUnion(acquired)
+            intake.acquiredRequests(acquired)
             intake.processingMessage = false
             try await acknowledge(message.messageId)
             last = message.messageId

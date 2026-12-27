@@ -2160,6 +2160,7 @@ extension GitHubHostSettings {
         var state = configuration.idleJobs ?? IdleJobState()
         if let edit {
             guard let account, edit.login == account.login else { throw GitHubError.authenticationChanged }
+            let wasEnabled = state.schedule.enabled
             let schedule = edit.schedule ?? state.schedule
             if edit.schedule != nil { try schedule.validate() }
             if edit.schedule != nil && schedule.enabled && (schedule != state.schedule || state.accountID != account.id) {
@@ -2188,8 +2189,8 @@ extension GitHubHostSettings {
                 state.accountID = account.id
             }
             try updateConfiguration { $0.idleJobs = state }
-            if edit.acknowledge != nil {
-                management?.settings?.audit.idleActivity.backgroundRun = nil
+            if edit.acknowledge != nil || (schedule.enabled && !wasEnabled) {
+                management?.settings?.audit.idleActivity.backgroundRun = state.active?.runID
                 management?.settings?.audit.idleActivity.busy(at: .now)
             }
             management?.settings?.recordChange("github.idleJobs")
@@ -2271,6 +2272,7 @@ extension GitHubHostSettings {
                 idleStatus = "Waiting for the coordinator to accept jobs."
                 return
             }
+            for queue in jobQueues { try await queue.refreshIdleDemand() }
             if busy || host.hasPoolDemand {
                 idleStatus = "Waiting for all runners and queues to clear."
                 return

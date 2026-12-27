@@ -77,9 +77,8 @@ struct IdleJobReport: Codable, Equatable, Sendable {
 
     func observeAdmission(_ date: Date?, on mac: UUID) {
         let value = date ?? .distantPast
-        if let previous = admissions.updateValue(value, forKey: mac), value != previous {
-            busy(at: .now)
-        }
+        let previous = admissions.updateValue(value, forKey: mac)
+        if previous != value, date != nil { busy(at: .now) }
     }
 
     func busy(at date: Date) { lastWork = max(lastWork, date) }
