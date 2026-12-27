@@ -2249,7 +2249,8 @@ extension GitHubHostSettings {
                     return
                 }
                 try updateConfiguration {
-                    $0.idleJobs?.last = active
+                    let current = $0.idleJobs?.active
+                    $0.idleJobs?.last = current
                     $0.idleJobs?.result = response.conclusion
                     $0.idleJobs?.active = nil
                 }

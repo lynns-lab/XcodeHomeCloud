@@ -143,7 +143,8 @@ extension HostSettingsModel {
         for mac in [own] + remote {
             let id = mac.id ?? management.hostID
             let native = github.native.values.reduce(0) { $0 + $1.slots(for: runID, on: id).count }
-            let guests = github.dispatch.slots(for: runID, on: id)
+            let deployment = mac.id ?? vmControls?.pairingID ?? management.hostID
+            let guests = github.dispatch.slots(for: runID, on: deployment)
             if mac.id == nil, github.reservations.count > native { return true }
             if mac.hasIdleJobConflict(native: native, guests: guests) { return true }
         }

@@ -392,6 +392,15 @@ struct GitHubHostSettingsTests {
         _ = try github.idleJobs(edit)
         let start = host.audit.idleActivity.lastWork
         #expect(!github.dispatch.canOfferIdleWork(in: 1, labels: ["ios-simulator-27.3"]))
+        intake.acquired = [77, 78]
+        let body = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
+        try github.dispatch.receive(events, statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+        #expect(github.dispatch.hasJobDemand())
+        #expect(intake.acquired == [78])
+        try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0, totalAcquiredJobs: 0),
+                                    pollID: nil, in: intake)
+        #expect(!github.dispatch.hasJobDemand())
         try github.dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 1), pollID: UUID(), in: intake)
         await github.checkIdleJobs { start.addingTimeInterval(600) }
         #expect(try github.idleJobs().state.active == nil)

@@ -106,7 +106,8 @@ final class GitHubJobDispatch {
         fileprivate var assigned: Int? { statistics?.totalAssignedJobs }
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
-        var acquiring = false
+        var processingMessage = false
+        var acquired: Set<Int64> = []
         @ObservationIgnored fileprivate var waitingFor: [String: String]?
         var repository: Int { trace.repositoryID }
 
@@ -261,7 +262,8 @@ final class GitHubJobDispatch {
     func hasJobDemand(excluding runID: Int64? = nil) -> Bool {
         if active.values.contains(where: { runID == nil || $0.workflowRunID != runID }) { return true }
         return intakes.values.contains { intake in
-            intake.acquiring || (intake.statistics?.totalAvailableJobs ?? 0) > 0 ||
+            intake.processingMessage || !intake.acquired.isEmpty || (intake.statistics?.totalAcquiredJobs ?? 0) > 0 ||
+                (intake.statistics?.totalAvailableJobs ?? 0) > 0 ||
                 intake.pending.contains { runID == nil || $0.event?.details?.workflowRunId != runID }
         }
     }
@@ -593,6 +595,13 @@ final class GitHubJobDispatch {
             registrationsChanged = true
         }
         if registrationsChanged { try saveRegistrations() }
+        if statistics.totalAcquiredJobs == 0 {
+            intake.acquired.removeAll()
+        } else {
+            for event in events where ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
+                if let request = event.runnerRequestId { intake.acquired.remove(request) }
+            }
+        }
         intake.statistics = statistics
         intake.lastPoll = pollID
         reconcileDemand(in: intake, pollID: pollID)
@@ -1025,7 +1034,6 @@ extension GitHubJobDispatch {
             fields["pollID"] = fields["pollID"] ?? demand.pollID?.uuidString
         }
         if let run {
-            if fields["githubRunID"] == nil { fields["githubRunID"] = run.workflowRunID.map(String.init) }
             fields["dispatchID"] = run.id.uuidString
             fields["attemptID"] = run.id.uuidString
             fields["previousDispatchID"] = run.previousDispatch?.uuidString

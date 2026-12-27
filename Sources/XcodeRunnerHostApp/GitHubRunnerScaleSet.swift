@@ -27,6 +27,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     struct Statistics: Decodable, Sendable {
         let totalAssignedJobs: Int
         let totalAvailableJobs: Int?
+        var totalAcquiredJobs: Int?
     }
 
     struct Offer: Decodable, Sendable {
@@ -339,20 +340,17 @@ package struct GitHubRunnerScaleSet: Sendable {
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
             // GitHub can offer work while all slots are busy. Only the assignment count requests runners.
             let available = events.filter { $0.messageType == "JobAvailable" }.compactMap(\.runnerRequestId)
-            // JobAvailable can precede the statistics update that reflects acquisition.
-            let outstanding = intake.acquiring
-            if !available.isEmpty { intake.acquiring = true }
-            var acquired = false
+            // A message can reserve work before GitHub supplies the assignment counts.
+            intake.processingMessage = true
+            var acquired: [Int64] = []
             if !hasStaleRoutingLabels && !available.isEmpty { acquired = try await acquire(available) }
             var statistics = message.statistics
             if statistics == nil { statistics = try await currentStatistics() }
             guard let statistics else { throw GitHubError.invalidResponse }
             try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake)
-            // A message may omit both the assignment body and the availability count.
-            // Keep earlier acquisitions visible throughout any statistics read.
-            let reconciled = statistics.totalAssignedJobs > 0 || statistics.totalAvailableJobs == 0 ||
-                events.contains { $0.messageType == "JobCompleted" }
-            intake.acquiring = acquired || (outstanding && !reconciled)
+            // The message statistics predate acquisition of offers from this message.
+            intake.acquired.formUnion(acquired)
+            intake.processingMessage = false
             try await acknowledge(message.messageId)
             last = message.messageId
         }
@@ -490,13 +488,13 @@ package struct GitHubRunnerScaleSet: Sendable {
         return state.statistics
     }
 
-    private func acquire(_ jobs: [Int64]) async throws -> Bool {
+    private func acquire(_ jobs: [Int64]) async throws -> [Int64] {
         let acquired: Listing<Int64> = try await queue.perform { session in
             return try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
                 authorization: "Bearer " + session.messageQueueAccessToken,
                 body: JSONEncoder().encode(jobs), transport: transport)
         }
-        return !acquired.value.isEmpty
+        return acquired.value
     }
 
     func configuration(name: String, workFolder: String) async throws -> JIT {

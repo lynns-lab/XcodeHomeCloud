@@ -153,7 +153,8 @@ private struct IdleJobsView: View {
 
         func workflow() throws -> IdleWorkflow {
             var value = job
-            value.runsOn = labels.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let runsOn = labels.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            value.runsOn = runsOn.isEmpty && job.runsOn == nil ? nil : runsOn
             do { value.inputs = try JSONDecoder().decode([String: String].self, from: Data(inputs.utf8)) }
             catch { throw HostSettingsError("Enter inputs for \(job.file) as a JSON object with string values.") }
             return value
