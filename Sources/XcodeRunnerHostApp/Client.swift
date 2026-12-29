@@ -872,11 +872,7 @@ final class ClientWindowModel {
         }
         let runs = SidebarRow(pane: key(for: .runs, in: panes), title: "Runs", icon: .symbol("play.rectangle"))
         var runners = row(.runners)
-        let warnings = runnerRows.compactMap(\.status)
-        if var first = warnings.first {
-            first.warning = warnings.compactMap(\.warning).joined(separator: "\n")
-            runners.status = first
-        }
+        runners.status = RunnerStatus.summary(for: runnerRows)
         let scope = panes.repositoryScopes.contains(repositoryScope) ? repositoryScope : .privateRunners
         let repositories = row(.repositories(scope), title: "Repositories")
         var groups = [SidebarGroup(title: "Workspace", rows: [runs, runners, repositories])]

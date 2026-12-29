@@ -383,7 +383,7 @@ final class OverviewModel: PaneSaving {
             if github.changedVisibility.contains(id) {
                 row.labels.append("Visibility changed")
                 if scope != .other {
-                    row.guidance = "Deselect and save, then select again to authorize jobs."
+                    row.guidance = "Deselect and save, then select the repository and save again to authorize jobs."
                 }
             }
             row.showRegistration(statuses[id], vmError: row.selected == true ? vmErrors[id] : nil)

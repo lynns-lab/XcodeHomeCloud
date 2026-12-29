@@ -322,7 +322,7 @@ private struct RepositoryDetail: View {
                 } else {
                     ContentUnavailableView("Repository Settings", systemImage: "folder",
                         description: Text(model.coordinator.canAdminister
-                            ? "Select the repository and save to configure its environment."
+                            ? row.guidance ?? "Select the repository and save to configure its environment."
                             : "Ask an Admin to enable this repository."))
                 }
             } else {

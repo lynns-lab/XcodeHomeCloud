@@ -1684,7 +1684,7 @@ struct HostSettingsTests {
         #expect(window.runnerRows.last?.status == RunnerStatus(
             symbol: "clock", color: .systemOrange, warning: host.storageError
         ))
-        #expect(window.sidebarGroups.first?.rows.last?.status == nil)
+        #expect(window.sidebarGroups.first?.rows.first { $0.pane.pane == .settings(.runners) }?.status == window.runnerRows.first?.status)
 
         host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         let report = HostSettingsReport(host)
@@ -1718,6 +1718,13 @@ struct HostSettingsTests {
         #expect(timeout.sample?.slots == slots)
         #expect(timeout.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(timeout.sidebarStatus?.warning == "The request timed out.")
+        let pane = ClientPane(panesID: UUID(), usesService: false, pane: .settings(.runners))
+        let combined = RunnerStatus.summary(for: [
+            SidebarRow(pane: pane, title: "Studio", icon: .symbol("desktopcomputer"), status: timeout.sidebarStatus),
+            SidebarRow(pane: pane, title: "Mini", icon: .symbol("desktopcomputer"), status: .needsAttention("Storage unavailable."))
+        ])
+        #expect(combined?.color == .systemRed)
+        #expect(combined?.warning == "Studio — The request timed out.\nMini — Storage unavailable.")
 
         let unknown = RunnerSlots(state: .unknown, available: nil, reason: "The request timed out.")
         let failed = RunnerActivity(sample: RunnerMacStatus(name: mac.name, slots: unknown), report: nil,
@@ -2130,7 +2137,7 @@ struct HostSettingsTests {
         #expect(report.runnerServiceWarning == "4 GitHub runners need attention.")
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(window.runnerRows.last?.status?.warning == report.runnerServiceWarning)
-        #expect(window.sidebarGroups.first?.rows.last?.status == nil)
+        #expect(window.sidebarGroups.first?.rows.first { $0.pane.pane == .settings(.runners) }?.status == window.runnerRows.first?.status)
         host.runners = []
         host.runnerScanError = "Could not read the folder."
         #expect(HostSettingsReport(host).runnerServiceWarning == "Could not check GitHub runners.")
