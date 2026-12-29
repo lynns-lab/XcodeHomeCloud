@@ -223,16 +223,15 @@ public struct XcodeRunner: Sendable {
                 let packages = packageWorkspace?.directory
                     ?? Self.clonedSourcePackagesDirectory(in: request.arguments, from: commandSource.workingDirectory)
                     ?? commandDerivedData.appending(path: "SourcePackages")
-                if cache.keepsPackageSourcePaths {
-                    // SourcePackages can be below DerivedData, whose generated paths still need mapping.
-                    cache.addDefaultMapping(source: packages, replacement: packages.path(percentEncoded: false))
-                } else if let repository = cache.repositoryRoot {
+                if let repository = cache.repositoryRoot {
                     cache.addDefaultMapping(source: repository, replacement: "/^xcodeRunnerRepository")
                     cache.addDefaultMapping(source: packages, replacement: "/^xcodeRunnerPackages")
-                } else if let packageWorkspace {
+                } else if let packageWorkspace, !cache.keepsPackageSourcePaths {
                     cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
                 }
-                cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData)
+                cacheSettings = cache.buildSettings(
+                    sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData, packagesDirectory: packages
+                )
             }
             // Among command-line assignments, xcodebuild uses the last one.
             func assignments(_ settings: [String: String]) -> [String] {

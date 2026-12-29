@@ -148,6 +148,31 @@ struct XcodeRunnerKitTests {
         #expect(try String(contentsOf: result.logURL, encoding: .utf8) == "pinned\n")
     }
 
+    @Test(arguments: [false, true])
+    func preservingPackagePathsThroughALink(nested: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let derived = root.appending(path: "Build")
+        let packages = nested ? derived.appending(path: "Packages") : root.appending(path: "BuildPackages")
+        try FileManager.default.createDirectory(at: packages, withIntermediateDirectories: true)
+        let link = root.appending(path: "Link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: packages)
+        let executable = try script("printf '%s\\n' \"$@\"", at: root)
+        var request = XcodeBuildRequest(source: .package(root), scheme: "App", outputDirectory: root)
+        request.derivedDataDirectory = derived
+        request.arguments = ["-clonedSourcePackagesDirPath", "Link/Checkouts"]
+        var cache = CompilationCache(directory: root.appending(path: "CAS"))
+        cache.keepsPackageSourcePaths = true
+        request.compilationCache = cache
+        let result = try await XcodeRunner(executableURL: executable).run(.build, request: request)
+        let log = try String(contentsOf: result.logURL, encoding: .utf8)
+        for compiler in ["CLANG", "SWIFT"] {
+            let mappings = log.split(separator: "\n").first { $0.hasPrefix("\(compiler)_OTHER_PREFIX_MAPPINGS=") }
+            #expect((mappings?.contains("/^xcodeRunnerDerivedData") == true) == !nested)
+            #expect(mappings?.contains("Checkouts=") != true)
+        }
+    }
+
     @Test func capturesOutputAndPreservesArgumentsWithSpaces() async throws {
         let root = URL.temporaryDirectory.appending(path: "Runner tests " + UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

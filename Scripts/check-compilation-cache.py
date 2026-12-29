@@ -32,9 +32,16 @@ def hosted_sharing(root, tool):
 import PackageDescription
 let package = Package(name: "FixtureDependency",
     products: [.library(name: "FixtureDependency", targets: ["FixtureDependency"])],
-    targets: [.target(name: "FixtureDependency")])
+    targets: [.target(name: "FixtureDependency", dependencies: ["CFixture"]), .target(name: "CFixture")])
 """)
-    (source / "Value.swift").write_text("public let fixtureValue = 17\npublic let fixturePath = #filePath\n")
+    clang = dependency / "Sources/CFixture"
+    (clang / "include").mkdir(parents=True)
+    (clang / "include/CFixture.h").write_text("const char *fixture_file(void);\n")
+    (clang / "Fixture.c").write_text('#include "CFixture.h"\nconst char *fixture_file(void) { return __FILE__; }\n')
+    (source / "Value.swift").write_text("""import CFixture
+public let fixtureValue = 17
+public let fixturePaths = [#filePath, String(cString: fixture_file())]
+""")
     for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "Fixture"], ["tag", "1.0.0"]):
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *arguments],
                        cwd=dependency, check=True, capture_output=True)
@@ -51,7 +58,7 @@ let package = Package(name: "FixtureDependency",
             """#expect(doubled(4) == 8)
     #expect(fixtureValue == 17)
     if ProcessInfo.processInfo.environment["PROBE_MODE"] == "source" {
-        #expect(FileManager.default.fileExists(atPath: fixturePath))
+        for path in fixturePaths { #expect(FileManager.default.fileExists(atPath: path)) }
     }""")
     subprocess.run(["xcrun", "swift", "package", "--disable-dependency-cache", "resolve"],
                    cwd=package, check=True, stdout=subprocess.DEVNULL, timeout=180)
