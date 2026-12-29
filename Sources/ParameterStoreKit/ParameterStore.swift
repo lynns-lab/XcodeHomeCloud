@@ -49,10 +49,13 @@ package struct ParameterStore: Sendable {
         snapshot.coordinator = nil
         snapshot.inherited = HostJobOptions()
         switch edits.swiftBuild {
-        case .runnerDefault: snapshot.local.swiftBuild = nil
-        case .release:
+        case .runnerDefault:
+            snapshot.local.swiftBuild = nil
+            snapshot.local.swiftBuildSource = nil
+        case .github(let source, _):
             guard let release else { throw HostSettingsError("Download Swift Build before selecting it.") }
             snapshot.local.swiftBuild = release
+            snapshot.local.swiftBuildSource = source
         case nil: break
         }
         switch edits.swiftBatching {

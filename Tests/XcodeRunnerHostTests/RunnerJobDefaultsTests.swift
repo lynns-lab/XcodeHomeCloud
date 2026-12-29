@@ -121,9 +121,17 @@ extension HostPairingTests {
         try await runFixtureTool("/usr/bin/tar", ["-czf", file.path, "-C", source.path, "libexec", "manifest.json"])
         let archive = try Data(contentsOf: file)
         let checksum = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
+        let primary = HostJobOptions.SwiftBuildSource(repository: "tools/swift-build", asset: "build-service.tar.gz")
         let release = """
-        {"tag_name":"v1.2.3","assets":[{"name":"\(SwiftBuildRelease.assetName)",
-          "browser_download_url":"https://github.com/lynns-lab/swift-build/asset","digest":"sha256:\(checksum)"}]}
+        {"tag_name":"v1.2.3","assets":[{"name":"\(primary.asset)",
+          "browser_download_url":"https://github.com/tools/swift-build/asset","digest":"sha256:\(checksum)"}]}
+        """
+        let other = """
+        {"tag_name":"v1.2.3","assets":[
+          {"name":"notes","browser_download_url":"https://github.com/sample/build/notes","digest":null},
+          {"name":"large.tar.gz","browser_download_url":"https://github.com/sample/build/large","digest":"sha256:\(checksum)","size":\(HostLink.messageLimit)},
+          {"name":"intel.tar.gz","browser_download_url":"https://github.com/sample/build/intel","digest":"sha256:\(checksum)"},
+          {"name":"service.tar.gz","browser_download_url":"https://github.com/sample/build/arm","digest":"sha256:\(checksum)"}]}
         """
         let overlaps: [HostJobOptions.Edits] = [
             .init([.environment: [.init(name: "LANG", value: "en")]]),
@@ -132,14 +140,19 @@ extension HostPairingTests {
         ]
         let saves = overlaps.map { ($0, AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream()) }
         var replies: [GitHubTestTransport.Reply] = [
-            .init(path: "/repos/lynns-lab/swift-build/releases/latest", body: release),
-            .init(path: "/lynns-lab/swift-build/asset", body: ""),
-            .init(path: "/repos/lynns-lab/swift-build/releases/tags/v1.2.4", body: release.replacingOccurrences(of: "v1.2.3", with: "v1.2.4")),
-            .init(path: "/lynns-lab/swift-build/asset", body: "incomplete"),
+            .init(path: "/repos/tools/swift-build/releases/latest", body: release),
+            .init(path: "/tools/swift-build/asset", body: ""),
+            .init(path: "/repos/sample/build/releases/latest", body: other),
+            .init(path: "/repos/sample/build/releases/tags/v1.2.3", body: other),
+            .init(path: "/repos/sample/build/releases/tags/v1.2.3", body: other),
+            .init(path: "/repos/sample/build/releases/tags/v1.2.3", body: other),
+            .init(path: "/sample/build/arm", body: ""),
+            .init(path: "/repos/tools/swift-build/releases/tags/v1.2.4", body: release.replacingOccurrences(of: "v1.2.3", with: "v1.2.4")),
+            .init(path: "/tools/swift-build/asset", body: "incomplete"),
         ]
         for (_, downloading, resume) in saves {
-            replies.append(.init(path: "/repos/lynns-lab/swift-build/releases/latest", body: release))
-            replies.append(.init(path: "/lynns-lab/swift-build/asset", body: "", beforeReply: {
+            replies.append(.init(path: "/repos/tools/swift-build/releases/latest", body: release))
+            replies.append(.init(path: "/tools/swift-build/asset", body: "", beforeReply: {
                 downloading.continuation.finish()
                 for await _ in resume.stream {}
             }))
@@ -160,9 +173,57 @@ extension HostPairingTests {
         try await waitForObservation { runner.management.managementPort != nil }
         let endpoint = try local(runner.management.managementPort)
         await macs.checkStatus(of: mac.id, at: endpoint)
-        try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(10), swiftBuild: .release("latest")))
+        try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(10), swiftBuild: .github(source: primary, tag: nil)))
         let selected = try #require(coordinator.jobOptions?.swiftBuild)
         #expect(selected.version == "v1.2.3")
+        let choices = try await client.swiftBuildAssets(repository: "sample/build", tag: nil)
+        #expect(choices.names == ["intel.tar.gz", "service.tar.gz"])
+        let laptop = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let paired = try await pair(laptop, with: coordinator.management, access: .admin)
+        defer { await laptop.shutDown(); await coordinator.management.shutDown() }
+        try await waitForObservation { coordinator.management.ports[paired.id] != nil }
+        await laptop.checkStatus(of: paired.id, at: try local(coordinator.management.ports[paired.id]))
+        let window = ClientWindowModel(pairing: laptop, pane: .swiftBuild)
+        let panes = try #require(window.panes)
+        let swiftBuild = panes.swiftBuild
+        #expect(swiftBuild.selection.tag == "v1.2.3")
+        swiftBuild.selection.repository = "sample/build"
+        swiftBuild.selection.asset = "missing.tar.gz"
+        panes.environments.swiftBatchCount = 5
+        swiftBuild.save()
+        try await waitUntil { !swiftBuild.isSaving }
+        #expect(swiftBuild.error?.contains("missing.tar.gz") == true)
+        #expect(panes.environments.jobOptionsError == nil)
+        #expect(coordinator.jobOptions?.swiftBuild == selected)
+        #expect(coordinator.jobOptions?.swiftBuildSource == primary)
+        swiftBuild.selection.asset = "large.tar.gz"
+        swiftBuild.save()
+        try await waitUntil { !swiftBuild.isSaving }
+        #expect(swiftBuild.error?.contains("too large") == true)
+        swiftBuild.selection.asset = "service.tar.gz"
+        swiftBuild.save()
+        try await waitUntil { !swiftBuild.isSaving }
+        let pinned = try coordinator.optionsForJobs()
+        #expect(pinned.swiftBuildSource == .init(repository: "sample/build", asset: "service.tar.gz"))
+        #expect(pinned.swiftBuild == selected && pinned.swiftBatchCount == 10)
+        let audit = HostSettingsReport(coordinator).auditValues("jobDefaults")
+        #expect(audit["swiftBuildRepository"] == "sample/build")
+        #expect(audit["swiftBuildAsset"] == "service.tar.gz")
+        #expect(audit["swiftBuildSHA256"] == checksum)
+        #expect(swiftBuild.selection.tag == choices.tag && !swiftBuild.selection.latest)
+        #expect(!swiftBuild.hasEdits && swiftBuild.error == nil)
+        #expect(panes.environments.swiftBatchCount == 5 && panes.environments.hasEdits)
+        panes.environments.revert()
+        #expect(swiftBuild.selection.asset == "service.tar.gz")
+        swiftBuild.selection.mode = .defaults
+        panes.environments[jobOptions: .buildSettings] = [.init(name: "ARCHS", value: "arm64", isEnabled: false)]
+        panes.environments.save()
+        try await waitUntil { !panes.environments.isSaving }
+        #expect(swiftBuild.selection.mode == .defaults && swiftBuild.hasEdits)
+        #expect(coordinator.jobOptions?.swiftBuildSource == pinned.swiftBuildSource)
+        swiftBuild.revert()
+        #expect(swiftBuild.selection.mode == .github)
+        #expect(coordinator.jobOptions?.buildSettings.first?.name == "ARCHS")
         let message = HostLinkRequest.syncJobOptions(try coordinator.optionsForJobs(), archive: archive)
         #expect(throws: HostLinkError.messageTooLarge(limit: archive.count)) {
             _ = try HostLink.payload(message, binary: message.isChunk, limit: archive.count)
@@ -276,7 +337,7 @@ extension HostPairingTests {
         #expect(refreshed.jobOptions?.swiftBatchCount == 8)
         #expect(try selected.archive(in: path) == archive)
         await #expect(throws: HostSettingsError.self) {
-            try await coordinator.saveJobOptions(.init(swiftBuild: .release("v1.2.4")))
+            try await coordinator.saveJobOptions(.init(swiftBuild: .github(source: primary, tag: "v1.2.4")))
         }
         #expect(try coordinator.optionsForJobs().swiftBuild == selected)
         await #expect(throws: HostSettingsError.self) {
@@ -308,7 +369,7 @@ extension HostPairingTests {
         #endif
         for (edits, downloading, resume) in saves {
             let previous = Task {
-                try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(9), swiftBuild: .release("latest")))
+                try await coordinator.saveJobOptions(.init(swiftBatching: .fixed(9), swiftBuild: .github(source: primary, tag: nil)))
             }
             for await _ in downloading.stream {}
             try await coordinator.saveJobOptions(edits)
@@ -324,6 +385,7 @@ extension HostPairingTests {
         }
         let cleared = try await macs.synchronizedSettings(of: mac, at: endpoint)
         #expect(cleared.jobOptions?.swiftBuild == nil)
+        #expect(coordinator.jobOptions?.swiftBuildSource == nil)
         #expect(cleared.jobOptions?.swiftBatchCount == 7)
 
         // The installer outlives its connection. A new connection sees the previous
@@ -367,6 +429,7 @@ extension HostPairingTests {
         defer { dispatch.close(intake) }
 
         let selected = try #require(coordinator.jobOptions?.swiftBuild)
+        let source = try #require(coordinator.jobOptions?.swiftBuildSource)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
         let legacy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
         let unsupported = Task.immediate {
@@ -389,7 +452,7 @@ extension HostPairingTests {
         #expect(resumed.runnerID == 22)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
         try await dispatch.finish(legacy, id: resumed.id, error: nil)
-        _ = try coordinator.installation.parameters.update(.init(swiftBuild: .release(selected.version)), release: selected)
+        _ = try coordinator.installation.parameters.update(.init(swiftBuild: .github(source: source, tag: selected.version)), release: selected)
         coordinator.refreshJobOptions()
 
         for withdrawn in [true, false] {

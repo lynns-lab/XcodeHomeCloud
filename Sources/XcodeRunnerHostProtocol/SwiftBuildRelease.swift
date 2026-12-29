@@ -6,7 +6,7 @@ import Synchronization
 
 /// The coordinator pins a release once. Runners and disposable guests never resolve "latest".
 package struct SwiftBuildRelease: Codable, Equatable, Sendable {
-    package static let assetName = "custom-xcode-build-service-darwin-arm64.tar.gz"
+    private static let archiveName = "custom-xcode-build-service-darwin-arm64.tar.gz"
     package let version: String
     package let digest: Data
     private static let publication = Mutex(())
@@ -19,7 +19,7 @@ package struct SwiftBuildRelease: Codable, Equatable, Sendable {
         }
     }
 
-    private var hexDigest: String { digest.map { String(format: "%02x", $0) }.joined() }
+    package var hexDigest: String { digest.map { String(format: "%02x", $0) }.joined() }
     private func folder(in root: URL) -> URL {
         root.appending(path: "JobDefaults/SwiftBuild/sha256-" + hexDigest)
     }
@@ -63,7 +63,7 @@ package struct SwiftBuildRelease: Codable, Equatable, Sendable {
     private static func recordInstallation(in folder: URL, version: String) throws {
         let prefix = folder.path + "/"
         let resources = try FileManager.default.subpathsOfDirectory(atPath: prefix + bundle)
-        var receipt = [assetName: try FileState(prefix + assetName)]
+        var receipt = [archiveName: try FileState(prefix + archiveName)]
         for resource in resources {
             let name = bundle + "/" + resource
             receipt[name] = try FileState(prefix + name)
@@ -77,7 +77,7 @@ package struct SwiftBuildRelease: Codable, Equatable, Sendable {
         let prefix = package.path + "/"
         guard let receipt = try? Data(contentsOf: package.appending(component: "installed.json")),
               let installed = try? JSONDecoder().decode(Receipt.self, from: receipt), installed.version == version,
-              installed.files[Self.assetName] != nil, installed.files[Self.executablePath] != nil,
+              installed.files[Self.archiveName] != nil, installed.files[Self.executablePath] != nil,
               FileManager.default.isExecutableFile(atPath: prefix + Self.executablePath) else { return false }
         return installed.files.allSatisfy { name, state in
             (try? FileState(prefix + name)) == state
@@ -90,7 +90,7 @@ package struct SwiftBuildRelease: Codable, Equatable, Sendable {
     }
 
     package func archiveURL(in root: URL) -> URL {
-        folder(in: root).appending(component: Self.assetName)
+        folder(in: root).appending(component: Self.archiveName)
     }
 
     package func archive(in root: URL) throws -> Data {
@@ -113,7 +113,7 @@ package struct SwiftBuildRelease: Codable, Equatable, Sendable {
         let staging = destination.deletingLastPathComponent().appending(component: UUID().uuidString)
         try files.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
-            let file = staging.appending(component: Self.assetName)
+            let file = staging.appending(component: Self.archiveName)
             try archive.write(to: file)
             let result = try await Subprocess.run(
                 .path("/usr/bin/tar"), arguments: ["-xzf", file.path, "-C", staging.path],

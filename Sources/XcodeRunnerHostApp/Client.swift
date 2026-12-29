@@ -467,7 +467,11 @@ final class ClientWindowModel {
     @ObservationIgnored private var location: CoordinatorSource.Location?
     private let capacity = RefreshTask()
     private let coordinatorSettings = RefreshTask()
-    @ObservationIgnored private var sharedTable: HostJobOptions.Kind?
+    private enum SharedPage: Equatable {
+        case table(HostJobOptions.Kind)
+        case swiftBuild
+    }
+    @ObservationIgnored private var sharedPage: SharedPage?
     private let history = RefreshTask()
 
     let login: ClientLogin?
@@ -639,7 +643,7 @@ final class ClientWindowModel {
 
     private func stopReads() {
         location = nil
-        sharedTable = nil
+        sharedPage = nil
         runnerSamples?.removeAll()
         panes?.stop()
         browser.stop()
@@ -741,19 +745,20 @@ final class ClientWindowModel {
             }
         }
         panes.select(settingsPane)
-        if settingsPane == .buildSettings {
-            if sharedTable != panes.environments.sharedKind {
-                sharedTable = panes.environments.sharedKind
-                refreshSettings()
-            }
-        } else {
-            sharedTable = nil
+        let page: SharedPage? = switch settingsPane {
+        case .buildSettings: .table(panes.environments.sharedKind)
+        case .swiftBuild: .swiftBuild
+        default: nil
+        }
+        if sharedPage != page {
+            sharedPage = page
+            if page != nil { refreshSettings() }
         }
     }
 
     func becameActive() {
         switch settingsPane {
-        case .repositories, .buildSettings, .releaseKeys, .access, .github: refreshSettings()
+        case .repositories, .buildSettings, .swiftBuild, .releaseKeys, .access, .github: refreshSettings()
         default: break
         }
     }
@@ -1016,6 +1021,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         switch model.shownPane {
         case .settings(.runners): return hosting(RunnersView(model: model, coordinator: coordinator))
         case .settings(.buildSettings): return EnvironmentsController(model: panes.environments)
+        case .settings(.swiftBuild): return SwiftBuildController(model: panes.swiftBuild)
         case .settings(.releaseKeys): return hosting(ReleaseKeysView(model: panes.environments))
         case .settings(.access): return hosting(AccessView(model: panes.environments))
         case .runs:
@@ -1729,6 +1735,7 @@ struct DisconnectHostMenu: View {
 
 #if DEBUG
 #Preview("Client") { HostPreview.client(hasHost: true) }
+#Preview("Client Swift Build") { HostPreview.client(hasHost: true, pane: .swiftBuild) }
 #Preview("Client Build Settings") { HostPreview.client(hasHost: true, pane: .buildSettings) }
 #Preview("Client Coordinator") {
     HostPreview.client(hasHost: true, pane: .mac)

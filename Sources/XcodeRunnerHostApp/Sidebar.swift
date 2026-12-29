@@ -61,7 +61,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.style = .sourceList
-        outline.rowHeight = 32
+        outline.rowHeight = 28
         outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.dataSource = self
         outline.delegate = self
