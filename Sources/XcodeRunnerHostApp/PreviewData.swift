@@ -192,11 +192,18 @@ enum HostPreview {
 
     /// GitHub settings that are answered in memory, with two selected repositories when signed in.
     static func gitHubSettings(installation: HostInstallation, isSignedIn: Bool) -> GitHubHostSettings {
-        let repositories = #"{"repositories":[{"id":1,"full_name":"lynns-lab/XcodeHomeCloud"},{"id":2,"full_name":"example/App"},{"id":3,"full_name":"example/Website"}]}"#
+        let repositories = #"""
+        {"repositories":[
+            {"id":1,"full_name":"lynns-lab/XcodeHomeCloud","private":false,"visibility":"public"},
+            {"id":2,"full_name":"example/App","private":true,"visibility":"private"},
+            {"id":3,"full_name":"example/Website","private":true,"visibility":"private"}
+        ]}
+        """#
         let store = PreviewSecretStore()
         if isSignedIn {
             try? GitHubHostConfiguration(repositories: [
-                GitHubRepository(id: 1, fullName: "lynns-lab/XcodeHomeCloud"), GitHubRepository(id: 2, fullName: "example/App"),
+                GitHubRepository(id: 1, fullName: "lynns-lab/XcodeHomeCloud", isPrivate: false, visibility: "public"),
+                GitHubRepository(id: 2, fullName: "example/App", isPrivate: true, visibility: "private"),
             ]).save(to: installation.hostRoot.appending(path: "github-host.json"))
             try? store.write(JSONEncoder().encode(GitHubCredentials(
                 clientID: GitHubApp.xcodeHomeRunner.clientID, account: GitHubAccount(id: 1, login: "lynnswap"), accessToken: "preview",

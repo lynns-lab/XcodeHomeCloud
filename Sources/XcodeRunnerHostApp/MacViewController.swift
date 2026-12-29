@@ -20,72 +20,123 @@ final class MacViewController: NSHostingController<MacPaneView>, SavingPaneViewC
 @MainActor
 struct MacPaneView: View {
     let model: MacPaneModel
+    private enum Tab: String, CaseIterable {
+        case jobs = "Activity & Jobs"
+        case xcode = "Xcode & Simulators"
+        case vms = "Public VMs"
+        case storage = "Storage"
+    }
+    @State private var tab = Tab.jobs
 
     var body: some View {
         if model.isRemoved {
             ContentUnavailableView("This Mac was removed", systemImage: "desktopcomputer")
         } else {
-            Form {
-                Group {
-                    if let vm = model.publicVM {
-                        if vm.details != nil, vm.state != .offline {
-                            RunnerResourceGraphs(history: model.resourceHistory)
+            VStack(spacing: 0) {
+                if model.publicVM == nil, model.report != nil, model.draft != nil {
+                    ViewThatFits(in: .horizontal) {
+                        tabs.pickerStyle(.segmented).fixedSize()
+                        tabs.pickerStyle(.menu)
+                    }
+                    .padding()
+                }
+                settings
+            }
+        }
+    }
+
+    private var tabs: some View {
+        Picker("Runner Settings", selection: $tab) {
+            ForEach(Tab.allCases, id: \.self) { Text($0.rawValue) }
+        }
+        .labelsHidden()
+    }
+
+    private var settings: some View {
+        Form {
+            Group {
+                if let vm = model.publicVM {
+                    if vm.details != nil, vm.state != .offline {
+                        RunnerResourceGraphs(history: model.resourceHistory)
+                    }
+                    Section("Status") {
+                        if let connection = model.connection { MacConnectionRows(connection: connection) }
+                        LabeledContent("Service", value: vm.state.rawValue)
+                        TakeJobsToggle(model: model, vm: vm)
+                    }
+                    Section("Public VMs") {
+                        if let count = vm.details?.vmCount, let target = vm.target {
+                            Picker("Concurrent VMs", selection: Binding(
+                                get: { count },
+                                set: { model.setVMCount($0, target: target) }
+                            )) {
+                                ForEach(PublicRunnerStatus.supportedVMCounts, id: \.self) { number in
+                                    Text(number.formatted()).tag(number)
+                                }
+                            }
+                            .accessibilityIdentifier("public-vm-count")
+                            .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)
+                            if let error = model.vmCountError { ErrorText(error) }
                         }
-                        Section("Status") {
-                            if let connection = model.connection { MacConnectionRows(connection: connection) }
-                            LabeledContent("Service", value: vm.state.rawValue)
-                            TakeJobsToggle(model: model, vm: vm)
-                        }
-                        Section("Public VMs") {
-                            if let count = vm.details?.vmCount, let target = vm.target {
-                                Picker("Concurrent VMs", selection: Binding(
-                                    get: { count },
-                                    set: { model.setVMCount($0, target: target) }
-                                )) {
-                                    ForEach(PublicRunnerStatus.supportedVMCounts, id: \.self) { number in
-                                        Text(number.formatted()).tag(number)
+                        VMRows(vm: vm)
+                    }
+                    VMImageSection(model: model, vm: vm)
+                } else {
+                    let report = model.report
+                    if tab == .jobs, report?.resourceSample != nil {
+                        RunnerResourceGraphs(history: model.resourceHistory)
+                    }
+                    Section("Status") {
+                        if let connection = model.connection { MacConnectionRows(connection: connection) }
+                        if let report {
+                            HostStatusRows(settings: report)
+                            if let warning = report.xcodeStorageWarning {
+                                XcodeStorageWarning(message: warning, mac: model.mac)
+                            }
+                            TakeJobsToggle(model: model, vm: nil)
+                            if let draft = model.draft {
+                                ForEach(RunnerSetting.allCases, id: \.self) { field in
+                                    if let error = draft.errors[field] {
+                                        LabeledContent(field.title) { ErrorText(error) }
                                     }
                                 }
-                                .accessibilityIdentifier("public-vm-count")
-                                .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)
-                                if let error = model.vmCountError { ErrorText(error) }
-                            }
-                            VMRows(vm: vm)
-                        }
-                        VMImageSection(model: model, vm: vm)
-                    } else {
-                        let report = model.report
-                        if report?.resourceSample != nil {
-                            RunnerResourceGraphs(history: model.resourceHistory)
-                        }
-                        Section("Status") {
-                            if let connection = model.connection { MacConnectionRows(connection: connection) }
-                            if let report {
-                                HostStatusRows(settings: report)
-                                if let warning = report.xcodeStorageWarning {
-                                    XcodeStorageWarning(message: warning, mac: model.mac)
-                                }
-                                TakeJobsToggle(model: model, vm: nil)
                             }
                         }
-                        if let report, let draft = model.draft {
+                    }
+                    if let report, let draft = model.draft {
+                        switch tab {
+                        case .jobs:
                             JobsSection(model: model, report: report, draft: draft)
-                            PublicVMSection(model: model, report: report, draft: draft)
-                            if let vm = report.publicVM {
-                                VMImageSection(model: model, vm: vm)
-                                    .id(vm.target?.session)
-                            }
                             GitHubRunnersSection(model: model, report: report, draft: draft)
+                        case .xcode:
                             XcodeSection(model: model, report: report, draft: draft)
                             SimulatorsSection(model: model, report: report, draft: draft)
+                        case .vms:
+                            PublicVMSection(model: model, report: report, draft: draft)
+                            if let vm = report.publicVM {
+                                VMImageSection(model: model, vm: vm).id(vm.target?.session)
+                            }
+                        case .storage:
                             StorageSection(model: model, report: report, draft: draft)
                         }
                     }
                 }
-                .disabled(!model.isOnline || !model.canAdminister)
-                if let removal = model.removal { RemovalSection(model: model, removal: removal) }
             }
-            .formStyle(.grouped)
+            .disabled(!model.isOnline || !model.canAdminister)
+            if tab == .storage || model.publicVM != nil || model.report == nil || model.draft == nil, let removal = model.removal { RemovalSection(model: model, removal: removal) }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private extension RunnerSetting {
+    var title: String {
+        switch self {
+        case .pool: "Execution Pool"
+        case .runnerLabels: "Runner Labels"
+        case .xcode: "Xcode"
+        case .buildService: "Build Service"
+        case .storage: "Storage"
         }
     }
 }
@@ -115,7 +166,6 @@ private struct JobsSection: View {
             takeJobsToggle(.checks, title: "Take new short checks")
             if let error = report.poolError { ErrorText(error) }
             if let error = report.defaultPoolError { ErrorText(error) }
-            if let error = draft.errors[.pool] { ErrorText(error) }
             if let error = report.configurationCleanupError { ErrorText(error) }
         } header: {
             Text("Jobs")
@@ -353,7 +403,6 @@ private struct GitHubRunnersSection: View {
                 .accessibilityIdentifier("runner-labels")
                 .help("Separate multiple labels with commas.")
             if let error = report.runnerLabelsReadError { ErrorText(error) }
-            if let error = draft.errors[.runnerLabels] { ErrorText(error) }
         }
     }
 }
@@ -434,7 +483,6 @@ private struct XcodeSection: View {
                 .sheet(item: $runtimes) { SimulatorRuntimesView(model: $0) }
             if let problem = model.savedXcodeProblem { ErrorText(problem) }
             if let error = report.xcodeError { ErrorText(error) }
-            if let error = draft.errors[.xcode] { ErrorText(error) }
             if let version = report.jobOptions?.swiftBuild?.version {
                 LabeledContent("Coordinator Swift Build", value: version)
                 if report.swiftBuildInstalled != true { ErrorText("Waiting for the Swift Build package.") }
@@ -453,7 +501,6 @@ private struct XcodeSection: View {
             }
             if let problem = model.savedBuildServiceProblem { ErrorText(problem) }
             if let error = report.buildServiceError { ErrorText(error) }
-            if let error = draft.errors[.buildService] { ErrorText(error) }
         }
     }
 }
@@ -501,7 +548,6 @@ private struct StorageSection: View {
             }
             if let error = report.storageError { ErrorText(error) }
             if let error = report.storageReadError { ErrorText(error) }
-            if let error = draft.errors[.storage] { ErrorText(error) }
             if let error = model.restartError { ErrorText(error) }
         } header: {
             Text("Storage")

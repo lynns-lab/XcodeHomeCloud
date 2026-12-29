@@ -14,8 +14,8 @@ extension RepositoryKeyKind {
 final class RepositoryEnvironmentModel {
     let repository: GitHubRepository
     let login: String
-    enum Section { case distribution, entries, testFlight, cache }
-    var section = Section.distribution
+    enum Section { case overview, distribution, entries, testFlight, cache }
+    var section = Section.overview
     var preferredKey: UUID?
 
     var signing: SigningModel?
@@ -81,7 +81,18 @@ final class RepositoryEnvironmentModel {
 struct RepositoryEnvironmentView: View {
     let model: OverviewModel
     @Bindable var environment: RepositoryEnvironmentModel
+    let window: ClientWindowModel
     private var repository: GitHubRepository { environment.repository }
+
+    private var sections: some View {
+        Picker("Settings", selection: $environment.section) {
+            Text("Overview").tag(RepositoryEnvironmentModel.Section.overview)
+            Text("Secrets & Variables").tag(RepositoryEnvironmentModel.Section.entries)
+            Text("Distribution").tag(RepositoryEnvironmentModel.Section.distribution)
+            Text("Cache").tag(RepositoryEnvironmentModel.Section.cache)
+        }
+        .labelsHidden()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -91,14 +102,33 @@ struct RepositoryEnvironmentView: View {
                     Spacer()
                 }.padding()
             } else {
-                Picker("Settings", selection: $environment.section) {
-                    Text("App Distribution").tag(RepositoryEnvironmentModel.Section.distribution)
-                    Text("Secrets & Variables").tag(RepositoryEnvironmentModel.Section.entries)
-                    Text("Compilation Cache").tag(RepositoryEnvironmentModel.Section.cache)
-                }.labelsHidden().pickerStyle(.segmented).padding()
+                ViewThatFits(in: .horizontal) {
+                    sections.pickerStyle(.segmented).fixedSize()
+                    sections.pickerStyle(.menu)
+                }
+                .padding()
             }
             Divider()
             switch environment.section {
+            case .overview:
+                Form {
+                    Section("GitHub Actions") {
+                        LabeledContent("Workflow runs") {
+                            Button("View Runs") {
+                                window.showRepositoryRuns(.init(login: environment.login, repository: repository))
+                            }
+                        }
+                        LabeledContent(repository.allowsNativeRunner ? "Native runners" : "Public VMs") {
+                            Button("View Runners") { window.pane = .settings(.runners) }
+                        }
+                    }
+                    Section("Repository Settings") {
+                        Button("Secrets & Variables", systemImage: "lock") { environment.section = .entries }
+                        Button("App Distribution", systemImage: "shippingbox") { environment.section = .distribution }
+                        Button("Compilation Cache", systemImage: "arrow.triangle.branch") { environment.section = .cache }
+                    }
+                }
+                .formStyle(.grouped)
             case .cache:
                 RepositoryCacheView(model: model, environment: environment)
                     .id(repository.id)
@@ -352,7 +382,7 @@ private struct ReleaseSetup: View {
                     ReleaseSelectionView(model: model, signing: false, keys: apis, selection: $api)
                     if let team { LabeledContent("Team ID", value: team) }
                     if conflictingIdentity {
-                        ErrorText("This API key uses a different Developer ID. Choose the matching identity or change Automatic Signing in Coordinator Keychain.")
+                        ErrorText("This API key uses a different Developer ID. Choose the matching identity or change Automatic Signing in Release Keys.")
                     } else {
                         Text("Use a certificate and API key from the same team. New keys are registered only after you confirm.")
                     }

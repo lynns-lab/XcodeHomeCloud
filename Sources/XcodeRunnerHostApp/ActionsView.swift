@@ -239,8 +239,12 @@ struct ActionRunner {
     }
 
     static func mac(for registration: String, in macs: [Self]) -> String? {
+        match(for: registration, in: macs)?.name
+    }
+
+    static func match(for registration: String, in macs: [Self]) -> Self? {
         let matches = macs.filter { $0.matches(registration) }
-        return matches.count == 1 ? matches.first?.name : nil
+        return matches.count == 1 ? matches.first : nil
     }
 }
 
@@ -500,7 +504,7 @@ struct ActionsView: View {
         VStack {
             if let currentSource {
                 ActionRunDetails(selection: page.selection, repository: currentSource.repository.fullName,
-                                 details: page.details, macs: model.actionRunners, failure: model.jobReadFailure(for: page)) {
+                                 details: page.details, macs: model.actionRunners, window: model, failure: model.jobReadFailure(for: page)) {
                     model.browser.refresh()
                 }
             } else {
@@ -516,6 +520,7 @@ private struct ActionRunDetails: View {
     let repository: String
     let details: ActionDetails
     let macs: [ActionRunner]
+    let window: ClientWindowModel?
     let failure: String?
     let retry: () -> Void
 
@@ -550,12 +555,12 @@ private struct ActionRunDetails: View {
                         .id(run.runAttempt)
                 }
                 if let job = details.selectedJob, job.steps?.isEmpty == false || details.summary?.jobCaches?[job.id] != nil {
-                    Section(job.name) { ActionSteps(job: job, cache: details.summary?.jobCaches?[job.id]) }
+                    Section(job.name) { ActionSteps(job: job, cache: details.summary?.jobCaches?[job.id], macs: macs, window: window) }
                 }
             } else if !jobs.isEmpty {
                 Section("Jobs") {
                     ForEach(jobs) { job in
-                        ActionJobRow(job: job, details: details, macs: macs)
+                        ActionJobRow(job: job, details: details, macs: macs, window: window)
                     }
                 }
             }
@@ -604,6 +609,7 @@ private struct ActionJobRow: View {
     let job: ActionJob
     let details: ActionDetails
     let macs: [ActionRunner]
+    let window: ClientWindowModel?
 
     var body: some View {
         let cache = details.summary?.jobCaches?[job.id]
@@ -612,7 +618,7 @@ private struct ActionJobRow: View {
                 get: { details.selectedJobID == job.id },
                 set: { details.selectedJobID = $0 ? job.id : nil }
             )) {
-                ActionSteps(job: job, cache: cache).padding(.leading, 24)
+                ActionSteps(job: job, cache: cache, macs: macs, window: window).padding(.leading, 24)
             } label: {
                 row
             }
@@ -641,8 +647,18 @@ private struct ActionJobRow: View {
 private struct ActionSteps: View {
     let job: ActionJob
     let cache: CompilationCacheUsage?
+    let macs: [ActionRunner]
+    let window: ClientWindowModel?
 
     var body: some View {
+        if let window, let name = job.runnerName, let mac = ActionRunner.match(for: name, in: macs) {
+            LabeledContent("Runner") {
+                Button(mac.name) {
+                    let id = window.coordinator?.remoteHost?.hostID ?? window.coordinator?.localSettings?.management.hostID
+                    window.pane = .settings(mac.pairing == id ? .mac : .managedMac(mac.pairing))
+                }.buttonStyle(.link)
+            }
+        }
         if let cache {
             LabeledContent("Compilation cache hits", value: cache.summary)
                 .help("Only measured builds are included. Absolute tool paths bypass runner measurements.")
@@ -653,7 +669,11 @@ private struct ActionSteps: View {
             } label: {
                 Label { Text(step.name) } icon: { step.actionStatus.labelStyle(.iconOnly) }
             }
+            .foregroundStyle(step.actionStatus.state == .failed ? Color.red : .primary)
             .accessibilityElement(children: .combine)
+        }
+        if let url = job.htmlUrl, url.scheme == "https", url.host == "github.com" {
+            Link("View Job Log", destination: url)
         }
     }
 }
@@ -704,7 +724,7 @@ private struct ActionRunPreview: View {
 
     var body: some View {
         let selection = HostPreview.actionRun
-        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, macs: [], failure: details.failure) {}
+        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, macs: [], window: nil, failure: details.failure) {}
     }
 }
 

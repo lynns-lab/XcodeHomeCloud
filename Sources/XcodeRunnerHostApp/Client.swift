@@ -2,9 +2,11 @@ import AppKit
 import NavigationStackController
 import Observation
 import ObservationBridge
+import ParameterStoreKit
 import SecretsManagerKit
 import ServiceManagement
 import SwiftUI
+import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
@@ -256,7 +258,8 @@ final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemV
     }
 
     @objc private func showSettings(_ sender: Any?) {
-        showWindow { $0.selectSettings(sender) }
+        showWindow(nil)
+        content?.selectSettings(sender)
     }
 
     private func installStatusItem() {
@@ -289,6 +292,7 @@ final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemV
         statusMenu.addItem(.separator())
         pairing.clientJobs.notifications?.addMenu(to: statusMenu)
         statusMenu.addItem(.separator())
+        statusMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
         statusMenu.addItem(
             withTitle: "Quit XcodeHomeRunner", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
         ).target = NSApplication.shared
@@ -446,7 +450,11 @@ struct ClientPane: Hashable {
 @MainActor @Observable
 final class ClientWindowModel {
     let pairing: PairedMacs
-    var pane: ClientPage
+    var pane: ClientPage {
+        didSet {
+            if case .settings(.repositories(let scope)) = pane { repositoryScope = scope }
+        }
+    }
     private(set) var browser = RunBrowser()
     private(set) var panes: WindowPanes?
     var coordinator: CoordinatorSource? { panes?.coordinator }
@@ -459,7 +467,7 @@ final class ClientWindowModel {
     @ObservationIgnored private var location: CoordinatorSource.Location?
     private let capacity = RefreshTask()
     private let coordinatorSettings = RefreshTask()
-    @ObservationIgnored private var sharedTable: OverviewModel.EnvironmentSelection?
+    @ObservationIgnored private var sharedTable: HostJobOptions.Kind?
     private let history = RefreshTask()
 
     let login: ClientLogin?
@@ -467,6 +475,8 @@ final class ClientWindowModel {
     private let localPane: MacPaneModel?
     private let localSlots = RefreshTask()
     let autosaveName = "XcodeHomeRunnerDashboard"
+    @ObservationIgnored var showRepositoryRuns: @MainActor (ActionsView.Source) -> Void = { _ in }
+    @ObservationIgnored var showSettings: @MainActor () -> Void = {}
     @ObservationIgnored var pairHost: @MainActor () -> Void = {}
 
     private enum Destination {
@@ -484,6 +494,7 @@ final class ClientWindowModel {
         self.login = login
         localPane = service.map(MacPaneModel.init(settings:))
         self.pane = pane.map(ClientPage.settings) ?? .runs
+        if case .repositories(let scope) = pane { repositoryScope = scope }
         service?.management.attachClient(pairing)
         selectionObservation = WindowObservation { [weak self] in
             guard let self else { return }
@@ -580,6 +591,7 @@ final class ClientWindowModel {
         inventorySession = nil
         inventoryFailure = nil
         browser = RunBrowser()
+        runnerQuery = ""
         panes = source.map { source in
             WindowPanes(coordinator: source, localPane: localPane, localRunner: localRunner,
                         select: { [weak self] in self?.pane = $0 })
@@ -656,7 +668,7 @@ final class ClientWindowModel {
         switch shownPane {
         case .runs:
             messages.append(browser.report?.warning)
-        case .settings(.general):
+        case .settings(.access):
             messages += coordinator.localSettings?.managedMacs.settingsSyncErrors() ?? []
         case .settings(.mac):
             messages.append(panes.mac.activityError)
@@ -728,9 +740,9 @@ final class ClientWindowModel {
             }
         }
         panes.select(settingsPane)
-        if settingsPane == .environments, case .shared = panes.environments.selectedEnvironment {
-            if sharedTable != panes.environments.selectedEnvironment {
-                sharedTable = panes.environments.selectedEnvironment
+        if settingsPane == .buildSettings {
+            if sharedTable != panes.environments.sharedKind {
+                sharedTable = panes.environments.sharedKind
                 refreshSettings()
             }
         } else {
@@ -740,7 +752,7 @@ final class ClientWindowModel {
 
     func becameActive() {
         switch settingsPane {
-        case .repositories, .environments: refreshSettings()
+        case .repositories, .buildSettings, .releaseKeys, .access, .github: refreshSettings()
         default: break
         }
     }
@@ -801,11 +813,26 @@ final class ClientWindowModel {
     }
 
     var shownPane: ClientPage {
-        if case .settings(.managedMac) = pane, panes?.contains(pane) == false { return .settings(.general) }
+        if case .settings(.managedMac) = pane, panes?.contains(pane) == false { return .settings(.runners) }
+        if case .settings(let item) = pane, item.requiresAdmin, coordinator?.accessReport?.access == .developer {
+            return .runs
+        }
         return repositoryFallback ?? pane
     }
 
-    var sidebarGroups: [SidebarGroup] {
+    var paneMessages: [String] {
+        guard let panes, case .settings(let pane) = shownPane else { return [] }
+        let environments = panes.environments
+        if case .repositories(let scope) = pane {
+            let list = panes.repositories(scope)
+            let messages = list.repositoryMessages
+            guard list.repositoryRows.contains(where: { $0.id == environments.selectedRepositoryID }) else { return messages }
+            return messages + environments.environmentMessages(for: pane)
+        }
+        return environments.environmentMessages(for: pane)
+    }
+
+    var runnerRows: [SidebarRow] {
         guard let panes else { return [] }
         let coordinator = panes.coordinator
         let managed = coordinator.managedMacs
@@ -814,27 +841,54 @@ final class ClientWindowModel {
         if activity.connection == .checking, let connectionFailure {
             activity.connection = .unreachable(connectionFailure)
         }
-        func pane(_ page: ClientPage) -> ClientPane { key(for: page, in: panes) }
-        func row(_ item: HostPane, title: String? = nil) -> SidebarRow {
-            SidebarRow(pane: pane(.settings(item)), title: title ?? item.title(in: coordinator), icon: item.icon)
-        }
-        let runs = SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))
-        let settings = SidebarGroup(title: "Settings", rows: [row(.general), row(.environments)])
-        var repositoryRows = [
-            row(.repositories(.privateRunners), title: "Private"),
-            row(.repositories(.publicRunners), title: "Public"),
-        ]
-        if panes.contains(.settings(.repositories(.other))) {
-            repositoryRows.append(row(.repositories(.other), title: "Other"))
-        }
-        let repositories = SidebarGroup(title: "Repositories", rows: repositoryRows)
-        let runners = SidebarGroup.runners(
-            name: coordinator.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
-        ) { mac in
+        let host = SidebarRow(pane: key(for: .settings(.mac), in: panes), title: coordinator.name,
+                              icon: HostPane.mac.icon, status: activity.sidebarStatus)
+        return [host] + managed.listedMacs.map { mac in
             let sample = live?.first { $0.id == mac.id }
-            return runnerActivity(mac.id, sample: sample, managed: managed)
+            return SidebarRow(pane: key(for: .settings(.managedMac(mac.id)), in: panes), title: mac.name,
+                              icon: HostPane.mac.icon, status: runnerActivity(mac.id, sample: sample, managed: managed).sidebarStatus)
         }
-        return [SidebarGroup(title: nil, rows: [runs]), settings, repositories, runners]
+    }
+
+    var runnerQuery = ""
+    private(set) var repositoryScope: RepositoryScope = .privateRunners
+
+    var sidebarGroups: [SidebarGroup] {
+        guard let panes else { return [] }
+        let coordinator = panes.coordinator
+        func row(_ item: HostPane, title: String? = nil) -> SidebarRow {
+            SidebarRow(pane: key(for: .settings(item), in: panes), title: title ?? item.title(in: coordinator), icon: item.icon)
+        }
+        let runs = SidebarRow(pane: key(for: .runs, in: panes), title: "Runs", icon: .symbol("play.rectangle"))
+        var runners = row(.runners)
+        let warnings = runnerRows.compactMap(\.status)
+        if var first = warnings.first {
+            first.warning = warnings.compactMap(\.warning).joined(separator: "\n")
+            runners.status = first
+        }
+        let scope = panes.repositoryScopes.contains(repositoryScope) ? repositoryScope : .privateRunners
+        let repositories = row(.repositories(scope), title: "Repositories")
+        var groups = [SidebarGroup(title: "Workspace", rows: [runs, runners, repositories])]
+        if coordinator.canAdminister {
+            groups.append(SidebarGroup(title: "Administration", rows: [
+                row(.buildSettings), row(.releaseKeys), row(.access), row(.github),
+            ]))
+        }
+        return groups
+    }
+
+    var selectedSidebarPane: ClientPane? {
+        switch shownPane {
+        case .settings(.mac), .settings(.managedMac): panes.map { key(for: .settings(.runners), in: $0) }
+        default: selectedPane
+        }
+    }
+
+    var showingRunner: Bool {
+        switch shownPane {
+        case .settings(.mac), .settings(.managedMac): true
+        default: false
+        }
     }
 
     private func key(for page: ClientPage, in panes: WindowPanes) -> ClientPane {
@@ -857,10 +911,52 @@ final class ClientWindowModel {
         guard let coordinator else { return "XcodeHomeRunner" }
         return switch shownPane {
         case .runs: "Runs"
-        case .settings(.environments): panes?.environments.environmentTitle ?? "Environments"
+        case .settings(.repositories): "Repositories"
         case .settings(let item): item.title(in: coordinator)
         }
     }
+}
+
+/// Each cached list owns its search field, so switching columns preserves the query and selection.
+@MainActor
+private final class ListColumn: NSViewController, NSSearchFieldDelegate {
+    let search = NSSearchField()
+    private let query: Binding<String>
+    private var observation: WindowObservation?
+
+    init(_ title: String, query: Binding<String>, content: some View) {
+        self.query = query
+        super.init(nibName: nil, bundle: nil)
+        search.placeholderString = title
+        search.setAccessibilityLabel(title)
+        search.delegate = self
+        let list = NSHostingController(rootView: content)
+        list.sizingOptions = []
+        addChild(list)
+        view = NSView()
+        for item in [search, list.view] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(item)
+        }
+        NSLayoutConstraint.activate([
+            search.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            search.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            search.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            list.view.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 8),
+            list.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            list.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            list.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        observation = WindowObservation { [weak self] in
+            guard let self else { return }
+            let text = query.wrappedValue
+            if search.stringValue != text { search.stringValue = text }
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func controlTextDidChange(_ obj: Notification) { query.wrappedValue = search.stringValue }
 }
 
 @MainActor
@@ -869,6 +965,12 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     override init(model: ClientWindowModel) {
         super.init(model: model)
+        model.showSettings = { [weak self] in self?.selectSettings(nil) }
+        model.showRepositoryRuns = { [weak self] source in
+            guard let self else { return }
+            self.model.browser.showRepository(source)
+            showRuns()
+        }
         model.pairHost = { [weak self] in self?.showMacOnClient(nil) }
         model.addRunner = { [weak self] in self?.addRunner() }
     }
@@ -905,7 +1007,9 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         let coordinator = panes.coordinator
         switch model.shownPane {
         case .settings(.runners): return hosting(RunnersView(model: model, coordinator: coordinator))
-        case .settings(.environments): return EnvironmentsController(model: panes.environments)
+        case .settings(.buildSettings): return EnvironmentsController(model: panes.environments)
+        case .settings(.releaseKeys): return hosting(ReleaseKeysView(model: panes.environments))
+        case .settings(.access): return hosting(AccessView(model: panes.environments))
         case .runs:
             let root = runsPage(coordinator: coordinator, browser: model.browser, selection: nil)
             let stack = NavigationStackController(rootViewController: root)
@@ -913,7 +1017,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             runStack = stack
             resetOnArrival = false
             return stack
-        case .settings(.general): return OverviewViewController(model: panes.general, window: model)
+        case .settings(.github): return OverviewViewController(model: panes.github, window: model)
         case .settings(.repositories(let scope)): return OverviewViewController(model: panes.repositories(scope), window: model)
         case .settings(.mac): return MacViewController(model: panes.mac)
         case .settings(.managedMac(let id)): return MacViewController(model: panes.runner(id))
@@ -929,16 +1033,19 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     override func makeListViewController() -> NSViewController? {
         guard let panes = model.panes else { return nil }
         switch model.shownPane {
-        case .settings(.environments): return hosting(EnvironmentsList(model: panes.environments))
+        case .settings(.repositories(let scope)):
+            @Bindable var repository = panes.repositories(scope)
+            return ListColumn("Search Repositories", query: $repository.query,
+                              content: RepositoryList(model: repository, panes: panes, window: model))
+        case .settings(.releaseKeys): return hosting(ReleaseKeysList(model: panes.environments))
         case .runs:
             let coordinator = panes.coordinator
-            let browser = model.browser
-            return hosting(RunsList(model: model, coordinator: coordinator, browser: browser) { [weak self] id in
+            @Bindable var browser = model.browser
+            return ListColumn("Search Runs", query: $browser.search, content: RunsList(model: model, coordinator: coordinator, browser: browser) { [weak self] id in
                 self?.showRun(id)
             } showAction: { [weak self] selection in
                 guard let self else { return }
-                let detail = hosting(ActionsView(model: model, coordinator: coordinator, page: browser.actionPage(for: selection)))
-                navigation?.pushViewController(detail, animated: animate)
+                showAction(browser.actionPage(for: selection))
             })
         default: return nil
         }
@@ -991,6 +1098,22 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         guard let coordinator = model.coordinator, let runs else { return }
         let detail = runsPage(coordinator: coordinator, browser: runs, selection: id)
         navigation?.pushViewController(detail, animated: animate)
+    }
+
+    private func showAction(_ page: RunBrowser.ActionPage) {
+        guard let coordinator = model.coordinator else { return }
+        let detail = hosting(ActionsView(model: model, coordinator: coordinator, page: page))
+        navigation?.pushViewController(detail, animated: animate)
+    }
+
+    private var selectedAction: RunBrowser.ActionPage? {
+        guard let runs, case .run(let id) = runs.selection else { return nil }
+        return runs.actionPages[id]
+    }
+
+    @objc private func openSelectedRun() {
+        if let page = selectedAction { showAction(page) }
+        else if let id = selectedRunID { showRun(id) }
     }
 
     private func resetHistory() {
@@ -1103,11 +1226,11 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), priority: .high)
     private lazy var addRunnerItem = button("add-mac", "Add Runner…", "plus", #selector(addRunner))
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
+    private lazy var expandRun = button("expandRun", "Open Run", "arrow.up.left.and.arrow.down.right", #selector(openSelectedRun))
     private lazy var openGitHub = button("openRunOnGitHub", "Open run on GitHub", "arrow.up.forward.square", #selector(openRunOnGitHub))
     private lazy var stop = button("stopRun", "Stop", "stop.fill", #selector(stopRun))
     private lazy var rerun = button("runAgain", "Run Again…", "play.fill", #selector(runAgain))
-    private lazy var search = searchItem("search", label: "Search Runs")
-    private lazy var repositorySearch = searchItem("repository-search", label: "Search Repositories")
+    private lazy var runnerSearch = searchItem("runner-search", label: "Search Runners")
 
     private func searchItem(_ id: String, label: String) -> NSSearchToolbarItem {
         let item = NSSearchToolbarItem(itemIdentifier: .init(id))
@@ -1189,7 +1312,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             }
             ownerFilter.menu = menu
         }
-        addRepositories.isHidden = pane == nil
+        addRepositories.isHidden = pane?.coordinator.canAdminister != true
     }
 
     @objc private func filterOwner(_ sender: NSMenuItem) {
@@ -1199,10 +1322,15 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     @objc private func addOnGitHub() { repositoryPane?.coordinator.addRepositories() }
     @objc private func addOrganization() { repositoryPane?.coordinator.addRepositories(organization: true) }
 
-    @objc private func showPaneIssue() { (repositoryPane ?? environmentPane)?.showingIssue = true }
+    @objc private func showPaneIssue() {
+        (repositoryPane ?? environmentPane)?.showingIssue = true
+    }
 
     private var environmentPane: OverviewModel? {
-        model.shownPane == .settings(.environments) ? model.panes?.environments : nil
+        switch model.shownPane {
+        case .settings(.buildSettings), .settings(.repositories): model.panes?.environments
+        default: nil
+        }
     }
 
     private lazy var storage: NSMenuToolbarItem = {
@@ -1220,13 +1348,14 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     private lazy var signing = button("signing", "App Distribution", "signature", #selector(showSigning), priority: .low)
 
     private func updateEnvironmentTools(_ pane: OverviewModel?) {
-        let environment = pane?.selectedRepositoryEnvironment
+        let environment = repositoryPane?.repositoryRows.contains(where: { $0.id == pane?.selectedRepositoryID }) == true
+            ? pane?.selectedRepositoryEnvironment : nil
         let connected = pane?.connection == nil
         storage.isHidden = environment?.section != .entries
         entries.isHidden = environment?.section != .entries
         signing.isHidden = environment?.section != .entries
         signing.isEnabled = connected
-        addEntry.isHidden = environment.map { $0.section != .entries } ?? (pane?.showsSave != true)
+        addEntry.isHidden = environment.map { $0.section != .entries } ?? (repositoryPane != nil || pane?.showsSave != true)
         storage.isEnabled = connected
         entries.isEnabled = connected
         if let environment {
@@ -1256,7 +1385,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             addEntry.label = "Add " + environment.kind.singular + "…"
             addEntry.isEnabled = connected && environment.entries?.canEditEntries == true && (environment.actions || pane?.coordinator.canAdminister == true)
         } else {
-            addEntry.label = pane?.selectedEnvironment == .shared(.buildSettings) ? "Add Build Setting…" : "Add Environment Variable…"
+            addEntry.label = pane?.sharedKind == .buildSettings ? "Add Build Setting…" : "Add Environment Variable…"
             addEntry.isEnabled = connected && pane?.coordinator.canAdminister == true && pane?.isSavingJobOptions == false
         }
         addEntry.toolTip = addEntry.label
@@ -1273,16 +1402,22 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         guard kinds.indices.contains(sender.selectedIndex) else { return }
         environmentPane?.selectedRepositoryEnvironment?.kind = kinds[sender.selectedIndex]
     }
-    @objc private func addEnvironmentEntry() { environmentPane?.addEnvironmentEntry() }
+    @objc private func addEnvironmentEntry() {
+        if repositoryPane != nil { environmentPane?.selectedRepositoryEnvironment?.entries?.editing = RepositoryEntry(name: "") }
+        else { environmentPane?.editingOption = HostJobOptions.Entry() }
+    }
     @objc private func showSigning() {
         guard let pane = environmentPane else { return }
         pane.selectedRepositoryEnvironment?.section = .distribution
     }
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }
-    override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter, search] }
+    override var listItems: [NSToolbarItem] {
+        if repositoryPane != nil { return [ownerFilter, addRepositories] }
+        return runs == nil ? [] : [filter, newRun]
+    }
     override var actionItems: [NSToolbarItem] {
-        [openGitHub, stop, rerun, repositorySearch, ownerFilter, addRepositories,
+        [openGitHub, stop, rerun, expandRun, runnerSearch,
          storage, entries, signing, addEntry, paneWarning, addRunnerItem]
     }
 
@@ -1322,36 +1457,35 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         if let navigation, transitioning === navigation { return }
         let host = model.coordinator
         viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? host?.name ?? "" : ""
-        back.isEnabled = navigation?.canGoBack == true
+        back.isEnabled = model.showingRunner || navigation?.canGoBack == true
         forward.isEnabled = navigation?.canGoForward == true
         back.isHidden = !back.isEnabled && !forward.isEnabled
-        forward.isHidden = back.isHidden
+        forward.isHidden = model.showingRunner || back.isHidden
         // Navigational items precede the window title, which belongs to the list when both columns are visible.
         let fullWidth = navigation?.canGoBack == true
         back.isNavigational = fullWidth
         forward.isNavigational = fullWidth
         updateColumns(showList: !fullWidth)
         openGitHub.isHidden = runURL == nil
+        expandRun.isHidden = fullWidth || (selectedRunID == nil && selectedAction == nil)
         let actions = macRunActions
         stop.isHidden = actions.stop == nil
         rerun.isHidden = actions.runAgain == nil
+        runnerSearch.isHidden = model.shownPane != .settings(.runners)
+        if runnerSearch.searchField.stringValue != model.runnerQuery {
+            runnerSearch.searchField.stringValue = model.runnerQuery
+        }
         addRunnerItem.isHidden = model.shownPane != .settings(.runners)
+        addRunnerItem.style = .prominent
         addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
+        newRun.style = .prominent
         newRun.isEnabled = host?.managedBy == nil
         let repositories = repositoryPane.flatMap { $0.canManageRepositories ? $0 : nil }
         updateRepositoryTools(repositories)
         updateEnvironmentTools(environmentPane)
-        let messages = repositoryPane?.repositoryMessages ?? environmentPane?.environmentMessages ?? []
+        let messages = model.paneMessages
         paneWarning.isHidden = messages.isEmpty
         paneWarning.toolTip = messages.joined(separator: "\n")
-        search.isHidden = runs == nil || fullWidth
-        repositorySearch.isHidden = repositories == nil
-        let query = runs?.search ?? ""
-        if search.searchField.stringValue != query { search.searchField.stringValue = query }
-        let repositoryQuery = repositories?.query ?? ""
-        if repositorySearch.searchField.stringValue != repositoryQuery {
-            repositorySearch.searchField.stringValue = repositoryQuery
-        }
         let selected = runs?.filter ?? .all
         let source = runs?.source ?? .all
         filter.toolTip = "Filter Runs · \(selected.rawValue) · \(source.rawValue)"
@@ -1366,8 +1500,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        if let repositoryPane { repositoryPane.query = repositorySearch.searchField.stringValue }
-        else { runs?.search = search.searchField.stringValue }
+        model.runnerQuery = runnerSearch.searchField.stringValue
     }
 
     @objc private func filterRuns(_ sender: NSMenuItem) {
@@ -1376,14 +1509,24 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         updateToolbar()
     }
 
-    @objc func goBack(_ sender: Any?) { navigation?.goBack(animated: animate) }
+    @objc func goBack(_ sender: Any?) {
+        if model.showingRunner { model.pane = .settings(.runners) }
+        else { navigation?.goBack(animated: animate) }
+    }
     @objc func goForward(_ sender: Any?) { navigation?.goForward(animated: animate) }
     @objc private func refreshPage(_ sender: Any?) {
         model.refresh()
     }
     @objc private func startRun(_ sender: Any?) { presentRun(RunPlan()) }
-    private var activeSearch: NSSearchToolbarItem { repositoryPane == nil ? search : repositorySearch }
-    @objc private func findInPane(_ sender: Any?) { activeSearch.beginSearchInteraction() }
+    var listSearch: NSSearchField? {
+        guard splitViewItems.count == 3 else { return nil }
+        return (splitViewItems[1].viewController as? ListColumn)?.search
+    }
+
+    @objc private func findInPane(_ sender: Any?) {
+        if let listSearch { listSearch.selectText(sender) }
+        else if !runnerSearch.isHidden { runnerSearch.beginSearchInteraction() }
+    }
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
@@ -1391,7 +1534,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         case #selector(goForward): forward.isEnabled
         case #selector(refreshPage): model.coordinator != nil
         case #selector(startRun): runs != nil && newRun.isEnabled && runSheet == nil
-        case #selector(findInPane): !activeSearch.isHidden
+        case #selector(findInPane): listSearch != nil || !runnerSearch.isHidden
         default: super.validateMenuItem(item)
         }
     }
@@ -1408,7 +1551,20 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
                                        Self.backCommand(), Self.forwardCommand()]
     }
 
-    @objc func selectSettings(_ sender: Any?) { model.pane = .settings(.general) }
+    private(set) var settingsWindow: NSWindowController?
+
+    @objc func selectSettings(_ sender: Any?) {
+        if settingsWindow == nil {
+            let controller = NSHostingController(rootView: ThisMacSettings(window: model))
+            let window = NSWindow(contentViewController: controller)
+            window.title = "This Mac"
+            window.styleMask = [.titled, .closable, .resizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = NSWindowController(window: window)
+        }
+        settingsWindow?.showWindow(sender)
+    }
 
     func showRuns() {
         model.pane = .runs
@@ -1431,7 +1587,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 @MainActor
 final class NoMacsViewController: NSHostingController<NoMacsView> {
     init(model: ClientWindowModel) {
-        super.init(rootView: NoMacsView(pairing: model.pairing, login: model.login, addMac: model.pairHost))
+        super.init(rootView: NoMacsView(model: model))
         sizingOptions = []
     }
 
@@ -1460,24 +1616,85 @@ final class PairingRemoval {
 
 @MainActor
 struct NoMacsView: View {
-    let pairing: PairedMacs
-    let login: ClientLogin?
-    let addMac: @MainActor () -> Void
-
+    let model: ClientWindowModel
+    private enum Setup: String, Identifiable {
+        case coordinator = "Set Up a Coordinator"
+        case runner = "Add This Mac as a Runner"
+        var id: Self { self }
+    }
+    @State private var setup: Setup?
 
     var body: some View {
-        ContentUnavailableView {
-            Label("No Paired Coordinator", systemImage: "desktopcomputer")
-        } description: {
-            Text("On the coordinator, open General → Paired Macs in XcodeHomeRunner and choose Allow Pairing…")
-            Text("Within five minutes, choose Pair Coordinator here. Enter the six-digit code shown on the coordinator, then choose Allow on the coordinator. To submit a run, select Runs and click + in the toolbar.")
-            if let message = pairing.pairingMessage { ErrorText(message) }
-        } actions: {
-            if pairing.macs.isEmpty {
-                Button("Pair Coordinator…", action: addMac).buttonStyle(.borderedProminent)
+        ScrollView {
+            VStack(spacing: 16) {
+                Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 80, height: 80)
+                Text("Welcome to XcodeHomeRunner").font(.largeTitle.bold())
+                Text("Choose how you want to use this Mac.").foregroundStyle(.secondary)
+                GroupBox {
+                    VStack(spacing: 0) {
+                        if model.pairing.macs.isEmpty {
+                            WelcomeAction(title: "Pair with a Coordinator", detail: "Submit builds and tests from this Mac.",
+                                          symbol: "link", action: model.pairHost)
+                        }
+                        if model.login?.setup != nil {
+                            Divider()
+                            WelcomeAction(title: Setup.coordinator.rawValue, detail: "Connect GitHub and manage a group of Macs.",
+                                          symbol: "server.rack") { setup = .coordinator }
+                            Divider()
+                            WelcomeAction(title: Setup.runner.rawValue, detail: "Run jobs for an existing coordinator.",
+                                          symbol: "desktopcomputer") { setup = .runner }
+                        }
+                    }
+                }
+                if let message = model.pairing.pairingMessage { ErrorText(message) }
+                Button("Open Settings…", action: model.showSettings).buttonStyle(.link)
             }
-            if let login { ClientLoginToggle(login: login) }
+            .frame(maxWidth: 550)
+            .padding(32)
+            .frame(maxWidth: .infinity)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .defaultScrollAnchor(.center, for: .alignment)
+        .sheet(item: $setup) { choice in
+            if let installer = model.login?.setup {
+                Form {
+                    Section(choice.rawValue) {
+                        ThisMacSetupRow(setup: installer, asCoordinator: choice == .coordinator, standalone: true)
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(width: 490, height: 280)
+                HStack {
+                    Spacer()
+                    Button("Done") { setup = nil }.keyboardShortcut(.defaultAction)
+                }
+                .padding()
+            }
+        }
+    }
+}
+
+private struct WelcomeAction: View {
+    let title: String
+    let detail: String
+    let symbol: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: symbol).font(.title2).foregroundStyle(.tint).frame(width: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline)
+                    Text(detail).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1503,7 +1720,7 @@ struct DisconnectHostMenu: View {
 
 #if DEBUG
 #Preview("Client") { HostPreview.client(hasHost: true) }
-#Preview("Client Environments") { HostPreview.client(hasHost: true, pane: .environments) }
+#Preview("Client Build Settings") { HostPreview.client(hasHost: true, pane: .buildSettings) }
 #Preview("Client Coordinator") {
     HostPreview.client(hasHost: true, pane: .mac)
 }

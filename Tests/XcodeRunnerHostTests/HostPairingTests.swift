@@ -806,13 +806,13 @@ struct HostPairingTests {
         #expect(panes.environments.waitingForSettings && repositories.waitingForSettings)
         #expect(pane.connection?.status == .checking)
         #expect(window.waitingForCoordinator)
-        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        #expect(window.runnerRows.last?.status == nil)
         pairing.browsingStateChanged(.ready, discoveryTimeout: .zero)
         #expect(pane.connection?.status == .checking)
         try await waitUntil { pane.connection?.status == .notFound }
         #expect(!panes.environments.waitingForSettings && !repositories.waitingForSettings)
         #expect(!window.waitingForCoordinator)
-        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == PairedMacs.Status.notFound.title)
+        #expect(window.runnerRows.last?.status?.warning == PairedMacs.Status.notFound.title)
         await pairing.shutDown()
     }
 
@@ -841,7 +841,7 @@ struct HostPairingTests {
         coordinator.operations.history.begin(run)
 
         // Close before the main actor delivers the selection change.
-        let closed = ClientWindowModel(pairing: client, pane: .general)
+        let closed = ClientWindowModel(pairing: client, pane: .github)
         closed.start()
         #expect(closed.loadingInventory)
         closed.pane = .runs
@@ -849,9 +849,9 @@ struct HostPairingTests {
         closed.stop()
         #expect(!closed.loadingInventory && !closed.loadingRuns(in: []))
 
-        let window = ClientWindowModel(pairing: client, pane: .environments)
+        let window = ClientWindowModel(pairing: client, pane: .buildSettings)
         let panes = try #require(window.panes)
-        panes.environments.selectedEnvironment = .shared(.environment)
+        panes.environments.sharedKind = .environment
         let pane = panes.runner(mac.id)
         pane.draft?.runnerLabels = "edited"
         runner.runnerScanError = "Unreadable"
@@ -859,7 +859,7 @@ struct HostPairingTests {
         defer { window.stop() }
         try await waitUntil {
             window.inventory(for: shown.id)?.last?.id == mac.id && window.browser.report?.runs.first?.id == run.id &&
-                window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Could not check GitHub runners.") == true
+                window.runnerRows.last?.status?.warning?.contains("Could not check GitHub runners.") == true
         }
         #expect(closed.browser.report == nil)
         #expect(closed.inventory(for: shown.id) == nil)
@@ -871,8 +871,8 @@ struct HostPairingTests {
         #expect(window.inventory(for: shown.id)?.last?.id == mac.id)
         window.pane = .settings(.runners)
         #expect(window.browser.report?.runs.first?.id == run.id)
-        window.pane = .settings(.environments)
-        #expect(window.panes?.environments.selectedEnvironment == .shared(.environment))
+        window.pane = .settings(.buildSettings)
+        #expect(window.panes?.environments.sharedKind == .environment)
         #expect(window.panes?.runner(mac.id).resourceHistory.samples == runner.resourceHistory.samples)
         runner.runnerScanError = nil
         window.refresh()
@@ -892,7 +892,7 @@ struct HostPairingTests {
         }
         #expect(window.inventory(for: shown.id) == last)
         #expect(window.lastUpdate != nil)
-        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        #expect(window.runnerRows.last?.status == nil)
         #expect(window.browser.report?.runs.first?.id == run.id)
         #expect(pane.report != nil && !pane.canSave)
     }
@@ -932,7 +932,7 @@ struct HostPairingTests {
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         window.start()
         defer { window.stop() }
-        try await waitUntil { window.sidebarGroups.last?.rows.last?.status?.warning == "Could not check runner capacity." }
+        try await waitUntil { window.runnerRows.last?.status?.warning == "Could not check runner capacity." }
         let pane = try #require(window.panes?.runner(runner))
         pane.remove()
         try await waitUntil { !pane.isRemoving }
@@ -943,7 +943,7 @@ struct HostPairingTests {
         try await waitUntil { window.inventoryFailure != nil }
         await pairing.refresh(shown.id)
         #expect(window.inventory(for: shown.id)?.last?.slots.state == "paused")
-        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        #expect(window.runnerRows.last?.status == nil)
         #expect(window.inventoryFailure?.contains("Capacity unavailable") == true)
         fails.withLock { $0 = false }
         window.refresh()
@@ -1223,9 +1223,9 @@ struct HostPairingTests {
         #expect(window.pane == .settings(.mac))
         #expect(macs.macs.isEmpty)
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
-        window.pane = .settings(.general)
+        window.pane = .settings(.github)
         macs.reload()
-        #expect(window.noticePairing.removalNotice?.contains("In General on Managed, turn on Coordinator and choose Stop Management.") == true)
+        #expect(window.noticePairing.removalNotice?.contains("In Settings on Managed, turn on Coordinator and choose Stop Management.") == true)
         window.noticePairing.dismissRemovalNotice()
         #expect(window.noticePairing.removalNotice == nil)
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)

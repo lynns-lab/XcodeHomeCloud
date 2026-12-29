@@ -312,7 +312,7 @@ extension MacConnection {
         switch role {
         case .coordinator: "If you chose Stop Management on \(macName), remove it here."
         case .client where viaManagement:
-            "If you removed this runner on \(macName), choose Stop Management in General on this Mac."
+            "If you removed this runner on \(macName), choose Stop Management in Settings on this Mac."
         case .client: "If you removed this Mac under Paired Macs on \(macName), remove it here."
         }
     }

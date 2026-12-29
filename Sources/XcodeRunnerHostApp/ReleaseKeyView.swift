@@ -52,6 +52,11 @@ final class ReleaseKeychainModel {
         guard visible else {
             if activeAdmin != nil { read.stop() }
             activeAdmin = nil
+            // Revocation switches the window away from Release Keys before this update.
+            if coordinator.accessReport?.access == .developer {
+                showingCloud = false
+                clearKeys()
+            }
             return
         }
         let admin = coordinator.canAdminister
@@ -133,17 +138,19 @@ final class ReleaseKeychainModel {
         guard !saving else { throw HostSettingsError("Wait for the current change to finish.") }
         saving = true
         defer { saving = false }
+        let wasAdmin = model.coordinator.canAdminister
         let report = try await model.coordinator.releaseKeys(request)
         await read.stopAndWait()
+        if wasAdmin, model.coordinator.accessReport?.access == .developer { return report }
         loaded = true
         keys = report.keys
         environments = report.environments ?? environments
         warning = report.warning
         sync = report.sync
         issue = nil
-        if let id = report.saved { model.selectedEnvironment = .releaseKey(id) }
-        if case .releaseKey(let id) = model.selectedEnvironment, !keys.contains(where: { $0.id == id }) {
-            model.selectedEnvironment = nil
+        if let id = report.saved { model.selectedKeyID = id }
+        if let id = model.selectedKeyID, !keys.contains(where: { $0.id == id }) {
+            model.selectedKeyID = nil
         }
         return report
     }
@@ -166,10 +173,10 @@ struct RepositoryReleaseKeys: View {
         }
         if !model.keychain.keys.isEmpty {
             DisclosureGroup("Shared Secrets (\(keys.count))") {
-                if keys.isEmpty { Text("Add a Shared Secret in Coordinator Keychain and grant access to this repository.") }
+                if keys.isEmpty { Text("Add a Shared Secret in Release Keys and grant access to this repository.") }
                 ForEach(keys) { key in
                     Button {
-                        model.selectedEnvironment = .releaseKey(key.id)
+                        model.openKey(key.id)
                     } label: {
                         LabeledContent {
                             Text(key.permissions.filter { $0.repository == repository }.compactMap(\.alias).joined(separator: ", "))

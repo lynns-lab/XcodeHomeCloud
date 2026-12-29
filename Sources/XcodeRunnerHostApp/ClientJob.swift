@@ -399,7 +399,17 @@ struct NewRunView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("New Run").font(.title2.bold())
+            Label {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("New Run").font(.title2.bold())
+                    Text(plan.action == .archive ? "Use a commit from the private repository." : "Run on a Mac managed by \(archive.coordinator.name).")
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: plan.action == .archive ? "shippingbox" : plan.action == .test ? "testtube.2" :
+                        plan.action == .workflow ? "arrow.triangle.branch" : "hammer")
+                    .font(.title2).foregroundStyle(.tint)
+            }
             Picker("Action", selection: $plan.action) {
                 ForEach(RunPlan.Action.allCases, id: \.self) { Text($0.rawValue.capitalized) }
             }
@@ -414,15 +424,6 @@ struct NewRunView: View {
                 }, busy: $busy, initial: plan.archiveRepository)
             } else {
                 Form {
-                    Picker("Repository environment", selection: $plan.repositoryEnvironment) {
-                        Text("Off").tag(RepositoryEnvironmentSelection?.none)
-                        if let unavailable {
-                            Text("\(unavailable.name) (Unavailable)").tag(Optional(unavailable)).disabled(true)
-                        }
-                        ForEach(environments, id: \.self) { option in
-                            Text(option.name).tag(Optional(option))
-                        }
-                    }
                     LabeledContent(plan.action == .workflow ? "Workflow" : "Project") {
                         Text(plan.source.map { ($0.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath } ?? (plan.action == .workflow ? "Choose a YAML file" : "Workspace, project or Package.swift"))
                             .truncationMode(.middle).lineLimit(1).help(plan.source?.path ?? "")
@@ -446,6 +447,15 @@ struct NewRunView: View {
                             TextField("Only testing", text: $plan.onlyTesting, prompt: Text("TestTarget/TestClass/testName"))
                         }
                     }
+                    Picker("Repository environment", selection: $plan.repositoryEnvironment) {
+                        Text("Off").tag(RepositoryEnvironmentSelection?.none)
+                        if let unavailable {
+                            Text("\(unavailable.name) (Unavailable)").tag(Optional(unavailable)).disabled(true)
+                        }
+                        ForEach(environments, id: \.self) { option in
+                            Text(option.name).tag(Optional(option))
+                        }
+                    }
                 }
                 if plan.repositoryEnvironment != nil {
                     Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
@@ -465,7 +475,7 @@ struct NewRunView: View {
                     }.keyboardShortcut(.defaultAction).disabled(plan.source == nil || unavailable != nil)
                 }
             }
-        }.padding(24).frame(width: 510)
+        }.padding(24).frame(width: 566)
     }
 
     private func cancel() {

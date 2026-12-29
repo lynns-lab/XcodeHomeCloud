@@ -388,7 +388,7 @@ package actor ReleaseKeychain {
                 let pin = entries[api].key.signing
                 guard pin == nil || (pin?.teamID == team && pin?.identity == entries[identity].key.id),
                       !entries.contains(where: { $0.key.id != entries[api].key.id && $0.key.signing?.teamID == team }) else {
-                    throw HostSettingsError("This team already uses another key or signing identity. Review Automatic Signing in Coordinator Keychain.")
+                    throw HostSettingsError("This team already uses another key or signing identity. Review Automatic Signing in Release Keys.")
                 }
                 if pin == nil {
                     entries[api].key.signing = AutomaticSigning(teamID: team, identity: entries[identity].key.id)
@@ -628,7 +628,7 @@ package actor ReleaseKeychain {
                   case .developerID(let certificate) = identity.key.kind,
                   certificate.teamID == team,
                   (entry.localIdentity?.fingerprint ?? registry.cloud?.automatic[team]) == certificate.id else {
-                return .failure(HostSettingsError("Review the team, repository and GitHub accounts in Coordinator Keychain."))
+                return .failure(HostSettingsError("Review the team, repository and GitHub accounts in Release Keys."))
             }
             var authorized = entry.key
             let users = entry.key.releasePermissions(with: identity.key, team: team)
@@ -669,7 +669,7 @@ package actor ReleaseKeychain {
         }
         let identity = try signingIdentity(for: key, in: entries)
         guard let archive = entry.preparedIdentity(team: team, fingerprint: identity.id, cloud: current.cloud) else {
-            throw HostSettingsError("The current Developer ID is not prepared. Open Coordinator Keychain and select the identity again.")
+            throw HostSettingsError("The current Developer ID is not prepared. Open Release Keys and select the identity again.")
         }
         await progress(.identity(identity.selector))
         return try await ReleaseSigner(root: directory, lease: lease, identity: identity.selector, keyID: keyID, issuer: issuer,

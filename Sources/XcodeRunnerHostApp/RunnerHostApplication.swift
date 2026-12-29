@@ -1039,6 +1039,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         clientPairing.clientJobs.notifications?.addMenu(to: menu)
         menu.addItem(withTitle: "Open XcodeHomeRunner…", action: #selector(openWindow(_:)), keyEquivalent: "").target = self
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",").target = self
         menu.addItem(hostQuitCommand())
     }
 
@@ -1051,6 +1052,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func openWindow(_ sender: Any?) { showWindow() }
+
+    @objc private func openSettings(_ sender: Any?) {
+        showWindow()
+        (windowController?.contentViewController as? ClientSplitViewController)?.selectSettings(sender)
+    }
 
     private func showWindow(_ select: ((ClientSplitViewController) -> Void)? = nil) {
         if windowController == nil {

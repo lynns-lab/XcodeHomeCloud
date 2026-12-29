@@ -12,6 +12,7 @@ final class ThisMacSetup {
         /// The sheet offers to install the service.
         case offered
         case installing
+        case coordinator
         /// The sheet lists this Mac while it waits for a coordinator.
         case waiting
         /// The wait ended before a coordinator paired with this Mac.
@@ -62,7 +63,7 @@ final class ThisMacSetup {
         phase = .offered
     }
 
-    /// General and Add Runner share the paired Mac's setup and pairing state.
+    /// Settings and Add Runner share the paired Mac's setup and pairing state.
     static func forClient() -> ThisMacSetup? {
         guard !HostControl.runsHost, installer != nil else { return nil }
         return ThisMacSetup()
@@ -74,10 +75,10 @@ final class ThisMacSetup {
         return script.flatMap { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil }
     }
 
-    /// Installs the service and has it wait for a coordinator.
-    func start() {
+    /// A fresh service already acts as a coordinator. Only a runner needs to request management.
+    func start(asCoordinator: Bool = false) {
         switch phase {
-        case .installing, .waiting, .managed: return
+        case .installing, .coordinator, .waiting, .managed: return
         case .offered, .failed, .ended: break
         }
         phase = .installing
@@ -90,6 +91,10 @@ final class ThisMacSetup {
                     didInstall?()
                 }
                 isInstalled = true
+                if asCoordinator {
+                    phase = .coordinator
+                    return
+                }
                 try await waitForCoordinator()
                 phase = .waiting
                 watchPairing()
@@ -99,10 +104,10 @@ final class ThisMacSetup {
         }
     }
 
-    /// The sheet can open over General. Closing it must not stop updates to the section underneath.
+    /// The sheet can open over Settings. Closing it must not stop updates to the section underneath.
     func sectionAppeared() {
         visibleSections += 1
-        if isInstalled, phase != .installing { watchPairing() }
+        if isInstalled, phase != .installing, phase != .coordinator { watchPairing() }
     }
 
     func sectionDisappeared() {

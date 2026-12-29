@@ -20,18 +20,6 @@ struct SidebarGroup: Equatable {
     let title: String?
     let rows: [SidebarRow]
 
-    @MainActor static func runners(
-        name: String, activity: RunnerActivity, managed: any MacList, pane: (HostPane) -> ClientPane,
-        runner: (ListedMac) -> RunnerActivity
-    ) -> SidebarGroup {
-        let overview = SidebarRow(pane: pane(.runners), title: "All Runners", icon: HostPane.runners.icon)
-        let first = SidebarRow(pane: pane(.mac), title: name, icon: HostPane.mac.icon, status: activity.sidebarStatus)
-        let runners = managed.listedMacs.map { mac in
-            SidebarRow(pane: pane(.managedMac(mac.id)), title: mac.name, icon: HostPane.mac.icon,
-                       status: runner(mac).sidebarStatus)
-        }
-        return SidebarGroup(title: "Runners", rows: [overview, first] + runners)
-    }
 }
 
 /// The sidebar of a window: an outline of the panes that the window can show, under headings that stay at the top
@@ -73,10 +61,12 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.style = .sourceList
-        outline.rowHeight = 28
+        outline.rowHeight = 32
         outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.dataSource = self
         outline.delegate = self
+        outline.target = self
+        outline.action = #selector(openSelectedGroup)
         outline.setAccessibilityLabel("Sidebar")
         let scroll = NSScrollView()
         scroll.drawsBackground = false
@@ -105,7 +95,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// Lists the current rows and selects the shown pane's row, then waits for either to change.
     private func update() {
         let groups = model.sidebarGroups
-        let selection = model.selectedPane
+        let selection = model.selectedSidebarPane
         isUpdating = true
         defer { isUpdating = false }
         if groups != shownGroups {
@@ -187,6 +177,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         return cell
     }
 
+    @objc private func openSelectedGroup() {
+        // A runner and the runner table share a sidebar selection.
+        guard model.showingRunner, let item = outline.item(atRow: outline.clickedRow) as? Node,
+              item.pane?.pane == .settings(.runners) else { return }
+        model.pane = .settings(.runners)
+    }
+
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isUpdating, let pane = (outline.item(atRow: outline.selectedRow) as? Node)?.pane else { return }
         model.select(pane)
@@ -222,6 +219,7 @@ private final class SidebarCellView: NSTableCellView {
         imageView = icon
         textField = title
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+        icon.contentTintColor = .controlAccentColor
         icon.imageScaling = .scaleProportionallyDown
         title.lineBreakMode = .byTruncatingTail
         warning.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)

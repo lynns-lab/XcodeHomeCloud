@@ -37,7 +37,23 @@ extension HostPairingTests {
         let content = ClientSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
-        let search = try #require(content.listItems.compactMap { $0 as? NSSearchToolbarItem }.first)
+        let sidebar = try #require(content.splitViewItems.first)
+        func resize(to width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 420))
+            content.view.layoutSubtreeIfNeeded()
+        }
+        resize(to: 1176)
+        sidebar.isCollapsed = false
+        resize(to: 760)
+        #expect(sidebar.isCollapsed)
+        resize(to: 1176)
+        #expect(!sidebar.isCollapsed)
+        sidebar.isCollapsed = true
+        resize(to: 760)
+        resize(to: 1176)
+        #expect(sidebar.isCollapsed)
+        sidebar.isCollapsed = false
+        let search = try #require(content.listSearch)
         let addRunner = try #require(content.actionItems.first { $0.itemIdentifier == .init("add-mac") })
         #expect(addRunner.isHidden)
         #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .contentList, .default])
@@ -45,48 +61,48 @@ extension HostPairingTests {
         let items = content.toolbarDefaultItemIdentifiers(toolbar)
         #expect(!items.contains(.init("refresh")))
         let separator = try #require(items.firstIndex(of: .init("list-tracking-separator")))
-        #expect(items.prefix(separator).suffix(3) == [.init("newRun"), .init("filter"), .init("search")])
+        #expect(items.prefix(separator).suffix(2) == [.init("filter"), .init("newRun")])
         #expect(items.suffix(from: separator).contains([.init("openRunOnGitHub"), .init("stopRun"), .init("runAgain")]))
         #expect(items.last == .init("save-pane"))
         #expect(content.validateMenuItem(ClientSplitViewController.refreshCommand()))
-        search.searchField.stringValue = "Reader"
-        content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.searchField))
+        search.stringValue = "Reader"
+        search.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: search))
         model.pane = .settings(.runners)
-        try await waitUntil { content.title == "All Runners" }
-        #expect(search.isHidden)
+        try await waitUntil { content.title == "Runners" }
+        #expect(content.listSearch == nil)
         #expect(!addRunner.isHidden && !addRunner.isEnabled)
         #expect(content.splitViewItems.count == 2)
         #expect(!content.validateMenuItem(ClientSplitViewController.newRunCommand()))
         content.showRuns()
         try await waitUntil { content.title == "Runs" }
         #expect(addRunner.isHidden)
-        #expect(!search.isHidden && search.searchField.stringValue == "Reader")
+        #expect(content.listSearch === search && search.stringValue == "Reader")
         #expect(content.splitViewItems.count == 3)
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, client: pairing)
         content.showRun(run.id)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
-        #expect(search.isHidden)
+        #expect(content.listSearch == nil)
         #expect(content.splitViewItems.count == 2)
         content.goBack(nil)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
-        #expect(!search.isHidden && search.searchField.stringValue == "Reader")
+        #expect(content.listSearch === search && search.stringValue == "Reader")
         #expect(content.splitViewItems.count == 3)
         content.goForward(nil)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
 
-        model.pane = .settings(.environments)
+        model.pane = .settings(.buildSettings)
         try await waitUntil { content.title == "Build Settings" }
         let detail = try #require(content.splitViewItems.last?.viewController)
-        #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .contentList, .default])
+        #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .default])
         let environments = try #require(detail.children.first as? EnvironmentsController)
-        model.panes?.environments.selectedEnvironment = .shared(.environment)
+        model.panes?.environments.sharedKind = .environment
         model.pane = .runs
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
-        model.pane = .settings(.environments)
+        model.pane = .settings(.buildSettings)
         try await waitUntil { detail.children.first === environments }
-        #expect(environments.rootView.model.selectedEnvironment == .shared(.environment))
-        #expect(content.title == "Environment Variables")
+        #expect(environments.rootView.model.sharedKind == .environment)
+        #expect(content.title == "Build Settings")
         #expect(content.splitViewItems.first?.bottomAlignedAccessoryViewControllers.count == 1)
         content.openRun(run.id)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
@@ -97,7 +113,7 @@ extension HostPairingTests {
         client.reload()
         try await waitUntil { model.coordinator?.pairingID == other.id && model.browser.selection == .initial && content.title == "Runs" }
         #expect(model.panes?.environments !== environments.rootView.model)
-        #expect(search.searchField.stringValue.isEmpty)
+        #expect(content.listSearch?.stringValue.isEmpty == true)
         #expect(!content.validateMenuItem(ClientSplitViewController.backCommand()))
         #expect(!content.validateMenuItem(ClientSplitViewController.forwardCommand()))
     }

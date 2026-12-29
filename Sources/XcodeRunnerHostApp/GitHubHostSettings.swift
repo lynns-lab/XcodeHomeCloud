@@ -1262,7 +1262,7 @@ final class GitHubHostSettings {
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
         guard management?.coordinator == nil, !isShuttingDown, let accountID = account?.id else {
-            return .refused("On the coordinator, open General and choose Connect GitHub…")
+            return .refused("On the coordinator, open GitHub and choose Connect GitHub…")
         }
         guard configuration.repositories.contains(where: { $0.id == repository }) else {
             return .refused("The repository is no longer selected on the coordinator.")

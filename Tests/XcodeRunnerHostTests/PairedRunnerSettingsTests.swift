@@ -1125,6 +1125,17 @@ extension HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func coordinatorSetupInstallsTheServiceWithoutRequestingManagement() async throws {
+        var installed = false
+        let setup = ThisMacSetup(install: { _ in installed = true }, pairing: { _ in
+            Issue.record("A new coordinator must not wait for another coordinator.")
+            throw HostSettingsError("Unexpected pairing request")
+        }, hasHost: { installed })
+        setup.start(asCoordinator: true)
+        try await waitUntil { setup.phase == .coordinator }
+        #expect(installed)
+    }
+
     @Test func theAddRunnerSheetSetsUpThisMacAndAllowsThePairingThatShowsTheCoordinatorsCode() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

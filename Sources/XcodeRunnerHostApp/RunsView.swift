@@ -33,7 +33,7 @@ struct WorkflowOverview<Status: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline)
+                Text(title).font(.title2.bold())
                 if let subtitle { Text(subtitle).foregroundStyle(.secondary) }
             }
             Divider()
@@ -385,9 +385,35 @@ final class RunBrowser {
 
     private(set) var lastUpdated: Date?
     var failure: String?
-    var search = ""
+    private enum Query {
+        case text(String)
+        case repository(ActionsView.Source)
+    }
+
+    private var query = Query.text("")
+    var search: String {
+        get {
+            switch query {
+            case .text(let text): text
+            case .repository(let source): source.repository.fullName
+            }
+        }
+        set { query = .text(newValue) }
+    }
+
+    func showRepository(_ repository: ActionsView.Source) {
+        query = .repository(repository)
+        source = .github
+        filter = .all
+        selection = .initial
+    }
+
     var filter = Filter.all
-    var source = Source.all
+    var source = Source.all {
+        didSet {
+            if source != .github, case .repository = query { search = "" }
+        }
+    }
     var selection = Selection.initial
     private var actions: [ActionsView.Source.ID: ActionList] = [:]
     private(set) var nextActionCheck: Date?
@@ -596,7 +622,13 @@ final class RunBrowser {
         let reported = Set(report?.runs.map(\.id) ?? [])
         let pending = jobs.filter { $0.id.client == submitter && !reported.contains($0.id) }.map(Item.pending)
         func matchesFilter(_ item: Item) -> Bool {
-            (source == .all || item.source == source) && filter.includes(item) && item.matches(search)
+            guard source == .all || item.source == source, filter.includes(item) else { return false }
+            switch query {
+            case .text(let text): return item.matches(text)
+            case .repository(let repository):
+                guard case .github(let action) = item else { return false }
+                return repository.matches(action.source)
+            }
         }
         let submissions = pending.filter(matchesFilter)
         let matches = items.filter(matchesFilter).sorted { $0.date > $1.date }
@@ -854,16 +886,17 @@ struct RunsList: View {
                 }
             }
             ForEach(history.pending, content: row)
-            if history.inProgress.isEmpty {
-                ForEach(history.remaining, content: row)
-            } else {
+            if !history.inProgress.isEmpty {
                 Section(browser.inProgressTitle(for: history.inProgress)) {
                     ForEach(history.inProgress, content: row)
                 }
-                if !history.remaining.isEmpty {
-                    Section("Other Runs") {
-                        ForEach(history.remaining, content: row)
-                    }
+            }
+            let days = Dictionary(grouping: history.remaining) { Calendar.autoupdatingCurrent.startOfDay(for: $0.date) }
+            ForEach(days.keys.sorted(by: >), id: \.self) { day in
+                Section {
+                    ForEach(days[day] ?? [], content: row)
+                } header: {
+                    Text(day, style: .date)
                 }
             }
             if browser.source == .github && sources.isEmpty && history.current != nil {
@@ -875,9 +908,27 @@ struct RunsList: View {
             Button("Open Run") { open(ids, in: rows) }
         } primaryAction: { ids in open(ids, in: rows) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            RunsStatus(model: model, browser: browser, sources: sources,
-                       showsActions: browser.source != .mac || history.current?.source == .github,
-                       hiddenSelection: history.current != nil && visibleID == nil)
+            VStack(spacing: 0) {
+                RunsStatus(model: model, browser: browser, sources: sources,
+                           showsActions: browser.source != .mac || history.current?.source == .github,
+                           hiddenSelection: history.current != nil && visibleID == nil)
+                HStack {
+                    Button("Refresh", systemImage: "arrow.clockwise") { model.refresh() }
+                        .buttonStyle(.borderless).labelStyle(.iconOnly).help("Refresh (⌘R)")
+                    Text(rows.count == 1 ? "1 run" : "\(rows.count) runs")
+                    Spacer()
+                    if browser.filter != .all || browser.source != .all || !browser.search.isEmpty {
+                        Button("Clear Filters") {
+                            browser.filter = .all
+                            browser.source = .all
+                            browser.search = ""
+                        }
+                    }
+                }
+                .font(.callout).foregroundStyle(.secondary).controlSize(.small)
+                .padding(.horizontal).padding(.vertical, 8)
+            }
+            .background(.bar)
         }
     }
 
@@ -895,7 +946,7 @@ struct RunsList: View {
     private func row(_ item: RunBrowser.Item) -> some View {
         let row = item.row
         let description = (row.isUnopenedFailure ? ["Unopened"] : []) + row.fields(source: item.source, date: item.date)
-        return HStack(alignment: .top) {
+        return HStack(spacing: 9) {
             if row.isUnopenedFailure {
                 Image(systemName: "circle.fill").font(.caption2).foregroundStyle(.tint)
             }
@@ -911,8 +962,8 @@ struct RunsList: View {
                 case .github(let action):
                     action.status.labelStyle(.iconOnly)
                 }
-            }.layoutPriority(1)
-            VStack(alignment: .leading) {
+            }.font(.title3).layoutPriority(1)
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(row.title).font(.headline)
                     Spacer()
@@ -927,29 +978,26 @@ struct RunsList: View {
                     }
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit().layoutPriority(1)
                 }
-                HStack {
-                    if let trigger = row.trigger {
-                        Image(systemName: "arrow.triangle.branch")
-                        if let workflow = row.workflow { Text(workflow).truncationMode(.middle) }
-                        Text(row.workflow == nil ? trigger : "· \(trigger)").foregroundStyle(.secondary)
-                    } else {
-                        Image(systemName: "terminal")
-                        Text(row.repository).truncationMode(.middle)
-                        if let issue = row.issue {
-                            Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
-                        }
+                HStack(spacing: 5) {
+                    switch item {
+                    case .github: Image(systemName: "arrow.triangle.branch")
+                    case .distribution: Image(systemName: "shippingbox")
+                    default: Image(systemName: "terminal")
                     }
-                }.font(.callout)
-                HStack {
-                    if item.source == .github { Text(row.repository).truncationMode(.middle) }
-                    if let context = row.context { Text(context).truncationMode(.middle) }
-                    if case .distribution = item { Text(row.status) }
-                    Spacer(minLength: 0)
-                    Text(item.date, format: .relative(presentation: .numeric)).layoutPriority(1)
-                }.font(.caption).foregroundStyle(.secondary)
+                    Text(row.repository).truncationMode(.middle)
+                    if let issue = row.issue {
+                        Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    } else if case .distribution = item {
+                        Text(row.status)
+                    } else if let context = row.context ?? row.trigger {
+                        Text("·")
+                        Text(context).truncationMode(.middle)
+                    }
+                }
+                .font(.callout).foregroundStyle(.secondary)
             }
         }
-        .lineLimit(1).padding(.vertical, 5)
+        .lineLimit(1).padding(.vertical, 9)
         .help(description.joined(separator: "\n"))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(description.joined(separator: ", "))
@@ -1003,7 +1051,13 @@ private struct WorkflowSetup: View {
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
                 Label("Connect GitHub", systemImage: "arrow.triangle.branch")
-            } actions: { Button("Open General") { model.pane = .settings(.general) } }
+            } actions: {
+                if coordinator.canAdminister {
+                    Button("Open GitHub Settings") { model.pane = .settings(.github) }
+                } else {
+                    Text("Ask an Admin to connect GitHub.")
+                }
+            }
         } else {
             ContentUnavailableView {
                 Label("Select repositories", systemImage: "folder")
@@ -1112,7 +1166,7 @@ struct RunsView: View {
         } else if !history.rows.isEmpty {
             ContentUnavailableView("Select a run", systemImage: "play.rectangle")
         } else if model.loadingRuns(in: sources) {
-            EmptyView()
+            ProgressView("Loading runs…")
         } else if model.waitingForCoordinator {
             ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
         } else if browser.source == .github && sources.isEmpty {
@@ -1120,6 +1174,19 @@ struct RunsView: View {
         } else if !browser.search.isEmpty {
             ContentUnavailableView("No results for “\(browser.search)”", systemImage: "magnifyingglass",
                 description: Text("Try another search. \(range)"))
+        } else if browser.filter == .all && browser.source == .all && coordinator.managedBy == nil && model.connectionFailure == nil {
+            ContentUnavailableView {
+                Label("Start your first run", systemImage: "play.rectangle")
+            } description: {
+                Text("Build, test or run a workflow from a local checkout.")
+            } actions: {
+                Button("New Run…") { present(RunPlan()) }.buttonStyle(.borderedProminent)
+                if coordinator.canAdminister && sources.isEmpty {
+                    Button(coordinator.github?.accountLogin == nil ? "Connect GitHub…" : "Select Repositories…") {
+                        model.pane = .settings(coordinator.github?.accountLogin == nil ? .github : .repositories(.privateRunners))
+                    }
+                }
+            }
         } else {
             ContentUnavailableView("No matching runs", systemImage: "play.rectangle",
                 description: browser.source == .github ? Text("Change the filters or refresh to check GitHub. \(range)") :
@@ -1142,9 +1209,18 @@ struct RunsView: View {
                     date: run.requestedAt, duration: RunBrowser.duration(of: run), live: live,
                     status: status.label, cache: run.compilationCache?.summary ?? cacheSummary(for: run.id, active: status.active)
                 )
-                LabeledContent("Submission ID", value: run.id.submission.uuidString)
-                if !forwarded { LabeledContent("Client ID", value: run.id.client.uuidString) }
-                if let runner = run.runner { LabeledContent("Runner", value: runner) }
+                if let runner = run.runner {
+                    LabeledContent("Runner") {
+                        let matches = model.runnerRows.filter { $0.title == runner }
+                        if matches.count == 1, let match = matches.first {
+                            Button(runner) { model.select(match.pane) }.buttonStyle(.link)
+                        } else { Text(runner) }
+                    }
+                }
+                DisclosureGroup("Identifiers") {
+                    LabeledContent("Submission ID", value: run.id.submission.uuidString)
+                    if !forwarded { LabeledContent("Client ID", value: run.id.client.uuidString) }
+                }
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
                     Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")

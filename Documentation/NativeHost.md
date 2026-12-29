@@ -4,7 +4,7 @@
 
 ## Install
 
-Use a copy of XcodeHomeRunner.app signed with a certificate. You can [build it from source](Development.md). Open it on the Mac you want to add. In **General → This Mac** or **Add Runner**, choose **Runner storage** and click **Set Up as a Runner…**. Leave **Internal Storage** selected to use your Library folder or choose a connected, writable APFS volume. Setup creates a private XcodeRunnerKit folder at the root of the selected volume. If necessary, macOS asks for administrator access to enable ownership across that volume and protect its top-level folders from replacement by other accounts.
+Use a copy of XcodeHomeRunner.app signed with a certificate. You can [build it from source](Development.md). Open it on the Mac you want to add. In the welcome window, choose **Set Up a Coordinator** to manage a group or **Add This Mac as a Runner** to join one. Choose **Runner storage** and confirm setup. If you already paired this Mac, open **Settings…** (⌘,) to set it up as a runner. Leave **Internal Storage** selected to use your Library folder or choose a connected, writable APFS volume. Setup creates a private XcodeRunnerKit folder at the root of the selected volume. If necessary, macOS asks for administrator access to enable ownership across that volume and protect its top-level folders from replacement by other accounts.
 
 The selected location holds job files, Xcode builds, the compilation cache and new public VM images. You can specify a different image folder during VM setup. Existing installations keep their saved locations. Keep an external disk connected while the runner is in use.
 
@@ -22,7 +22,7 @@ The installer places the app in `~/Applications` and starts the XcodeHomeRunner 
 
 On a managed native runner, open XcodeHomeRunner to see the coordinator and its runners. The group appears the first time the coordinator connects after both Macs update. You don't need to pair again or approve another Mac. You can still change **Take new jobs** on the runner while the coordinator is offline.
 
-If the runner was already paired directly, the window uses that pairing to keep previous results available. Choosing **Disconnect Coordinator…** in **General → This Mac** leaves the group available through the runner’s own pairing. Each pairing has its own access level. The CLI keeps its existing destination.
+If the runner was already paired directly, the window uses that pairing to keep previous results available. Choosing **Disconnect Coordinator…** in **Settings → This Mac** leaves the group available through the runner’s own pairing. Each pairing has its own access level. The CLI keeps its existing destination.
 
 Removing the runner from the coordinator’s list revokes automatic access. If you choose **Stop Management** on the runner, it asks the coordinator to revoke that access and deletes its local pairing even if the coordinator is offline. The runner stays in the coordinator’s list until you remove it there. If the coordinator was unreachable, it still accepts the old credential until you remove the runner.
 
@@ -30,15 +30,15 @@ Removing the runner from the coordinator’s list revokes automatic access. If y
 
 Put XcodeHomeRunner.app in `/Applications` on the Mac you want to pair. Both Macs need local network access for Bonjour.
 
-1. On the coordinator, open **General → Paired Macs → Allow Pairing…**.
+1. On the coordinator, open **Macs & Access → Paired Macs → Allow Pairing…**.
 2. Within five minutes, choose **File → Pairing → Pair Coordinator…** on the other Mac. Select the coordinator, choose **Developer** or **Admin** and click **Continue**.
 3. Enter the six-digit code shown on the coordinator. Check the Mac name and requested access on the coordinator, then click **Allow** or **Allow Admin Access**.
 
 A **Developer** can submit builds and tests and review run history. New pairings default to Developer. An **Admin** can also manage keys, change runner and repository settings, and grant or revoke Admin access for other Macs. TestFlight requests still require the app’s **Allowed Macs** selection and the GitHub permissions on each key.
 
-On the coordinator or an Admin Mac, open **Environments → Coordinator Keychain → Macs and Access**. Choose an access level next to a Mac. Use the pairing ID to tell Macs with the same name apart. Check your own access in **General → This Mac**. Pairing again requires fresh approval.
+On the coordinator or an Admin Mac, open **Macs & Access**. Choose an access level next to a Mac. Use the pairing ID to tell Macs with the same name apart. Check your own access in **Settings → This Mac**. Pairing again requires fresh approval.
 
-When upgrading, review each paired Mac under **Macs and Access**. Previous key-only approvals do not grant Admin access. Approve the Macs that should also manage runners and other Macs. You can do this on the coordinator with `xcode-runner host pairing access --local --mac PAIRING_ID --set admin`.
+When upgrading, review each paired Mac under **Macs & Access**. Previous key-only approvals do not grant Admin access. Approve the Macs that should also manage runners and other Macs. You can do this on the coordinator with `xcode-runner host pairing access --local --mac PAIRING_ID --set admin`.
 
 A Mac pairs with one coordinator at a time. To switch coordinators, disconnect the current one first. [Run a build or test](CLI.md#run-a-build-or-test) from your project checkout.
 
@@ -101,7 +101,7 @@ The paired Mac and CLI index returned files in the submitting Mac’s caches. If
 
 ## Repository secrets and variables
 
-In **Environments**, select a saved repository in the middle column and open **Secrets & Variables**. The window title shows the repository name. In the toolbar above the table, choose the storage destination and **Secrets** or **Variables**. Click **+** to add an entry. Use the pencil on a row to replace a secret or edit a variable, or the trash button to delete it. Saving in the sheet updates the selected store immediately. You can see variable values, but you can’t read back a secret.
+In **Repositories**, select a saved repository in the middle column and open **Secrets & Variables**. The detail pane shows the repository name. In the toolbar above the table, choose the storage destination and **Secrets** or **Variables**. Click **+** to add an entry. Use the pencil on a row to replace a secret or edit a variable, or the trash button to delete it. Saving in the sheet updates the selected store immediately. You can see variable values, but you can’t read back a secret.
 
 The table refreshes when you select a repository or return to the app. Choose **View → Refresh** (⌘R) to check for changes at any time.
 
@@ -114,11 +114,11 @@ Builds and tests get environment variables, including the corresponding `TEST_RU
 
 Trust the paired Mac, native runners and the entire checkout, including local edits and dependencies. The checkout can read the values. Matching the Git remote helps catch mistakes but cannot prove that the code is trustworthy. Logs mask literal secret lines. Transformed values can still appear in output. Runs with secrets omit result bundles and workflow artifacts because those files can contain credentials. Nested workflow builds use temporary output by default. A workflow that writes files elsewhere, including with an explicit `--output-directory`, is responsible for protecting and removing them.
 
-Each managed native runner starts with Developer access. An Admin can change its access under **Macs and Access**. This includes a native runner that also runs public VMs. VM isolation keeps the credential on the physical Mac, out of reach of guests and public jobs. The dedicated public VM service clears this credential before starting guests. If it cannot read or update the pairing, startup stops and reports the error.
+Each managed native runner starts with Developer access. An Admin can change its access under **Macs & Access**. This includes a native runner that also runs public VMs. VM isolation keeps the credential on the physical Mac, out of reach of guests and public jobs. The dedicated public VM service clears this credential before starting guests. If it cannot read or update the pairing, startup stops and reports the error.
 
 ## Manage release keys
 
-On the coordinator or a Mac with Admin access, open **Environments → Coordinator Keychain** and click **Add Key…**. Give the key a name and choose a source.
+On the coordinator or a Mac with Admin access, open **Release Keys** and click **Add Key…**. Give the key a name and choose a source.
 
 - **Coordinator Keychain** lists Developer ID Application identities already on the coordinator. Use the fingerprint to distinguish certificates with the same name.
 - **Developer ID on This Mac** lets an Admin Mac send a selected identity to the coordinator over its paired connection. You do not need to export a file. macOS may ask you to allow access to the private key.
@@ -139,7 +139,7 @@ The coordinator returns only key details and permissions. Registration leaves Gi
 
 ### Recover release keys with iCloud Keychain
 
-On the coordinator, open **Environments → Coordinator Keychain → iCloud Keychain…**. Choose **Enable iCloud Keychain** to move the release registry to the coordinator's iCloud Keychain. Existing installations stay local until you enable this. Use the signed, provisioned build and turn on **Passwords & Keychain** in iCloud settings.
+On the coordinator, open **Release Keys → iCloud Keychain…**. Choose **Enable iCloud Keychain** to move the release registry to the coordinator's iCloud Keychain. Existing installations stay local until you enable this. Use the signed, provisioned build and turn on **Passwords & Keychain** in iCloud settings.
 
 This includes notarization keys, key and issuer IDs, repository grants, automatic signing settings and allowed GitHub accounts. For each registered or automatically selected Developer ID Application identity, XcodeHomeRunner saves the certificate and exportable private key in the same app-only Keychain item. macOS can ask for permission. If an identity is missing or does not allow export, its registration alone cannot restore a signing key. Check the warnings and use **Update Signing Identities** after changing certificates in Keychain Access.
 
@@ -149,7 +149,7 @@ To restore after a clean install:
 
 1. Stop the old coordinator, if available. Start the service on the replacement coordinator, sign in to the same Apple Account and turn on iCloud Keychain.
 2. Open **iCloud Keychain…** on the replacement coordinator. Refresh, expand the previous coordinator's entry and check the date, keys and grants. Choose **Restore on This Mac**. This installs the identities in the login keychain and preserves the selected certificate. Run a signing test separately if needed. Other Macs do not install keys automatically.
-3. Reconnect GitHub and select the matching repositories. Review the restored grants before running a release. Pair Macs again as needed and approve each one under **Macs and Access**.
+3. Reconnect GitHub and select the matching repositories. Review the restored grants before running a release. Pair Macs again as needed and approve each one under **Macs & Access**.
 
 If the previous registry has not arrived, check your Apple Account and refresh. To start over, choose the option shown on this Mac. You can still restore a registry that arrives later while the new registry is empty.
 
@@ -160,8 +160,8 @@ Restoring changes which coordinator owns the registry. The previous coordinator 
 
 ### Automatically sign and notarize macOS releases
 
-1. On an Admin Mac, open **Environments**, select a repository and choose **App Distribution → Distribute a Mac App Directly → Set Up…**.
-2. Choose an exportable Developer ID Application identity and an App Store Connect team API key from the same team. You can add either key here. Install the matching [Apple intermediate certificate](https://www.apple.com/certificateauthority/) on the coordinator. If the team already uses a different identity, review **Automatic Signing** in **Coordinator Keychain → Apple Services** before changing it for the whole team.
+1. On an Admin Mac, open **Repositories**, select a repository and choose **Distribution → Distribute a Mac App Directly → Set Up…**.
+2. Choose an exportable Developer ID Application identity and an App Store Connect team API key from the same team. You can add either key here. Install the matching [Apple intermediate certificate](https://www.apple.com/certificateauthority/) on the coordinator. If the team already uses a different identity, review **Automatic Signing** in **Release Keys → Apple Services** before changing it for the whole team.
 3. Choose the personal GitHub account that runs the release. Click **Review Permissions**, check the repository, account and keys, then click **Allow Distribution**. The coordinator registers any new keys and adds only the missing signing and notarization permissions. Allow export if macOS prompts. Repeat for other accounts.
 
    To sign the coordinator's fixed test sample, grant **Test Signing** and install [test-signing.yml](Workflows/test-signing.yml). The GitHub App and connected account need [Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) to dispatch signing tests. For a public repository use `xcode-runnerkit-public` and the VM CLI path above. An Admin can explicitly allow local sample tests on a Developer ID identity.
@@ -186,7 +186,7 @@ These checks govern the signing service. Native jobs under the coordinator’s m
 
 Stop older coordinators and update the app, clients and runners together. Update [sign-release.swift](../Scripts/sign-release.swift) in each release workflow. Custom clients must answer a new OIDC challenge if the previous token is about to expire during a long signing or notarization job.
 
-Open Coordinator Keychain on the active coordinator. Existing automatic signing registrations keep their prepared certificate fingerprint. An unregistered prepared certificate becomes a signing identity. When a registered identity has narrower repository access, review the missing permissions on both keys. A missing certificate needs setup. Restoring a keychain never runs a signing test.
+Open **Release Keys** on the active coordinator. Existing automatic signing registrations keep their prepared certificate fingerprint. An unregistered prepared certificate becomes a signing identity. When a registered identity has narrower repository access, review the missing permissions on both keys. A missing certificate needs setup. Restoring a keychain never runs a signing test.
 
 The coordinator matches existing TestFlight registrations by issuer, key ID and key material. It retains signing profiles, build history, archives and unconfirmed uploads. It removes the old local credential only after reading back the matching key and saved configuration. If cleanup fails, the coordinator shows a warning and retries. If the original key is unavailable, or the ID belongs to different material, review the affected repository and select the correct key. Migrating a key grants no TestFlight access. Complete the GitHub setup below before your next release. Keep the old coordinator stopped. GitHub secrets are independent copies. Register the original files and retire any workflow access to the old copies after verifying the new setup.
 
@@ -202,7 +202,7 @@ Create the **testflight-read** and **testflight-upload** GitHub Environments and
 
 ### Set up signing
 
-1. Save the repository under **Repositories → Private**. In **Environments**, select the repository, choose **App Distribution → Distribute with TestFlight → Set Up…**, then **Set Up Signing…**. Use the coordinator or a Mac with Admin access.
+1. Save the repository under **Repositories → Private**. In **Repositories**, select the repository, choose **Distribution → Distribute with TestFlight → Set Up…**, then **Set Up Signing…**. Use the coordinator or a Mac with Admin access.
 2. Enter a trusted branch, the path to the project or workspace from the repository root, the shared scheme and the marketing version. The scheme must archive an iOS app in Release. Leave the build number blank to allocate the next integer. The app and its extensions must use the supplied `CURRENT_PROJECT_VERSION`.
 3. Enter the team ID, bundle ID and numeric Apple ID. Click **Choose Signing Keys**. Select the registered Apple Distribution identity or import a password-protected .p12. Select the App Store provisioning profiles for all bundles together. Replacing a certificate requires matching profiles.
 4. Select a registered App Store Connect key, or import the .p8 with its issuer and key IDs. Click **Review Mac Access**, select the **Allowed Macs** and click **Save Signing Settings**. If you pair a Mac again, approve its new pairing.
@@ -214,7 +214,7 @@ Removing the distribution settings leaves the registered keys and installed prof
 
 Choose **Runs → + → Archive**, select the repository, choose **Get Build Number** and review the branch, commit, team and build number. Starting the archive checks the number again. Follow pending authorizations in **Runs**. Each upload and each batch of status checks requests fresh authorization. The coordinator downloads the pinned GitHub source archive. Local edits, Git history and submodule contents are absent. The selected private runner must be able to resolve the app’s dependencies.
 
-On a paired Mac, open the run in **Runs**. On the coordinator, select the repository in **Environments**, choose **App Distribution → Distribute with TestFlight → View Settings…** and open the run under **Archives**. **Waiting for a runner** changes to **Archiving** when a runner accepts the job. The details show which Mac took it. Choose **Cancel Archive** while waiting or building. During **Preparing upload**, choose **Cancel Upload** to keep the archive for a later retry. Once **Uploading** appears, you can no longer cancel.
+On a paired Mac, open the run in **Runs**. On the coordinator, select the repository in **Repositories**, choose **Distribution → Distribute with TestFlight → View Settings…** and open the run under **Archives**. **Waiting for a runner** changes to **Archiving** when a runner accepts the job. The details show which Mac took it. Choose **Cancel Archive** while waiting or building. During **Preparing upload**, choose **Cancel Upload** to keep the archive for a later retry. Once **Uploading** appears, you can no longer cancel.
 
 If an archive command fails, choose **View Output** in the run details. The coordinator keeps up to the last 64 KiB of that command’s output for the archive retention period. Anyone who can view the run can read this output, so keep secrets out of build scripts’ messages. Signing, export and upload logs are excluded.
 
@@ -224,7 +224,7 @@ The coordinator verifies the archive digest, exports a signed IPA and checks the
 
 ## Pair additional runners
 
-Follow the [installation steps](#install) on each additional runner. In the runner’s **General → This Mac**, turn off **Coordinator**. Within five minutes, open **All Runners** on the coordinator or a Mac with Admin access and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. Enter the six-digit code shown on the runner, then choose **Allow** on the runner.
+Follow the [installation steps](#install) on each additional runner. If the runner isn’t already waiting to pair, open **Settings…** on the runner and turn off **Coordinator**. Within five minutes, open **Runners** on the coordinator or a Mac with Admin access and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. Enter the six-digit code shown on the runner, then choose **Allow** on the runner.
 
 If you use **Set Up as a Runner…** to add the Mac you’re using, choose **Pair**. The local service checks the code automatically.
 
@@ -278,9 +278,9 @@ Only private repositories can run Actions jobs directly on a Mac. Disable fork P
 
 Upgrade the coordinator and its managed runners together. The coordinator listens for GitHub jobs and hands them to Macs with a free slot. Stop any separately installed runner services before making a repository public.
 
-1. On the coordinator or a Mac with Admin access, open **General → GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
-2. Open **Private** or **Public** under **Repositories** in the sidebar. Click **+** in the toolbar and choose **Add Repositories on GitHub…** or **Add Organization…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
-3. When you return from GitHub, the list refreshes automatically. Turn on the repositories you want and choose **Save**. Each list saves its own changes. Managing runners requires repository administration access.
+1. On the coordinator or a Mac with Admin access, open **GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
+2. Open **Repositories** in the sidebar and choose **Private** or **Public**. Click **+** in the toolbar and choose **Add Repositories on GitHub…** or **Add Organization…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
+3. When you return from GitHub, the list refreshes automatically. Open each repository you want, turn on **Selected**, then choose **Save**. Each list saves its own changes. Managing runners requires repository administration access.
 
 The list also refreshes when you open it or choose **View → Refresh** (⌘R). Press **⌘F** to search by owner or repository name. If the list has more than one owner, use the filter beside **+** to choose one.
 
@@ -492,7 +492,7 @@ Restrict the signing environment to the configured branch and any allowed tags a
 
 Ordinary pull request builds collect missing compiler results automatically on both native runners and public VMs. Give the coordinator’s GitHub App **Pull requests** read access and approve the permission for each installation. The coordinator checks the [pull request](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) and the successful workflow before publishing. Until then, the results stay isolated. See [shared compilation cache](CLI.md#shared-compilation-cache) for how jobs qualify.
 
-By default, the coordinator follows each repository’s current default branch on GitHub. To change it, sign in with Admin access and select **Environments → your repository → Compilation Cache**. Set **Merge into** to the branch name and choose **Save**. Choose **Use Repository Default** and save to clear the override. Public repositories require a protected branch.
+By default, the coordinator follows each repository’s current default branch on GitHub. To change it, sign in with Admin access and select **Repositories → your repository → Cache**. Set **Merge into** to the branch name and choose **Save**. Choose **Use Repository Default** and save to clear the override. Public repositories require a protected branch.
 
 You can also set or clear the branch from a paired administrator Mac. Match `--visibility` to the selected repository.
 
@@ -507,21 +507,21 @@ Update the app inside the VM template as well as the host. Use the tool names on
 
 ## Manage a runner
 
-Select a Mac under **Runners** in the sidebar, or double-click its row in **All Runners**. You can also select the row and press Return.
+Open **Runners** and double-click a Mac. You can also select the row and press Return.
 
-Under **Status**, turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+In **Activity & Jobs**, turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
 The coordinator can still queue builds, tests and workflows from paired Macs. If every eligible Mac is paused, the command waits for one to resume. Keep the command running to hold your place, or cancel it to withdraw. A disabled queue or an incompatible destination still makes a Mac ineligible.
 
 If the coordinator restarts, the client retries the connection for up to a minute, even for commands started during the restart. It keeps the same submission ID and request time. When you use `--repository-environment`, the coordinator also confirms the repository ID. If the client loses its connection after sending the request and cannot confirm that ID, the client asks you to review the repository and start a new run. Once a runner accepts the checkout, the client no longer retries automatically.
 
-Under **Jobs**, pause Simulator jobs, macOS jobs or short checks separately with that queue’s **Take new…** switch. Its limit and running jobs stay unchanged. Pausing Simulator jobs leaves shared public VM capacity available. **Take new jobs** pauses the whole Mac on top of these switches; resuming the Mac preserves each queue’s saved pause. The switches require an updated host. `xcode-runner test --local` and other local build commands can still use the pool.
+Under **Activity & Jobs**, pause Simulator jobs, macOS jobs or short checks separately with that queue’s **Take new…** switch. Its limit and running jobs stay unchanged. Pausing Simulator jobs leaves shared public VM capacity available. **Take new jobs** pauses the whole Mac on top of these switches; resuming the Mac preserves each queue’s saved pause. The switches require an updated host. `xcode-runner test --local` and other local build commands can still use the pool.
 
 The CLI offers the same controls: `xcode-runner host pause --mac "Runner" --scope simulator`, then `host resume --mac "Runner" --scope simulator`. Use `all` (the default), `public`, `simulator`, `macos` or `checks`. Resuming one queue does not clear a whole-Mac pause. In the settings CLI or MCP, use `{"scope":"paused","paused":true,"workload":"simulator"}`; omit `workload` to change the whole Mac. The settings catalog shows each queue’s saved `value` and effective `activeValue`.
 
-Use **All Runners** to compare slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Macs stay in the table if the coordinator stops receiving updates.
+Use **Runners** to compare slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Macs stay in the table if the coordinator stops receiving updates.
 
-On the Mac’s pane, **Jobs** shows usage and waiting counts beside each limit. **Public VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
+On the Mac’s pane, **Activity & Jobs** shows usage and waiting counts beside each limit. **Public VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
 
 New runners start with public VMs off. Set **Public VMs → Concurrent VMs** to **2** to run two public jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
 
@@ -529,7 +529,7 @@ To move a VM template, enter an absolute path in **VM Image → New folder** and
 
 If a GitHub runner needs attention, check **GitHub Runners** on that Mac’s pane. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Jobs** and save the change.
 
-In **Environments**, select **Build Settings** or **Environment Variables** under **Shared · xcodebuild**. Click **+** in the toolbar to add a row, the pencil to edit it or the trash button to delete it. Choose **Done** in the editor, then **Save** in the toolbar to apply your changes to both shared tables. The coordinator shares these values with runners. Keep secrets out of both tables.
+In **Build Settings**, choose **Build Settings** or **Environment Variables**. Click **+** in the toolbar to add a row, the pencil to edit it or the trash button to delete it. Choose **Done** in the editor, then **Save** in the toolbar to apply your changes to both shared tables. The coordinator shares these values with runners. Keep secrets out of both tables.
 
 In **Build Settings → Swift Build**, enter a [release tag](https://github.com/lynns-lab/swift-build/releases) or choose **Use Latest**, then **Save**. The coordinator pins the version and checksum at that time. Choose **Use Latest** again to update. **Use Runner Defaults** restores the previous selections on each Mac. You can also run these commands from a paired administrator Mac.
 

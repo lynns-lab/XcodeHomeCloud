@@ -2270,6 +2270,22 @@ struct GitHubHostSettingsTests {
         #expect(reads.requests.suffix(2).sorted() == [1, 2])
     }
 
+    @Test func openingRepositoryRunsMatchesOnlyThatRepositoryUntilTheSearchChanges() async {
+        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
+        let tools = ActionsView.Source(login: "owner", repository: .init(id: 2, fullName: "owner/AppTools"))
+        let sources = [tools, app]
+        let browser = RunBrowser()
+        await browser.watchActions(sources) { id in .actionRuns([action(id == 1 ? 7 : 8)]) }
+        browser.selection = .run(.github(tools.id, 8))
+        browser.showRepository(app)
+        #expect(browser.search == "owner/App")
+        let filtered = browser.history(in: sources)
+        #expect(filtered.rows.map(\.id) == [.github(app.id, 7)])
+        #expect(filtered.current?.id == .github(app.id, 7))
+        browser.search = "App"
+        #expect(browser.history(in: sources).rows.count == 2)
+    }
+
     @Test func actionListsWithoutARefreshIntervalWaitForManualRefresh() async {
         let sources = actionSources
         let browser = RunBrowser()
@@ -3141,7 +3157,7 @@ struct GitHubHostSettingsTests {
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
         defer { await closeAuditLogs(settings) }
-        let window = serviceWindow(settings, pane: .general)
+        let window = serviceWindow(settings, pane: .github)
         let pane = try #require(window.panes?.repositories(.privateRunners))
         window.start()
         defer { window.stop() }
@@ -3734,7 +3750,7 @@ struct GitHubHostSettingsTests {
         #expect(model.selectedRepositoryIDs == [saved.id])
         #expect(report.updating([choice.id], from: failed) == [saved.id])
         let other = panes.repositories(.other)
-        let row = try #require(window.sidebarGroups[2].rows.first { $0.title == "Other" })
+        let scope = try #require(panes.repositoryScopes.first { $0 == .other })
         #expect(pane.selection.isEmpty)
         #expect(other.selection == [saved.id])
         pane.selection = [choice.id]
@@ -3750,8 +3766,8 @@ struct GitHubHostSettingsTests {
         expected.repositories.append(choice)
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
 
-        window.select(row.pane)
-        #expect(window.title == "Other Repositories")
+        window.pane = .settings(.repositories(scope))
+        #expect(window.title == "Repositories")
         try #require(other.canSave)
         other.save()
         try await waitForObservation { !other.isSaving && !model.isSavingSelection }
@@ -3759,7 +3775,7 @@ struct GitHubHostSettingsTests {
         expected.viewOnly = []
         expected.unlinkedRepositories = [saved, removed]
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
-        #expect(!window.containsPane(row.pane))
+        #expect(!panes.contains(.settings(.repositories(scope))))
         #expect(window.shownPane == .settings(.repositories(.privateRunners)))
         try await waitUntil { window.pane == .settings(.repositories(.privateRunners)) }
         #expect(pane.github?.errorMessage?.contains("pending until storage is ready") == true)
@@ -3772,7 +3788,7 @@ struct GitHubHostSettingsTests {
         model.storageIsReady = true
         await model.synchronize()
         #expect(!pane.repositoryMessages.contains(GitHubReport.pendingRegistration))
-        #expect(window.containsPane(row.pane))
+        #expect(panes.contains(.settings(.repositories(scope))))
         #expect(window.shownPane == .settings(.repositories(.privateRunners)))
         #expect(other.repositories.isEmpty && !other.showsSave && other.canRetryRegistration)
         #expect(other.unlisted.map(\.id) == [saved.id, removed.id])
