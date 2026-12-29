@@ -55,6 +55,9 @@ enum HostPane: Hashable {
 
 extension CoordinatorSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
+    // A managed Mac accepts builds from directly paired clients. Its own submissions use the group.
+    var acceptsSubmissions: Bool { localSettings?.management.coordinator == nil }
+
     var managedBy: String? {
         switch self {
         case .local(let settings): settings.management.coordinator?.name

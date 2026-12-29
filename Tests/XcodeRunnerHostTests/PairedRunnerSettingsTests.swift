@@ -1182,6 +1182,8 @@ extension HostPairingTests {
         await client.checkStatus(of: paired.id, at: endpoint)
         try await waitUntil { window.coordinator?.managedBy == "Studio" && keys.editor == nil }
         #expect(!keys.canEdit && window.shownPane == .runs)
+        #expect(window.coordinator?.acceptsSubmissions == true)
+        #expect(!CoordinatorSource.local(mac).acceptsSubmissions)
         #expect(window.sidebarGroups.flatMap(\.rows).allSatisfy { $0.pane.pane != .settings(.access) })
     }
 

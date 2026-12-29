@@ -1075,7 +1075,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     // Both pages are on screen during a swipe, so the window owns the one draft for either page.
     private func presentRun(_ plan: RunPlan) {
-        guard let coordinator = model.coordinator, coordinator.managedBy == nil, let runs, runSheet == nil else { return }
+        guard let coordinator = model.coordinator, coordinator.acceptsSubmissions, let runs, runSheet == nil else { return }
         // Dismissal can deliver didEndSheet synchronously, so select the new run first.
         let archive = ArchiveModel(coordinator: coordinator)
         let sheet = NSHostingController(rootView: NewRunView(plan: plan, archive: archive, archived: { [weak self] id in
@@ -1439,7 +1439,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         }
         let job = pairing.clientJobs.jobs.first { $0.id == id }
         if let job, job.task != nil { return (job.canStop ? job : nil, nil) }
-        guard coordinator.managedBy == nil else { return (nil, nil) }
+        guard coordinator.acceptsSubmissions else { return (nil, nil) }
         return (nil, job?.plan ?? model.browser.results[id]?.local?.plan)
     }
 
@@ -1491,7 +1491,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         addRunnerItem.style = .prominent
         addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.style = .prominent
-        newRun.isEnabled = host?.managedBy == nil
+        newRun.isEnabled = host?.acceptsSubmissions == true
         let repositories = repositoryPane.flatMap { $0.canManageRepositories ? $0 : nil }
         updateRepositoryTools(repositories)
         updateEnvironmentTools(environmentPane)

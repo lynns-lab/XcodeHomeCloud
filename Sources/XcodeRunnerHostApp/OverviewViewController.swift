@@ -161,6 +161,12 @@ struct ThisMacSettings: View {
 
     var body: some View {
         Form {
+            if let notice = window.pairing.removalNotice {
+                Section("Check Disconnection") {
+                    Text(notice).textSelection(.enabled)
+                    Button("Dismiss") { window.pairing.dismissRemovalNotice() }
+                }
+            }
             thisMac
             if let service = window.service, window.showingPairedHost {
                 HostClientsSection(management: service.management)

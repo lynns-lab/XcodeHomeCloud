@@ -289,6 +289,7 @@ final class RunBrowser {
 
     private func update(coordinator: CoordinatorSource, local: ClientJobs) {
         let available = ActionsView.Source.selected(in: coordinator.github)
+        reconcileRepository(in: available)
         let history = history(in: available, jobs: local.jobs, submitter: coordinator.submitterID)
         if history.selection != selection { selection = history.selection }
         let current: ActionPage?
@@ -406,6 +407,19 @@ final class RunBrowser {
         source = .github
         filter = .all
         selection = .initial
+    }
+
+    func reconcileRepository(in sources: [ActionsView.Source]) {
+        guard case .repository(let previous) = query else { return }
+        guard let current = sources.first(where: { $0.repository.id == previous.repository.id }) else {
+            search = ""
+            selection = .initial
+            return
+        }
+        if previous != current {
+            query = .repository(current)
+            if previous.login != current.login { selection = .initial }
+        }
     }
 
     var filter = Filter.all
@@ -1174,14 +1188,14 @@ struct RunsView: View {
         } else if !browser.search.isEmpty {
             ContentUnavailableView("No results for “\(browser.search)”", systemImage: "magnifyingglass",
                 description: Text("Try another search. \(range)"))
-        } else if browser.filter == .all && browser.source == .all && coordinator.managedBy == nil && model.connectionFailure == nil {
+        } else if browser.filter == .all && browser.source == .all && coordinator.acceptsSubmissions && model.connectionFailure == nil {
             ContentUnavailableView {
                 Label("Start your first run", systemImage: "play.rectangle")
             } description: {
                 Text("Build, test or run a workflow from a local checkout.")
             } actions: {
                 Button("New Run…") { present(RunPlan()) }.buttonStyle(.borderedProminent)
-                if coordinator.canAdminister && sources.isEmpty {
+                if coordinator.canAdminister && coordinator.managedBy == nil && sources.isEmpty {
                     Button(coordinator.github?.accountLogin == nil ? "Connect GitHub…" : "Select Repositories…") {
                         model.pane = .settings(coordinator.github?.accountLogin == nil ? .github : .repositories(.privateRunners))
                     }
@@ -1190,7 +1204,7 @@ struct RunsView: View {
         } else {
             ContentUnavailableView("No matching runs", systemImage: "play.rectangle",
                 description: browser.source == .github ? Text("Change the filters or refresh to check GitHub. \(range)") :
-                    coordinator.managedBy != nil ? Text("Change the filters to see other runs. \(range)") :
+                    !coordinator.acceptsSubmissions ? Text("Change the filters to see other runs. \(range)") :
                     Text("Change the filters or press ⌘N to start a run. \(range)"))
         }
     }

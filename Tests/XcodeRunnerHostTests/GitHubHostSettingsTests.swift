@@ -2282,8 +2282,18 @@ struct GitHubHostSettingsTests {
         let filtered = browser.history(in: sources)
         #expect(filtered.rows.map(\.id) == [.github(app.id, 7)])
         #expect(filtered.current?.id == .github(app.id, 7))
-        browser.search = "App"
-        #expect(browser.history(in: sources).rows.count == 2)
+        let renamed = ActionsView.Source(login: "other", repository: .init(id: 1, fullName: "other/Renamed"))
+        browser.reconcileRepository(in: [renamed, tools])
+        #expect(browser.search == "other/Renamed")
+        await browser.watchActions([renamed, tools]) { _ in .actionRuns([action(9)]) }
+        #expect(browser.history(in: [renamed, tools]).visibleID == .github(renamed.id, 9))
+        browser.reconcileRepository(in: [tools])
+        #expect(browser.search.isEmpty)
+        browser.showRepository(renamed)
+        browser.search = "owner"
+        browser.reconcileRepository(in: [renamed, tools])
+        #expect(browser.search == "owner")
+        #expect(browser.history(in: [renamed, tools]).rows.map(\.id) == [.github(tools.id, 9)])
     }
 
     @Test func actionListsWithoutARefreshIntervalWaitForManualRefresh() async {
