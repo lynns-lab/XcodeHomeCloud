@@ -660,6 +660,20 @@ extension HostPairingTests {
         window.refresh()
         #expect(panes.environments[jobOptions: .environment] == [value])
         #expect(panes.environments[jobOptions: .buildSettings] == [draft])
+        window.pane = .settings(.swiftBuild)
+        #expect(window.title == "Swift Build")
+        #expect(content.makePaneViewController() is SwiftBuildController)
+        #expect(content.makeListViewController() == nil)
+        let swiftBuild = panes.swiftBuild
+        #expect(swiftBuild.selection.mode == .defaults && !swiftBuild.hasEdits)
+        swiftBuild.selection.mode = .github
+        swiftBuild.selection.repository = "sample/build"
+        #expect(!swiftBuild.canSave)
+        swiftBuild.selection.asset = "build.tar.gz"
+        #expect(swiftBuild.canSave)
+        swiftBuild.revert()
+        #expect(!swiftBuild.hasEdits && panes.environments[jobOptions: .buildSettings] == [draft])
+        window.pane = .settings(.buildSettings)
 
         let environments = panes.environments
         environments.revert()

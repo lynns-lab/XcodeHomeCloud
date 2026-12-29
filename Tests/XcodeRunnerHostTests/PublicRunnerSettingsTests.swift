@@ -992,7 +992,7 @@ extension HostPairingTests {
         #expect(!pane.hasEdits)
         #expect(model.sidebarGroups.map(\.title) == ["Workspace", "Administration"])
         #expect(model.sidebarGroups[0].rows.map(\.title) == ["Runs", "Runners", "Repositories"])
-        #expect(model.sidebarGroups[1].rows.map(\.title) == ["Build Settings", "Release Keys", "Macs & Access", "GitHub"])
+        #expect(model.sidebarGroups[1].rows.map(\.title) == ["Build Settings", "Swift Build", "Release Keys", "Macs & Access", "GitHub"])
         #expect(model.runnerRows.map(\.title) == [shown.name, mac.name])
         model.pane = .settings(.repositories(.publicRunners))
         model.pane = .runs

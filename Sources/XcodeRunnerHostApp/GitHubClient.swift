@@ -1,5 +1,6 @@
 import DistributionKit
 import Foundation
+import ParameterStoreKit
 import Subprocess
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
@@ -392,28 +393,62 @@ struct GitHubClient: Sendable {
             let name: String
             let browserDownloadURL: URL
             let digest: String?
+            let size: Int?
+
+            // A runner receives the archive and job defaults in one frame.
+            var tooLargeForSwiftBuild: Bool { size.map { $0 >= HostLink.messageLimit } ?? false }
+
             enum CodingKeys: String, CodingKey {
-                case name, digest
+                case name, digest, size
                 case browserDownloadURL = "browser_download_url"
             }
         }
     }
 
-    func installSwiftBuild(_ selection: String, in root: URL) async throws -> SwiftBuildRelease {
-        let releases = URL(string: "https://api.github.com/repos/lynns-lab/swift-build/releases")!
-        let url = selection == "latest"
-            ? releases.appending(component: "latest")
-            : releases.appending(path: "tags").appending(component: selection)
+    struct SwiftBuildAssets: Sendable {
+        let tag: String
+        let names: [String]
+    }
+
+    /// Browse and install from the same public release endpoint without sending the signed-in account’s token.
+    private func swiftBuildRelease(repository: String, tag: String?) async throws -> (tag: String, assets: [Release.Asset]) {
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            throw HostSettingsError("Enter a public GitHub repository as owner/repository.")
+        }
+        let releases = URL(string: "https://api.github.com/repos")!
+            .appending(component: String(parts[0])).appending(component: String(parts[1])).appending(component: "releases")
+        let url = tag.map { releases.appending(component: "tags").appending(component: $0) }
+            ?? releases.appending(component: "latest")
         var request = apiRequest(url: url, accessToken: nil)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let release = try JSONDecoder().decode(Release.self, from: await self.request(request).0)
-        guard let version = release.tag_name, selection == "latest" || version == selection,
-              let asset = release.assets.first(where: { $0.name == SwiftBuildRelease.assetName }),
-              let checksum = asset.digest else {
-            throw HostSettingsError("Choose a Swift Build release with an arm64 package and a SHA-256 checksum.")
+        guard let version = release.tag_name, !version.isEmpty, tag == nil || version == tag else {
+            throw HostSettingsError("GitHub did not return the requested Swift Build release.")
+        }
+        return (version, release.assets)
+    }
+
+    func swiftBuildAssets(repository: String, tag: String?) async throws -> SwiftBuildAssets {
+        let release = try await swiftBuildRelease(repository: repository, tag: tag)
+        return SwiftBuildAssets(tag: release.tag, names: release.assets.compactMap {
+            !$0.tooLargeForSwiftBuild && $0.digest?.hasPrefix("sha256:") == true ? $0.name : nil
+        })
+    }
+
+    func installSwiftBuild(from source: HostJobOptions.SwiftBuildSource, tag: String?, in root: URL) async throws -> SwiftBuildRelease {
+        let release = try await swiftBuildRelease(repository: source.repository, tag: tag)
+        guard let asset = release.assets.first(where: { $0.name == source.asset }) else {
+            throw HostSettingsError("No asset named “\(source.asset)” in \(source.repository) at \(release.tag).")
+        }
+        guard !asset.tooLargeForSwiftBuild else {
+            throw HostSettingsError("The Swift Build asset is too large to send to runners with the job settings.")
+        }
+        guard let checksum = asset.digest, checksum.hasPrefix("sha256:") else {
+            throw HostSettingsError("Choose a Swift Build package with a SHA-256 checksum.")
         }
         let archive = try await self.request(URLRequest(url: asset.browserDownloadURL)).0
-        let selected = try SwiftBuildRelease(version: version, archive: archive, expectedDigest: checksum)
+        let selected = try SwiftBuildRelease(version: release.tag, archive: archive, expectedDigest: checksum)
         try await selected.install(archive, in: root)
         return selected
     }

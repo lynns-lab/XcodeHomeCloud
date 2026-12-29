@@ -341,9 +341,13 @@ extension HostSettingsReport {
         case "buildService": return ["configured": String(savedBuildService != nil)]
         case "jobDefaults":
             guard let jobOptions else { return [:] }
-            return ["buildSettings": String(jobOptions.buildSettings.count), "environment": String(jobOptions.environment.count),
-                    "swiftBatchCount": jobOptions.swiftBatchCount.map(String.init) ?? "automatic",
-                    "swiftBuild": jobOptions.swiftBuild?.version ?? "runner default"]
+            var values = ["buildSettings": String(jobOptions.buildSettings.count), "environment": String(jobOptions.environment.count),
+                          "swiftBatchCount": jobOptions.swiftBatchCount.map(String.init) ?? "automatic",
+                          "swiftBuild": jobOptions.swiftBuild?.version ?? "runner default"]
+            values["swiftBuildRepository"] = jobOptions.swiftBuildSource?.repository
+            values["swiftBuildAsset"] = jobOptions.swiftBuildSource?.asset
+            values["swiftBuildSHA256"] = jobOptions.swiftBuild?.hexDigest
+            return values
         case "vmCount", "vmStorage": return publicVM?.details?.auditValues(field) ?? [:]
         default: return [:]
         }

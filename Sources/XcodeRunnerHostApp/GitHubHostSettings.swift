@@ -3,6 +3,7 @@ import DistributionKit
 import Foundation
 import Network
 import Observation
+import ParameterStoreKit
 import RunnerBuildKit
 import Subprocess
 import Synchronization
@@ -143,8 +144,8 @@ final class GitHubHostSettings {
     @ObservationIgnored private var workflowReads: [WorkflowKey: WorkflowRead] = [:]
     private let client: GitHubClient
 
-    func installSwiftBuild(_ selection: String) async throws -> SwiftBuildRelease {
-        try await client.installSwiftBuild(selection, in: installation.hostRoot)
+    func installSwiftBuild(from source: HostJobOptions.SwiftBuildSource, tag: String?) async throws -> SwiftBuildRelease {
+        try await client.installSwiftBuild(from: source, tag: tag, in: installation.hostRoot)
     }
     private let provisioner: RunnerProvisioner
     private let pool: HostExecutionPool

@@ -531,17 +531,27 @@ If a GitHub runner needs attention, check **GitHub Runners** on that Mac’s pan
 
 In **Build Settings**, choose **Build Settings** or **Environment Variables**. Click **+** in the toolbar to add a row, the pencil to edit it or the trash button to delete it. Choose **Done** in the editor, then **Save** in the toolbar to apply your changes to both shared tables. The coordinator shares these values with runners. Keep secrets out of both tables.
 
-In **Build Settings → Swift Build**, enter a [release tag](https://github.com/lynns-lab/swift-build/releases) or choose **Use Latest**, then **Save**. The coordinator pins the version and checksum at that time. Choose **Use Latest** again to update. **Use Runner Defaults** restores the previous selections on each Mac. You can also run these commands from a paired administrator Mac.
+Open **Administration → Swift Build** to choose the build service for new jobs. This pane saves separately from Build Settings. The release selection request changes the pairing protocol. [Update the coordinator, runners and clients together](HostOperations.md#update-and-verify-a-rollout) before choosing a release.
+
+1. Choose **GitHub Release** and enter a public repository as `owner/repository`. Use a publisher you trust because the package runs on your Macs and public VMs.
+2. Choose **Latest at Save** or **Specific Tag**. Enter the asset name or click **Browse…** to select a file. Browsing pins the displayed tag in the form so you can review it before saving.
+3. Click **Save**. The coordinator verifies the GitHub SHA-256 checksum before applying the release. It keeps the pinned version until you save another choice. Choose **Runner Defaults** and save to restore each Mac’s own settings.
+
+The asset can have any name. The compressed archive and enabled job settings must fit together in a 64 MiB message. The gzip-compressed tar archive must contain `manifest.json` at its root with `architecture` set to `arm64` and `version` equal to the GitHub tag. The executable must be at `libexec/swift-build/SWBBuildService.bundle/SWBBuildServiceBundle`.
+
+From a paired Admin Mac, specify the public repository and asset with a tag or `latest`. Replace the example repository and asset below with your own. Use `none` by itself to return to runner defaults.
 
 ```sh
-xcode-runner host configure --swift-build latest
-xcode-runner host configure --swift-build v0.6.1
+xcode-runner host configure --swift-build latest \
+  --swift-build-repository owner/repository --swift-build-asset service-arm64.tar.gz
+xcode-runner host configure --swift-build v1.0.0 \
+  --swift-build-repository owner/repository --swift-build-asset service-arm64.tar.gz
 xcode-runner host configure --swift-build none
 ```
 
 The coordinator downloads the arm64 package and sends it to paired runners. A disconnected runner receives the selection when it reconnects. A dedicated public runner requests a missing package at job pickup. Each public VM unpacks its own verified copy into its disposable home directory. Update the app on the coordinator, runners and guest templates before selecting a release.
 
-The release applies to submitted builds and tests, local workflow runs, GitHub Actions and unsigned archive builds. It does not change the login session or Xcode installation. For a submitted build, pass `--environment SWBBUILDSERVICE_PATH=/path/on/the/runner`. In a workflow, set `SWBBUILDSERVICE_PATH` on the step. You can also use `--build-service-path` with a local `xcode-runner` command on the runner. Check `jobOptions.swiftBuild.version` and `swiftBuildInstalled` in `host status` or print `XCODE_RUNNER_SWIFT_BUILD` in a job.
+The release applies to submitted builds and tests, local workflow runs, GitHub Actions and unsigned archive builds. It does not change the login session or Xcode installation. For a submitted build, pass `--environment SWBBUILDSERVICE_PATH=/path/on/the/runner`. In a workflow, set `SWBBUILDSERVICE_PATH` on the step. You can also use `--build-service-path` with a local `xcode-runner` command on the runner. Check `jobOptions.swiftBuild.version` and `swiftBuildInstalled` in `host status`. The coordinator also reports `jobOptions.swiftBuildSource` for newly saved releases. To check the version during a build, print `XCODE_RUNNER_SWIFT_BUILD` in a job.
 
 Under **Build Settings → Compilation Cache**, leave **Swift batch count** on **Automatic** to let each Mac group Swift files for compilation. To reuse more results across Macs with different core counts, select **Fixed**, choose a count, then click **Save**. This sets the Swift driver's `-driver-batch-count` option for batch builds without changing how many jobs a Mac can run in parallel. This is an internal driver option. Switch back to **Automatic** if a toolchain no longer supports it.
 

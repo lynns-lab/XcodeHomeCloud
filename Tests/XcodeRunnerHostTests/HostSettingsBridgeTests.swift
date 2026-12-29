@@ -990,6 +990,15 @@ struct HostSettingsBridgeTests {
         // `host configure` asks for the window's other changes, here the job limit and the Simulator retention.
         await settings.configureDefaultPool()
         await settings.refreshPoolStatus()
+        let custom = try HostControl.Configure.parse(["--swift-build", "latest", "--swift-build-repository", "tools/fork",
+                                                      "--swift-build-asset", "build.tar.gz"])
+        let encodedRequests = try JSONEncoder().encode(custom.settingsRequests)
+        let requests = try JSONDecoder().decode([HostSettingsRequest].self, from: encodedRequests)
+        guard case .saveJobDefaults(let edits) = requests.first else { throw HostLinkError.unexpectedReply }
+        #expect(edits.swiftBuild == .github(source: .init(repository: "tools/fork", asset: "build.tar.gz"), tag: nil))
+        #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--swift-build", "v1.2.3"]) }
+        #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--swift-build-repository", "tools/fork"]) }
+        #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--swift-build", "none", "--swift-build-asset", "file"]) }
         let configure = try HostControl.Configure.parse(["--maximum-jobs", "2", "--macos-jobs", "1", "--check-jobs", "3", "--simulator-retention", "forever"])
         for request in configure.settingsRequests { _ = try await perform(.settings(request)) }
         let savedPool = try #require(try settings.pool.configuration())

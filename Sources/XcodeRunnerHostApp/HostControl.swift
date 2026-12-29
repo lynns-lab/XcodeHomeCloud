@@ -54,6 +54,10 @@ struct HostControl: AsyncParsableCommand {
         var buildService: String?
         @Option(help: "Select a Swift Build release on the coordinator. Use a tag, latest to pin the current release, or none to restore runner defaults.")
         var swiftBuild: String?
+        @Option(help: "Public GitHub owner/repository. Required with --swift-build TAG or latest.")
+        var swiftBuildRepository: String?
+        @Option(help: "Exact public release asset name. Required with --swift-build TAG or latest.")
+        var swiftBuildAsset: String?
         @Option(help: "Storage folder on the runner. Private runners apply it at restart. Public runners copy the template to a new folder between jobs.")
         var storage: String?
         @Option(help: "Move the public VM image after active jobs finish.") var vmStorage: String?
@@ -66,6 +70,13 @@ struct HostControl: AsyncParsableCommand {
         @OptionGroup var mac: MacOption
 
         func validate() throws {
+            if let swiftBuild, swiftBuild != "none" {
+                guard !swiftBuild.isEmpty, swiftBuildRepository?.isEmpty == false, swiftBuildAsset?.isEmpty == false else {
+                    throw ValidationError("Supply --swift-build TAG or latest, --swift-build-repository OWNER/REPO and --swift-build-asset FILE.")
+                }
+            } else if swiftBuildRepository != nil || swiftBuildAsset != nil {
+                throw ValidationError("Specify --swift-build with a tag or latest when choosing a repository or asset.")
+            }
             if swiftBuild != nil && mac.mac != nil {
                 throw ValidationError("Select Swift Build on the coordinator. Omit --mac.")
             }
@@ -109,8 +120,12 @@ struct HostControl: AsyncParsableCommand {
             }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
-            if let swiftBuild {
-                requests.append(.saveJobDefaults(.init(swiftBuild: swiftBuild == "none" ? .runnerDefault : .release(swiftBuild))))
+            if swiftBuild == "none" {
+                requests.append(.saveJobDefaults(.init(swiftBuild: .runnerDefault)))
+            } else if let swiftBuild, let repository = swiftBuildRepository, let asset = swiftBuildAsset {
+                let source = HostJobOptions.SwiftBuildSource(repository: repository, asset: asset)
+                let tag = swiftBuild == "latest" ? nil : swiftBuild
+                requests.append(.saveJobDefaults(.init(swiftBuild: .github(source: source, tag: tag))))
             }
             if let storage = nativeStorage ?? storage { requests.append(.saveStorage(directory: storage)) }
             return requests

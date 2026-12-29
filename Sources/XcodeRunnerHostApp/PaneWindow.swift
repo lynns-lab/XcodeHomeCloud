@@ -76,6 +76,7 @@ final class RefreshTask {
 final class WindowPanes {
     let id = UUID()
     let environments: OverviewModel
+    let swiftBuild: SwiftBuildModel
     let github: OverviewModel
     let mac: MacPaneModel
     let coordinator: CoordinatorSource
@@ -136,6 +137,7 @@ final class WindowPanes {
         mac = coordinator.macPane(local: localPane) { select(.runs) }
         github = OverviewModel(coordinator: coordinator, pane: .github)
         environments = OverviewModel(coordinator: coordinator, pane: .buildSettings)
+        swiftBuild = SwiftBuildModel(coordinator: coordinator)
         environments.windowPanes = self
     }
 
@@ -180,7 +182,7 @@ final class WindowPanes {
         case .repositories(let scope):
             needsRepositoryRefresh = true
             updateRepositoryDetail(scope, refresh: true)
-        case .buildSettings:
+        case .buildSettings, .swiftBuild:
             coordinator.localSettings?.refreshJobOptions()
         case .releaseKeys:
             environments.updateEnvironment(repositoryVisible: false, releaseKeysVisible: true, refresh: true)

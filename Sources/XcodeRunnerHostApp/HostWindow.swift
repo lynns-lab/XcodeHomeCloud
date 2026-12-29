@@ -10,6 +10,7 @@ enum HostPane: Hashable {
     case access
     case releaseKeys
     case buildSettings
+    case swiftBuild
     case runners
     case repositories(RepositoryScope)
     /// The displayed coordinator’s runner services and execution settings, listed under Runners.
@@ -23,6 +24,7 @@ enum HostPane: Hashable {
         case .access: "Macs & Access"
         case .releaseKeys: "Release Keys"
         case .buildSettings: "Build Settings"
+        case .swiftBuild: "Swift Build"
         case .runners: "Runners"
         case .repositories(let scope): scope.title
         case .mac: coordinator.name
@@ -32,7 +34,7 @@ enum HostPane: Hashable {
 
     var requiresAdmin: Bool {
         switch self {
-        case .github, .access, .releaseKeys, .buildSettings: true
+        case .github, .access, .releaseKeys, .buildSettings, .swiftBuild: true
         default: false
         }
     }
@@ -43,6 +45,7 @@ enum HostPane: Hashable {
         case .access: .symbol("person.2")
         case .releaseKeys: .symbol("key")
         case .buildSettings: .symbol("hammer")
+        case .swiftBuild: .symbol("swift")
         case .runners: .symbol("server.rack")
         case .repositories: .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
@@ -66,7 +69,7 @@ extension CoordinatorSource {
     }
 
     var administrationPanes: [HostPane] {
-        guard managedBy != nil else { return [.buildSettings, .releaseKeys, .access, .github] }
+        guard managedBy != nil else { return [.buildSettings, .swiftBuild, .releaseKeys, .access, .github] }
         // A managed Mac keeps its local client list and can disconnect an earlier GitHub account.
         return localSettings == nil ? [.github] : [.access, .github]
     }

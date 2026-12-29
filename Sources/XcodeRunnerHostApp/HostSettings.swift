@@ -675,11 +675,13 @@ final class RunnerSettingsDraft {
 
 @MainActor @Observable
 final class HostSettingsDraft {
-    enum Field { case jobOptions, repositories }
+    enum Field { case jobOptions, swiftBuild, repositories }
 
     let save = SettingsSave<Field>()
     var jobOptions = HostJobOptions.Edits()
     var jobOptionsError: String?
+    var swiftBuild: SwiftBuildSelection?
+    var swiftBuildError: String?
 
     func saveJobOptions(using write: (HostJobOptions.Edits) async throws -> Void) async {
         let edits = jobOptions
@@ -962,13 +964,12 @@ final class HostSettingsModel {
         defer { configurationOperations -= 1 }
         guard management.coordinator == nil else { throw HostSettingsError("Edit job defaults on the coordinator.") }
         let release: SwiftBuildRelease?
-        switch edits.swiftBuild {
-        case .release(let selection):
+        if case .github(let source, let tag) = edits.swiftBuild {
             let id = UUID()
             pendingSwiftBuild = id
             let initial = jobOptions
             defer { if pendingSwiftBuild == id { pendingSwiftBuild = nil } }
-            release = try await github.installSwiftBuild(selection)
+            release = try await github.installSwiftBuild(from: source, tag: tag)
             guard management.coordinator == nil, pendingSwiftBuild == id else {
                 throw HostSettingsError("The Swift Build selection changed during the download. The previous request was not applied.")
             }
@@ -976,10 +977,9 @@ final class HostSettingsModel {
                   edits.entries.keys.allSatisfy({ initial?[$0] == jobOptions?[$0] }) else {
                 throw HostSettingsError("Job defaults changed during the download. Reload them before saving these edits.")
             }
-        case .runnerDefault:
-            pendingSwiftBuild = nil
+        } else {
+            if edits.swiftBuild == .runnerDefault { pendingSwiftBuild = nil }
             release = nil
-        case nil: release = nil
         }
         let previous = HostSettingsReport(self).auditValues("jobDefaults")
         jobOptions = try installation.parameters.update(edits, release: release) { options in

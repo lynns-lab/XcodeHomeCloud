@@ -192,8 +192,7 @@ enum CoordinatorSource {
         }
     }
 
-    var jobOptionsError: String? {
-        if let error = draft?.jobOptionsError { return error }
+    var jobOptionsReadError: String? {
         switch self {
         case .local(let settings): return settings.jobOptionsReadError
         case .remote(let hosts, let host): return hosts.settings(of: host.id)?.report?.jobOptionsReadError
@@ -510,32 +509,12 @@ final class OverviewModel: PaneSaving {
 
     var jobOptions: HostJobOptions? { optionsAtEditStart ?? coordinator.jobOptions }
     private var draft: HostSettingsDraft? { coordinator.draft }
-    var jobOptionsError: String? { coordinator.jobOptionsError }
+    var jobOptionsError: String? { draft?.jobOptionsError ?? coordinator.jobOptionsReadError }
 
     subscript(jobOptions kind: HostJobOptions.Kind) -> [HostJobOptions.Entry] {
         get { draft?.jobOptions.entries[kind] ?? jobOptions?[kind] ?? [] }
         set {
             draft?.jobOptions.entries[kind] = newValue == jobOptions?[kind] ? nil : newValue
-            draft?.jobOptionsError = nil
-        }
-    }
-
-    var swiftBuildVersion: String {
-        get {
-            switch draft?.jobOptions.swiftBuild {
-            case .release(let version): version
-            case .runnerDefault: ""
-            case nil: jobOptions?.swiftBuild?.version ?? ""
-            }
-        }
-        set {
-            let version = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Re-entering the pinned tag repairs the package without first changing the fleet default.
-            if version.isEmpty {
-                draft?.jobOptions.swiftBuild = jobOptions?.swiftBuild == nil ? nil : .runnerDefault
-            } else {
-                draft?.jobOptions.swiftBuild = .release(version)
-            }
             draft?.jobOptionsError = nil
         }
     }

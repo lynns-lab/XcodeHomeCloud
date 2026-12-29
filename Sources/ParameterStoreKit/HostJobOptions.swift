@@ -25,9 +25,19 @@ package struct HostJobOptions: Codable, Equatable, Sendable {
         case fixed(Int)
     }
 
+    package struct SwiftBuildSource: Codable, Equatable, Sendable {
+        package let repository: String
+        package let asset: String
+
+        package init(repository: String, asset: String) {
+            self.repository = repository
+            self.asset = asset
+        }
+    }
+
     package enum SwiftBuild: Codable, Equatable, Sendable {
         case runnerDefault
-        case release(String)
+        case github(source: SwiftBuildSource, tag: String?)
     }
 
     package struct Edits: Codable, Equatable, Sendable {
@@ -46,6 +56,8 @@ package struct HostJobOptions: Codable, Equatable, Sendable {
 
     package var swiftBatchCount: Int?
     package var swiftBuild: SwiftBuildRelease?
+    /// Only the coordinator resolves releases. Workers need just the pinned version and digest.
+    package var swiftBuildSource: SwiftBuildSource?
 
     package var buildSettings: [Entry] = []
     package var environment: [Entry] = []
