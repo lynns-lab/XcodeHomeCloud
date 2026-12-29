@@ -53,6 +53,10 @@ extension HostPairingTests {
         resize(to: 1176)
         #expect(sidebar.isCollapsed)
         sidebar.isCollapsed = false
+        content.selectSettings(nil)
+        let settings = try #require(content.settingsWindow?.window)
+        #expect(settings.isVisible && !window.isVisible)
+        settings.close()
         let search = try #require(content.listSearch)
         let addRunner = try #require(content.actionItems.first { $0.itemIdentifier == .init("add-mac") })
         #expect(addRunner.isHidden)

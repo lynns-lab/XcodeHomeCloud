@@ -430,13 +430,14 @@ final class OverviewModel: PaneSaving {
 
     // MARK: GitHub
 
-    // A connected account also reports registration problems. Only show a failure of Disconnect here.
+    // A connected account can also report registration problems, which belong in Repositories.
     private var disconnectError: String?
 
     var accountErrors: [String] {
         guard let github else { return [] }
         if github.accountLogin != nil && github.coordinatorName == nil {
-            guard let disconnectError, disconnectError == coordinator.githubActionError || disconnectError == github.errorMessage else { return [] }
+            if let error = coordinator.githubActionError ?? coordinator.localSettings?.github.actionError { return [error] }
+            guard let disconnectError, disconnectError == github.errorMessage else { return [] }
             return [disconnectError]
         }
         let error = coordinator.githubActionError

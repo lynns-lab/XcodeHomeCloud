@@ -158,6 +158,7 @@ struct OverviewView: View {
 
 struct ThisMacSettings: View {
     let window: ClientWindowModel
+    let showDashboard: () -> Void
 
     var body: some View {
         Form {
@@ -197,20 +198,32 @@ struct ThisMacSettings: View {
                     }
                     if let host, host.hostID == grant?.hostID {
                         if window.coordinator?.pairingID != host.id {
-                            Button("Show Group") { window.showPairedHost() }
+                            Button("Show Group") {
+                                window.showPairedHost()
+                                showDashboard()
+                            }
                         }
                         DisconnectHostMenu(pairing: pairing)
                     } else if let grant, window.coordinator?.remoteHost?.hostID != grant.hostID {
-                        Button("Show Group") { window.showGroup() }
+                        Button("Show Group") {
+                            window.showGroup()
+                            showDashboard()
+                        }
                     }
                 }
             }
             if let host, host.hostID != grant?.hostID {
                 LabeledContent(host.name) {
                     if window.coordinator?.pairingID != host.id {
-                        Button("Show Group") { window.showPairedHost() }
+                        Button("Show Group") {
+                            window.showPairedHost()
+                            showDashboard()
+                        }
                     } else if service != nil, grant == nil {
-                        Button("Show This Mac Only") { window.showThisMac() }
+                        Button("Show This Mac Only") {
+                            window.showThisMac()
+                            showDashboard()
+                        }
                     }
                     DisconnectHostMenu(pairing: pairing)
                 }

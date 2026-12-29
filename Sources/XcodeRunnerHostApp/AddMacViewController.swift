@@ -274,14 +274,20 @@ struct ThisMacSetupRow: View {
                 }
             case .coordinator:
                 Label("Coordinator installed", systemImage: "checkmark.circle.fill")
-                Text("Open XcodeHomeRunner from the menu bar on this Mac to connect GitHub and allow pairing.")
+                if asCoordinator {
+                    Text("Open XcodeHomeRunner from the menu bar on this Mac to connect GitHub and allow pairing.")
+                } else {
+                    Button("Wait for a Coordinator") { setup.start() }
+                }
             case .installing:
                 HStack {
                     ProgressView().controlSize(.small)
                     Text("Setting up XcodeHomeRunner…").foregroundStyle(.secondary)
                 }
             case .waiting:
-                if standalone {
+                if asCoordinator {
+                    Button("Stop Waiting and Use as Coordinator") { setup.start(asCoordinator: true) }
+                } else if standalone {
                     Text("On the coordinator, open Runners and choose Add Runner. Confirm the connection in this Mac’s menu bar app.")
                 } else if let window {
                     LabeledContent("Waiting for a coordinator") {
@@ -293,7 +299,9 @@ struct ThisMacSetupRow: View {
                 }
             case .ended:
                 LabeledContent("No longer waiting for a coordinator") {
-                    Button("Wait Again") { setup.start() }
+                    Button(asCoordinator ? "Use as Coordinator" : "Wait Again") {
+                        setup.start(asCoordinator: asCoordinator)
+                    }
                 }
             case .managed:
                 Text("This Mac is paired with a coordinator.").foregroundStyle(.secondary)

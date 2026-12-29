@@ -78,20 +78,31 @@ final class ThisMacSetup {
     /// A fresh service already acts as a coordinator. Only a runner needs to request management.
     func start(asCoordinator: Bool = false) {
         switch phase {
-        case .installing, .coordinator, .waiting, .managed: return
-        case .offered, .failed, .ended: break
+        case .installing, .managed: return
+        case .coordinator where asCoordinator, .waiting where !asCoordinator: return
+        case .offered, .failed, .ended, .coordinator, .waiting: break
         }
         phase = .installing
         updates.stop()
         Task {
             do {
                 // Reinstalling would stop the service and its active jobs.
-                if !isInstalled, !hasHost() {
+                let reuse = isInstalled || hasHost()
+                if !reuse {
                     try await install(canChooseDisk ? selectedDisk : nil)
                     didInstall?()
                 }
                 isInstalled = true
                 if asCoordinator {
+                    if reuse {
+                        var report = try await pairing(.read)
+                        if report.window?.role == .coordinator { report = try await pairing(.cancel) }
+                        if report.coordinator != nil {
+                            phase = .managed
+                            watchPairing()
+                            return
+                        }
+                    }
                     phase = .coordinator
                     return
                 }

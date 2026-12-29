@@ -177,15 +177,24 @@ final class WindowPanes {
 
     func refresh(_ pane: HostPane?) {
         switch pane {
-        case .repositories:
+        case .repositories(let scope):
             needsRepositoryRefresh = true
-            environments.updateEnvironment(visible: true, refresh: true)
+            updateRepositoryDetail(scope, refresh: true)
         case .buildSettings:
             coordinator.localSettings?.refreshJobOptions()
         case .access, .releaseKeys:
             environments.updateEnvironment(visible: true, refresh: true, readRepository: false)
         default: break
         }
+    }
+
+    private func updateRepositoryDetail(_ scope: RepositoryScope, refresh: Bool = false) {
+        let candidates = repositories(scope).repositoryRows
+        if !candidates.isEmpty, !candidates.contains(where: { $0.id == environments.selectedRepositoryID }) {
+            let selected = coordinator.github?.savedRepositoryIDs ?? []
+            environments.selectedRepositoryID = (candidates.first { selected.contains($0.id) } ?? candidates.first)?.id
+        }
+        environments.updateEnvironment(visible: true, refresh: refresh, readRepository: !candidates.isEmpty)
     }
 
     private func updateRepositories(_ pane: HostPane?) {
@@ -235,13 +244,7 @@ final class WindowPanes {
         }
         updateRepositories(pane)
         if case .repositories(let scope) = pane {
-            let candidates = repositories(scope).repositoryRows
-            if !candidates.isEmpty, !candidates.contains(where: { $0.id == environments.selectedRepositoryID }) {
-                let selected = coordinator.github?.savedRepositoryIDs ?? []
-                let id = (candidates.first { selected.contains($0.id) } ?? candidates.first)?.id
-                if environments.selectedRepositoryID != id { environments.selectedRepositoryID = id }
-            }
-            environments.updateEnvironment(visible: true)
+            updateRepositoryDetail(scope)
         } else {
             environments.updateEnvironment(visible: pane == .access || pane == .releaseKeys, readRepository: false)
         }

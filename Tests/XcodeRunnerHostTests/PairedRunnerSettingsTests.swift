@@ -1203,9 +1203,15 @@ extension HostPairingTests {
         await host.remove(runner.id)
         try #require(thisMac.management.coordinator == nil)
         try await waitUntil { setup.phase == .ended }
+        setup.start(asCoordinator: true)
+        try await waitUntil { setup.phase == .coordinator }
+        #expect(thisMac.management.pairingWindow == nil)
         setup.start()
         try await waitUntil { setup.phase == .waiting }
         #expect(thisMac.management.pairingWindow?.role == .coordinator)
+        setup.start(asCoordinator: true)
+        try await waitUntil { setup.phase == .coordinator }
+        #expect(thisMac.management.pairingWindow == nil)
 
         await thisMac.management.shutDown()
         await host.shutDown()

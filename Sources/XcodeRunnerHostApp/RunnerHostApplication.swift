@@ -1054,18 +1054,21 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func openWindow(_ sender: Any?) { showWindow() }
 
     @objc private func openSettings(_ sender: Any?) {
-        showWindow()
-        (windowController?.contentViewController as? ClientSplitViewController)?.selectSettings(sender)
+        dashboard?.selectSettings(sender)
     }
 
-    private func showWindow(_ select: ((ClientSplitViewController) -> Void)? = nil) {
+    private var dashboard: ClientSplitViewController? {
         if windowController == nil {
             clientPairing.reload()
             clientPairing.start()
             let model = ClientWindowModel(pairing: clientPairing, service: settings)
             windowController = makePaneWindowController(content: ClientSplitViewController(model: model), autosaveName: model.autosaveName)
         }
-        if let content = windowController?.contentViewController as? ClientSplitViewController { select?(content) }
+        return windowController?.contentViewController as? ClientSplitViewController
+    }
+
+    private func showWindow(_ select: ((ClientSplitViewController) -> Void)? = nil) {
+        if let dashboard { select?(dashboard) }
         NSApplication.shared.activate()
         windowController?.showWindow(nil)
     }

@@ -513,8 +513,13 @@ extension HostPairingTests {
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         detail.entries?.selection = "REGION"
+        let list = try #require(window.panes?.repositories(.privateRunners))
+        list.query = "no matching repository"
+        try await waitUntil { detail.entries?.loaded == false }
         _ = try await edit(.variable, .set("REGION", "changed", replacing: true))
         window.refresh()
+        #expect(detail.entries?.loaded == false)
+        list.query = ""
         try await waitUntil { detail.entries?.entries.first?.value == "changed" && !host.github.isLoadingRepositories }
         _ = try await edit(.variable, .set("REGION", "test-region", replacing: true))
         window.becameActive()

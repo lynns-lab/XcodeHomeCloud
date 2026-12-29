@@ -870,6 +870,14 @@ extension HostPairingTests {
         forwarded.state = .running
         forwarded.runnerID = managed.id
         forwarded.runner = "Before renaming"
+        let window = serviceWindow(host)
+        #expect(window.runnerPane(for: forwarded)?.pane == .settings(.managedMac(managed.id)))
+        var replaced = forwarded
+        replaced.runner = managed.name
+        replaced.runnerID = UUID()
+        #expect(window.runnerPane(for: replaced) == nil)
+        replaced.runnerID = nil
+        #expect(window.runnerPane(for: replaced)?.pane == .settings(.managedMac(managed.id)))
         history.begin(forwarded)
         #expect(await pane.removalConsequence() == "1 run on Mini may stop. " + pairing)
         #expect(host.management.removalConsequence(of: laptop) ==
@@ -1218,8 +1226,9 @@ extension HostPairingTests {
         defer { await closeAuditLogs(host) }
         await host.github.restore()
         var opened: [URL] = []
+        var canOpen = true
         let client = PairedMacs(
-            store: MemorySecretStore(), name: "Client", role: .client, browses: false, openURL: { opened.append($0); return true }
+            store: MemorySecretStore(), name: "Client", role: .client, browses: false, openURL: { opened.append($0); return canOpen }
         )
         let shown = try await pair(client, with: host.management, access: .admin)
         try await waitForObservation { host.management.ports[shown.id] != nil }
@@ -1340,6 +1349,12 @@ extension HostPairingTests {
         other.revert()
         #expect(other.selection == [repository.id])
 
+        #expect(panes.github.accountErrors.isEmpty)
+        canOpen = false
+        panes.github.coordinator.addRepositories()
+        #expect(panes.github.accountErrors == ["Could not open your browser."])
+        canOpen = true
+        panes.github.coordinator.addRepositories()
         #expect(panes.github.accountErrors.isEmpty)
         panes.github.signOut(confirmedLogin: "previous-account")
         try await waitUntil { panes.github.accountErrors.first?.contains("account changed") == true }

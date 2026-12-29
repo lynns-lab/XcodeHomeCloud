@@ -258,7 +258,6 @@ final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemV
     }
 
     @objc private func showSettings(_ sender: Any?) {
-        showWindow(nil)
         content?.selectSettings(sender)
     }
 
@@ -832,6 +831,15 @@ final class ClientWindowModel {
         return environments.environmentMessages(for: pane)
     }
 
+    func runnerPane(for run: HostRun) -> ClientPane? {
+        if let id = run.runnerID {
+            guard let panes, panes.contains(.settings(.managedMac(id))) else { return nil }
+            return key(for: .settings(.managedMac(id)), in: panes)
+        }
+        let matches = runnerRows.filter { $0.title == run.runner }
+        return matches.count == 1 ? matches.first?.pane : nil
+    }
+
     var runnerRows: [SidebarRow] {
         guard let panes else { return [] }
         let coordinator = panes.coordinator
@@ -972,7 +980,10 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             showRuns()
         }
         model.pairHost = { [weak self] in self?.showMacOnClient(nil) }
-        model.addRunner = { [weak self] in self?.addRunner() }
+        model.addRunner = { [weak self] in
+            self?.view.window?.makeKeyAndOrderFront(nil)
+            self?.addRunner()
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -1555,7 +1566,9 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     @objc func selectSettings(_ sender: Any?) {
         if settingsWindow == nil {
-            let controller = NSHostingController(rootView: ThisMacSettings(window: model))
+            let controller = NSHostingController(rootView: ThisMacSettings(window: model) { [weak self] in
+                self?.view.window?.makeKeyAndOrderFront(nil)
+            })
             let window = NSWindow(contentViewController: controller)
             window.title = "This Mac"
             window.styleMask = [.titled, .closable, .resizable]
@@ -1563,6 +1576,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             window.center()
             settingsWindow = NSWindowController(window: window)
         }
+        NSApplication.shared.activate()
         settingsWindow?.showWindow(sender)
     }
 

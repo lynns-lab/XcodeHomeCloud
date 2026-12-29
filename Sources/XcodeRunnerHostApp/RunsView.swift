@@ -1211,9 +1211,8 @@ struct RunsView: View {
                 )
                 if let runner = run.runner {
                     LabeledContent("Runner") {
-                        let matches = model.runnerRows.filter { $0.title == runner }
-                        if matches.count == 1, let match = matches.first {
-                            Button(runner) { model.select(match.pane) }.buttonStyle(.link)
+                        if let pane = model.runnerPane(for: run) {
+                            Button(runner) { model.select(pane) }.buttonStyle(.link)
                         } else { Text(runner) }
                     }
                 }
