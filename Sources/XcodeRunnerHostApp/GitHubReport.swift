@@ -123,6 +123,13 @@ struct GitHubReport: Codable, Equatable, Sendable {
         return !displayedRepositories(in: .other).isEmpty || !unlistedRegistrations.isEmpty
     }
 
+    func selectionSummary(in scope: RepositoryScope) -> String {
+        let selected = savedRepositoryIDs.intersection(displayedRepositories(in: scope).map(\.id))
+        let pending = selected.intersection(changedVisibility).count
+        let count = "\(selected.count) selected"
+        return pending == 0 ? count : "\(count) · \(pending) awaiting approval"
+    }
+
     func environmentRepositories(in scope: RepositoryScope) -> [GitHubRepository] {
         guard coordinatorName == nil, accountLogin != nil else { return [] }
         return repositories(in: scope).filter { savedRepositoryIDs.contains($0.id) && !changedVisibility.contains($0.id) }

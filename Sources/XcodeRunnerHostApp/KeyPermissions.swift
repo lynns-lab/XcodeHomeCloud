@@ -49,10 +49,8 @@ struct KeyPermissions: View {
                 Menu("Set Up in Repository") {
                     ForEach(model.environmentRepositories) { repo in
                         Button(repo.fullName) {
-                            model.selectedEnvironment = .repository(repo.id)
-                            model.updateEnvironment(visible: true)
+                            model.openRepository(repo.id, section: .distribution)
                             guard let environment = model.selectedRepositoryEnvironment else { return }
-                            environment.section = .distribution
                             environment.preferredKey = key.id
                         }.disabled(!repo.allowsNativeRunner && requiresPrivateRepository)
                     }
@@ -80,15 +78,13 @@ struct KeyPermissions: View {
             ForEach(configurations) { env in
                 LabeledContent("\(env.repository) · \(env.bundleID)") {
                     Button("Open TestFlight") {
-                        model.selectedEnvironment = .repository(env.id)
-                        model.updateEnvironment(visible: true)
-                        model.selectedRepositoryEnvironment?.section = .testFlight
+                        model.openRepository(env.id, section: .testFlight)
                     }
                 }
             }
             ForEach(automatic) { api in
                 LabeledContent("Automatic Signing · \(api.signing?.teamID ?? "")") {
-                    Button(api.name) { model.selectedEnvironment = .releaseKey(api.id) }.buttonStyle(.link)
+                    Button(api.name) { model.openKey(api.id) }.buttonStyle(.link)
                 }
             }
             if key.kind == .shared {

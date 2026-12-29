@@ -76,7 +76,7 @@ final class RefreshTask {
 final class WindowPanes {
     let id = UUID()
     let environments: OverviewModel
-    let general: OverviewModel
+    let github: OverviewModel
     let mac: MacPaneModel
     let coordinator: CoordinatorSource
     var localRunner: UUID?
@@ -134,8 +134,19 @@ final class WindowPanes {
         self.localPane = localPane
         selectPage = select
         mac = coordinator.macPane(local: localPane) { select(.runs) }
-        general = OverviewModel(coordinator: coordinator, pane: .general)
-        environments = OverviewModel(coordinator: coordinator, pane: .environments)
+        github = OverviewModel(coordinator: coordinator, pane: .github)
+        environments = OverviewModel(coordinator: coordinator, pane: .buildSettings)
+        environments.windowPanes = self
+    }
+
+    func open(_ pane: HostPane) {
+        selectPage(.settings(pane))
+    }
+
+    var repositoryScopes: [RepositoryScope] {
+        var scopes: [RepositoryScope] = [.privateRunners, .publicRunners]
+        if coordinator.github?.hasOtherRepositories == true { scopes.append(.other) }
+        return scopes
     }
 
     func contains(_ page: ClientPage) -> Bool {
@@ -157,6 +168,7 @@ final class WindowPanes {
         let login = coordinator.github?.accountLogin
         guard login != repositoryLogin else { return }
         repositoryLogin = login
+        environments.selectedRepositoryID = nil
         for model in repositories.values {
             model.query = ""
             model.owner = ""
@@ -165,12 +177,24 @@ final class WindowPanes {
 
     func refresh(_ pane: HostPane?) {
         switch pane {
-        case .repositories: needsRepositoryRefresh = true
-        case .environments:
-            if case .shared = environments.selectedEnvironment { coordinator.localSettings?.refreshJobOptions() }
-            environments.updateEnvironment(visible: true, refresh: true)
+        case .repositories(let scope):
+            needsRepositoryRefresh = true
+            updateRepositoryDetail(scope, refresh: true)
+        case .buildSettings:
+            coordinator.localSettings?.refreshJobOptions()
+        case .releaseKeys:
+            environments.updateEnvironment(repositoryVisible: false, releaseKeysVisible: true, refresh: true)
         default: break
         }
+    }
+
+    private func updateRepositoryDetail(_ scope: RepositoryScope, refresh: Bool = false) {
+        let candidates = repositories(scope).repositoryRows
+        if !candidates.isEmpty, !candidates.contains(where: { $0.id == environments.selectedRepositoryID }) {
+            let selected = coordinator.github?.savedRepositoryIDs ?? []
+            environments.selectedRepositoryID = (candidates.first { selected.contains($0.id) } ?? candidates.first)?.id
+        }
+        environments.updateEnvironment(repositoryVisible: !candidates.isEmpty, refresh: refresh)
     }
 
     private func updateRepositories(_ pane: HostPane?) {
@@ -219,7 +243,11 @@ final class WindowPanes {
         default: nil
         }
         updateRepositories(pane)
-        environments.updateEnvironment(visible: pane == .environments)
+        if case .repositories(let scope) = pane {
+            updateRepositoryDetail(scope)
+        } else {
+            environments.updateEnvironment(repositoryVisible: false, releaseKeysVisible: pane == .releaseKeys)
+        }
         guard selected !== activity else { return }
         activity?.stopActivity()
         activity = selected
@@ -232,7 +260,7 @@ final class WindowPanes {
         for read in reads.values { read.cancel() }
         reads.removeAll()
         updateRepositories(nil)
-        environments.updateEnvironment(visible: false)
+        environments.updateEnvironment(repositoryVisible: false)
         activity?.stopActivity()
         activity = nil
     }
@@ -303,6 +331,13 @@ private struct WindowStatus: View {
         let removal = pairing.removalNotice
         let issues = model.issues
         VStack(alignment: .leading, spacing: 4) {
+            messages(pairing, removal: removal, issues: issues)
+            connection
+        }
+    }
+
+    private func messages(_ pairing: PairedMacs, removal: String?, issues: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             if removal == nil, let waiting = model.coordinator?.waitingForGroup, issues == [waiting] {
                 Text(waiting).lineLimit(3).foregroundStyle(.secondary).help(waiting)
             } else if let message = removal ?? issues.first {
@@ -329,7 +364,35 @@ private struct WindowStatus: View {
             }
         }
         .lineLimit(1).controlSize(.small).font(.callout)
-        .frame(maxWidth: .infinity).frame(height: 46)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private var connection: some View {
+        if let coordinator = model.coordinator {
+            Divider()
+            Button(action: model.showSettings) {
+                HStack(spacing: 9) {
+                    Image(systemName: "circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(model.connectionFailure != nil ? Color.orange : model.waitingForCoordinator ? .gray : .green)
+                    VStack(alignment: .leading) {
+                        Text(coordinator.name).fontWeight(.medium)
+                        ViewThatFits(in: .horizontal) {
+                            Text(coordinator.accessReport.map { "Coordinator · " + $0.access.title } ?? "Coordinator")
+                                .fixedSize()
+                            Text(coordinator.accessReport?.access.title ?? "Coordinator")
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "gearshape").foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help("Settings…")
+            .padding(.vertical, 8)
+        }
     }
 }
 
@@ -413,11 +476,12 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         self.model = model
         super.init(nibName: nil, bundle: nil)
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: SidebarViewController(model: model))
-        sidebarItem.minimumThickness = 180
+        sidebarItem.minimumThickness = 196
+        sidebarItem.canCollapseFromWindowResize = true
         sidebarItem.maximumThickness = 320
-        sidebarItem.preferredThicknessFraction = 0.21
+        sidebarItem.preferredThicknessFraction = 0.18
         let detailItem = NSSplitViewItem(viewController: detail)
-        detailItem.minimumThickness = 320
+        detailItem.minimumThickness = 300
         let accessory = NSHostingView(rootView: WindowStatus(model: model))
         accessory.sizingOptions = [.intrinsicContentSize]
         status.view = accessory
@@ -446,7 +510,9 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         let pane = model.selectedPane
         for id in controllers.keys where !model.containsPane(id) { controllers[id] = nil }
         if pane != shownPane {
+            let wasWelcome = shownPane == .some(nil)
             shownPane = pane
+            if pane == nil || wasWelcome { splitViewItems[0].isCollapsed = pane == nil }
             let pair = pane.flatMap { controllers[$0] } ?? (detail: makePaneViewController(), list: makeListItem())
             if let pane { controllers[pane] = pair }
             listItem = pair.list
@@ -459,7 +525,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             saveObservation = WindowObservation { [weak self] in self?.updateSaveItemStyle() }
         }
         let hidden = model.noticePairing.removalNotice == nil && model.issues.isEmpty
-        if status.isHidden != hidden { status.isHidden = hidden }
+        status.isHidden = model.coordinator == nil && hidden
         updateSidebarItems()
         title = model.title
     }
@@ -467,19 +533,40 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     private func makeListItem() -> NSSplitViewItem? {
         guard let controller = makeListViewController() else { return nil }
         let item = NSSplitViewItem(contentListWithViewController: controller)
-        item.minimumThickness = 250
+        item.minimumThickness = 262
         item.maximumThickness = 460
-        item.preferredThicknessFraction = 0.3
+        item.preferredThicknessFraction = 0.26
         return item
     }
 
     private func updateSidebarItems() {
         // When the sidebar is closed the window controls share the list's toolbar section.
         let collapsed = splitViewItems[0].isCollapsed
-        let hideTitle = splitViewItems.count == 3 && collapsed && model.shownPane != .settings(.environments)
+        let hideTitle = splitViewItems.count == 3 && collapsed
         viewIfLoaded?.window?.titleVisibility = hideTitle ? .hidden : .visible
-        showIssue.isHidden = !collapsed || status.isHidden
+        showIssue.isHidden = !collapsed || (model.noticePairing.removalNotice == nil && model.issues.isEmpty)
         showIssue.toolTip = model.noticePairing.removalNotice ?? model.issues.first
+    }
+
+    // Keep the toolbar toggle usable if the user explicitly reveals the sidebar in a compact window.
+    private var compactColumns = false
+    private var restoreSidebar = false
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        guard let sidebar = splitViewItems.first, splitView.bounds.width > 0 else { return }
+        let listWidth = splitViewItems.count == 3 ? splitViewItems[1].minimumThickness : 0
+        let minimum = sidebar.minimumThickness + listWidth + 420 + splitView.dividerThickness * 2
+        let compact = listWidth > 0 && splitView.bounds.width < minimum
+        guard compact != compactColumns else { return }
+        compactColumns = compact
+        if compact {
+            restoreSidebar = !sidebar.isCollapsed
+            sidebar.isCollapsed = true
+        } else if restoreSidebar {
+            restoreSidebar = false
+            if model.selectedPane != nil { sidebar.isCollapsed = false }
+        }
     }
 
     func updateColumns(showList: Bool) {
@@ -499,8 +586,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         splitView.autosaveName = model.autosaveName + (list == nil ? "" : "Columns")
         guard let window = view.window else { return }
         // Keep the visible sidebar when changing layouts, including after a user resize.
-        sidebar.isCollapsed = collapsed
-        if !collapsed, let width, width > 0 {
+        sidebar.isCollapsed = collapsed || compactColumns && list != nil
+        if !sidebar.isCollapsed, let width, width > 0 {
             splitView.layoutSubtreeIfNeeded()
             splitView.setPosition(width, ofDividerAt: 0)
         }
@@ -571,7 +658,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         super.viewDidLoad()
         // The size of a window that opens for the first time, and of a preview's window. A preferred content size
         // would keep the window at that size.
-        view.setFrameSize(NSSize(width: 1060, height: 680))
+        view.setFrameSize(NSSize(width: 1176, height: 736))
         splitView.autosaveName = model.autosaveName
         observePane()
     }

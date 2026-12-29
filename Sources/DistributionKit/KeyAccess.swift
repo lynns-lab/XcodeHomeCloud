@@ -150,7 +150,7 @@ package struct DistributionAccess: Codable, Sendable, Identifiable {
                 }
                 if let first = partial.first {
                     guard partial.allSatisfy({ $0.grant.sameJob(as: first.grant) }) else {
-                        throw HostSettingsError("Several TestFlight jobs have partial access. Use Custom Permission in Coordinator Keychain to complete the intended signing and upload pair.")
+                        throw HostSettingsError("Several TestFlight jobs have partial access. Use Custom Permission in Release Keys to complete the intended signing and upload pair.")
                     }
                     upload = first.grant
                 }
@@ -423,7 +423,7 @@ extension ReleaseKeychain {
             for grant in entry.key.permissions where grant.repository == repository && grant.operation == .privateRun {
                 guard let name = grant.alias, let bytes = entry.privateKey, let value = String(data: bytes, encoding: .utf8),
                       result.secrets[name] == nil, result.variables[name] == nil else {
-                    throw HostSettingsError("Check for missing or duplicate shared secrets in Coordinator Keychain.")
+                    throw HostSettingsError("Check for missing or duplicate shared secrets in Release Keys.")
                 }
                 result.secrets[name] = value
             }

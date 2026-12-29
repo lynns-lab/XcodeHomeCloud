@@ -65,7 +65,7 @@ extension HostSettingsModel {
             guard management.coordinator == nil, client.map({ id in
                 hostState != .stopping && management.client(id).map(management.isAdmin) == true
             }) ?? true else {
-                throw HostSettingsError("Ask an Admin to change this Mac’s access in Environments → Macs and Access.")
+                throw HostSettingsError("Ask an Admin to change this Mac’s access in Macs & Access.")
             }
         }
         return try await AuditOperation.$current.withValue(.init(requester: client)) {

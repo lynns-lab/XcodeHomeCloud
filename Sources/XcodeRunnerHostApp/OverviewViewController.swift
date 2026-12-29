@@ -1,10 +1,11 @@
 import AppKit
 import ParameterStoreKit
 import SwiftUI
+import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// General and the repository panes: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
+/// GitHub sign-in and repository settings.
 @MainActor
 final class OverviewViewController: NSHostingController<OverviewView>, SavingPaneViewController {
     let saving: any PaneSaving
@@ -26,16 +27,16 @@ struct OverviewView: View {
     @State private var loginToDisconnect: String?
 
     var body: some View {
-        if model.pane == .general {
-            general
+        if model.pane == .github {
+            githubSettings
         } else if model.waitingForSettings {
-            Color.clear
+            ProgressView("Loading repositories…")
         } else if let github = model.github {
+            let messages = window.paneMessages
             repositories(github)
-                .disabled(!model.coordinator.canAdminister)
-                .alert(model.repositoryMessages.first ?? "", isPresented: $model.showingIssue) {
+                .alert(messages.first ?? "", isPresented: $model.showingIssue) {
                     if model.needsPublicVM {
-                        Button("All Runners") { window.pane = .settings(.runners) }
+                        Button("Runners") { window.pane = .settings(.runners) }
                     }
                     if model.showsRetryRegistration {
                         Button("Retry Registration") { model.retryRegistration() }
@@ -43,7 +44,7 @@ struct OverviewView: View {
                     }
                     Button("OK", role: .cancel) {}
                 } message: {
-                    Text(model.repositoryMessages.dropFirst().joined(separator: "\n\n"))
+                    Text(messages.dropFirst().joined(separator: "\n\n"))
                 }
         }
     }
@@ -58,79 +59,44 @@ struct OverviewView: View {
                 ContentUnavailableView {
                     Label("GitHub Not Connected", systemImage: "person.crop.circle.badge.exclamationmark")
                 } actions: {
-                    Button("Connect GitHub in General…") { window.pane = .settings(.general) }
+                    if model.coordinator.canAdminister {
+                        Button("Connect GitHub…") { window.pane = .settings(.github) }
+                    } else {
+                        Text("Ask an Admin to connect GitHub.")
+                    }
                 }
             }
         } else {
-            RepositoryList(model: model, github: github, window: window)
+            if let environments = window.panes?.environments {
+                RepositoryDetail(model: model, environments: environments, window: window)
+            }
         }
     }
 
-    private var general: some View {
+    private var githubSettings: some View {
         Form {
             if let github = model.github, github.accountLogin != nil || github.isConnecting
                 || (github.hasRestored && github.coordinatorName == nil) || !model.accountErrors.isEmpty {
                 account(github)
             }
-            if let service = window.service {
-                HostClientsSection(management: service.management)
+            if let github = model.github, github.accountLogin != nil, github.coordinatorName == nil {
+                Section("GitHub App") {
+                    Button("Add Repositories on GitHub…") { model.coordinator.addRepositories() }
+                    Button("Manage Repositories") { window.pane = .settings(.repositories(window.repositoryScope)) }
+                }
+                Section("Runner Registration") {
+                    ForEach([RepositoryScope.privateRunners, .publicRunners], id: \.self) { scope in
+                        LabeledContent(scope.title) {
+                            Text(github.selectionSummary(in: scope))
+                            Button("Manage") { window.pane = .settings(.repositories(scope)) }
+                        }
+                    }
+                }
+            } else if let manager = model.github?.coordinatorName {
+                Text("Managed by \(manager)").foregroundStyle(.secondary)
             }
-            thisMac
         }
         .formStyle(.grouped)
-    }
-
-    private var thisMac: some View {
-        let pairing = window.pairing
-        let service = window.service
-        return Section {
-            if let service {
-                MacRoleRows(service: service)
-            }
-            if let login = window.login {
-                if let setup = login.setup { ThisMacSetupRow(setup: setup, window: window) }
-                ClientLoginToggle(login: login)
-            }
-            if case .remote(let hosts, let paired) = window.coordinator,
-               let access = hosts.settings(of: paired.id)?.report?.access {
-                LabeledContent("Access", value: access.title)
-            }
-            let grant = pairing.grantedHost
-            let host = pairing.clientHost
-            if let management = service?.management, let coordinator = management.coordinator {
-                LabeledContent("Managed by") {
-                    Text(coordinator.name)
-                    if let mismatch = management.versionMismatches[coordinator.id] {
-                        StatusDetails(title: "Update required", messages: [
-                            "\(mismatch.explanation(of: coordinator.name, for: .thisMac)) Until then, \(coordinator.name) cannot manage this Mac."
-                        ])
-                    }
-                    if let host, host.hostID == grant?.hostID {
-                        if window.coordinator?.pairingID != host.id {
-                            Button("Show Group") { window.showPairedHost() }
-                        }
-                        DisconnectHostMenu(pairing: pairing)
-                    } else if let grant, window.coordinator?.remoteHost?.hostID != grant.hostID {
-                        Button("Show Group") { window.showGroup() }
-                    }
-                }
-            }
-            if let host, host.hostID != grant?.hostID {
-                LabeledContent(host.name) {
-                    if window.coordinator?.pairingID != host.id {
-                        Button("Show Group") { window.showPairedHost() }
-                    } else if service != nil, grant == nil {
-                        Button("Show This Mac Only") { window.showThisMac() }
-                    }
-                    DisconnectHostMenu(pairing: pairing)
-                }
-            }
-        } header: {
-            GeneralSectionHeader(title: "This Mac", messages: [
-                service?.management.pairingMessage(for: .coordinator), service?.management.errorMessage(for: .coordinator),
-                service?.managedMacs.pairingMessage, service?.pauseError, pairing.pairingMessage
-            ].compactMap { $0 })
-        }
     }
 
     /// A managed runner can sign out of an earlier account stored in its Keychain.
@@ -190,60 +156,207 @@ struct OverviewView: View {
     }
 }
 
-private struct RepositoryList: View {
-    let model: OverviewModel
-    let github: GitHubReport
+struct ThisMacSettings: View {
     let window: ClientWindowModel
 
     var body: some View {
-        let rows = model.repositoryRows
         Form {
-            Section {
-                ForEach(rows) { row in
-                    LabeledContent(row.name) {
-                        if let error = row.warning {
-                            Image(systemName: "exclamationmark.triangle")
-                                .foregroundStyle(.orange)
-                                .accessibilityLabel(error)
-                                .help(error)
-                        }
-                        if let status = row.status {
-                            if row.details.isEmpty { Text(status) }
-                            else { StatusDetails(title: status, messages: row.details) }
-                        }
-                        if let selected = row.selected {
-                            Toggle(row.name, isOn: Binding(
-                                get: { selected },
-                                set: { if $0 { model.selection.insert(row.id) } else { model.selection.remove(row.id) } }
-                            ))
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                            .disabled(model.connection != nil || model.isSavingRepositories || github.isSavingSelection || github.accountLogin == nil)
-                        }
-                    }
+            if let notice = window.pairing.removalNotice {
+                Section("Check Disconnection") {
+                    Text(notice).textSelection(.enabled)
+                    Button("Dismiss") { window.pairing.dismissRemovalNotice() }
                 }
-            } footer: {
-                if model.scope == .other, rows.contains(where: { $0.selected != nil }) {
-                    Text("Selecting a repository here shows its runs in Runs, but its jobs won’t run on your Macs.")
-                }
-                if github.accountLogin == nil {
-                    Button("Connect GitHub in General…") { window.pane = .settings(.general) }
-                } else if model.showsRetryRegistration && model.repositoryMessages.isEmpty {
-                    Button("Retry Registration") { model.retryRegistration() }
-                        .disabled(!model.canRetryRegistration)
-                }
+            }
+            thisMac
+            if let service = window.service, window.showingPairedHost {
+                HostClientsSection(management: service.management)
             }
         }
         .formStyle(.grouped)
-        .overlay {
-            if rows.isEmpty {
-                if !model.query.isEmpty || !model.selectedOwner.isEmpty {
-                    ContentUnavailableView("No Matching Repositories", systemImage: "magnifyingglass")
-                } else if !github.isLoadingRepositories && !model.coordinator.isWaitingForGitHub && model.repositoryMessages.isEmpty {
-                    ContentUnavailableView("No Repositories", systemImage: "folder")
+        .frame(minWidth: 440, idealWidth: 540, minHeight: 300, idealHeight: 440)
+    }
+
+    private var thisMac: some View {
+        let pairing = window.pairing
+        let service = window.service
+        return Section {
+            if let service {
+                MacRoleRows(service: service)
+            }
+            if let login = window.login {
+                if let setup = login.setup { ThisMacSetupRow(setup: setup, window: window) }
+                ClientLoginToggle(login: login)
+            }
+            if case .remote(let hosts, let paired) = window.coordinator,
+               let access = hosts.settings(of: paired.id)?.report?.access {
+                LabeledContent("Access", value: access.title)
+            }
+            let grant = pairing.grantedHost
+            let host = pairing.clientHost
+            if let management = service?.management, let coordinator = management.coordinator {
+                LabeledContent("Managed by") {
+                    Text(coordinator.name)
+                    if let mismatch = management.versionMismatches[coordinator.id] {
+                        StatusDetails(title: "Update required", messages: [
+                            "\(mismatch.explanation(of: coordinator.name, for: .thisMac)) Until then, \(coordinator.name) cannot manage this Mac."
+                        ])
+                    }
+                    if let host, host.hostID == grant?.hostID {
+                        if window.coordinator?.pairingID != host.id {
+                            Button("Show Group") {
+                                window.showPairedHost()
+                                window.showDashboard()
+                            }
+                        }
+                        DisconnectHostMenu(pairing: pairing)
+                    } else if let grant, window.coordinator?.remoteHost?.hostID != grant.hostID {
+                        Button("Show Group") {
+                            window.showGroup()
+                            window.showDashboard()
+                        }
+                    }
                 }
             }
+            if let host, host.hostID != grant?.hostID {
+                LabeledContent(host.name) {
+                    if window.coordinator?.pairingID != host.id {
+                        Button("Show Group") {
+                            window.showPairedHost()
+                            window.showDashboard()
+                        }
+                    } else if service != nil, grant == nil {
+                        Button("Show This Mac Only") {
+                            window.showThisMac()
+                            window.showDashboard()
+                        }
+                    }
+                    DisconnectHostMenu(pairing: pairing)
+                }
+            }
+        } header: {
+            GeneralSectionHeader(title: "This Mac", messages: [
+                service?.management.pairingMessage(for: .coordinator), service?.management.errorMessage(for: .coordinator),
+                service?.managedMacs.pairingMessage, service?.pauseError, pairing.pairingMessage
+            ].compactMap { $0 })
         }
+    }
+
+}
+
+struct RepositoryList: View {
+    let model: OverviewModel
+    let panes: WindowPanes
+    let window: ClientWindowModel
+
+    var body: some View {
+        let environments = panes.environments
+        let rows = model.repositoryRows
+        VStack(spacing: 0) {
+            Picker("Visibility", selection: Binding(get: { model.scope ?? .privateRunners }, set: {
+                window.pane = .settings(.repositories($0))
+            })) {
+                ForEach(panes.repositoryScopes, id: \.self) { scope in
+                    Text(scope == .privateRunners ? "Private" : scope == .publicRunners ? "Public" : "Other").tag(scope)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().padding(12)
+            List(rows, selection: Binding(get: { environments.selectedRepositoryID }, set: { id in
+                if let id { environments.selectedRepositoryID = id }
+            })) { row in
+                HStack {
+                    Label(row.name, systemImage: model.scope == .privateRunners ? "lock" : model.scope == .publicRunners ? "globe" : "folder")
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if let warning = row.warning ?? row.error ?? row.guidance {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                            .accessibilityLabel(warning).help(warning)
+                    }
+                    if row.selected == true, row.guidance == nil {
+                        Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityLabel("Selected")
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+            .listStyle(.inset)
+            .overlay {
+                if rows.isEmpty {
+                    if model.waitingForSettings || model.github?.isLoadingRepositories == true {
+                        ProgressView()
+                    } else {
+                        ContentUnavailableView(model.query.isEmpty && model.selectedOwner.isEmpty ? "No Repositories" : "No Matching Repositories",
+                                               systemImage: "folder")
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Text("\(model.selection.count) selected").foregroundStyle(.secondary)
+                Spacer()
+                if model.showsRetryRegistration {
+                    Button("Retry Registration") { model.retryRegistration() }.disabled(!model.canRetryRegistration)
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
+private struct RepositoryDetail: View {
+    let model: OverviewModel
+    let environments: OverviewModel
+    let window: ClientWindowModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let row = model.repositoryRows.first(where: { $0.id == environments.selectedRepositoryID }) {
+                RepositoryHeader(model: model, row: row)
+                if let environment = environments.selectedRepositoryEnvironment,
+                   model.scope == RepositoryScope(environment.repository) {
+                    RepositoryEnvironmentView(model: environments, environment: environment, window: window)
+                        .id(ObjectIdentifier(environment))
+                } else if model.scope == .other {
+                    ContentUnavailableView("Run History Only", systemImage: "clock",
+                        description: Text("Selected repositories appear in Runs. Their jobs won’t run on your Macs."))
+                } else if model.waitingForSettings {
+                    ProgressView()
+                } else {
+                    ContentUnavailableView("Repository Settings", systemImage: "folder",
+                        description: Text(model.coordinator.canAdminister
+                            ? row.guidance ?? "Select the repository and save to configure its environment."
+                            : "Ask an Admin to enable this repository."))
+                }
+            } else {
+                ContentUnavailableView("Select a Repository", systemImage: "folder")
+            }
+        }
+        .disabled(model.connection != nil)
+    }
+}
+
+private struct RepositoryHeader: View {
+    let model: OverviewModel
+    let row: OverviewModel.RepositoryRow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(row.name, systemImage: model.scope == .privateRunners ? "lock" : "folder")
+                    .font(.title2.bold()).lineLimit(1).truncationMode(.middle).help(row.name)
+                Spacer()
+                if row.selected != nil, model.coordinator.canAdminister {
+                    Toggle("Selected", isOn: Binding(get: { model.selection.contains(row.id) }, set: { enabled in
+                        if enabled { model.selection.insert(row.id) } else { model.selection.remove(row.id) }
+                    }))
+                    .toggleStyle(.switch)
+                    .disabled(model.isSavingRepositories || model.github?.isSavingSelection == true || model.github?.accountLogin == nil)
+                }
+            }
+            if let status = row.status {
+                if row.details.isEmpty { Text(status).foregroundStyle(.secondary) }
+                else { StatusDetails(title: status, messages: row.details) }
+            }
+        }
+        .padding()
     }
 }
 
@@ -260,73 +373,104 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
     required init?(coder: NSCoder) { nil }
 }
 
-struct EnvironmentsList: View {
+struct AccessView: View {
     let model: OverviewModel
-    private typealias Selection = OverviewModel.EnvironmentSelection
 
-    @ViewBuilder private func repositorySection(isPrivate: Bool) -> some View {
-        let items = model.environmentRepositories.filter { $0.allowsNativeRunner == isPrivate }
-        if !items.isEmpty {
-            Section(isPrivate ? "Private Repositories" : "Public Repositories") {
-                ForEach(items) { repo in
-                    Label(repo.fullName, systemImage: isPrivate ? "lock" : "globe").tag(Selection.repository(repo.id))
+    var body: some View {
+        Form {
+            if let management = model.coordinator.localSettings?.management {
+                HostClientsSection(management: management)
+            }
+            if let report = model.coordinator.accessReport, model.coordinator.managedBy == nil {
+                Section("Access") {
+                    LabeledContent("This Mac", value: report.access.title)
+                    ForEach(report.macs.filter { $0.id != model.coordinator.submitterID }) { mac in
+                        Picker(selection: Binding(get: { mac.access }, set: { value in
+                            model.setAccess(value, for: mac.id)
+                        })) {
+                            ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
+                        } label: {
+                            Text(mac.name)
+                            Text(String(mac.id.uuidString.prefix(8)))
+                        }
+                        .disabled(model.changingAccess || model.connection != nil)
+                    }
+                }
+                Section("Access Levels") {
+                    LabeledContent("Developer", value: "Submit builds and tests and review run history.")
+                    LabeledContent("Admin", value: "Also manage runners, release keys and paired Macs.")
+                    Text("TestFlight requires separate approval for the Mac and GitHub account.").foregroundStyle(.secondary)
                 }
             }
         }
+        .formStyle(.grouped)
+        .alert("Couldn’t Change Access", isPresented: Binding(
+            get: { model.accessError != nil }, set: { if !$0 { model.accessError = nil } }
+        ), presenting: model.accessError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { Text($0) }
     }
+}
+
+struct ReleaseKeysList: View {
+    let model: OverviewModel
 
     var body: some View {
         @Bindable var model = model
-        List(selection: $model.selectedEnvironment) {
-            repositorySection(isPrivate: true)
-            repositorySection(isPrivate: false)
-            if model.github?.coordinatorName == nil {
-                Section("Coordinator Keychain") {
-                    if let report = model.coordinator.accessReport {
-                        DisclosureGroup("Macs and Access") {
-                            LabeledContent("This Mac", value: report.access.title)
-                            ForEach(report.macs.filter { $0.id != model.coordinator.submitterID }) { mac in
-                                Picker(selection: Binding(get: { mac.access }, set: { value in
-                                    model.keychain.setAccess(value, for: mac.id, using: model.coordinator)
-                                })) {
-                                    ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
-                                } label: {
-                                    Text(mac.name)
-                                    Text(String(mac.id.uuidString.prefix(8)))
-                                }
-                                .disabled(model.keychain.saving || model.connection != nil)
-                            }
-                        }
-                    }
-                    if model.coordinator.localSettings != nil || model.keychain.sync != nil {
-                        Button("iCloud Keychain…", systemImage: "icloud") { model.keychain.showingCloud = true }
-                            .disabled(model.connection != nil || model.keychain.saving)
-                    }
-                    if let problems = model.keychain.sync?.problems, !problems.isEmpty {
-                        ErrorText("Some signing identities need attention. Open iCloud Keychain for details.")
-                    }
-                    if let warning = model.keychain.warning { ErrorText(warning) }
-                    ForEach(["Shared Secrets", "Signing Identities", "Apple Services"], id: \.self) { group in
-                        DisclosureGroup(group) {
-                            ForEach(model.keychain.keys.filter { $0.group == group }) { key in
-                                Label(key.name, systemImage: key.symbol).tag(Selection.releaseKey(key.id))
-                            }
-                        }
-                    }
-                    Button("Add Key…", systemImage: "plus") { model.keychain.editor = ReleaseKeyEditorDraft() }
-                        .disabled(model.connection != nil || !model.keychain.canEdit)
-                    if let error = model.keychain.issue {
-                        ErrorText(error)
-                        Button("Refresh") { model.keychain.update(model.coordinator, visible: true, refresh: true) }
+        let keychain = model.keychain
+        List(selection: $model.selectedKeyID) {
+            ForEach(["Signing Identities", "Apple Services", "Shared Secrets"], id: \.self) { group in
+                Section(group) {
+                    ForEach(keychain.keys.filter { $0.group == group }) { key in
+                        Label(key.name, systemImage: key.symbol).tag(key.id)
                     }
                 }
             }
-            Section("Shared · xcodebuild") {
-                Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
-                Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
+            if model.coordinator.localSettings != nil || keychain.sync != nil {
+                Button("iCloud Keychain…", systemImage: "icloud") { keychain.showingCloud = true }
+                    .disabled(model.connection != nil || keychain.saving)
+            }
+            if keychain.sync?.problems.isEmpty == false {
+                ErrorText("Some signing identities need attention. Open iCloud Keychain for details.")
+            }
+            if let warning = keychain.warning { ErrorText(warning) }
+            if let error = keychain.issue {
+                ErrorText(error)
+                Button("Refresh") { keychain.update(model.coordinator, visible: true, refresh: true) }
             }
         }
         .listStyle(.inset)
+        .safeAreaBar(edge: .bottom) {
+            Button("Add Key…", systemImage: "plus") { keychain.editor = ReleaseKeyEditorDraft() }
+                .disabled(model.connection != nil || !keychain.canEdit)
+                .padding()
+        }
+    }
+}
+
+struct ReleaseKeysView: View {
+    let model: OverviewModel
+
+    var body: some View {
+        @Bindable var keychain = model.keychain
+        Group {
+            if let name = model.coordinator.managedBy {
+                ContentUnavailableView("Managed by \(name)", systemImage: "desktopcomputer")
+            } else if let key = model.selectedKey {
+                ReleaseKeyView(model: model, key: key).id(key.id)
+            } else {
+                ContentUnavailableView("Select a Release Key", systemImage: "key",
+                    description: Text("Choose a key to review its permissions and repositories."))
+            }
+        }
+        .disabled(model.connection != nil)
+        .sheet(isPresented: $keychain.showingCloud) { ReleaseCloudView(model: model) }
+        .sheet(item: $keychain.editor) { draft in ReleaseKeyEditor(model: model, draft: draft) }
+        .alert("Couldn’t Update Release Key", isPresented: Binding(
+            get: { keychain.changeError != nil }, set: { if !$0 { keychain.changeError = nil } }
+        ), presenting: keychain.changeError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { Text($0) }
     }
 }
 
@@ -334,50 +478,22 @@ struct EnvironmentsView: View {
     @Bindable var model: OverviewModel
 
     var body: some View {
-        @Bindable var keychain = model.keychain
-        Group {
-            if let coordinator = model.github?.coordinatorName {
-                ContentUnavailableView("Managed by \(coordinator)", systemImage: "desktopcomputer")
-            } else if case .releaseKey(let id) = model.selectedEnvironment {
-                if let key = model.keychain.keys.first(where: { $0.id == id }) {
-                    ReleaseKeyView(model: model, key: key).id(key.id)
-                } else {
-                    ContentUnavailableView("Key Unavailable", systemImage: "key")
+        VStack(spacing: 0) {
+            if let name = model.coordinator.managedBy {
+                ContentUnavailableView("Managed by \(name)", systemImage: "desktopcomputer")
+            } else if model.jobOptions != nil {
+                Picker("Shared xcodebuild settings", selection: $model.sharedKind) {
+                    Text("Build Settings").tag(HostJobOptions.Kind.buildSettings)
+                    Text("Environment Variables").tag(HostJobOptions.Kind.environment)
                 }
-            } else if let environment = model.selectedRepositoryEnvironment {
-                RepositoryEnvironmentView(model: model, environment: environment)
-                    .id(ObjectIdentifier(environment))
-            } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
-                JobOptionsSection(model: model, kind: kind).id(kind)
+                .pickerStyle(.segmented).labelsHidden().padding()
+                JobOptionsSection(model: model, kind: model.sharedKind).id(model.sharedKind)
             } else if !model.waitingForSettings && model.connection == nil {
-                if case .shared = model.selectedEnvironment {
-                    ContentUnavailableView("Shared Settings Unavailable", systemImage: "key")
-                } else if model.selectedEnvironment == nil {
-                    ContentUnavailableView("Select a Repository", systemImage: "shippingbox",
-                        description: Text("Choose a repository to set up app distribution, secrets and variables."))
-                }
-            }
+                ContentUnavailableView("Shared Settings Unavailable", systemImage: "hammer")
+            } else { ProgressView() }
         }
         .disabled(model.connection != nil)
-        .sheet(isPresented: $keychain.showingCloud) {
-            ReleaseCloudView(model: model)
-        }
-        .sheet(item: $keychain.editor) { draft in
-            ReleaseKeyEditor(model: model, draft: draft)
-        }
-        .alert("Couldn’t Update Release Key", isPresented: Binding(
-            get: { keychain.changeError != nil },
-            set: { if !$0 { keychain.changeError = nil } }
-        ), presenting: keychain.changeError) { _ in
-            Button("OK", role: .cancel) {}
-        } message: { error in
-            Text(error)
-        }
-        .alert(model.environmentMessages.first ?? "", isPresented: $model.showingIssue) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(model.environmentMessages.dropFirst().joined(separator: "\n\n"))
-        }
+        .alert(model.jobOptionsError ?? "", isPresented: $model.showingIssue) { Button("OK", role: .cancel) {} }
     }
 }
 
@@ -459,7 +575,7 @@ private struct JobOptionsSection: View {
                 .width(min: 48, ideal: 68)
             TableColumn("") { entry in
                 let option = entry.wrappedValue
-                EnvironmentRowActions(editLabel: "Edit…", confirmation: "Delete \(option.name) from \(model.environmentTitle)?") {
+                EnvironmentRowActions(editLabel: "Edit…", confirmation: "Delete \(option.name) from \(kind == .buildSettings ? "Build Settings" : "Environment Variables")?") {
                     model.editingOption = option
                 } remove: {
                     rows.wrappedValue.removeAll { $0.id == option.id }
@@ -470,7 +586,7 @@ private struct JobOptionsSection: View {
         .disabled(model.isSavingJobOptions || !model.coordinator.canAdminister)
         .overlay {
             if rows.wrappedValue.isEmpty {
-                ContentUnavailableView("No \(model.environmentTitle)", systemImage: kind == .buildSettings ? "hammer" : "terminal")
+                ContentUnavailableView("No \(kind == .buildSettings ? "Build Settings" : "Environment Variables")", systemImage: kind == .buildSettings ? "hammer" : "terminal")
             }
         }
         .safeAreaBar(edge: .bottom, alignment: .leading) {

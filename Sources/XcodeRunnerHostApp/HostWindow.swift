@@ -6,9 +6,10 @@ import XcodeRunnerHostProtocol
 
 /// A settings pane in either window.
 enum HostPane: Hashable {
-    /// GitHub, clients, and this Mac’s roles and pairings.
-    case general
-    case environments
+    case github
+    case access
+    case releaseKeys
+    case buildSettings
     case runners
     case repositories(RepositoryScope)
     /// The displayed coordinator’s runner services and execution settings, listed under Runners.
@@ -18,23 +19,32 @@ enum HostPane: Hashable {
 
     @MainActor func title(in coordinator: CoordinatorSource) -> String {
         switch self {
-        case .general: "General"
-        case .environments: "Environments"
-        case .runners: "All Runners"
+        case .github: "GitHub"
+        case .access: "Macs & Access"
+        case .releaseKeys: "Release Keys"
+        case .buildSettings: "Build Settings"
+        case .runners: "Runners"
         case .repositories(let scope): scope.title
         case .mac: coordinator.name
         case .managedMac(let id): coordinator.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Runner"
         }
     }
 
+    var requiresAdmin: Bool {
+        switch self {
+        case .github, .access, .releaseKeys, .buildSettings: true
+        default: false
+        }
+    }
+
     var icon: SidebarRow.Icon {
         switch self {
-        case .general: .symbol("gear")
-        case .environments: .symbol("key")
+        case .github: .template("github-mark")
+        case .access: .symbol("person.2")
+        case .releaseKeys: .symbol("key")
+        case .buildSettings: .symbol("hammer")
         case .runners: .symbol("server.rack")
-        case .repositories(.privateRunners): .symbol("lock")
-        case .repositories(.publicRunners): .symbol("globe")
-        case .repositories(.other): .symbol("folder")
+        case .repositories: .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
         }
     }
@@ -45,7 +55,22 @@ enum HostPane: Hashable {
 
 extension CoordinatorSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
-    var managedBy: String? { localSettings?.management.coordinator?.name }
+    // A managed Mac accepts builds from directly paired clients. Its own submissions use the group.
+    var acceptsSubmissions: Bool { localSettings?.management.coordinator == nil }
+
+    var managedBy: String? {
+        switch self {
+        case .local(let settings): settings.management.coordinator?.name
+        case .remote: github?.coordinatorName
+        }
+    }
+
+    var administrationPanes: [HostPane] {
+        guard managedBy != nil else { return [.buildSettings, .releaseKeys, .access, .github] }
+        // A managed Mac keeps its local client list and can disconnect an earlier GitHub account.
+        return localSettings == nil ? [.github] : [.access, .github]
+    }
+
     var waitingForGroup: String? {
         guard let management = localSettings?.management, let coordinator = management.coordinator,
               management.grantedHost == nil else { return nil }
@@ -225,9 +250,9 @@ extension CoordinatorSource {
 }
 
 #if DEBUG
-#Preview("New Mac") { HostPreview.hostWindow(pane: .general, isSignedIn: false) }
-#Preview("General") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .managing)
+#Preview("New Mac") { HostPreview.hostWindow(pane: .github, isSignedIn: false) }
+#Preview("Runners") {
+    HostPreview.hostWindow(pane: .runners, isSignedIn: true, pairing: .managing)
 }
 #Preview("Mac") { HostPreview.hostWindow(pane: .mac, isSignedIn: true) }
 #Preview("Mac With Removed Xcode") {
@@ -236,23 +261,23 @@ extension CoordinatorSource {
 #Preview("Paused Mac") {
     HostPreview.hostWindow(pane: .mac, isSignedIn: true, isPaused: true)
 }
-#Preview("Paused General") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, isPaused: true)
+#Preview("Repositories") {
+    HostPreview.hostWindow(pane: .repositories(.privateRunners), isSignedIn: true)
 }
 #Preview("Waiting to Pair") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .waitingToPair)
+    HostPreview.hostWindow(pane: .access, isSignedIn: true, pairing: .waitingToPair)
 }
 #Preview("Pairing Request") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .asked(by: "Mac mini"))
+    HostPreview.hostWindow(pane: .access, isSignedIn: true, pairing: .asked(by: "Mac mini"))
 }
 #Preview("Managed by Another Mac") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .managed(by: "Mac mini"))
+    HostPreview.hostWindow(pane: .access, isSignedIn: true, pairing: .managed(by: "Mac mini"))
 }
 #Preview("Shown on Paired Macs") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .shown(on: ["MacBook Pro", "Mac Studio"]))
+    HostPreview.hostWindow(pane: .access, isSignedIn: true, pairing: .shown(on: ["MacBook Pro", "Mac Studio"]))
 }
 #Preview("Client Pairing Request") {
-    HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .askedToShow(by: "MacBook Pro"))
+    HostPreview.hostWindow(pane: .access, isSignedIn: true, pairing: .askedToShow(by: "MacBook Pro"))
 }
 #Preview("Managed Runner") {
     HostPreview.hostWindow(

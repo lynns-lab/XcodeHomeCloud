@@ -355,7 +355,7 @@ extension HostPairingTests {
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
         #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
-        #expect(serviceWindow(host).sidebarGroups.last?.rows.last?.status?.warning == slots.reason)
+        #expect(serviceWindow(host).runnerRows.first?.status?.warning == slots.reason)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {

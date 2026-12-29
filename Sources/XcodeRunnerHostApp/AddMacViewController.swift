@@ -205,9 +205,9 @@ struct AddMacView: View {
         } footer: {
             switch model.role {
             case .coordinator:
-                Text("On the runner, open General in XcodeHomeRunner and turn off Coordinator under This Mac. The runner will appear here.")
+                Text("On the runner, open Settings in XcodeHomeRunner and turn off Coordinator. The runner will appear here.")
             case .client:
-                Text("On the coordinator, open General → Paired Macs in XcodeHomeRunner and choose Allow Pairing…")
+                Text("On the coordinator, open Macs & Access in XcodeHomeRunner and choose Allow Pairing…")
             }
         }
     }
@@ -241,6 +241,8 @@ struct AddMacView: View {
 struct ThisMacSetupRow: View {
     let setup: ThisMacSetup
     var window: ClientWindowModel? = nil
+    var asCoordinator = false
+    var standalone = false
     @State private var isConfirming = false
 
     var body: some View {
@@ -267,16 +269,27 @@ struct ThisMacSetupRow: View {
                     if case .failed(let message) = setup.phase {
                         StatusDetails(title: "Setup failed", messages: [message])
                     }
-                    Button("Set Up as a Runner…") { isConfirming = true }
+                    Button(asCoordinator ? "Set Up as a Coordinator…" : "Set Up as a Runner…") { isConfirming = true }
                         .accessibilityIdentifier("set-up-this-mac")
+                }
+            case .coordinator:
+                Label("Coordinator installed", systemImage: "checkmark.circle.fill")
+                if asCoordinator {
+                    Text("Open XcodeHomeRunner from the menu bar on this Mac to connect GitHub and allow pairing.")
+                } else {
+                    Button("Wait for a Coordinator") { setup.start() }
                 }
             case .installing:
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text("Setting up this Mac as a runner…").foregroundStyle(.secondary)
+                    Text("Setting up XcodeHomeRunner…").foregroundStyle(.secondary)
                 }
             case .waiting:
-                if let window {
+                if asCoordinator {
+                    Button("Stop Waiting and Use as Coordinator") { setup.start(asCoordinator: true) }
+                } else if standalone || (window != nil && window?.coordinator == nil) {
+                    Text("On the coordinator, open Runners and choose Add Runner. Confirm the connection in this Mac’s menu bar app.")
+                } else if let window {
                     LabeledContent("Waiting for a coordinator") {
                         Button("Add Runner…", action: window.addRunner)
                             .disabled(window.coordinator?.canAddManagedMac != true || window.coordinator?.connection != nil)
@@ -286,7 +299,9 @@ struct ThisMacSetupRow: View {
                 }
             case .ended:
                 LabeledContent("No longer waiting for a coordinator") {
-                    Button("Wait Again") { setup.start() }
+                    Button(asCoordinator ? "Use as Coordinator" : "Wait Again") {
+                        setup.start(asCoordinator: asCoordinator)
+                    }
                 }
             case .managed:
                 Text("This Mac is paired with a coordinator.").foregroundStyle(.secondary)
@@ -308,10 +323,12 @@ struct ThisMacSetupRow: View {
         }
         .onAppear { setup.sectionAppeared() }
         .onDisappear { setup.sectionDisappeared() }
-        .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
-            Button("Set Up") { setup.start() }
+        .confirmationDialog(asCoordinator ? "Set up \(HostPane.macName) as a coordinator?" : "Set up \(HostPane.macName) as a runner?",
+                            isPresented: $isConfirming) {
+            Button("Set Up") { setup.start(asCoordinator: asCoordinator) }
         } message: {
-            let service = "Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in. After pairing, the coordinator can run jobs on this Mac."
+            let service = "Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in."
+                + (asCoordinator ? " This Mac will manage the group." : " After pairing, the coordinator can run jobs on this Mac.")
             if setup.canChooseDisk, let disk = setup.selectedDisk {
                 Text("\(service)\n\nSetup uses \(disk.directory.path). If needed, it enables ownership for the entire volume and prevents other accounts from replacing folders at its root. macOS may ask for administrator access.")
             } else {

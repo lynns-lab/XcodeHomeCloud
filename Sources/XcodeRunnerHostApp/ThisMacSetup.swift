@@ -12,6 +12,7 @@ final class ThisMacSetup {
         /// The sheet offers to install the service.
         case offered
         case installing
+        case coordinator
         /// The sheet lists this Mac while it waits for a coordinator.
         case waiting
         /// The wait ended before a coordinator paired with this Mac.
@@ -62,7 +63,7 @@ final class ThisMacSetup {
         phase = .offered
     }
 
-    /// General and Add Runner share the paired Mac's setup and pairing state.
+    /// Settings and Add Runner share the paired Mac's setup and pairing state.
     static func forClient() -> ThisMacSetup? {
         guard !HostControl.runsHost, installer != nil else { return nil }
         return ThisMacSetup()
@@ -74,12 +75,14 @@ final class ThisMacSetup {
         return script.flatMap { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil }
     }
 
-    /// Installs the service and has it wait for a coordinator.
-    func start() {
+    /// A fresh service already acts as a coordinator. Only a runner needs to request management.
+    func start(asCoordinator: Bool = false) {
         switch phase {
-        case .installing, .waiting, .managed: return
-        case .offered, .failed, .ended: break
+        case .installing, .managed: return
+        case .coordinator where asCoordinator, .waiting where !asCoordinator: return
+        case .offered, .failed, .ended, .coordinator, .waiting: break
         }
+        let stopWaiting = phase == .waiting && asCoordinator
         phase = .installing
         updates.stop()
         Task {
@@ -90,16 +93,23 @@ final class ThisMacSetup {
                     didInstall?()
                 }
                 isInstalled = true
-                try await waitForCoordinator()
-                phase = .waiting
-                watchPairing()
+                // A reinstall can restore management from the Keychain.
+                var report = try await readService()
+                if stopWaiting, report.window?.role == .coordinator {
+                    report = try await pairing(.cancel)
+                }
+                if !asCoordinator, report.coordinator == nil, report.window?.role != .coordinator {
+                    report = try await pairing(.allow(.coordinator))
+                }
+                apply(report, asCoordinator: asCoordinator)
+                if phase == .waiting || visibleSections > 0 { watchPairing() }
             } catch {
                 phase = .failed(error.localizedDescription)
             }
         }
     }
 
-    /// The sheet can open over General. Closing it must not stop updates to the section underneath.
+    /// The sheet can open over Settings. Closing it must not stop updates to the section underneath.
     func sectionAppeared() {
         visibleSections += 1
         if isInstalled, phase != .installing { watchPairing() }
@@ -124,23 +134,26 @@ final class ThisMacSetup {
 
     private func refresh() async {
         guard let report = try? await pairing(.read), !Task.isCancelled else { return }
+        apply(report, asCoordinator: phase == .coordinator)
+        stopIfHidden()
+    }
+
+    private func apply(_ report: HostPairingReport, asCoordinator: Bool) {
         xcodeStorageWarning = XcodeStorageAccess.warning(volume: report.xcodeStorageAccessDeniedOnVolume,
                                                           error: report.xcodeStoragePreparationError)
         let current: Phase
         if report.coordinator != nil { current = .managed }
         else if report.window?.role == .coordinator { current = .waiting }
-        else { current = .ended }
+        else { current = asCoordinator ? .coordinator : .ended }
         if phase != current { phase = current }
-        stopIfHidden()
     }
 
-    /// Has the service wait for a coordinator. The service that launchd just started takes a moment to answer.
-    private func waitForCoordinator() async throws {
+    /// The service that launchd just started takes a moment to answer.
+    private func readService() async throws -> HostPairingReport {
         let deadline = ContinuousClock.now + .seconds(30)
         while true {
             do {
-                _ = try await pairing(.allow(.coordinator))
-                return
+                return try await pairing(.read)
             } catch {
                 guard ContinuousClock.now < deadline else { throw error }
                 try await Task.sleep(for: .seconds(1))

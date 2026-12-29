@@ -109,7 +109,7 @@ The service stages obsolete compiler cache generations under `.obsolete-generati
 
 ## Diagnose a queued GitHub job
 
-Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The coordinator uses **Actions: read** for run history and job durations.
+Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The coordinator uses **Actions: read** for run history and job durations.
 
 If the macOS limit is above zero and Xcode can’t read job storage, the Mac’s status shows the volume name and `host status` reports it in `xcodeStorageAccessDeniedOnVolume`. The runner retries automatically. While it cannot prepare a readable job folder, it skips macOS jobs from GitHub and direct macOS tests but still accepts direct builds. Check that the disk is connected and has free space.
 

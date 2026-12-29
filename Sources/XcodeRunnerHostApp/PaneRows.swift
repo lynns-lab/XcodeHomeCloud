@@ -136,6 +136,22 @@ struct RunnerStatus: Equatable {
     let color: NSColor
     var warning: String?
 
+    private var priority: Int {
+        if color == .systemRed { return 2 }
+        if color == .systemOrange { return 1 }
+        return 0
+    }
+
+    static func summary(for rows: [SidebarRow]) -> Self? {
+        guard var status = rows.compactMap(\.status).max(by: { $0.priority < $1.priority }) else { return nil }
+        if rows.count > 1 {
+            status.warning = rows.compactMap { row in
+                row.status?.warning.map { "\(row.title) — \($0)" }
+            }.joined(separator: "\n")
+        }
+        return status
+    }
+
     static func needsAttention(_ warning: String?) -> Self {
         .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
     }
@@ -312,7 +328,7 @@ extension MacConnection {
         switch role {
         case .coordinator: "If you chose Stop Management on \(macName), remove it here."
         case .client where viaManagement:
-            "If you removed this runner on \(macName), choose Stop Management in General on this Mac."
+            "If you removed this runner on \(macName), choose Stop Management in Settings on this Mac."
         case .client: "If you removed this Mac under Paired Macs on \(macName), remove it here."
         }
     }

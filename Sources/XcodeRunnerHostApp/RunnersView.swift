@@ -10,22 +10,61 @@ struct RunnersView: View {
     @State private var showingIdleJobs = false
 
     var body: some View {
-        Group {
-            if let inventory = model.inventory(for: coordinator.pairingID) {
-                RunnerTable(model: model, coordinator: coordinator, inventory: inventory)
+        VStack(alignment: .leading, spacing: 14) {
+            let inventory = model.inventory(for: coordinator.pairingID)
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Runner capacity").font(.title.bold())
+                    if let inventory {
+                        let waiting = inventory.compactMap(\.slots.waiting).reduce(0, +)
+                        let count = inventory.count == 1 ? "1 Mac" : "\(inventory.count) Macs"
+                        Text(waiting > 0 ? "\(count) · \(waiting) waiting" : count).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if coordinator.canAdminister, coordinator.github?.accountLogin != nil {
+                    Button("Idle Jobs…") { showingIdleJobs = true }
+                }
+                Button("Refresh", systemImage: "arrow.clockwise") { model.refresh() }.labelStyle(.iconOnly)
+            }
+            if let inventory {
+                let query = model.runnerQuery
+                let visible = inventory.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+                RunnerTable(model: model, coordinator: coordinator, inventory: visible)
+                    .overlay {
+                        if visible.isEmpty { ContentUnavailableView.search(text: query) }
+                    }
+                let warnings = model.runnerRows.filter { $0.status != nil }
+                if !warnings.isEmpty {
+                    DisclosureGroup("Needs attention (\(warnings.count))") {
+                        ScrollView {
+                            ForEach(warnings, id: \.pane) { entry in
+                                LabeledContent {
+                                    Button("View Runner") { model.select(entry.pane) }
+                                } label: {
+                                    Text(entry.title)
+                                    if let reason = entry.status?.warning { Text(reason) }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 112)
+                    }
+                }
+                Text("Slots include GitHub Actions jobs. Open a Mac to review its queues, Xcode and storage.")
+                    .font(.callout).foregroundStyle(.secondary)
             } else if model.waitingForCoordinator {
                 ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
             } else if model.loadingInventory {
                 ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ContentUnavailableView("Runner status unavailable", systemImage: "network.slash")
+                ContentUnavailableView("Runner status unavailable", systemImage: "network.slash",
+                    description: Text("Check the coordinator connection and refresh."))
+                List(model.runnerRows, id: \.pane) { entry in
+                    Button(entry.title) { model.select(entry.pane) }
+                }
             }
         }
-        .safeAreaInset(edge: .bottom, alignment: .trailing) {
-            if coordinator.canAdminister, coordinator.github?.accountLogin != nil {
-                Button("Idle Jobs…") { showingIdleJobs = true }.padding()
-            }
-        }
+        .padding(20)
         .sheet(isPresented: $showingIdleJobs) {
             IdleJobsView(coordinator: coordinator)
         }
@@ -56,10 +95,21 @@ private struct RunnerTable: View {
             TableColumn("Runner") { mac in
                 let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: coordinator.managedMacs) }
                     ?? coordinator.activity(sample: mac)
-                LabeledContent(mac.name) {
-                    if let detail = activity.runnerDetail {
-                        Text(detail).foregroundStyle(.secondary).monospacedDigit().help(detail)
+                HStack {
+                    Button {
+                        model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
+                    } label: {
+                        Label {
+                            Text(mac.name)
+                            if let detail = activity.runnerDetail { Text(detail) }
+                        } icon: {
+                            Image(systemName: mac.isDedicatedVM ? "square.3.layers.3d" : "desktopcomputer")
+                                .foregroundStyle(.tint)
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .help("Open \(mac.name)")
+                    Spacer(minLength: 0)
                     if let status = activity.sidebarStatus, let warning = status.warning,
                        mac.id != nil || model.connectionFailure == nil {
                         RunnerWarning(status: status, warning: warning)
@@ -86,6 +136,8 @@ private struct RunnerTable: View {
             }
             .width(min: 78)
         }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .environment(\.defaultMinListRowHeight, 46)
         .contextMenu(forSelectionType: RunnerMacStatus.ID.self) { _ in } primaryAction: { ids in
             if let id = ids.first { model.pane = .settings(id.map(HostPane.managedMac) ?? .mac) }
         }

@@ -78,7 +78,7 @@ extension HostPairingTests {
         }
         defer { server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
+        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .buildSettings)
         let environment = RepositoryEnvironmentModel(repository: repository, login: "owner")
         environment.section = .entries
         environment.kind = .variable
@@ -225,8 +225,11 @@ extension HostPairingTests {
         await other.checkStatus(of: developer.id, at: endpoint)
         let second = CoordinatorSource.remote(other, developer)
         #expect(source.canAdminister && !second.canAdminister)
-        let overview = OverviewModel(coordinator: second, pane: .environments)
-        overview.updateEnvironment(visible: true)
+        let workspace = ClientWindowModel(pairing: other)
+        #expect(workspace.sidebarGroups.map(\.title) == ["Workspace"])
+        workspace.start()
+        defer { workspace.stop() }
+        let overview = try #require(workspace.panes?.environments)
         #expect(second.accessReport?.access == .developer)
         #expect(!overview.keychain.canEdit)
         await #expect(throws: HostSettingsError.self) {
@@ -242,15 +245,23 @@ extension HostPairingTests {
         _ = try await source.access(.set(developer.id, .admin))
         #expect(owner.accessReport?.macs.first { $0.id == developer.id }?.access == .admin)
         await other.checkStatus(of: developer.id, at: endpoint)
-        overview.updateEnvironment(visible: true)
+        #expect(workspace.sidebarGroups.last?.title == "Administration")
+        workspace.pane = .settings(.access)
+        overview.setAccess(.developer, for: developer.id)
+        try await waitUntil { overview.accessError != nil }
+        #expect(overview.keychain.changeError == nil && !overview.keychain.loaded)
+        workspace.pane = .settings(.releaseKeys)
         try await waitUntil { overview.keychain.canEdit }
         _ = try await second.releaseKeys(.list)
         overview.keychain.editor = ReleaseKeyEditorDraft()
+        overview.keychain.showingCloud = true
         _ = try await source.access(.set(developer.id, .developer))
         #expect(owner.accessReport?.macs.first { $0.id == developer.id }?.access == .developer)
         await other.checkStatus(of: developer.id, at: endpoint)
-        overview.updateEnvironment(visible: true)
-        #expect(!overview.keychain.canEdit && overview.keychain.editor == nil)
+        try await waitUntil { !overview.keychain.canEdit }
+        #expect(overview.keychain.editor == nil && !overview.keychain.showingCloud)
+        #expect(workspace.shownPane == .runs)
+        #expect(workspace.sidebarGroups.map(\.title) == ["Workspace"])
         #expect(second.accessReport?.access == .developer)
         await #expect(throws: (any Error).self) { try await second.releaseKeys(.list) }
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: admin.id) else {
@@ -275,7 +286,7 @@ extension HostPairingTests {
         let pairing = try pairedClient(host: shown)
         defer { await pairing.shutDown(); await host.management.shutDown() }
         await pairing.checkStatus(of: shown.id, at: endpoint)
-        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
+        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .buildSettings)
         let key = P256.Signing.PrivateKey()
         var draft = ReleaseKeyEditorDraft()
         draft.source = .notarization
@@ -291,8 +302,8 @@ extension HostPairingTests {
         try await model.keychain.save(draft.request(), using: model)
         let reply = try await model.coordinator.releaseKeys(.list)
         let entry = try #require(reply.keys.first)
-        #expect(model.selectedEnvironment == .releaseKey(entry.id))
-        #expect(model.environmentTitle == "Release")
+        #expect(model.selectedKeyID == entry.id)
+        #expect(model.selectedKey?.name == "Release")
         #expect(entry.repositories.isEmpty)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
@@ -310,7 +321,7 @@ extension HostPairingTests {
         let coordinator = CoordinatorSource.local(host)
         _ = try await coordinator.releaseKeys(.edit(id: entry.id, revision: entry.revision, name: "Updated", replacement: nil))
         model.keychain.update(model.coordinator, visible: true, refresh: true)
-        try await waitUntil { model.environmentTitle == "Updated" }
+        try await waitUntil { model.selectedKey?.name == "Updated" }
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: shown.id) else {
             throw HostLinkError.unexpectedReply
         }
@@ -396,13 +407,16 @@ extension HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
         let record = #"{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":true,"visibility":"private"}"#
-        let transport = GitHubTestTransport([
+        let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: "{\"repositories\":[\(record)]}"),
+        ]
+        let transport = GitHubTestTransport(listing + [
             .init(path: "/user", body: #"{"id":1,"login":"RenamedOwner"}"#),
             .init(path: "/user", body: #"{"id":1,"login":"RenamedOwner"}"#),
             .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
             .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
+        ] + listing + listing + listing + [
             .init(path: "/repositories/101", body: record),
             .init(path: "/repositories/101", body: record),
             .init(path: "/repositories/101", body: record),
@@ -478,21 +492,22 @@ extension HostPairingTests {
         #expect(variables.first?.value == "test-region")
         let closed = serviceWindow(host)
         let closedPanes = try #require(closed.panes)
-        closedPanes.environments.selectedEnvironment = .repository(repository.id)
+        closedPanes.environments.selectedRepositoryID = repository.id
         closed.start()
-        closed.pane = .settings(.environments)
+        closed.pane = .settings(.repositories(.privateRunners))
         closed.stop()
 
-        let window = serviceWindow(host, pane: .environments)
+        let window = serviceWindow(host, pane: .repositories(.privateRunners))
         let environments = try #require(window.panes?.environments)
-        environments.selectedEnvironment = .repository(repository.id)
+        environments.selectedRepositoryID = repository.id
         window.start()
-        try await waitUntil { environments.repositoryEnvironment != nil }
+        // The repository list reloads alongside the selected environment on open, refresh and activation.
+        try await waitUntil { environments.repositoryEnvironment != nil && !host.github.isLoadingRepositories }
         #expect(closedPanes.environments.repositoryEnvironment == nil)
-        #expect(window.title == repository.fullName)
+        #expect(window.title == "Repositories")
         let detail = try #require(environments.repositoryEnvironment)
-        #expect(detail.section == .distribution)
-        #expect(detail.entries == nil)
+        #expect(detail.section == .overview)
+        #expect(detail.entries == nil && !environments.keychain.loaded)
         let chosen = UUID()
         detail.preferredKey = chosen
         #expect(detail.takePreferredKey() == chosen)
@@ -502,15 +517,20 @@ extension HostPairingTests {
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         detail.entries?.selection = "REGION"
+        let list = try #require(window.panes?.repositories(.privateRunners))
+        list.query = "no matching repository"
+        try await waitUntil { detail.entries?.loaded == false }
         _ = try await edit(.variable, .set("REGION", "changed", replacing: true))
         window.refresh()
-        try await waitUntil { detail.entries?.entries.first?.value == "changed" }
+        #expect(detail.entries?.loaded == false)
+        list.query = ""
+        try await waitUntil { detail.entries?.entries.first?.value == "changed" && !host.github.isLoadingRepositories }
         _ = try await edit(.variable, .set("REGION", "test-region", replacing: true))
         window.becameActive()
-        try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
-        window.pane = .settings(.general)
-        window.pane = .settings(.environments)
-        #expect(window.panes?.environments.selectedEnvironment == .repository(repository.id))
+        try await waitUntil { detail.entries?.entries.first?.value == "test-region" && !host.github.isLoadingRepositories }
+        window.pane = .settings(.github)
+        window.pane = .settings(.repositories(.privateRunners))
+        #expect(window.panes?.environments.selectedRepositoryID == repository.id)
         #expect(window.panes?.environments.repositoryEnvironment?.entries?.selection == "REGION")
         window.stop()
         await #expect(throws: HostSettingsError.self) { try await edit(.variable, .set("API_KEY", "shadow", replacing: false)) }
@@ -701,7 +721,7 @@ extension HostPairingTests {
         let queue = HostInstallation(homeDirectory: directory.appending(path: "Client")).clientAuditQueue
         pairing.clientAudit = queue
         defer { await pairing.shutDown(); await host.management.shutDown() }
-        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
+        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .buildSettings)
         let secrets = RepositoryEntriesModel(repository: repository, kind: .secret, github: api)
         secrets.refresh(using: model)
         try await waitUntil { secrets.loaded || secrets.error != nil }

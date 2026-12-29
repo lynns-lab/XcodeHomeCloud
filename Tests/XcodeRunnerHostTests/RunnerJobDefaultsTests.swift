@@ -18,7 +18,7 @@ extension HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let coordinator = managedMac(at: root)
         defer { await closeAuditLogs(coordinator) }
-        let window = serviceWindow(coordinator, pane: .general)
+        let window = serviceWindow(coordinator, pane: .github)
         coordinator.hostState = .stopping
         coordinator.setPaused(true)
         await coordinator.audit.flush()

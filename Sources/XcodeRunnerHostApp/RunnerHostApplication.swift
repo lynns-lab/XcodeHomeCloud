@@ -1039,6 +1039,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         clientPairing.clientJobs.notifications?.addMenu(to: menu)
         menu.addItem(withTitle: "Open XcodeHomeRunner…", action: #selector(openWindow(_:)), keyEquivalent: "").target = self
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",").target = self
         menu.addItem(hostQuitCommand())
     }
 
@@ -1052,14 +1053,23 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func openWindow(_ sender: Any?) { showWindow() }
 
-    private func showWindow(_ select: ((ClientSplitViewController) -> Void)? = nil) {
+    @objc private func openSettings(_ sender: Any?) {
+        dashboard?.selectSettings(sender)
+    }
+
+    private var dashboard: ClientSplitViewController? {
         if windowController == nil {
             clientPairing.reload()
             clientPairing.start()
             let model = ClientWindowModel(pairing: clientPairing, service: settings)
+            model.showDashboard = { [weak self] in self?.showWindow() }
             windowController = makePaneWindowController(content: ClientSplitViewController(model: model), autosaveName: model.autosaveName)
         }
-        if let content = windowController?.contentViewController as? ClientSplitViewController { select?(content) }
+        return windowController?.contentViewController as? ClientSplitViewController
+    }
+
+    private func showWindow(_ select: ((ClientSplitViewController) -> Void)? = nil) {
+        if let dashboard { select?(dashboard) }
         NSApplication.shared.activate()
         windowController?.showWindow(nil)
     }

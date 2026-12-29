@@ -1674,17 +1674,17 @@ struct HostSettingsTests {
         for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
             host.hostState = state
             #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == state.rawValue)
-            #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+            #expect(window.runnerRows.last?.status == nil)
         }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
         let waiting = RunnerActivity(sample: nil, report: HostSettingsReport(host))
         #expect(waiting.runnerDetail == nil)
         #expect(waiting.sidebarStatus?.symbol == "clock")
         #expect(waiting.sidebarStatus?.warning == host.storageError)
-        #expect(window.sidebarGroups.last?.rows.last?.status == RunnerStatus(
+        #expect(window.runnerRows.last?.status == RunnerStatus(
             symbol: "clock", color: .systemOrange, warning: host.storageError
         ))
-        #expect(window.sidebarGroups.first?.rows.last?.status == nil)
+        #expect(window.sidebarGroups.first?.rows.first { $0.pane.pane == .settings(.runners) }?.status == window.runnerRows.first?.status)
 
         host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         let report = HostSettingsReport(host)
@@ -1701,7 +1701,7 @@ struct HostSettingsTests {
         let unpaused = RunnerActivity(sample: nil, report: HostSettingsReport(host))
         #expect(unpaused.runnerDetail == nil)
         #expect(unpaused.sidebarStatus?.warning == host.storageError)
-        #expect(window.sidebarGroups.last?.rows.last?.status == RunnerStatus(
+        #expect(window.runnerRows.last?.status == RunnerStatus(
             symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: host.storageError
         ))
     }
@@ -1718,6 +1718,13 @@ struct HostSettingsTests {
         #expect(timeout.sample?.slots == slots)
         #expect(timeout.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(timeout.sidebarStatus?.warning == "The request timed out.")
+        let pane = ClientPane(panesID: UUID(), usesService: false, pane: .settings(.runners))
+        let combined = RunnerStatus.summary(for: [
+            SidebarRow(pane: pane, title: "Studio", icon: .symbol("desktopcomputer"), status: timeout.sidebarStatus),
+            SidebarRow(pane: pane, title: "Mini", icon: .symbol("desktopcomputer"), status: .needsAttention("Storage unavailable."))
+        ])
+        #expect(combined?.color == .systemRed)
+        #expect(combined?.warning == "Studio — The request timed out.\nMini — Storage unavailable.")
 
         let unknown = RunnerSlots(state: .unknown, available: nil, reason: "The request timed out.")
         let failed = RunnerActivity(sample: RunnerMacStatus(name: mac.name, slots: unknown), report: nil,
@@ -1747,7 +1754,7 @@ struct HostSettingsTests {
         #expect(report.overviewStatus.warning == nil)
         let initial = RunnerActivity(sample: nil, report: report)
         #expect(initial.sidebarStatus == nil)
-        #expect(serviceWindow(host).sidebarGroups.last?.rows.last?.status == nil)
+        #expect(serviceWindow(host).runnerRows.last?.status == nil)
         #expect(RunnerActivity(sample: activity.sample, report: report).sidebarStatus == activity.sidebarStatus)
 
         let unavailable = RunnerMacStatus(name: "Coordinator", slots: RunnerSlots(state: .unavailable, reason: "Storage unavailable."))
@@ -1908,7 +1915,7 @@ struct HostSettingsTests {
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 2_000_000_000, volumeUUID: volume,
                            guest: nil, hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
         let window = serviceWindow(host)
-        func warning() -> String? { window.sidebarGroups.last?.rows.last?.status?.warning }
+        func warning() -> String? { window.runnerRows.last?.status?.warning }
         let jobs = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
         let vm = Int64(2_000_000_000).formatted(.byteCount(style: .decimal))
         let jobWarning = "Job storage is low on space (\(jobs) free). Remove unused files."
@@ -2121,7 +2128,7 @@ struct HostSettingsTests {
         #expect(window.sidebarGroups.flatMap(\.rows).allSatisfy { $0.status == nil })
         host.setPaused(true)
         #expect(HostSettingsReport(host).stateSymbol == "pause.circle.fill")
-        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        #expect(window.runnerRows.last?.status == nil)
         host.setPaused(false)
         host.runners += [runner("E", .failed), runner("F", .stopped), runner("G", .starting, error: "Invalid settings."),
                          runner("H", .individualService)]
@@ -2129,12 +2136,12 @@ struct HostSettingsTests {
         let activity = RunnerActivity(sample: sample, report: report)
         #expect(report.runnerServiceWarning == "4 GitHub runners need attention.")
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
-        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == report.runnerServiceWarning)
-        #expect(window.sidebarGroups.first?.rows.last?.status == nil)
+        #expect(window.runnerRows.last?.status?.warning == report.runnerServiceWarning)
+        #expect(window.sidebarGroups.first?.rows.first { $0.pane.pane == .settings(.runners) }?.status == window.runnerRows.first?.status)
         host.runners = []
         host.runnerScanError = "Could not read the folder."
         #expect(HostSettingsReport(host).runnerServiceWarning == "Could not check GitHub runners.")
-        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == "Could not check GitHub runners.")
+        #expect(window.runnerRows.last?.status?.warning == "Could not check GitHub runners.")
         let offline = RunnerActivity(sample: sample, report: nil, connection: .notFound)
         #expect(offline.sidebarStatus?.symbol == "questionmark.circle")
         #expect(offline.sidebarStatus?.warning == "Not found on the local network")

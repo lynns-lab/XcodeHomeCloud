@@ -246,7 +246,7 @@ package struct DistributionLedger: Codable {
 
     func environment(_ id: Int) throws -> SigningEnvironment {
         guard let env = environments.first(where: { $0.id == id }) else {
-            throw HostSettingsError("Set up signing in Environments for this repository.")
+            throw HostSettingsError("Open Repositories and set up signing under Distribution.")
         }
         return env
     }

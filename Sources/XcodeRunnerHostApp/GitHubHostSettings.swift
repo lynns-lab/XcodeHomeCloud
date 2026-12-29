@@ -198,7 +198,7 @@ final class GitHubHostSettings {
     private(set) var runnerStatuses: [RepositoryRunnerStatus] = []
     private(set) var deviceAuthorization: GitHubDeviceAuthorization?
     private var packageAccessError: String?
-    private var actionError: String?
+    private(set) var actionError: String?
     private var listingError: String?
     private var registrationError: String?
 
@@ -485,8 +485,12 @@ final class GitHubHostSettings {
     }
 
     func installApp(organization: Bool = false) {
-        do { try openBrowser(organization ? app.installationURL : installationURL) }
-        catch { actionError = error.localizedDescription }
+        do {
+            try openBrowser(organization ? app.installationURL : installationURL)
+            if actionError == Self.browserFailure { actionError = nil }
+        } catch {
+            actionError = error.localizedDescription
+        }
     }
 
     /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A client opens it on its own Mac.
@@ -1262,7 +1266,7 @@ final class GitHubHostSettings {
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
         guard management?.coordinator == nil, !isShuttingDown, let accountID = account?.id else {
-            return .refused("On the coordinator, open General and choose Connect GitHub…")
+            return .refused("On the coordinator, open GitHub and choose Connect GitHub…")
         }
         guard configuration.repositories.contains(where: { $0.id == repository }) else {
             return .refused("The repository is no longer selected on the coordinator.")
@@ -1707,9 +1711,11 @@ final class GitHubHostSettings {
         await synchronizationTask?.value
     }
 
+    private static let browserFailure = "Could not open your browser."
+
     private func openBrowser(_ url: URL) throws {
         guard openURL(url) else {
-            throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Could not open your browser."])
+            throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: Self.browserFailure])
         }
     }
 }

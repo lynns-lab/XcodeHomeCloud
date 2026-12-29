@@ -687,13 +687,13 @@ extension HostPairingTests {
         window.setContentSize(NSSize(width: 220, height: 400))
         sidebar.view.layoutSubtreeIfNeeded()
         let outline = try #require((sidebar.view as? NSScrollView)?.documentView as? NSOutlineView)
-        let cell = try #require(outline.view(atColumn: 0, row: outline.numberOfRows - 1, makeIfNecessary: true) as? NSTableCellView)
+        let cell = try #require(outline.view(atColumn: 0, row: 2, makeIfNecessary: true) as? NSTableCellView)
         #expect(cell.toolTip == "Could not check GitHub runners.")
-        #expect(cell.accessibilityLabel() == "\(HostPane.macName), Could not check GitHub runners.")
+        #expect(cell.accessibilityLabel() == "Runners, Could not check GitHub runners.")
 
         settings.runnerScanError = nil
         try await waitUntil { cell.toolTip == nil }
-        #expect(cell.accessibilityLabel() == HostPane.macName)
+        #expect(cell.accessibilityLabel() == "Runners")
     }
 
     @Test func publicVMReportsReachBothSidebarsWithoutOfferingNativeSlots() async throws {
@@ -730,13 +730,13 @@ extension HostPairingTests {
                            slots: [.init(number: 1, state: .waitingForJob, guest: nil, error: nil)], hosted: true))
         host.runnerScanError = "Could not read runner services."
         await client.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
-        let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(model.runnerRows.last?.title == mac.name)
+        let hostRow = try #require(model.runnerRows.first { $0.title == shown.name })
         #expect(client.settings(of: shown.id)?.report?.publicVM?.availability == "1 of 1 ready")
         #expect(hostRow.status == RunnerStatus(
             symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: "Could not check GitHub runners."
         ))
-        #expect(model.sidebarGroups.dropLast().flatMap(\.rows).allSatisfy { $0.status == nil })
+        #expect(model.sidebarGroups.flatMap(\.rows).filter { $0.status != nil }.map(\.title) == ["Runners"])
         host.runnerScanError = nil
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
@@ -752,7 +752,7 @@ extension HostPairingTests {
         model.showRunners(slowPoll, on: shown.id)
         let live = try #require(model.inventory(for: shown.id))
         #expect(live.first?.publicVM?.availability == "1 of 1 ready")
-        #expect(model.sidebarGroups.last?.rows.first { $0.title == shown.name }?.status == nil)
+        #expect(model.runnerRows.first { $0.title == shown.name }?.status == nil)
         #expect(live.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
@@ -770,10 +770,10 @@ extension HostPairingTests {
                 return
             }
             await client.checkStatus(of: shown.id, at: hostEndpoint)
-            #expect(model.sidebarGroups.compactMap(\.title) == ["Settings", "Repositories", "Runners"])
+            #expect(model.sidebarGroups.compactMap(\.title) == ["Workspace", "Administration"])
             #expect(managed.runnerStatus(of: mac.listed).publicVM?.state == state)
             #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == state.rawValue)
-            #expect(model.sidebarGroups.last?.rows.last?.status == nil)
+            #expect(model.runnerRows.last?.status == nil)
             #expect(model.shownPane == .settings(.managedMac(mac.id)))
             #expect(pane.publicVM?.repository == repository.fullName)
             #expect(pane.publicVM?.state == state)
@@ -927,8 +927,8 @@ extension HostPairingTests {
         #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
         #expect(!pane.showsSave && !pane.canEditPublicStorage && !pane.hasEdits)
         let hostModel = serviceWindow(host)
-        #expect(hostModel.sidebarGroups.last?.title == "Runners")
-        #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == ["All Runners", HostPane.macName, mac.name])
+        #expect(hostModel.sidebarGroups.first?.title == "Workspace")
+        #expect(hostModel.runnerRows.map(\.title) == [HostPane.macName, mac.name])
         #expect(host.managedMacs.nativeMacs.isEmpty)
         guard case .macs(let inventory) = try await client.clientReply(.macs(.listRunners), from: shown) else {
             Issue.record("The paired Mac could not read the VM inventory.")
@@ -958,9 +958,9 @@ extension HostPairingTests {
         await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
         #expect(publicPane.publicRepositoryErrors.isEmpty)
-        #expect(model.sidebarGroups.last?.title == "Runners")
+        #expect(model.sidebarGroups.first?.title == "Workspace")
         #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == nil)
-        #expect(model.sidebarGroups.last?.rows.last?.status == RunnerStatus(
+        #expect(model.runnerRows.last?.status == RunnerStatus(
             symbol: "questionmark.circle", color: .secondaryLabelColor, warning: "Not found on the local network"
         ))
 
@@ -975,12 +975,12 @@ extension HostPairingTests {
         let unreachable = RunnerStatus(
             symbol: "exclamationmark.triangle.fill", color: .systemOrange, warning: "Native service unavailable"
         )
-        #expect(model.sidebarGroups.last?.rows.last?.status == unreachable)
-        #expect(hostModel.sidebarGroups.last?.rows.last?.status == unreachable)
+        #expect(model.runnerRows.last?.status == unreachable)
+        #expect(hostModel.runnerRows.last?.status == unreachable)
 
         // A restarted coordinator has no service report until the first heartbeat or native read.
         managed.show(restarted)
-        #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
+        #expect(model.runnerRows.last?.title == mac.name)
         #expect(pane.report == nil && pane.publicVM == nil)
 
         _ = await runner.answer(.saveRunnerLabels(["new"]))
@@ -990,17 +990,19 @@ extension HostPairingTests {
         #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
         #expect(pane.draft?.runnerLabels == "new")
         #expect(!pane.hasEdits)
-        #expect(model.sidebarGroups.map(\.title) == [nil, "Settings", "Repositories", "Runners"])
-        #expect(model.sidebarGroups[1].rows.map(\.title) == ["General", "Environments"])
-        #expect(model.sidebarGroups[2].rows.map(\.title) == ["Private", "Public"])
-        #expect(model.sidebarGroups[3].rows.map(\.title) == ["All Runners", shown.name, mac.name])
-        model.select(model.sidebarGroups[2].rows[1].pane)
+        #expect(model.sidebarGroups.map(\.title) == ["Workspace", "Administration"])
+        #expect(model.sidebarGroups[0].rows.map(\.title) == ["Runs", "Runners", "Repositories"])
+        #expect(model.sidebarGroups[1].rows.map(\.title) == ["Build Settings", "Release Keys", "Macs & Access", "GitHub"])
+        #expect(model.runnerRows.map(\.title) == [shown.name, mac.name])
+        model.pane = .settings(.repositories(.publicRunners))
+        model.pane = .runs
+        model.select(model.sidebarGroups[0].rows[2].pane)
         #expect(model.shownPane == .settings(.repositories(.publicRunners)))
-        #expect(model.title == "Public Repositories")
-        hostModel.select(hostModel.sidebarGroups[2].rows[0].pane)
+        #expect(model.title == "Repositories")
+        hostModel.select(hostModel.sidebarGroups[0].rows[2].pane)
         #expect(hostModel.pane == .settings(.repositories(.privateRunners)))
-        #expect(hostModel.title == "Private Repositories")
-        model.select(try #require(model.sidebarGroups.last?.rows.last?.pane))
+        #expect(hostModel.title == "Repositories")
+        model.select(try #require(model.runnerRows.last?.pane))
         #expect(model.shownPane == .settings(.managedMac(mac.id)))
         #expect(pane.publicVM == nil && pane.report != nil && pane.showsSave)
         #expect(host.managedMacs.nativeMacs == [mac])
@@ -1039,18 +1041,18 @@ extension HostPairingTests {
         let macs = client.macsManaged(by: shown.id)
         let sample = try #require(window.inventory(for: shown.id)?.last)
         #expect(sample.slots.workloads == runner.runnerSlots.workloads)
-        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        #expect(window.runnerRows.last?.status == nil)
         window.pane = .runs
         #expect(window.inventory(for: shown.id)?.last == sample)
 
         await client.checkStatus(of: shown.id, at: endpoint)
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
-        #expect(window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Job storage is low on space") == true)
+        #expect(window.runnerRows.last?.status?.warning?.contains("Job storage is low on space") == true)
         runner.jobStorage = nil
         #expect(runner.management.clients.isEmpty)
 
-        let overview = OverviewModel(coordinator: .remote(client, shown), pane: .environments)
+        let overview = OverviewModel(coordinator: .remote(client, shown), pane: .buildSettings)
         let batchMode = HostJobOptions.Entry(name: "SWIFT_ENABLE_BATCH_MODE", value: "NO")
         let enabled = HostJobOptions.Entry(name: "TEST_RUNNER_LANGUAGE", value: "ja")
         let disabled = HostJobOptions.Entry(name: "EXTRA", value: "off", isEnabled: false)
