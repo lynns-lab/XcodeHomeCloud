@@ -1,13 +1,13 @@
 {
-  "originHash" : "242865eac96e63c9f318f45673269d4b9775b5b59967051a66c831a2839132aa",
+  "originHash" : "5d09e72c73e2b237c31aabca5b7dec369bd2ede1db11cf97c34ff4d99f8e9c7c",
   "pins" : [
     {
       "identity" : "abibridge",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/lynnswap/ABIBridge.git",
       "state" : {
-        "revision" : "60acb0c649a2b9c01f0dc9ecf9459daee65ef4a0",
-        "version" : "0.22.0"
+        "revision" : "99ab40907b8bcb7d5e340c0433041cb27cf135bb",
+        "version" : "0.23.0"
       }
     },
     {
@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/lynnswap/ObservationBridge.git",
       "state" : {
-        "revision" : "533614e3a689f6fab4fcd50584e5c51bc9bea5d8",
-        "version" : "0.17.2"
+        "revision" : "6a5fe33ab272e917f24ffceab08950395a837675",
+        "version" : "0.17.3"
       }
     },
     {
