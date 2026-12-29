@@ -256,7 +256,7 @@ final class OverviewModel: PaneSaving {
         }
         selectedRepositoryID = id
         windowPanes?.open(.repositories(scope))
-        updateEnvironment(visible: true)
+        updateEnvironment(repositoryVisible: true)
         selectedRepositoryEnvironment?.section = section
     }
 
@@ -297,14 +297,31 @@ final class OverviewModel: PaneSaving {
         return [jobOptionsError]
     }
 
-    func updateEnvironment(visible: Bool, refresh: Bool = false, readRepository: Bool = true) {
-        keychain.update(coordinator, visible: visible && connection == nil, refresh: refresh)
+    var accessError: String?
+    private(set) var changingAccess = false
+
+    func setAccess(_ value: MacAccess, for id: UUID) {
+        guard !changingAccess, coordinator.canAdminister else { return }
+        changingAccess = true
+        Task {
+            defer { changingAccess = false }
+            do { _ = try await coordinator.access(.set(id, value)) }
+            catch { accessError = error.localizedDescription }
+        }
+    }
+
+    func updateEnvironment(repositoryVisible: Bool, releaseKeysVisible: Bool = false, refresh: Bool = false) {
+        defer {
+            let section = repositoryVisible ? selectedRepositoryEnvironment?.section : nil
+            let needsKeys = releaseKeysVisible || section == .entries || section == .distribution
+            keychain.update(coordinator, visible: needsKeys && connection == nil, refresh: refresh)
+        }
         if let current = repositoryEnvironment,
            current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
             current.stop()
             repositoryEnvironment = nil
         }
-        guard visible, readRepository, connection == nil, let login = github?.accountLogin, let id = selectedRepositoryID,
+        guard repositoryVisible, connection == nil, let login = github?.accountLogin, let id = selectedRepositoryID,
               let repository = environmentRepositories.first(where: { $0.id == id }) else {
             repositoryEnvironment?.stop()
             return

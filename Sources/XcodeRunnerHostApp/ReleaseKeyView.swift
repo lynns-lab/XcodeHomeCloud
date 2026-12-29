@@ -111,16 +111,6 @@ final class ReleaseKeychainModel {
         warning = nil
     }
 
-    func setAccess(_ value: MacAccess, for id: UUID, using coordinator: CoordinatorSource) {
-        guard !saving, coordinator.canAdminister else { return }
-        saving = true
-        Task {
-            defer { saving = false }
-            do { _ = try await coordinator.access(.set(id, value)) }
-            catch { changeError = error.localizedDescription }
-        }
-    }
-
     func configure(_ action: ReleaseCloudAction, on settings: HostSettingsModel) async throws {
         guard !saving else { throw HostSettingsError("Wait for the current change to finish.") }
         saving = true

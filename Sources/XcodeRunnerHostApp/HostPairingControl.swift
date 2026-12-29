@@ -94,6 +94,10 @@ extension HostSettingsModel {
     /// Does what a command asks of this Mac's pairings, under the conditions of the window's buttons.
     func answer(pairing request: HostPairingRequest) async throws(HostSettingsError) -> HostPairingReport {
         switch request {
+        case .app(.read):
+            // Setup needs a known role. The CLI's diagnostic read also returns unresolved pairing errors.
+            do { try management.restorePairingsIfNeeded() }
+            catch { throw HostSettingsError("Could not read this Mac's pairing: \(error.localizedDescription)") }
         case .app(let edit): return try await answer(pairing: edit)
         case .read:
             break

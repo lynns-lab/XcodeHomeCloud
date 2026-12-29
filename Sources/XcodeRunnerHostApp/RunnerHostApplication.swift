@@ -1062,6 +1062,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             clientPairing.reload()
             clientPairing.start()
             let model = ClientWindowModel(pairing: clientPairing, service: settings)
+            model.showDashboard = { [weak self] in self?.showWindow() }
             windowController = makePaneWindowController(content: ClientSplitViewController(model: model), autosaveName: model.autosaveName)
         }
         return windowController?.contentViewController as? ClientSplitViewController

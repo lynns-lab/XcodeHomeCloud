@@ -182,8 +182,8 @@ final class WindowPanes {
             updateRepositoryDetail(scope, refresh: true)
         case .buildSettings:
             coordinator.localSettings?.refreshJobOptions()
-        case .access, .releaseKeys:
-            environments.updateEnvironment(visible: true, refresh: true, readRepository: false)
+        case .releaseKeys:
+            environments.updateEnvironment(repositoryVisible: false, releaseKeysVisible: true, refresh: true)
         default: break
         }
     }
@@ -194,7 +194,7 @@ final class WindowPanes {
             let selected = coordinator.github?.savedRepositoryIDs ?? []
             environments.selectedRepositoryID = (candidates.first { selected.contains($0.id) } ?? candidates.first)?.id
         }
-        environments.updateEnvironment(visible: true, refresh: refresh, readRepository: !candidates.isEmpty)
+        environments.updateEnvironment(repositoryVisible: !candidates.isEmpty, refresh: refresh)
     }
 
     private func updateRepositories(_ pane: HostPane?) {
@@ -246,7 +246,7 @@ final class WindowPanes {
         if case .repositories(let scope) = pane {
             updateRepositoryDetail(scope)
         } else {
-            environments.updateEnvironment(visible: pane == .access || pane == .releaseKeys, readRepository: false)
+            environments.updateEnvironment(repositoryVisible: false, releaseKeysVisible: pane == .releaseKeys)
         }
         guard selected !== activity else { return }
         activity?.stopActivity()
@@ -260,7 +260,7 @@ final class WindowPanes {
         for read in reads.values { read.cancel() }
         reads.removeAll()
         updateRepositories(nil)
-        environments.updateEnvironment(visible: false)
+        environments.updateEnvironment(repositoryVisible: false)
         activity?.stopActivity()
         activity = nil
     }

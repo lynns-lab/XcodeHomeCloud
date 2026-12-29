@@ -246,6 +246,10 @@ extension HostPairingTests {
         #expect(owner.accessReport?.macs.first { $0.id == developer.id }?.access == .admin)
         await other.checkStatus(of: developer.id, at: endpoint)
         #expect(workspace.sidebarGroups.last?.title == "Administration")
+        workspace.pane = .settings(.access)
+        overview.setAccess(.developer, for: developer.id)
+        try await waitUntil { overview.accessError != nil }
+        #expect(overview.keychain.changeError == nil && !overview.keychain.loaded)
         workspace.pane = .settings(.releaseKeys)
         try await waitUntil { overview.keychain.canEdit }
         _ = try await second.releaseKeys(.list)
@@ -503,7 +507,7 @@ extension HostPairingTests {
         #expect(window.title == "Repositories")
         let detail = try #require(environments.repositoryEnvironment)
         #expect(detail.section == .overview)
-        #expect(detail.entries == nil)
+        #expect(detail.entries == nil && !environments.keychain.loaded)
         let chosen = UUID()
         detail.preferredKey = chosen
         #expect(detail.takePreferredKey() == chosen)

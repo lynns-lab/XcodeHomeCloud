@@ -231,6 +231,7 @@ final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemV
     private func showWindow(_ select: ((ClientSplitViewController) -> Void)?) {
         if windowController == nil {
             let model = ClientWindowModel(pairing: pairing, login: login)
+            model.showDashboard = { [weak self] in self?.showWindow(nil) }
             windowController = makePaneWindowController(content: ClientSplitViewController(model: model), autosaveName: model.autosaveName)
             NotificationCenter.default.addObserver(
                 self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification,
@@ -476,6 +477,7 @@ final class ClientWindowModel {
     let autosaveName = "XcodeHomeRunnerDashboard"
     @ObservationIgnored var showRepositoryRuns: @MainActor (ActionsView.Source) -> Void = { _ in }
     @ObservationIgnored var showSettings: @MainActor () -> Void = {}
+    @ObservationIgnored var showDashboard: @MainActor () -> Void = {}
     @ObservationIgnored var pairHost: @MainActor () -> Void = {}
 
     private enum Destination {
@@ -980,7 +982,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         }
         model.pairHost = { [weak self] in self?.showMacOnClient(nil) }
         model.addRunner = { [weak self] in
-            self?.view.window?.makeKeyAndOrderFront(nil)
+            self?.model.showDashboard()
             self?.addRunner()
         }
     }
@@ -1565,9 +1567,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     @objc func selectSettings(_ sender: Any?) {
         if settingsWindow == nil {
-            let controller = NSHostingController(rootView: ThisMacSettings(window: model) { [weak self] in
-                self?.view.window?.makeKeyAndOrderFront(nil)
-            })
+            let controller = NSHostingController(rootView: ThisMacSettings(window: model))
             let window = NSWindow(contentViewController: controller)
             window.title = "This Mac"
             window.styleMask = [.titled, .closable, .resizable]

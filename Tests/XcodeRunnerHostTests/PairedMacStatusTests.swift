@@ -1372,8 +1372,8 @@ extension HostPairingTests {
         environments.revert()
         #expect(environments[jobOptions: .environment] == [option])
         environments.selectedRepositoryID = privateRepo.id
-        environments.updateEnvironment(visible: true)
-        environments.updateEnvironment(visible: false)
+        environments.updateEnvironment(repositoryVisible: true)
+        environments.updateEnvironment(repositoryVisible: false)
         #expect(environments.repositoryEnvironment?.login == "owner")
         other.query = "Project"
         other.owner = "owner"
@@ -1381,7 +1381,7 @@ extension HostPairingTests {
         try await waitUntil { other.query.isEmpty && other.owner.isEmpty }
         #expect(panes.repositoryScopes == [.privateRunners, .publicRunners])
         #expect(settings.github?.accountLogin == nil)
-        environments.updateEnvironment(visible: false)
+        environments.updateEnvironment(repositoryVisible: false)
         #expect(environments.repositoryEnvironment == nil)
         #expect(host.github.account == nil)
         #expect(await transport.requests.count == 8)

@@ -158,7 +158,6 @@ struct OverviewView: View {
 
 struct ThisMacSettings: View {
     let window: ClientWindowModel
-    let showDashboard: () -> Void
 
     var body: some View {
         Form {
@@ -200,14 +199,14 @@ struct ThisMacSettings: View {
                         if window.coordinator?.pairingID != host.id {
                             Button("Show Group") {
                                 window.showPairedHost()
-                                showDashboard()
+                                window.showDashboard()
                             }
                         }
                         DisconnectHostMenu(pairing: pairing)
                     } else if let grant, window.coordinator?.remoteHost?.hostID != grant.hostID {
                         Button("Show Group") {
                             window.showGroup()
-                            showDashboard()
+                            window.showDashboard()
                         }
                     }
                 }
@@ -217,12 +216,12 @@ struct ThisMacSettings: View {
                     if window.coordinator?.pairingID != host.id {
                         Button("Show Group") {
                             window.showPairedHost()
-                            showDashboard()
+                            window.showDashboard()
                         }
                     } else if service != nil, grant == nil {
                         Button("Show This Mac Only") {
                             window.showThisMac()
-                            showDashboard()
+                            window.showDashboard()
                         }
                     }
                     DisconnectHostMenu(pairing: pairing)
@@ -262,11 +261,11 @@ struct RepositoryList: View {
                     Label(row.name, systemImage: model.scope == .privateRunners ? "lock" : model.scope == .publicRunners ? "globe" : "folder")
                         .lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    if let warning = row.warning ?? row.error {
+                    if let warning = row.warning ?? row.error ?? row.guidance {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                             .accessibilityLabel(warning).help(warning)
                     }
-                    if row.selected == true {
+                    if row.selected == true, row.guidance == nil {
                         Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityLabel("Selected")
                     }
                 }
@@ -372,7 +371,6 @@ struct AccessView: View {
     let model: OverviewModel
 
     var body: some View {
-        @Bindable var keychain = model.keychain
         Form {
             if let management = model.coordinator.localSettings?.management {
                 HostClientsSection(management: management)
@@ -382,14 +380,14 @@ struct AccessView: View {
                     LabeledContent("This Mac", value: report.access.title)
                     ForEach(report.macs.filter { $0.id != model.coordinator.submitterID }) { mac in
                         Picker(selection: Binding(get: { mac.access }, set: { value in
-                            keychain.setAccess(value, for: mac.id, using: model.coordinator)
+                            model.setAccess(value, for: mac.id)
                         })) {
                             ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
                         } label: {
                             Text(mac.name)
                             Text(String(mac.id.uuidString.prefix(8)))
                         }
-                        .disabled(keychain.saving || model.connection != nil)
+                        .disabled(model.changingAccess || model.connection != nil)
                     }
                 }
                 Section("Access Levels") {
@@ -398,12 +396,11 @@ struct AccessView: View {
                     Text("TestFlight requires separate approval for the Mac and GitHub account.").foregroundStyle(.secondary)
                 }
             }
-            if let error = keychain.issue { ErrorText(error) }
         }
         .formStyle(.grouped)
         .alert("Couldn’t Change Access", isPresented: Binding(
-            get: { keychain.changeError != nil }, set: { if !$0 { keychain.changeError = nil } }
-        ), presenting: keychain.changeError) { _ in
+            get: { model.accessError != nil }, set: { if !$0 { model.accessError = nil } }
+        ), presenting: model.accessError) { _ in
             Button("OK", role: .cancel) {}
         } message: { Text($0) }
     }

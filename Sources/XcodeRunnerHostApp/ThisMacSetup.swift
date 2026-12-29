@@ -98,18 +98,11 @@ final class ThisMacSetup {
                 if stopWaiting, report.window?.role == .coordinator {
                     report = try await pairing(.cancel)
                 }
-                if report.coordinator != nil {
-                    phase = .managed
-                } else if report.window?.role == .coordinator {
-                    phase = .waiting
-                } else if asCoordinator {
-                    phase = .coordinator
-                    return
-                } else {
-                    _ = try await pairing(.allow(.coordinator))
-                    phase = .waiting
+                if !asCoordinator, report.coordinator == nil, report.window?.role != .coordinator {
+                    report = try await pairing(.allow(.coordinator))
                 }
-                watchPairing()
+                apply(report, asCoordinator: asCoordinator)
+                if phase == .waiting || visibleSections > 0 { watchPairing() }
             } catch {
                 phase = .failed(error.localizedDescription)
             }
@@ -119,7 +112,7 @@ final class ThisMacSetup {
     /// The sheet can open over Settings. Closing it must not stop updates to the section underneath.
     func sectionAppeared() {
         visibleSections += 1
-        if isInstalled, phase != .installing, phase != .coordinator { watchPairing() }
+        if isInstalled, phase != .installing { watchPairing() }
     }
 
     func sectionDisappeared() {
@@ -141,14 +134,18 @@ final class ThisMacSetup {
 
     private func refresh() async {
         guard let report = try? await pairing(.read), !Task.isCancelled else { return }
+        apply(report, asCoordinator: phase == .coordinator)
+        stopIfHidden()
+    }
+
+    private func apply(_ report: HostPairingReport, asCoordinator: Bool) {
         xcodeStorageWarning = XcodeStorageAccess.warning(volume: report.xcodeStorageAccessDeniedOnVolume,
                                                           error: report.xcodeStoragePreparationError)
         let current: Phase
         if report.coordinator != nil { current = .managed }
         else if report.window?.role == .coordinator { current = .waiting }
-        else { current = .ended }
+        else { current = asCoordinator ? .coordinator : .ended }
         if phase != current { phase = current }
-        stopIfHidden()
     }
 
     /// The service that launchd just started takes a moment to answer.

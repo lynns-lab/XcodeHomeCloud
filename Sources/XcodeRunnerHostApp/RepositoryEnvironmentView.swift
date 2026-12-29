@@ -730,6 +730,5 @@ private struct RepositorySigningView: View {
                 }
             }
         }
-        .onDisappear { Task { await model.keychain.refresh(model.coordinator) } }
     }
 }

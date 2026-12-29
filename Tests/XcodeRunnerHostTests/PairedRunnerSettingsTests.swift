@@ -1126,17 +1126,29 @@ extension HostPairingTests {
     }
 
     @Test func coordinatorSetupInstallsTheServiceWithoutRequestingManagement() async throws {
-        let management = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
-        defer { await management.shutDown() }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        try store.write(Data("unreadable".utf8))
+        let mac = managedMac(named: "Mini", store: store, at: root)
+        defer { await mac.management.shutDown(); await closeAuditLogs(mac) }
+        await #expect(throws: HostSettingsError.self) { try await mac.answer(pairing: .app(.read)) }
+        store.remove()
         var installed = false
         let setup = ThisMacSetup(install: { _ in installed = true }, pairing: { request in
-            if case .read = request { return HostPairingReport(management) }
+            if case .read = request { return try await mac.answer(pairing: .app(request)) }
             Issue.record("A new coordinator must not wait for another coordinator.")
             throw HostSettingsError("Unexpected pairing request")
         }, hasHost: { installed })
+        setup.sectionAppeared()
+        defer { setup.sectionDisappeared() }
         setup.start(asCoordinator: true)
         try await waitUntil { setup.phase == .coordinator }
         #expect(installed)
+        let storage = try mac.installation.initializeStorage()
+        await mac.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        try await waitUntil { setup.xcodeStorageWarning != nil }
+        #expect(setup.phase == .coordinator)
     }
 
     @Test func restoredManagementSupersedesCoordinatorSetupAndRemoteAdministration() async throws {
