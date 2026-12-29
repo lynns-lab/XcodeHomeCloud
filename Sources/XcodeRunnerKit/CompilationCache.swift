@@ -105,10 +105,13 @@ public struct CompilationCache: Sendable {
         prefixMappings.append(PrefixMapping(source: source, replacement: replacement))
     }
 
-    func buildSettings(sourceDirectory: URL, derivedDataDirectory: URL) -> [String: String] {
-        var mappings = prefixMappings + [
-            PrefixMapping(source: derivedDataDirectory, replacement: "/^xcodeRunnerDerivedData"),
-        ]
+    func buildSettings(sourceDirectory: URL, derivedDataDirectory: URL, packagesDirectory: URL) -> [String: String] {
+        var mappings = prefixMappings
+        // Clang's CAS dependency scanner can reject a prefix mapped to itself. Leave
+        // the enclosing directory unmapped when it would rewrite package sources.
+        if !keepsPackageSourcePaths || !Self.mapsPackages(in: derivedDataDirectory, packages: packagesDirectory) {
+            mappings.append(PrefixMapping(source: derivedDataDirectory, replacement: "/^xcodeRunnerDerivedData"))
+        }
         var settings = [
             Self.enableSetting: "YES",
             "COMPILATION_CACHE_CAS_PATH": directory.path(percentEncoded: false),
@@ -127,12 +130,20 @@ public struct CompilationCache: Sendable {
             settings["SWIFT_ENABLE_PROJECT_PREFIX_MAPPING"] = "YES"
             settings["CLANG_ENABLE_PROJECT_PREFIX_MAPPING"] = "YES"
         }
+        guard !mappings.isEmpty else { return settings }
         let values = "$(inherited) " + mappings.flatMap { mapping in
             mapping.source.compilerVisiblePaths.map { Self.quotedListElement($0 + "=" + mapping.replacement) }
         }.joined(separator: " ")
         settings["SWIFT_OTHER_PREFIX_MAPPINGS"] = values
         settings["CLANG_OTHER_PREFIX_MAPPINGS"] = values
         return settings
+    }
+
+    private static func mapsPackages(in derivedData: URL, packages: URL) -> Bool {
+        let paths = packages.compilerVisiblePaths
+        return derivedData.compilerVisiblePaths.contains { root in
+            paths.contains { $0 == root || $0.hasPrefix(root + "/") }
+        }
     }
 
     private static func quotedListElement(_ value: String) -> String {
