@@ -287,7 +287,7 @@ struct ThisMacSetupRow: View {
             case .waiting:
                 if asCoordinator {
                     Button("Stop Waiting and Use as Coordinator") { setup.start(asCoordinator: true) }
-                } else if standalone {
+                } else if standalone || (window != nil && window?.coordinator == nil) {
                     Text("On the coordinator, open Runners and choose Add Runner. Confirm the connection in this Mac’s menu bar app.")
                 } else if let window {
                     LabeledContent("Waiting for a coordinator") {

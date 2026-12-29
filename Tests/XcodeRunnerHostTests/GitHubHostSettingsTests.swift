@@ -3443,6 +3443,8 @@ struct GitHubHostSettingsTests {
         await model.restore()
         try model.saveSelection([1, 2, 3])
         #expect(model.report.changedVisibility == [1])
+        #expect(model.report.selectionSummary(in: .privateRunners) == "2 selected · 1 awaiting approval")
+        #expect(model.report.selectionSummary(in: .publicRunners) == "1 selected")
         #expect(model.selectedPublicRepositories.map(\.id) == [2])
         #expect(model.compilerScope(repository: 2, isPublic: nil) == CompilerScope(repository: 2, owner: 42, isPublic: true))
         #expect(model.compilerScope(repository: 2, isPublic: false) == nil)

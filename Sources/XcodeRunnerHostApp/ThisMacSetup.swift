@@ -82,32 +82,33 @@ final class ThisMacSetup {
         case .coordinator where asCoordinator, .waiting where !asCoordinator: return
         case .offered, .failed, .ended, .coordinator, .waiting: break
         }
+        let stopWaiting = phase == .waiting && asCoordinator
         phase = .installing
         updates.stop()
         Task {
             do {
                 // Reinstalling would stop the service and its active jobs.
-                let reuse = isInstalled || hasHost()
-                if !reuse {
+                if !isInstalled, !hasHost() {
                     try await install(canChooseDisk ? selectedDisk : nil)
                     didInstall?()
                 }
                 isInstalled = true
-                if asCoordinator {
-                    if reuse {
-                        var report = try await pairing(.read)
-                        if report.window?.role == .coordinator { report = try await pairing(.cancel) }
-                        if report.coordinator != nil {
-                            phase = .managed
-                            watchPairing()
-                            return
-                        }
-                    }
+                // A reinstall can restore management from the Keychain.
+                var report = try await readService()
+                if stopWaiting, report.window?.role == .coordinator {
+                    report = try await pairing(.cancel)
+                }
+                if report.coordinator != nil {
+                    phase = .managed
+                } else if report.window?.role == .coordinator {
+                    phase = .waiting
+                } else if asCoordinator {
                     phase = .coordinator
                     return
+                } else {
+                    _ = try await pairing(.allow(.coordinator))
+                    phase = .waiting
                 }
-                try await waitForCoordinator()
-                phase = .waiting
                 watchPairing()
             } catch {
                 phase = .failed(error.localizedDescription)
@@ -150,13 +151,12 @@ final class ThisMacSetup {
         stopIfHidden()
     }
 
-    /// Has the service wait for a coordinator. The service that launchd just started takes a moment to answer.
-    private func waitForCoordinator() async throws {
+    /// The service that launchd just started takes a moment to answer.
+    private func readService() async throws -> HostPairingReport {
         let deadline = ContinuousClock.now + .seconds(30)
         while true {
             do {
-                _ = try await pairing(.allow(.coordinator))
-                return
+                return try await pairing(.read)
             } catch {
                 guard ContinuousClock.now < deadline else { throw error }
                 try await Task.sleep(for: .seconds(1))

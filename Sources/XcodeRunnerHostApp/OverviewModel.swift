@@ -298,7 +298,7 @@ final class OverviewModel: PaneSaving {
     }
 
     func updateEnvironment(visible: Bool, refresh: Bool = false, readRepository: Bool = true) {
-        keychain.update(coordinator, visible: visible && connection == nil && github?.coordinatorName == nil, refresh: refresh)
+        keychain.update(coordinator, visible: visible && connection == nil, refresh: refresh)
         if let current = repositoryEnvironment,
            current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
             current.stop()

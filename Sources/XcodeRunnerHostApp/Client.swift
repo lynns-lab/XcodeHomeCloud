@@ -813,7 +813,8 @@ final class ClientWindowModel {
 
     var shownPane: ClientPage {
         if case .settings(.managedMac) = pane, panes?.contains(pane) == false { return .settings(.runners) }
-        if case .settings(let item) = pane, item.requiresAdmin, coordinator?.accessReport?.access == .developer {
+        if case .settings(let item) = pane, item.requiresAdmin, let coordinator,
+           coordinator.accessReport?.access == .developer || !coordinator.administrationPanes.contains(item) {
             return .runs
         }
         return repositoryFallback ?? pane
@@ -878,9 +879,7 @@ final class ClientWindowModel {
         let repositories = row(.repositories(scope), title: "Repositories")
         var groups = [SidebarGroup(title: "Workspace", rows: [runs, runners, repositories])]
         if coordinator.canAdminister {
-            groups.append(SidebarGroup(title: "Administration", rows: [
-                row(.buildSettings), row(.releaseKeys), row(.access), row(.github),
-            ]))
+            groups.append(SidebarGroup(title: "Administration", rows: coordinator.administrationPanes.map { row($0) }))
         }
         return groups
     }

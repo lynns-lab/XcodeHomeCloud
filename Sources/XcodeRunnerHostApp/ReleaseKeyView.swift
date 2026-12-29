@@ -49,11 +49,11 @@ final class ReleaseKeychainModel {
     @ObservationIgnored private var activeAdmin: Bool?
 
     func update(_ coordinator: CoordinatorSource, visible: Bool, refresh: Bool) {
-        guard visible else {
+        guard visible, coordinator.managedBy == nil else {
             if activeAdmin != nil { read.stop() }
             activeAdmin = nil
             // Revocation switches the window away from Release Keys before this update.
-            if coordinator.accessReport?.access == .developer {
+            if coordinator.managedBy != nil || coordinator.accessReport?.access == .developer {
                 showingCloud = false
                 clearKeys()
             }
@@ -79,7 +79,7 @@ final class ReleaseKeychainModel {
             loaded = false
             let report = try await coordinator.access(.list)
             try Task.checkCancellation()
-            guard report.access == .admin else {
+            guard report.access == .admin, coordinator.managedBy == nil else {
                 showingCloud = false
                 clearKeys()
                 issue = nil
@@ -87,6 +87,7 @@ final class ReleaseKeychainModel {
             }
             let result = try await coordinator.releaseKeys(.list)
             try Task.checkCancellation()
+            guard coordinator.managedBy == nil else { return }
             loaded = true
             keys = result.keys
             environments = result.environments ?? []
@@ -141,7 +142,7 @@ final class ReleaseKeychainModel {
         let wasAdmin = model.coordinator.canAdminister
         let report = try await model.coordinator.releaseKeys(request)
         await read.stopAndWait()
-        if wasAdmin, model.coordinator.accessReport?.access == .developer { return report }
+        if model.coordinator.managedBy != nil || wasAdmin && model.coordinator.accessReport?.access == .developer { return report }
         loaded = true
         keys = report.keys
         environments = report.environments ?? environments

@@ -87,7 +87,7 @@ struct OverviewView: View {
                 Section("Runner Registration") {
                     ForEach([RepositoryScope.privateRunners, .publicRunners], id: \.self) { scope in
                         LabeledContent(scope.title) {
-                            Text("\(github.environmentRepositories(in: scope).count) selected")
+                            Text(github.selectionSummary(in: scope))
                             Button("Manage") { window.pane = .settings(.repositories(scope)) }
                         }
                     }

@@ -1126,14 +1126,51 @@ extension HostPairingTests {
     }
 
     @Test func coordinatorSetupInstallsTheServiceWithoutRequestingManagement() async throws {
+        let management = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
+        defer { await management.shutDown() }
         var installed = false
-        let setup = ThisMacSetup(install: { _ in installed = true }, pairing: { _ in
+        let setup = ThisMacSetup(install: { _ in installed = true }, pairing: { request in
+            if case .read = request { return HostPairingReport(management) }
             Issue.record("A new coordinator must not wait for another coordinator.")
             throw HostSettingsError("Unexpected pairing request")
         }, hasHost: { installed })
         setup.start(asCoordinator: true)
         try await waitUntil { setup.phase == .coordinator }
         #expect(installed)
+    }
+
+    @Test func restoredManagementSupersedesCoordinatorSetupAndRemoteAdministration() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mac = managedMac(named: "Mini", at: root)
+        mac.releaseKeys = ReleaseKeychain(store: MemorySecretStore())
+        let group = PairedMacs(store: MemorySecretStore(), name: "Studio", role: .coordinator, browses: false)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        defer {
+            await client.shutDown()
+            await group.shutDown()
+            await mac.management.shutDown()
+            await closeAuditLogs(mac)
+        }
+        let paired = try await pair(client, with: mac.management, access: .admin)
+        try await waitForObservation { mac.management.ports[paired.id] != nil }
+        let endpoint = try local(mac.management.ports[paired.id])
+        await client.checkStatus(of: paired.id, at: endpoint)
+        let window = ClientWindowModel(pairing: client, pane: .releaseKeys)
+        window.start()
+        defer { window.stop() }
+        let keys = try #require(window.panes?.environments.keychain)
+        try await waitUntil { keys.canEdit }
+        keys.editor = ReleaseKeyEditorDraft()
+
+        _ = try await pair(group, with: mac.management)
+        let setup = ThisMacSetup(install: { _ in }, pairing: { try await mac.answer(pairing: $0) }, hasHost: { false })
+        setup.start(asCoordinator: true)
+        try await waitUntil { setup.phase == .managed }
+        await client.checkStatus(of: paired.id, at: endpoint)
+        try await waitUntil { window.coordinator?.managedBy == "Studio" && keys.editor == nil }
+        #expect(!keys.canEdit && window.shownPane == .runs)
+        #expect(window.sidebarGroups.flatMap(\.rows).allSatisfy { $0.pane.pane != .settings(.access) })
     }
 
     @Test func theAddRunnerSheetSetsUpThisMacAndAllowsThePairingThatShowsTheCoordinatorsCode() async throws {

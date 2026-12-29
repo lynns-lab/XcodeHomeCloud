@@ -55,7 +55,19 @@ enum HostPane: Hashable {
 
 extension CoordinatorSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
-    var managedBy: String? { localSettings?.management.coordinator?.name }
+    var managedBy: String? {
+        switch self {
+        case .local(let settings): settings.management.coordinator?.name
+        case .remote: github?.coordinatorName
+        }
+    }
+
+    var administrationPanes: [HostPane] {
+        guard managedBy != nil else { return [.buildSettings, .releaseKeys, .access, .github] }
+        // A managed Mac keeps its local client list and can disconnect an earlier GitHub account.
+        return localSettings == nil ? [.github] : [.access, .github]
+    }
+
     var waitingForGroup: String? {
         guard let management = localSettings?.management, let coordinator = management.coordinator,
               management.grantedHost == nil else { return nil }
