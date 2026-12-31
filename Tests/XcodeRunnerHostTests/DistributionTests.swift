@@ -2191,7 +2191,18 @@ struct DistributionTests {
             try #require(CFGetTypeID(item as CFTypeRef) == SecIdentityGetTypeID())
             return item as! SecIdentity
         }
-        let original = try identity(Data(contentsOf: root.appending(path: "fixture.p12")), "fixture", target: keychain)
+        let input = try Data(contentsOf: root.appending(path: "fixture.p12"))
+        let original = try identity(input, "fixture", target: keychain)
+        let material = try await DevelopmentIdentity.registration(input, password: "fixture", profiles: [])
+        guard case .development(let prepared?, _) = material, prepared.data != input, prepared.password != "fixture" else {
+            throw HostSettingsError("Registration reused the supplied archive or password.")
+        }
+        let rewrapped = try identity(prepared.data, prepared.password)
+        var originalLeaf: SecCertificate?
+        var rewrappedLeaf: SecCertificate?
+        try #require(SecIdentityCopyCertificate(original, &originalLeaf) == errSecSuccess)
+        try #require(SecIdentityCopyCertificate(rewrapped, &rewrappedLeaf) == errSecSuccess)
+        #expect(originalLeaf == rewrappedLeaf)
         let transfer = try ReleaseIdentity.export(original)
         let restored = try identity(transfer.data, transfer.password)
         var privateKey: SecKey?

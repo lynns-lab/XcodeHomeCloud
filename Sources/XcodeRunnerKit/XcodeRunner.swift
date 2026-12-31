@@ -275,11 +275,16 @@ public struct XcodeRunner: Sendable {
                 let values = environment.merging(request.secretEnvironment) { _, secret in secret }
                 let settingsArguments = projectArguments + buildArguments
                 let destinations = RunnerWorkload.forwardedDestinations(in: settingsArguments)
-                let optionsOnly = settingsArguments.indices.compactMap { index -> String? in
-                    let argument = settingsArguments[index]
-                    guard argument != "-json", argument != "-destination", !argument.hasPrefix("-destination="),
-                          index == 0 || settingsArguments[index - 1] != "-destination" else { return nil }
-                    return argument
+                // Test repetition flags print progress before Xcode's JSON.
+                var optionsOnly: [String] = []
+                var optionsIterator = settingsArguments.makeIterator()
+                while let argument = optionsIterator.next() {
+                    switch argument {
+                    case "-destination", "-test-iterations", "-test-repetition-relaunch-enabled": _ = optionsIterator.next()
+                    case "-json", "-retry-tests-on-failure", "-run-tests-until-failure": continue
+                    default:
+                        if !argument.hasPrefix("-destination=") { optionsOnly.append(argument) }
+                    }
                 }
                 for mac in destinations where RunnerWorkload.isMacDestination(mac) {
                     let query = optionsOnly + ["-destination", mac, "-showBuildSettings", "-json"]
@@ -292,7 +297,7 @@ public struct XcodeRunner: Sendable {
                     )
                     try Task.checkCancellation()
                     // If the project cannot load, preserve explicit overrides and the build's normal diagnostics.
-                    let resolved = result.terminationStatus.isSuccess ? try Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
+                    let resolved = result.terminationStatus.isSuccess ? Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
                     if resolved ?? request.requiresDevelopmentSigning {
                         finishSigning = try await prepareDevelopmentSigning()
                         break
@@ -409,7 +414,7 @@ public struct XcodeRunner: Sendable {
         return XcodeBuildOutcome.success(result).addingCleanupErrors(cleanupErrors)
     }
 
-    private static func requiresDevelopmentSigning(in data: Data) throws -> Bool? {
+    private static func requiresDevelopmentSigning(in data: Data) -> Bool? {
         struct Target: Decodable {
             struct Settings: Decodable {
                 let PLATFORM_NAME: String?
@@ -418,7 +423,10 @@ public struct XcodeRunner: Sendable {
             }
             let buildSettings: Settings
         }
-        let targets = try JSONDecoder().decode([Target].self, from: data).filter { $0.buildSettings.PLATFORM_NAME == "macosx" }
+        // Some xcodebuild versions also prefix successful JSON with notes.
+        guard let start = data.firstIndex(of: UInt8(ascii: "[")),
+              let settings = try? JSONDecoder().decode([Target].self, from: data[start...]) else { return nil }
+        let targets = settings.filter { $0.buildSettings.PLATFORM_NAME == "macosx" }
         guard !targets.isEmpty else { return nil }
         return targets.contains {
             XcodeBuildRequest.requiresDevelopmentSigning(allowed: $0.buildSettings.CODE_SIGNING_ALLOWED,
@@ -668,7 +676,15 @@ extension XcodeBuildRequest {
     }
 
     static func requiresDevelopmentSigning(allowed: String?, identity: String?) -> Bool {
-        (allowed.map { ($0 as NSString).boolValue } ?? true) && identity != "-"
+        if let allowed, !(allowed as NSString).boolValue { return false }
+        guard let identity else { return true }
+        let name = identity.prefix { $0 != ":" }.trimmingCharacters(in: .whitespaces)
+        switch name.lowercased() {
+        case "apple development", "mac developer", "iphone developer": return true
+        default:
+            // Xcode also accepts a certificate's SHA-1 selector in place of its name.
+            return name.count == 40 && name.allSatisfy(\.isHexDigit)
+        }
     }
 
     var buildArguments: [String] { arguments + Self.assignments(buildSettings) }

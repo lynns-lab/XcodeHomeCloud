@@ -347,7 +347,7 @@ struct ReleaseKeyEditorDraft: Identifiable {
             } else if certificate == nil && profiles.isEmpty && key != nil {
                 material = nil
             } else {
-                material = .development(certificate: certificate, password: password, profiles: profiles)
+                material = .development(archive: nil, profiles: profiles)
             }
         case .distribution: material = certificate.map { .distribution($0, password: password) }
         case .installed:
@@ -560,6 +560,8 @@ struct ReleaseKeyEditor: View {
                 let local: ReleaseKeyRequest.Material?
                 if draft.source == .developmentHere {
                     local = try await DevelopmentIdentity.registration(draft.identity, profiles: draft.profiles)
+                } else if draft.source == .development, let certificate = draft.certificate {
+                    local = try await DevelopmentIdentity.registration(certificate, password: draft.password, profiles: draft.profiles)
                 } else if draft.source == .thisMac {
                     guard identities.contains(where: { $0.id == draft.identity }) else {
                         throw HostSettingsError("Select a signing identity on this Mac.")

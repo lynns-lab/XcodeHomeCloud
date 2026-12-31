@@ -212,9 +212,12 @@ struct XcodeRunnerKitTests {
                     *) exit 2 ;;
                 esac
                 case " $* " in *" -destination "*" -destination "*) exit 2 ;; esac
+                case " $* " in *" -retry-tests-on-failure "*|*" -test-iterations "*) exit 2 ;; esac
+                echo 'Loading build settings'
                 printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","CODE_SIGNING_ALLOWED":"%s","PRIVATE_VALUE":"hidden"}}]' "$RESOLVED"
                 exit 0 ;;
         esac
+        case " $* " in *" -test-iterations 3 -retry-tests-on-failure "*) ;; *) exit 2 ;; esac
         if [ -f signing ]; then echo signed; else echo unsigned; fi
         """#, at: root)
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
@@ -235,6 +238,7 @@ struct XcodeRunnerKitTests {
             request.arguments = ["-destination", "platform=macOS", "-xcconfig", "Development.xcconfig"]
         }
         var runner = XcodeRunner(executableURL: executable)
+        request.arguments += ["-test-iterations", "3", "-retry-tests-on-failure"]
         let marker = root.appending(path: "signing")
         runner.prepareDevelopmentSigning = {
             try Data().write(to: marker)

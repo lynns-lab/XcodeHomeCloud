@@ -24,7 +24,12 @@ package struct DevelopmentIdentity: Codable, Equatable, Sendable {
             throw HostSettingsError("Choose an Apple Development identity installed on this Mac.")
         }
         let archive = try ReleaseIdentity.export(pair.1)
-        return .development(certificate: archive.data, password: archive.password, profiles: profiles)
+        return .development(archive: archive, profiles: profiles)
+    }
+
+    @concurrent package static func registration(_ certificate: Data, password: String, profiles: [Data]) async throws -> ReleaseKeyRequest.Material {
+        let archive = try await ReleaseIdentity.transfer(certificate, password: password)
+        return .development(archive: archive, profiles: profiles)
     }
 }
 
@@ -76,11 +81,10 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         return value
     }
 
-    @concurrent static func prepare(certificate: Data?, password: String, profiles: [Data],
+    @concurrent static func prepare(archive: ReleaseIdentity?, profiles: [Data],
                                     previous: ReleaseKeychain.Entry?) async throws -> Self {
-        let current = certificate == nil || profiles.isEmpty ? try previous.map(stored) : nil
-        let archive = certificate.map { ReleaseIdentity(data: $0, password: password) } ?? current?.archive
-        guard let archive else { throw HostSettingsError("Select an Apple Development identity with its private key.") }
+        let current = archive == nil || profiles.isEmpty ? try previous.map(stored) : nil
+        guard let archive = archive ?? current?.archive else { throw HostSettingsError("Select an Apple Development identity with its private key.") }
         let chain = try SigningUpdate.importIdentity(archive.data, password: archive.password, install: false, type: "Apple Development")
         guard let leaf = chain.first, let identity = DeveloperIdentity(chain, purpose: .development),
               let team = identity.teamID, let expiration = identity.expiration, expiration > .now else {

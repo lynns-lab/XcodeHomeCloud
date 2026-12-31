@@ -30,18 +30,56 @@ extension ReleaseIdentity {
     // codesign --keychain requires a file-based keychain. macOS exposes its per-tool
     // access list through the legacy Security APIs, not the data protection keychain.
     @concurrent func withSigningKeychain(in directory: URL, forXcode: Bool = false, perform: @Sendable (URL) async throws -> Void) async throws {
-        func check(_ status: OSStatus, _ operation: String) throws {
-            guard status == errSecSuccess else {
-                throw HostSettingsError("Could not \(operation) the temporary signing keychain (OSStatus \(status)).")
-            }
+        try await Self.withTemporaryKeychain(in: directory, forXcode: forXcode) { path, keychain in
+            var tool: SecTrustedApplication?
+            try Self.check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &tool), "configure")
+            guard let tool else { throw HostSettingsError("Could not identify codesign.") }
+            var access: SecAccess?
+            try Self.check(SecAccessCreate("XcodeHomeCloud signing" as CFString, [tool] as CFArray, &access), "configure")
+            guard let access else { throw HostSettingsError("Could not restrict access to codesign.") }
+            let options: [CFString: Any] = [kSecImportExportKeychain: keychain, kSecImportExportAccess: access,
+                                            kSecImportExportPassphrase: password]
+            var items: CFArray?
+            try Self.check(SecPKCS12Import(data as CFData, options as CFDictionary, &items), "populate")
+            try Task.checkCancellation()
+            if forXcode { try Self.includeInSearchList(keychain) }
+            try await perform(path)
         }
+    }
+
+    // SecItemExport needs a file-backed identity. Rewrap a supplied archive
+    // on the admin Mac so its original password never leaves registration.
+    @concurrent static func transfer(_ data: Data, password: String) async throws -> Self {
+        try await withTemporaryKeychain(in: .temporaryDirectory, forXcode: false) { _, keychain in
+            let options: [CFString: Any] = [kSecImportExportKeychain: keychain, kSecImportExportPassphrase: password]
+            var items: CFArray?
+            let status = SecPKCS12Import(data as CFData, options as CFDictionary, &items)
+            guard status == errSecSuccess, let list = items as? [[String: Any]], list.count == 1,
+                  let item = list.first?[kSecImportItemIdentity as String],
+                  CFGetTypeID(item as CFTypeRef) == SecIdentityGetTypeID() else {
+                throw HostSettingsError("Check the .p12 password and signing identity (OSStatus \(status)).")
+            }
+            try Task.checkCancellation()
+            return try export(item as! SecIdentity)
+        }
+    }
+
+    private static func check(_ status: OSStatus, _ operation: String) throws {
+        guard status == errSecSuccess else {
+            throw HostSettingsError("Could not \(operation) the temporary signing keychain (OSStatus \(status)).")
+        }
+    }
+
+    private static func withTemporaryKeychain<Value: Sendable>(
+        in directory: URL, forXcode: Bool, perform: @Sendable (URL, SecKeychain) async throws -> Value
+    ) async throws -> Value {
         try Task.checkCancellation()
         let path = directory.appending(path: UUID().uuidString + ".keychain-db")
         let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
         var created: SecKeychain?
         try check(secret.withCString { SecKeychainCreate(path.path, UInt32(secret.utf8.count), $0, false, nil, &created) }, "create")
         guard let keychain = created else { throw HostSettingsError("Missing temporary signing keychain.") }
-        var failure: (any Error)?
+        let result: Result<Value, any Error>
         do {
             if forXcode {
                 // A clean build can spend several minutes compiling before the
@@ -50,31 +88,17 @@ extension ReleaseIdentity {
                                                    lockOnSleep: false, useLockInterval: false, lockInterval: UInt32(Int32.max))
                 try check(SecKeychainSetSettings(keychain, &settings), "configure")
             }
-            var tool: SecTrustedApplication?
-            try check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &tool), "configure")
-            guard let tool else { throw HostSettingsError("Could not identify codesign.") }
-            var access: SecAccess?
-            try check(SecAccessCreate("XcodeHomeCloud signing" as CFString, [tool] as CFArray, &access), "configure")
-            guard let access else { throw HostSettingsError("Could not restrict access to codesign.") }
-            let options: [CFString: Any] = [kSecImportExportKeychain: keychain, kSecImportExportAccess: access,
-                                            kSecImportExportPassphrase: password]
-            var items: CFArray?
-            try check(SecPKCS12Import(data as CFData, options as CFDictionary, &items), "populate")
-            try Task.checkCancellation()
-            if forXcode { try Self.includeInSearchList(keychain) }
-            try await perform(path)
-        } catch { failure = error }
-        // Security calls remain synchronous even after cancellation. Delete before
-        // submission and let the workspace owner clean up any remaining files.
-        do { try Self.deleteTemporaryKeychain(keychain) }
+            result = .success(try await perform(path, keychain))
+        } catch { result = .failure(error) }
+        // Security calls remain synchronous even after cancellation.
+        do { try deleteTemporaryKeychain(keychain) }
         catch {
-            let original = failure.map { "\($0.localizedDescription) " } ?? ""
-            if forXcode {
-                throw DevelopmentSigning.CleanupFailure(items: [path], message: original + error.localizedDescription)
-            }
-            throw HostSettingsError(original + error.localizedDescription)
+            var message = error.localizedDescription
+            if case .failure(let failure) = result { message = failure.localizedDescription + " " + message }
+            if forXcode { throw DevelopmentSigning.CleanupFailure(items: [path], message: message) }
+            throw HostSettingsError(message)
         }
-        if let failure { throw failure }
+        return try result.get()
     }
 
     static func deleteTemporaryKeychain(_ keychain: SecKeychain) throws {

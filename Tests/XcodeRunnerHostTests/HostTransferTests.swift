@@ -35,6 +35,10 @@ struct HostTransferTests {
         request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
         request.arguments += ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY = -"]
         #expect(!request.requiresDevelopmentSigning)
+        for other in ["Developer ID Application: Owner", "Apple Distribution", ""] {
+            request.buildSettings["CODE_SIGN_IDENTITY"] = other
+            #expect(!request.requiresDevelopmentSigning)
+        }
         request.buildSettings["CODE_SIGN_IDENTITY"] = "Apple Development"
         #expect(request.requiresDevelopmentSigning)
         request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))

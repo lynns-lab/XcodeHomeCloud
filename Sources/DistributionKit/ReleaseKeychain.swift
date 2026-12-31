@@ -115,7 +115,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
 
 /// A PKCS#12 transfer, held in memory or inside an app-scoped Keychain item.
 /// No user password or filesystem copy is required.
-struct ReleaseIdentity: Codable, Equatable, Sendable {
+package struct ReleaseIdentity: Codable, Equatable, Sendable {
     let data: Data
     let password: String
     var expiration: Date? = nil
@@ -219,7 +219,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
         case shared(String)
         case distribution(Data, password: String)
         case certificate(Data, password: String)
-        case development(certificate: Data?, password: String, profiles: [Data])
+        case development(archive: ReleaseIdentity?, profiles: [Data])
         case notarization(keyID: String, issuerID: UUID, pem: Data)
     }
 
@@ -728,8 +728,8 @@ package actor ReleaseKeychain {
     }
 
     private func prepareDevelopment(_ material: ReleaseKeyRequest.Material, previous: Entry?) async throws -> DevelopmentSigning? {
-        guard case .development(let certificate, let password, let profiles) = material else { return nil }
-        return try await DevelopmentSigning.prepare(certificate: certificate, password: password, profiles: profiles, previous: previous)
+        guard case .development(let archive, let profiles) = material else { return nil }
+        return try await DevelopmentSigning.prepare(archive: archive, profiles: profiles, previous: previous)
     }
 
     private func makeEntry(_ rawName: String, material: ReleaseKeyRequest.Material, excluding old: ReleaseKey?,
