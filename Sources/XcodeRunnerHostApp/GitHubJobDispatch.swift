@@ -549,11 +549,17 @@ final class GitHubJobDispatch {
         }
     }
 
-    func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int, developmentGrant: DevelopmentSigningGrant?)? {
+    func assignment(repository: Int, runner: Int, mac: UUID,
+                    observedWorker: UUID? = nil) -> (id: UUID, slot: Int, developmentGrant: DevelopmentSigningGrant?)? {
         guard let (slot, job) = active.first(where: { slot, job in
-            slot.mac == mac && job.repository == repository && job.runner == runner && job.isLive(at: now())
+            slot.mac == mac && job.repository == repository && job.runner == runner &&
+                job.delivered && !job.completed && job.removal == nil
         }) else { return nil }
-        return (job.id, slot.number, job.developmentGrant)
+        // Release signing verifies the running job independently through GitHub.
+        // For development signing the paired service can confirm Runner.Worker
+        // even if GitHub never sent JobStarted with a runner ID.
+        let activeWorker = observedWorker == job.id || job.isLive(at: now())
+        return (job.id, slot.number, activeWorker ? job.developmentGrant : nil)
     }
 
     private func runningCount(for id: Int) -> Int {

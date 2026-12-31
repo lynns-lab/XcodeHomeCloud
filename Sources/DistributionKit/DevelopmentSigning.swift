@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import Subprocess
@@ -28,9 +29,53 @@ package struct DevelopmentIdentity: Codable, Equatable, Sendable {
         return .development(archive: archive, profiles: profiles)
     }
 
-    @concurrent package static func registration(_ certificate: Data, password: String, profiles: [Data]) async throws -> ReleaseKeyRequest.Material {
-        let archive = try await ReleaseIdentity.transfer(certificate, password: password)
+    @concurrent package static func registration(_ certificate: Data, password: String, profiles: [Data],
+                                                temporaryDirectory: URL = .temporaryDirectory) async throws -> ReleaseKeyRequest.Material {
+        let folder = registrationFolder(in: temporaryDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard let lock = try cleanRegistrations(in: folder) else {
+            throw HostSettingsError("Another Apple Development identity is being imported. Try again when it finishes.")
+        }
+        defer { close(lock) }
+        let archive = try await ReleaseIdentity.transfer(certificate, password: password, in: folder)
         return .development(archive: archive, profiles: profiles)
+    }
+
+    static func registrationFolder(in directory: URL) -> URL {
+        directory.appending(component: "lynnpd.xcodehomerunner.development-imports", directoryHint: .isDirectory)
+    }
+
+    /// Both a paired app and a local service can register identities. Neither
+    /// can recover an import while the other process is using the keychain.
+    package static func recoverRegistrations(temporaryDirectory: URL = .temporaryDirectory) throws {
+        if let lock = try cleanRegistrations(in: registrationFolder(in: temporaryDirectory)) { close(lock) }
+    }
+
+    private static func cleanRegistrations(in folder: URL) throws -> Int32? {
+        let fd = open(folder.path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY)
+        if fd < 0, errno == ENOENT { return nil }
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            close(fd)
+            if code == EWOULDBLOCK { return nil }
+            throw POSIXError(.init(rawValue: code) ?? .EIO)
+        }
+        do {
+            let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            var failures: [String] = []
+            for file in files {
+                do { try ReleaseIdentity.recoverTemporaryKeychain(file) }
+                catch { failures.append("\(file.lastPathComponent) (\(error.localizedDescription))") }
+            }
+            if !failures.isEmpty {
+                throw HostSettingsError("Could not clean up development identity imports: " + failures.joined(separator: ", "))
+            }
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
     }
 }
 
@@ -182,14 +227,7 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
                         let file = profiles.appending(component: item.lastPathComponent)
                         if unlink(file.path) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
                         try FileManager.default.removeItem(at: item)
-                    case "keychain-db" where UUID(uuidString: stem) != nil:
-                        guard try item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-                        var keychain: SecKeychain?
-                        let status = SecKeychainOpen(item.path, &keychain)
-                        guard status == errSecSuccess, let keychain else {
-                            throw HostSettingsError("Could not open a temporary signing keychain (OSStatus \(status)).")
-                        }
-                        try ReleaseIdentity.deleteTemporaryKeychain(keychain)
+                    case "keychain-db": try ReleaseIdentity.recoverTemporaryKeychain(item)
                     default: continue
                     }
                 } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {

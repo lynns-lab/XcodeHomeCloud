@@ -2,6 +2,7 @@ import AppKit
 import ArgumentParser
 import Darwin
 import CompilerCacheKit
+import DistributionKit
 import Foundation
 import Observation
 import ObservationBridge
@@ -223,6 +224,8 @@ public enum RunnerHostApplication {
                 Task { Darwin.exit(await command.value) }
                 withExtendedLifetime(signals) { dispatchMain() }
             }
+            do { try DevelopmentIdentity.recoverRegistrations() }
+            catch { FileHandle.standardError.write(Data("Development identity import cleanup: \(error.localizedDescription)\n".utf8)) }
             if !options.host {
                 guard let label = Bundle.main.bundleIdentifier, hasInstalledHost(label, in: installation) else {
                     let application = NSApplication.shared
@@ -532,6 +535,7 @@ extension NativeReport {
     private var reservation: HostExecutionPool.Reservation?
     var task: Task<Void, Never>?
     var finishing = false
+    private(set) var workerObserved = false
 
     init(service: UUID, workload: RunnerWorkload, number: Int, coordinator: HostPairing?, folders: [Int: NativeRunnerFolder]) {
         self.coordinator = coordinator
@@ -648,6 +652,7 @@ extension NativeReport {
                     }
                     return try worker()
                 }, observed: {
+                    self.workerObserved = true
                     audit?.workerObserved()
                     observed()
                 }) {
@@ -1457,8 +1462,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 let signing = try? NativeSigningSocket()
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
                 let development = folder.workload == .macOS && job.developmentSigning != nil ? try NativeSigningSocket() : nil
-                async let _: Void = development?.serveDevelopment(.actions(repository: job.repositoryID, runner: job.runnerID),
-                    on: self.settings, coordinator: slot.coordinator, runner: self.settings.management.name) ?? ()
+                async let _: Void = development?.serveDevelopment({
+                    .actions(repository: job.repositoryID, runner: job.runnerID, dispatch: job.id, workerObserved: slot.workerObserved)
+                }, on: self.settings, coordinator: slot.coordinator, runner: self.settings.management.name) ?? ()
                 let launched: Result<Void, any Error>
                 do {
                     try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,

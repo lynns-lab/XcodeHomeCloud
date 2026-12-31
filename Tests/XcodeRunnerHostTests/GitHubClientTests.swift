@@ -688,13 +688,20 @@ struct GitHubClientTests {
         let slot = GitHubJobDispatch.Slot(mac: host.management.hostID, number: 1)
         let job = try await offer(slot, to: dispatch) { _ in }
         #expect((job.developmentSigning != nil) == granted)
-        let request = DevelopmentSigningJob.actions(repository: job.repositoryID, runner: job.runnerID)
+        let request = DevelopmentSigningJob.actions(repository: job.repositoryID, runner: job.runnerID, dispatch: job.id, workerObserved: false)
         if granted {
             await #expect(throws: HostSettingsError.self) { try await host.developmentSigning(for: request, on: nil) }
             guard case .audit(let page) = await host.answerAudit(.list(.init(dispatchID: job.id.uuidString))) else {
                 throw HostLinkError.unexpectedReply
             }
             #expect(page.events.contains { $0.event == "signing.development" && $0.outcome == "refused" })
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+            try #require(dispatch.plan([], for: slot.mac).withdrawn.contains(job.id))
+            #expect(dispatch.assignment(repository: 1, runner: job.runnerID, mac: slot.mac)?.developmentGrant == nil)
+            #expect(dispatch.assignment(repository: 1, runner: job.runnerID, mac: slot.mac, observedWorker: job.id)?.developmentGrant != nil)
+            let finishing = Task.immediate { try await dispatch.finish(slot, id: job.id, error: nil) }
+            #expect(dispatch.assignment(repository: 1, runner: job.runnerID, mac: slot.mac, observedWorker: job.id) == nil)
+            try await finishing.value
         }
     }
 
@@ -1176,7 +1183,7 @@ struct GitHubClientTests {
         #expect(restarted.plan([], for: slot.mac).withdrawn.isEmpty)
         time.withLock { $0.addTimeInterval(1) }
         #expect(restarted.plan([], for: slot.mac).withdrawn == (pickedUp ? [] : [job.id]))
-        #expect(restarted.owns(repository: 1, runner: job.runnerID, mac: slot.mac) == pickedUp)
+        #expect(restarted.owns(repository: 1, runner: job.runnerID, mac: slot.mac))
         #expect(restarted.capacity(for: 1) == 1)
         let spare = GitHubJobDispatch.Slot(mac: UUID(), number: 2)
         let idle = Task {
@@ -1274,7 +1281,6 @@ struct GitHubClientTests {
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
                          statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         #expect(dispatch.plan([], for: first.mac).withdrawn == [unused.id])
-        #expect(dispatch.assignment(repository: 1, runner: unused.runnerID, mac: first.mac) == nil)
         #expect(!dispatch.plan([], for: second.mac).withdrawn.contains(busy.id))
         #expect(dispatch.assignment(repository: 1, runner: busy.runnerID, mac: second.mac)?.id == busy.id)
         #expect(await transport.requests.filter { $0.url?.lastPathComponent == "generatejitconfig" }.count == 2)

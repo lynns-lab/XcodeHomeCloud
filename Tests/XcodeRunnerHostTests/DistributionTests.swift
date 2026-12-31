@@ -1814,6 +1814,29 @@ struct DistributionTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
     }
 
+    @Test func adminStartupSkipsActiveImportsAndRemovesAbandonedKeychains() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try DevelopmentIdentity.recoverRegistrations(temporaryDirectory: root)
+        let folder = DevelopmentIdentity.registrationFolder(in: root)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appending(component: UUID().uuidString + ".keychain-db")
+        var temporary: SecKeychain?
+        try #require(SecKeychainCreate(path.path, 4, "test", false, nil, &temporary) == errSecSuccess)
+        let keychain = try #require(temporary)
+        defer { if FileManager.default.fileExists(atPath: path.path) { SecKeychainDelete(keychain) } }
+        do {
+            let lock = open(folder.path, O_DIRECTORY | O_RDONLY)
+            try #require(lock >= 0)
+            defer { close(lock) }
+            try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
+            try DevelopmentIdentity.recoverRegistrations(temporaryDirectory: root)
+            #expect(FileManager.default.fileExists(atPath: path.path))
+        }
+        try DevelopmentIdentity.recoverRegistrations(temporaryDirectory: root)
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+    }
+
     @Test func runnerRestartRemovesOnlyItsOwnDevelopmentSigningFiles() async throws {
         let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
@@ -2199,7 +2222,9 @@ struct DistributionTests {
         }
         let input = try Data(contentsOf: root.appending(path: "fixture.p12"))
         let original = try identity(input, "fixture", target: keychain)
-        let material = try await DevelopmentIdentity.registration(input, password: "fixture", profiles: [])
+        let material = try await DevelopmentIdentity.registration(input, password: "fixture", profiles: [], temporaryDirectory: root)
+        let registration = DevelopmentIdentity.registrationFolder(in: root)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: registration.path).isEmpty)
         guard case .development(let prepared?, _) = material, prepared.data != input, prepared.password != "fixture" else {
             throw HostSettingsError("Registration reused the supplied archive or password.")
         }

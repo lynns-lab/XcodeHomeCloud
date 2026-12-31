@@ -460,7 +460,13 @@ extension HostPairingTests {
         operation.command = .xcode(.init(.test, arguments: ["--package=Modules"]))
         #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
         await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .paired(id), on: UUID()) }
-        await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .actions(repository: 101, runner: 1), on: nil) }
+        let missing = UUID()
+        let attempt = DevelopmentSigningJob.actions(repository: 101, runner: 1, dispatch: missing, workerObserved: true)
+        await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: attempt, on: nil) }
+        guard case .audit(let refused) = await host.answerAudit(.list(.init(dispatchID: missing.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(refused.events.contains { $0.outcome == "refused" && $0.reason == "assignmentMissing" })
 
         _ = try await host.releaseKeys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
         operation.command = .xcode(.init(.test))
@@ -470,7 +476,7 @@ extension HostPairingTests {
         #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
         try localKeys.write(saved)
         let service = try NativeSigningSocket()
-        async let _: Void = service.serveDevelopment(.paired(id), on: host, coordinator: nil, runner: "Mac")
+        async let _: Void = service.serveDevelopment({ .paired(id) }, on: host, coordinator: nil, runner: "Mac")
         func requestSigning(_ path: String) async throws {
             let finish = try await KeyClient.prepareDevelopmentSigning(at: path)
             try await finish()

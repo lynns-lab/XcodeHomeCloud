@@ -680,7 +680,7 @@ final class RemoteOperations {
                     jobEnvironment[CompilerService.variable] = service?.socket.path
                     let signing = try signingOffer.map { _ in try NativeSigningSocket() }
                     jobEnvironment[DevelopmentSigningStatus.variable] = try signingOffer?.identity.connection(to: signing?.path)
-                    async let _: Void = signing?.serveDevelopment(signingOffer.map { .paired($0.id) },
+                    async let _: Void = signing?.serveDevelopment({ signingOffer.map { .paired($0.id) } },
                                                                  on: signingHost, coordinator: coordinator, runner: runner) ?? ()
                     try await Self.requireStorage(storage)
                     try Task.checkCancellation()

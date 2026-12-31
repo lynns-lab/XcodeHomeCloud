@@ -49,8 +49,8 @@ extension ReleaseIdentity {
 
     // SecItemExport needs a file-backed identity. Rewrap a supplied archive
     // on the admin Mac so its original password never leaves registration.
-    @concurrent static func transfer(_ data: Data, password: String) async throws -> Self {
-        try await withTemporaryKeychain(in: .temporaryDirectory, forXcode: false) { _, keychain in
+    @concurrent static func transfer(_ data: Data, password: String, in directory: URL) async throws -> Self {
+        try await withTemporaryKeychain(in: directory, forXcode: false) { _, keychain in
             let options: [CFString: Any] = [kSecImportExportKeychain: keychain, kSecImportExportPassphrase: password]
             var items: CFArray?
             let status = SecPKCS12Import(data as CFData, options as CFDictionary, &items)
@@ -99,6 +99,17 @@ extension ReleaseIdentity {
             throw HostSettingsError(message)
         }
         return try result.get()
+    }
+
+    static func recoverTemporaryKeychain(_ file: URL) throws {
+        guard file.pathExtension == "keychain-db", UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil,
+              try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return }
+        var keychain: SecKeychain?
+        let status = SecKeychainOpen(file.path, &keychain)
+        guard status == errSecSuccess, let keychain else {
+            throw HostSettingsError("Could not open a temporary signing keychain (OSStatus \(status)).")
+        }
+        try deleteTemporaryKeychain(keychain)
     }
 
     static func deleteTemporaryKeychain(_ keychain: SecKeychain) throws {
