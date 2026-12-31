@@ -329,7 +329,7 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     /// Set only by the coordinator when forwarding to a runner.
     var cacheRepositoryID: Int? = nil
     /// Only the coordinator can bind a forwarded checkout to the selected runner.
-    var developmentSigningID: UUID? = nil
+    var developmentSigning: DevelopmentSigningJob.Offer? = nil
 }
 
 struct XcodeInvocation: Codable, Equatable, Sendable {

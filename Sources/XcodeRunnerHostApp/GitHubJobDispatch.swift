@@ -45,7 +45,7 @@ struct GitHubRunnerJob: Codable, Sendable {
     var privateVM: Bool?
     var swiftBatchCount: Int?
     var swiftBuild: SwiftBuildRelease?
-    var developmentSigning: Bool?
+    var developmentSigning: DevelopmentSigningIdentity?
 
     /// A dedicated VM host only has this reverse connection. A native Mac may also
     /// receive a job before the latest settings have reached it.
@@ -255,6 +255,10 @@ final class GitHubJobDispatch {
         func pickupTimedOut(at now: Date) -> Bool {
             guard let deliveredAt, pickedUp == nil, !completed else { return false }
             return now.timeIntervalSince(deliveredAt) >= 5 * 60
+        }
+
+        func isLive(at time: Date) -> Bool {
+            delivered && !completed && removal == nil && withdrawal == nil && !pickupTimedOut(at: time)
         }
 
         func record(_ event: GitHubJobTimeline.Event, slot: Slot, outcome: GitHubJobTimeline.Outcome? = nil,
@@ -534,8 +538,7 @@ final class GitHubJobDispatch {
     func servesPrivateCache(_ scope: CompilerScope, on mac: UUID, job: CompilerJobID? = nil) -> Bool {
         active.contains { slot, run in
             guard slot.mac == mac, run.repository == scope.repository, run.privateVMOwner == scope.owner,
-                  run.delivered, !run.completed, run.removal == nil, run.withdrawal == nil,
-                  !run.pickupTimedOut(at: now()) else { return false }
+                  run.isLive(at: now()) else { return false }
             guard let job else { return true }
             return run.runner == job.runner && slot.name == job.name
         }
@@ -543,7 +546,7 @@ final class GitHubJobDispatch {
 
     func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int)? {
         guard let (slot, job) = active.first(where: { slot, job in
-            slot.mac == mac && job.repository == repository && job.runner == runner && job.delivered && !job.completed
+            slot.mac == mac && job.repository == repository && job.runner == runner && job.isLive(at: now())
         }) else { return nil }
         return (job.id, slot.number)
     }
@@ -842,7 +845,7 @@ final class GitHubJobDispatch {
                 try Task.checkCancellation()
                 admission = native == nil ? try await intake.authorize() : nil
                 let signing = workload == .macOS
-                    ? await host?.releaseKeys.offersDevelopmentSigning(to: intake.repository, named: intake.set.repository) : nil
+                    ? await host?.releaseKeys.developmentIdentity(for: intake.repository, named: intake.set.repository) : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                       runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: admission?.policy,
                                       privateVM: intake.privateVM ? true : nil,

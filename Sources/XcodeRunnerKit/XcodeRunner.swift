@@ -297,7 +297,7 @@ public struct XcodeRunner: Sendable {
                     )
                     try Task.checkCancellation()
                     // If the project cannot load, preserve explicit overrides and the build's normal diagnostics.
-                    let resolved = result.terminationStatus.isSuccess ? Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
+                    let resolved = result.terminationStatus.isSuccess ? request.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
                     if resolved ?? request.requiresDevelopmentSigning {
                         finishSigning = try await prepareDevelopmentSigning()
                         break
@@ -412,26 +412,6 @@ public struct XcodeRunner: Sendable {
             return .failure(XcodeBuildFailure(result: result, underlyingError: executionError, cleanupErrors: cleanupErrors))
         }
         return XcodeBuildOutcome.success(result).addingCleanupErrors(cleanupErrors)
-    }
-
-    private static func requiresDevelopmentSigning(in data: Data) -> Bool? {
-        struct Target: Decodable {
-            struct Settings: Decodable {
-                let PLATFORM_NAME: String?
-                let CODE_SIGNING_ALLOWED: String?
-                let CODE_SIGN_IDENTITY: String?
-            }
-            let buildSettings: Settings
-        }
-        // Some xcodebuild versions also prefix successful JSON with notes.
-        guard let start = data.firstIndex(of: UInt8(ascii: "[")),
-              let settings = try? JSONDecoder().decode([Target].self, from: data[start...]) else { return nil }
-        let targets = settings.filter { $0.buildSettings.PLATFORM_NAME == "macosx" }
-        guard !targets.isEmpty else { return nil }
-        return targets.contains {
-            XcodeBuildRequest.requiresDevelopmentSigning(allowed: $0.buildSettings.CODE_SIGNING_ALLOWED,
-                                                        identity: $0.buildSettings.CODE_SIGN_IDENTITY)
-        }
     }
 
     /// Creates a user-only directory without creating missing ancestors.
@@ -664,26 +644,61 @@ private func removeBuildDirectory(_ url: URL) throws {
     }
 }
 
+/// The job only needs to compare explicit selectors. Keep the certificate
+/// holder's name out of workflow environments and build logs.
+package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
+    private let selectors: Set<Data>
+
+    package init(name: String?, selector: String?) {
+        selectors = Set([name, selector].compactMap { $0 }.map(Self.digest))
+    }
+
+    private static func digest(_ selector: String) -> Data {
+        Data(SHA256.hash(data: Data(selector.lowercased().utf8)))
+    }
+
+    func matches(_ selector: String) -> Bool {
+        selectors.contains(Self.digest(selector))
+    }
+}
+
 extension XcodeBuildRequest {
     static func assignments(_ settings: [String: String]) -> [String] {
         settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
     }
 
-    var requiresDevelopmentSigning: Bool {
-        let settings = buildArguments
-        return Self.requiresDevelopmentSigning(allowed: Self.setting("CODE_SIGNING_ALLOWED", in: settings),
-                                               identity: Self.setting("CODE_SIGN_IDENTITY", in: settings))
+    func requiresDevelopmentSigning(in data: Data) -> Bool? {
+        struct Target: Decodable {
+            struct Settings: Decodable {
+                let PLATFORM_NAME: String?
+                let CODE_SIGNING_ALLOWED: String?
+                let CODE_SIGN_IDENTITY: String?
+            }
+            let buildSettings: Settings
+        }
+        // Some xcodebuild versions also prefix successful JSON with notes.
+        guard let start = data.firstIndex(of: UInt8(ascii: "[")),
+              let settings = try? JSONDecoder().decode([Target].self, from: data[start...]) else { return nil }
+        let targets = settings.filter { $0.buildSettings.PLATFORM_NAME == "macosx" }
+        guard !targets.isEmpty else { return nil }
+        return targets.contains {
+            requiresDevelopmentSigning(allowed: $0.buildSettings.CODE_SIGNING_ALLOWED,
+                                       identity: $0.buildSettings.CODE_SIGN_IDENTITY)
+        }
     }
 
-    static func requiresDevelopmentSigning(allowed: String?, identity: String?) -> Bool {
+    var requiresDevelopmentSigning: Bool {
+        let settings = buildArguments
+        return requiresDevelopmentSigning(allowed: Self.setting("CODE_SIGNING_ALLOWED", in: settings),
+                                          identity: Self.setting("CODE_SIGN_IDENTITY", in: settings))
+    }
+
+    private func requiresDevelopmentSigning(allowed: String?, identity: String?) -> Bool {
         if let allowed, !(allowed as NSString).boolValue { return false }
-        guard let identity else { return true }
-        let name = identity.prefix { $0 != ":" }.trimmingCharacters(in: .whitespaces)
+        guard let name = identity?.trimmingCharacters(in: .whitespaces) else { return true }
         switch name.lowercased() {
         case "apple development", "mac developer", "iphone developer": return true
-        default:
-            // Xcode also accepts a certificate's SHA-1 selector in place of its name.
-            return name.count == 40 && name.allSatisfy(\.isHexDigit)
+        default: return developmentIdentity?.matches(name) == true
         }
     }
 

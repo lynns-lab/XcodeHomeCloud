@@ -447,7 +447,8 @@ extension HostPairingTests {
         var operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
                                         command: .xcode(.init(.test)), submission: .init(id: submission, requestedAt: .now),
                                         githubRepository: repository.fullName)
-        let id = try #require(await host.registerDevelopmentTests(operation, from: shown.id, on: nil))
+        let offer = try #require(await host.registerDevelopmentTests(operation, from: shown.id, on: nil))
+        let id = offer.id
         #expect(host.developmentTests[id]?.repository.id == repository.id)
         #expect(try await host.developmentSigning(for: .paired(id), on: nil) == material)
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {

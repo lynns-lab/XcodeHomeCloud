@@ -598,8 +598,8 @@ final class RemoteOperations {
         let runner = runnerName
         let coordinator = host?.management.coordinator
         let localSigning = coordinator == nil ? await host?.registerDevelopmentTests(operation, from: client, on: nil) : nil
-        defer { if let localSigning { host?.developmentTests[localSigning] = nil } }
-        let signingID = coordinator == nil ? localSigning : (coordinator?.id == client ? operation.developmentSigningID : nil)
+        defer { if let localSigning { host?.developmentTests[localSigning.id] = nil } }
+        let signingOffer = coordinator == nil ? localSigning : (coordinator?.id == client ? operation.developmentSigning : nil)
         let signingHost = host
         let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)
         let receive: @Sendable () async throws -> HostLinkRequest = {
@@ -678,9 +678,9 @@ final class RemoteOperations {
                     }
                     defer { withExtendedLifetime(service) {} }
                     jobEnvironment[CompilerService.variable] = service?.socket.path
-                    let signing = try signingID.map { _ in try NativeSigningSocket() }
-                    jobEnvironment[DevelopmentSigningStatus.variable] = signing?.path
-                    async let _: Void = signing?.serveDevelopment(signingID.map(DevelopmentSigningJob.paired),
+                    let signing = try signingOffer.map { _ in try NativeSigningSocket() }
+                    jobEnvironment[DevelopmentSigningStatus.variable] = try signingOffer?.identity.connection(to: signing?.path)
+                    async let _: Void = signing?.serveDevelopment(signingOffer.map { .paired($0.id) },
                                                                  on: signingHost, coordinator: coordinator, runner: runner) ?? ()
                     try await Self.requireStorage(storage)
                     try Task.checkCancellation()
@@ -1929,9 +1929,9 @@ extension HostSettingsModel {
                     operations.activeForwardings += 1
                     defer { operations.activeForwardings -= 1 }
                     expectsRetry = true
-                    let signingID = await registerDevelopmentTests(operation, from: client, on: mac.id)
-                    routed.developmentSigningID = signingID
-                    defer { if let signingID { developmentTests[signingID] = nil } }
+                    let signingOffer = await registerDevelopmentTests(operation, from: client, on: mac.id)
+                    routed.developmentSigning = signingOffer
+                    defer { if let signingOffer { developmentTests[signingOffer.id] = nil } }
                     try await RemoteOperations.forward(
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in

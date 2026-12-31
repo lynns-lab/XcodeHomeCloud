@@ -687,7 +687,7 @@ struct GitHubClientTests {
         dispatch.open(intake)
         let slot = GitHubJobDispatch.Slot(mac: host.management.hostID, number: 1)
         let job = try await offer(slot, to: dispatch) { _ in }
-        #expect(job.developmentSigning == granted)
+        #expect((job.developmentSigning != nil) == granted)
         let request = DevelopmentSigningJob.actions(repository: job.repositoryID, runner: job.runnerID)
         if granted {
             await #expect(throws: HostSettingsError.self) { try await host.developmentSigning(for: request, on: nil) }
@@ -1176,6 +1176,7 @@ struct GitHubClientTests {
         #expect(restarted.plan([], for: slot.mac).withdrawn.isEmpty)
         time.withLock { $0.addTimeInterval(1) }
         #expect(restarted.plan([], for: slot.mac).withdrawn == (pickedUp ? [] : [job.id]))
+        #expect(restarted.owns(repository: 1, runner: job.runnerID, mac: slot.mac) == pickedUp)
         #expect(restarted.capacity(for: 1) == 1)
         let spare = GitHubJobDispatch.Slot(mac: UUID(), number: 2)
         let idle = Task {
@@ -1183,7 +1184,9 @@ struct GitHubClientTests {
         }
         defer { idle.cancel() }
         try await waitUntil { restarted.capacity(for: 1) == 2 }
-        try await restarted.finish(slot, id: job.id, error: nil)
+        let finishing = Task.immediate { try await restarted.finish(slot, id: job.id, error: nil) }
+        #expect(!restarted.owns(repository: 1, runner: job.runnerID, mac: slot.mac))
+        try await finishing.value
         #expect(restarted.capacity(for: 2) == 1)
         #expect(await transport.requests.suffix(2).map(\.httpMethod) == ["DELETE", "GET"])
         let empty = GitHubJobDispatch()
@@ -1271,7 +1274,9 @@ struct GitHubClientTests {
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
                          statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         #expect(dispatch.plan([], for: first.mac).withdrawn == [unused.id])
+        #expect(dispatch.assignment(repository: 1, runner: unused.runnerID, mac: first.mac) == nil)
         #expect(!dispatch.plan([], for: second.mac).withdrawn.contains(busy.id))
+        #expect(dispatch.assignment(repository: 1, runner: busy.runnerID, mac: second.mac)?.id == busy.id)
         #expect(await transport.requests.filter { $0.url?.lastPathComponent == "generatejitconfig" }.count == 2)
     }
 

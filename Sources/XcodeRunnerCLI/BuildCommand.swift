@@ -456,8 +456,9 @@ struct BuildOptions: ParsableArguments {
         try configureExecutionPools(of: &runner, host: host.map { ($0.poolDirectory, $0.hostRoot, $0.isWorkflow) }, environment: processEnvironment)
         // The Git adapter may start after xcodebuild has already been reaped.
         request.environment["XCODE_RUNNER_BUILD_SUPERVISOR_PID"] = String(getpid())
-        if let socket = request.developmentSigningSocket(for: action, environment: processEnvironment) {
-            runner.prepareDevelopmentSigning = { try await KeyClient.prepareDevelopmentSigning(at: socket) }
+        if let signing = try request.developmentSigningConnection(for: action, environment: processEnvironment) {
+            request.developmentIdentity = signing.identity
+            runner.prepareDevelopmentSigning = { try await KeyClient.prepareDevelopmentSigning(at: signing.socket) }
         }
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
@@ -710,13 +711,13 @@ struct BuildOptions: ParsableArguments {
 }
 
 extension XcodeBuildRequest {
-    func developmentSigningSocket(for action: XcodeBuildAction, environment: [String: String]) -> String? {
-        guard let socket = environment[DevelopmentSigningStatus.variable],
+    func developmentSigningConnection(for action: XcodeBuildAction, environment: [String: String]) throws -> DevelopmentSigningConnection? {
+        guard let connection = environment[DevelopmentSigningStatus.variable],
               action == .test || action == .buildForTesting else { return nil }
         if case .package = source { return nil }
         var targets = RunnerWorkload.forwardedDestinations(in: arguments)
         if case .specifier(let primary) = destination { targets.append(primary) }
         guard targets.contains(where: RunnerWorkload.isMacDestination) else { return nil }
-        return socket
+        return try JSONDecoder().decode(DevelopmentSigningConnection.self, from: Data(connection.utf8))
     }
 }

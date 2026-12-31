@@ -1456,13 +1456,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 let signing = try? NativeSigningSocket()
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
-                let development = folder.workload == .macOS && job.developmentSigning == true ? try NativeSigningSocket() : nil
+                let development = folder.workload == .macOS && job.developmentSigning != nil ? try NativeSigningSocket() : nil
                 async let _: Void = development?.serveDevelopment(.actions(repository: job.repositoryID, runner: job.runnerID),
                     on: self.settings, coordinator: slot.coordinator, runner: self.settings.management.name) ?? ()
                 let launched: Result<Void, any Error>
                 do {
                     try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
-                                         slot: descriptor, cache: service, signing: signing?.path, development: development?.path, pinnedDeveloperDirectory: pinned,
+                                         slot: descriptor, cache: service, signing: signing?.path, development: try job.developmentSigning?.connection(to: development?.path),
+                                         pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount, swiftBuild: job.swiftBuild,
                                          audit: audit, launched: { record(.runnerLaunched) })
                     launched = .success(())

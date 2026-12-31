@@ -3,6 +3,7 @@ import Security
 import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// Safe to show to an administrator. The profiles themselves contain device identifiers.
 package struct DevelopmentIdentity: Codable, Equatable, Sendable {
@@ -256,12 +257,16 @@ extension ReleaseKeychain {
         try developmentGrant(for: id)?.repository
     }
 
-    package func offersDevelopmentSigning(to id: Int, named name: String) -> Bool {
-        do { return try developmentRepository(id)?.fullName.caseInsensitiveCompare(name) == .orderedSame }
-        catch {
+    package func developmentIdentity(for id: Int, named name: String) -> DevelopmentSigningIdentity? {
+        do {
+            guard let grant = try developmentGrant(for: id),
+                  grant.repository.fullName.caseInsensitiveCompare(name) == .orderedSame,
+                  case .development(let identity) = grant.entry.key.kind else { return nil }
+            return DevelopmentSigningIdentity(name: identity.certificate.name, selector: identity.certificate.selector)
+        } catch {
             // A Keychain read failure belongs to the signing request, if any.
             // Leave the socket available for that check without blocking dispatch.
-            return true
+            return DevelopmentSigningIdentity(name: nil, selector: nil)
         }
     }
 

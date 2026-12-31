@@ -25,7 +25,20 @@ package struct RepositoryValues: Codable, Sendable {
 /// The hosted CLI holds the connection until xcodebuild exits. The runner
 /// acknowledges cleanup before the CLI reports the result. No key crosses it.
 package enum DevelopmentSigningStatus: Codable, Sendable {
-    package static let variable = "XCODE_RUNNER_DEVELOPMENT_SIGNING_SOCKET"
+    package static let variable = "XCODE_RUNNER_DEVELOPMENT_SIGNING"
 
     case ready, finished, failure(String)
+}
+
+package struct DevelopmentSigningConnection: Codable, Sendable {
+    package let socket: String
+    package let identity: DevelopmentSigningIdentity
+}
+
+extension DevelopmentSigningIdentity {
+    package func connection(to socket: String?) throws -> String? {
+        guard let socket else { return nil }
+        let connection = DevelopmentSigningConnection(socket: socket, identity: self)
+        return String(decoding: try JSONEncoder().encode(connection), as: UTF8.self)
+    }
 }

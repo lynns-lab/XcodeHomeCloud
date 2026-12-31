@@ -1,10 +1,16 @@
 import DistributionKit
 import Foundation
 import XcodeRunnerHostProtocol
+import XcodeRunnerKit
 
 enum DevelopmentSigningJob: Codable, Sendable {
     case actions(repository: Int, runner: Int)
     case paired(UUID)
+
+    struct Offer: Codable, Equatable, Sendable {
+        let id: UUID
+        let identity: DevelopmentSigningIdentity
+    }
 
     struct Checkout {
         let client: UUID
@@ -27,7 +33,7 @@ enum DevelopmentSigningJob: Codable, Sendable {
 }
 
 extension HostSettingsModel {
-    func registerDevelopmentTests(_ operation: RemoteOperation, from client: UUID, on mac: UUID?) async -> UUID? {
+    func registerDevelopmentTests(_ operation: RemoteOperation, from client: UUID, on mac: UUID?) async -> DevelopmentSigningJob.Offer? {
         guard management.coordinator == nil, management.client(client) != nil,
               let name = operation.githubRepository,
               let repository = github.testRepository(named: name) else { return nil }
@@ -37,10 +43,10 @@ extension HostSettingsModel {
         case .workflow(let workflow):
             guard workflow.repository.caseInsensitiveCompare(name) == .orderedSame else { return nil }
         }
-        guard await releaseKeys.offersDevelopmentSigning(to: repository.id, named: name) else { return nil }
+        guard let identity = await releaseKeys.developmentIdentity(for: repository.id, named: name) else { return nil }
         let id = UUID()
         developmentTests[id] = .init(client: client, mac: mac, submission: operation.submission?.id, repository: repository)
-        return id
+        return .init(id: id, identity: identity)
     }
 
     /// A job can ask to sign only over its runner's management pairing. Resolve

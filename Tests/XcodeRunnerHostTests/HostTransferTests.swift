@@ -13,15 +13,21 @@ struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
 
     @Test func onlyMacAppTestBuildsRequestDevelopmentSigning() throws {
-        let environment = [DevelopmentSigningStatus.variable: "socket"]
+        let selector = String(repeating: "A", count: 40)
+        let name = "Apple Development: Fixture"
+        let identity = DevelopmentSigningIdentity(name: name, selector: selector)
+        let connection = try #require(try identity.connection(to: "socket"))
+        #expect(!connection.contains(name))
+        let environment = [DevelopmentSigningStatus.variable: connection]
         var request = XcodeBuildRequest(source: .workspace(URL(filePath: "App.xcworkspace")), scheme: "App",
                                         outputDirectory: .temporaryDirectory)
-        func signing(_ action: XcodeBuildAction = .test) -> String? {
-            request.developmentSigningSocket(for: action, environment: environment)
+        func signing(_ action: XcodeBuildAction = .test) throws -> String? {
+            try request.developmentSigningConnection(for: action, environment: environment)?.socket
         }
-        #expect(signing() == "socket")
-        #expect(signing(.buildForTesting) == "socket")
-        #expect(signing(.build) == nil)
+        request.developmentIdentity = try request.developmentSigningConnection(for: .test, environment: environment)?.identity
+        #expect(try signing() == "socket")
+        #expect(try signing(.buildForTesting) == "socket")
+        #expect(try signing(.build) == nil)
         var defaults = HostJobOptions()
         defaults.buildSettings = [.init(name: "CODE_SIGNING_ALLOWED", value: "NO")]
         try defaults.apply(to: &request)
@@ -35,18 +41,20 @@ struct HostTransferTests {
         request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
         request.arguments += ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY = -"]
         #expect(!request.requiresDevelopmentSigning)
-        for other in ["Developer ID Application: Owner", "Apple Distribution", ""] {
+        for other in ["Developer ID Application: Owner", "Apple Distribution", "", "Apple Development: Other", String(repeating: "B", count: 40)] {
             request.buildSettings["CODE_SIGN_IDENTITY"] = other
             #expect(!request.requiresDevelopmentSigning)
         }
-        request.buildSettings["CODE_SIGN_IDENTITY"] = "Apple Development"
-        #expect(request.requiresDevelopmentSigning)
+        for allowed in ["Apple Development", name, selector.lowercased()] {
+            request.buildSettings["CODE_SIGN_IDENTITY"] = allowed
+            #expect(request.requiresDevelopmentSigning)
+        }
         request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
-        #expect(signing() == nil)
+        #expect(try signing() == nil)
         request.arguments += ["-destination", "platform=macOS"]
-        #expect(signing() == "socket")
+        #expect(try signing() == "socket")
         request.source = .package(.currentDirectory())
-        #expect(signing() == nil)
+        #expect(try signing() == nil)
     }
 
     @Test(arguments: [SIGINT, SIGTERM, SIGHUP])
