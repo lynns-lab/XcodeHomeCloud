@@ -695,8 +695,6 @@ struct GitHubClientTests {
                 throw HostLinkError.unexpectedReply
             }
             #expect(page.events.contains { $0.event == "signing.development" && $0.outcome == "refused" })
-        } else {
-            #expect(try await host.developmentSigning(for: request, on: nil) == nil)
         }
     }
 

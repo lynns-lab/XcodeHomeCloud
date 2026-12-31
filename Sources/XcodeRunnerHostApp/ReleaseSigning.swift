@@ -351,14 +351,9 @@ extension NativeSigningSocket {
                     guard let wire = try? VMWire(fd) else { return }
                     do {
                         let signing = try await job.load(on: host, coordinator: coordinator)
-                        @Sendable func run() async throws {
+                        try await signing.withIdentity(on: runner, installation: installation) {
                             try await wire.send(DevelopmentSigningStatus.ready)
                             _ = try await wire.receive(Bool.self, timeout: nil)
-                        }
-                        if let signing {
-                            try await signing.withIdentity(on: runner, installation: installation, perform: run)
-                        } else {
-                            try await run()
                         }
                         try await wire.send(DevelopmentSigningStatus.finished)
                     } catch {

@@ -2,7 +2,6 @@ import AppKit
 import ArgumentParser
 import Darwin
 import CompilerCacheKit
-import DistributionKit
 import Foundation
 import Observation
 import ObservationBridge
@@ -824,8 +823,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         clientPairing = PairedMacs(clientOf: installation)
         settings.management.attachClient(clientPairing)
         super.init()
-        do { try DevelopmentSigning.Files(installation).recover() }
-        catch { FileHandle.standardError.write(Data("Development signing cleanup: \(error.localizedDescription)\n".utf8)) }
         // Recover unfinished submissions as soon as this process holds the installation lock.
         _ = settings.operations.history
         settings.github.enablePackageAccess(on: installation)
@@ -886,6 +883,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let prepareStorage = Task {
             defer { storageFinished.finish() }
             do {
+                try await settings.recoverDevelopmentSigningFiles()
                 await settings.github.preparePackageAccess()
                 try Task.checkCancellation()
                 let storage = try await waitForStorageForLaunch()

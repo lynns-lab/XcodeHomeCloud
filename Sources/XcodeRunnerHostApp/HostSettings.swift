@@ -1096,6 +1096,26 @@ final class HostSettingsModel {
         }
     }
 
+    // Every native job uses the runner account's Keychain search list and
+    // profiles. Recover them before publishing storage to any local queue.
+    func recoverDevelopmentSigningFiles() async throws {
+        let files = DevelopmentSigning.Files(installation)
+        while true {
+            try Task.checkCancellation()
+            do {
+                try await files.recover()
+                try Task.checkCancellation()
+                storageError = nil
+                hostState = .preparingStorage
+                return
+            } catch {
+                try Task.checkCancellation()
+                storageDidBecomeUnavailable(error)
+                try await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
     func storageDidBecomeAvailable(_ storage: HostInstallation.Storage) {
         activeStorageDirectory = storage.directory
         operations.storage = storage

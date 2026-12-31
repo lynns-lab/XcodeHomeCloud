@@ -197,14 +197,21 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
-    @Test(arguments: [false, true])
-    func developmentSigningUsesXcodesResolvedOverrides(_ enabled: Bool) async throws {
+    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed }
+
+    @Test(arguments: SigningConfiguration.allCases)
+    func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
         let root = URL.temporaryDirectory.appending(path: "Signing " + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = try script(#"""
         case " $* " in
             *" -showBuildSettings "*)
+                case " $* " in
+                    *" -destination platform=macOS -showBuildSettings "*) ;;
+                    *) exit 2 ;;
+                esac
+                case " $* " in *" -destination "*" -destination "*) exit 2 ;; esac
                 printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","CODE_SIGNING_ALLOWED":"%s","PRIVATE_VALUE":"hidden"}}]' "$RESOLVED"
                 exit 0 ;;
         esac
@@ -212,10 +219,21 @@ struct XcodeRunnerKitTests {
         """#, at: root)
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
                                         outputDirectory: root)
-        request.buildSettings["CODE_SIGNING_ALLOWED"] = enabled ? "NO" : "YES"
+        let enabled = configuration == .argument || configuration == .mixed
         request.environment["RESOLVED"] = enabled ? "YES" : "NO"
-        if enabled { request.arguments = ["-xcconfig", "Development.xcconfig"] }
-        else { request.environment["XCODE_XCCONFIG_FILE"] = "Unsigned.xcconfig" }
+        switch configuration {
+        case .project: break
+        case .argument:
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
+            request.arguments = ["-xcconfig", "Development.xcconfig"]
+        case .environment:
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
+            request.environment["XCODE_XCCONFIG_FILE"] = "Unsigned.xcconfig"
+        case .mixed:
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
+            request.destination = .specifier("platform=iOS Simulator")
+            request.arguments = ["-destination", "platform=macOS", "-xcconfig", "Development.xcconfig"]
+        }
         var runner = XcodeRunner(executableURL: executable)
         let marker = root.appending(path: "signing")
         runner.prepareDevelopmentSigning = {

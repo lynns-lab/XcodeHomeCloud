@@ -455,7 +455,11 @@ extension HostPairingTests {
             let finish = try KeyClient.prepareDevelopmentSigning(at: path)
             try finish()
         }
-        try await requestSigning(service.path)
+        await #expect(throws: (any Error).self) { try await requestSigning(service.path) }
+        guard case .audit(let revoked) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(revoked.events.contains { $0.outcome == "refused" && $0.reason == "permissionRevoked" })
         host.developmentTests[id] = nil
         await #expect(throws: (any Error).self) { try await requestSigning(service.path) }
     }

@@ -425,7 +425,7 @@ enum KeyRequest: Codable, Sendable {
 enum HostLinkReply: Codable, Sendable {
     case access(AccessReport)
     case pendingKeyRequest(UUID)
-    case developmentSigning(DevelopmentSigning?)
+    case developmentSigning(DevelopmentSigning)
     case signingFrame(SigningFrame)
     case compilerCache(CompilerReply)
     case nativePlan(NativePlan)

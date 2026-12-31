@@ -1812,7 +1812,7 @@ struct DistributionTests {
         let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
-        try files.recover()
+        try await files.recover()
         try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: files.profiles, withIntermediateDirectories: true)
         let profile = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
@@ -1826,12 +1826,35 @@ struct DistributionTests {
         let keychain = try #require(temporary)
         defer { if FileManager.default.fileExists(atPath: path.path) { SecKeychainDelete(keychain) } }
         try ReleaseIdentity.includeInSearchList(keychain)
-        try files.recover()
+        try await files.recover()
         #expect(try FileManager.default.contentsOfDirectory(atPath: files.profiles.path) == [unmanaged])
         #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
         let listing = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["list-keychains", "-d", "user"],
                                                output: .string(limit: 65536))
         #expect(!listing.standardOutput.contains(path.lastPathComponent))
+    }
+
+    @Test func startupWaitsForSigningCleanupAndRetriesWhenTheFileIsAvailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let files = DevelopmentSigning.Files(host.installation)
+        let name = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+        try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        let marker = files.directory.appending(component: name)
+        try Data().write(to: marker)
+        let blocked = files.profiles.appending(component: name)
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        async let recovery: Void = host.recoverDevelopmentSigningFiles()
+        try await waitUntil { host.hostState == .waitingForStorage }
+        #expect(host.storageError?.contains(name) == true)
+        #expect(host.operations.storage == nil && !host.github.storageIsReady)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        try FileManager.default.removeItem(at: blocked)
+        try await recovery
+        #expect(host.storageError == nil && host.hostState == .preparingStorage)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
     @Test func sharedSecretReportsAreWriteOnlyAndPrivateRunsRequireExplicitAccess() async throws {

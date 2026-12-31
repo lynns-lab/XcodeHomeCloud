@@ -146,7 +146,7 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         }
 
         /// The service holds its exclusive installation lock and has not yet started accepting jobs.
-        package func recover() throws {
+        @concurrent package func recover() async throws {
             let leftovers: [URL]
             do { leftovers = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }

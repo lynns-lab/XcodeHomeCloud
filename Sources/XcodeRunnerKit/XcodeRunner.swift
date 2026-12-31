@@ -270,12 +270,19 @@ public struct XcodeRunner: Sendable {
                 }
             }
             if let prepareDevelopmentSigning {
-                var needsIdentity = request.requiresDevelopmentSigning
-                if hasConfigurationOverride {
-                    // Let Xcode resolve includes, variable expansion and SDK conditions.
-                    // Never log the settings dump or give it the build's result bundle.
-                    let values = environment.merging(request.secretEnvironment) { _, secret in secret }
-                    let query = (projectArguments + buildArguments).filter { $0 != "-json" } + ["-showBuildSettings", "-json"]
+                // Xcode resolves project, target and xcconfig settings for one
+                // destination at a time. Keep the settings dump out of job logs.
+                let values = environment.merging(request.secretEnvironment) { _, secret in secret }
+                let settingsArguments = projectArguments + buildArguments
+                let destinations = RunnerWorkload.forwardedDestinations(in: settingsArguments)
+                let optionsOnly = settingsArguments.indices.compactMap { index -> String? in
+                    let argument = settingsArguments[index]
+                    guard argument != "-json", argument != "-destination", !argument.hasPrefix("-destination="),
+                          index == 0 || settingsArguments[index - 1] != "-destination" else { return nil }
+                    return argument
+                }
+                for mac in destinations where RunnerWorkload.isMacDestination(mac) {
+                    let query = optionsOnly + ["-destination", mac, "-showBuildSettings", "-json"]
                     let result = try await Subprocess.run(
                         .path(.init(executableURL.path(percentEncoded: false))),
                         arguments: .init(query),
@@ -283,13 +290,14 @@ public struct XcodeRunner: Sendable {
                         workingDirectory: .init(commandSource.workingDirectory.path(percentEncoded: false)),
                         platformOptions: options, input: .none, output: .bytes(limit: .max), error: .discarded
                     )
-                    // If the project cannot load, keep the build's normal diagnostics.
-                    if result.terminationStatus.isSuccess {
-                        needsIdentity = try Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) ?? needsIdentity
+                    try Task.checkCancellation()
+                    // If the project cannot load, preserve explicit overrides and the build's normal diagnostics.
+                    let resolved = result.terminationStatus.isSuccess ? try Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
+                    if resolved ?? request.requiresDevelopmentSigning {
+                        finishSigning = try prepareDevelopmentSigning()
+                        break
                     }
                 }
-                try Task.checkCancellation()
-                if needsIdentity { finishSigning = try prepareDevelopmentSigning() }
             }
             let masks = Array(request.secretEnvironment.values)
             var retriedWithoutCaching = false

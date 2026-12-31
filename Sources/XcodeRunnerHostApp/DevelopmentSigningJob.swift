@@ -13,7 +13,7 @@ enum DevelopmentSigningJob: Codable, Sendable {
         let repository: GitHubRepository
     }
 
-    @MainActor func load(on host: HostSettingsModel, coordinator: HostPairing?) async throws -> DevelopmentSigning? {
+    @MainActor func load(on host: HostSettingsModel, coordinator: HostPairing?) async throws -> DevelopmentSigning {
         if let coordinator {
             let request = HostLinkRequest.developmentSigning(self)
             switch try await coordinator.sendToCoordinator(request, timeout: request.replyTimeout) {
@@ -45,7 +45,7 @@ extension HostSettingsModel {
 
     /// A job can ask to sign only over its runner's management pairing. Resolve
     /// repository identity here rather than trusting a checkout or workflow input.
-    func developmentSigning(for job: DevelopmentSigningJob, on mac: UUID?) async throws -> DevelopmentSigning? {
+    func developmentSigning(for job: DevelopmentSigningJob, on mac: UUID?) async throws -> DevelopmentSigning {
         func assignment() throws -> (repository: Int, dispatch: UUID?) {
             guard management.coordinator == nil, hostState != .stopping else { throw HostLinkError.rejected }
             switch job {
@@ -60,15 +60,10 @@ extension HostSettingsModel {
             }
         }
         let current = try assignment()
-        guard let repo = try await releaseKeys.developmentRepository(current.repository) else { return nil }
-        if case .paired(let id) = job,
-           developmentTests[id]?.repository.fullName.caseInsensitiveCompare(repo.fullName) != .orderedSame {
-            throw HostLinkError.rejected
-        }
         let requester: UUID? = if case .paired(let id) = job { developmentTests[id]?.client } else { nil }
         var event = auditEvent("signing.development", category: "signing", requester: requester,
                                source: requester == nil ? "github" : "client", mac: mac, outcome: "refused")
-        event.repository = String(repo.id)
+        event.repository = String(current.repository)
         event.details["dispatchID"] = current.dispatch?.uuidString
         switch job {
         case .paired(let id): event.details["submissionID"] = developmentTests[id]?.submission?.uuidString
@@ -76,13 +71,22 @@ extension HostSettingsModel {
         }
         event.restricted = true
         defer { submitAudit(event) }
+        func revoked() -> HostSettingsError {
+            event.reason = "permissionRevoked"
+            return HostSettingsError("The development signing permission is no longer available. Check Release Keys on the coordinator.")
+        }
+        guard let repo = try await releaseKeys.developmentRepository(current.repository) else { throw revoked() }
+        if case .paired(let id) = job,
+           developmentTests[id]?.repository.fullName.caseInsensitiveCompare(repo.fullName) != .orderedSame {
+            throw HostLinkError.rejected
+        }
         if github.isRestoringRepositories {
             github.retryRepositoryRestoreIfNeeded()
             await github.restore()
         }
         try await github.verifyPrivateRepository(repo)
-        guard let signing = try await releaseKeys.developmentSigning(for: repo),
-              github.selectedPrivateRepository(repo.id) == repo, try assignment() == current else { throw HostLinkError.rejected }
+        guard let signing = try await releaseKeys.developmentSigning(for: repo) else { throw revoked() }
+        guard github.selectedPrivateRepository(repo.id) == repo, try assignment() == current else { throw HostLinkError.rejected }
         event.outcome = "authorized"
         return signing
     }
