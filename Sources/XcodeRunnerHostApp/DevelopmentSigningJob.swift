@@ -44,21 +44,24 @@ extension HostSettingsModel {
     /// A job can ask to sign only over its runner's management pairing. Resolve
     /// repository identity here rather than trusting a checkout or workflow input.
     func developmentSigning(for job: DevelopmentSigningJob, on mac: UUID?) async throws -> DevelopmentSigning? {
-        func repository() throws -> GitHubRepository {
+        func repositoryID() throws -> Int {
             guard management.coordinator == nil, hostState != .stopping else { throw HostLinkError.rejected }
             switch job {
             case .actions(let id, let runner):
-                guard github.native[.macOS]?.assignment(repository: id, runner: runner, mac: mac ?? management.hostID) != nil,
-                      let repository = github.selectedPrivateRepository(id) else { throw HostLinkError.rejected }
-                return repository
+                guard github.native[.macOS]?.assignment(repository: id, runner: runner, mac: mac ?? management.hostID) != nil
+                else { throw HostLinkError.rejected }
+                return id
             case .paired(let id):
                 guard let entry = developmentTests[id], entry.mac == mac,
                       management.client(entry.client) != nil else { throw HostLinkError.rejected }
-                return entry.repository
+                return entry.repository.id
             }
         }
-        let repo = try repository()
-        guard let signing = try await releaseKeys.developmentSigning(for: repo) else { return nil }
+        guard let repo = try await releaseKeys.developmentRepository(repositoryID()) else { return nil }
+        if case .paired(let id) = job,
+           developmentTests[id]?.repository.fullName.caseInsensitiveCompare(repo.fullName) != .orderedSame {
+            throw HostLinkError.rejected
+        }
         let requester: UUID? = if case .paired(let id) = job { developmentTests[id]?.client } else { nil }
         var event = auditEvent("signing.development", category: "signing", requester: requester,
                                source: requester == nil ? "github" : "client", mac: mac, outcome: "refused")
@@ -70,8 +73,8 @@ extension HostSettingsModel {
             await github.restore()
         }
         try await github.verifyPrivateRepository(repo)
-        guard try await releaseKeys.developmentSigning(for: repo) == signing,
-              github.selectedPrivateRepository(repo.id) == repo, try repository() == repo else { throw HostLinkError.rejected }
+        guard let signing = try await releaseKeys.developmentSigning(for: repo),
+              github.selectedPrivateRepository(repo.id) == repo, try repositoryID() == repo.id else { throw HostLinkError.rejected }
         event.outcome = "authorized"
         return signing
     }

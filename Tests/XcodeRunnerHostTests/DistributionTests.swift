@@ -1765,6 +1765,7 @@ struct DistributionTests {
                                           profiles: [Data("profile data".utf8)])
         let stored = try PropertyListEncoder().encode(material)
         try await keys.saveLocal([.init(key: key, privateKey: stored)])
+        #expect(try await keys.developmentRepository(repository.id) == nil)
         #expect(try await keys.developmentSigning(for: repository) == nil)
         await #expect(throws: HostSettingsError.self) {
             try await keys.answer(.grant(key.id, key.revision, KeyGrant(.development, repository: publicRepo), login: "")) { [publicRepo] }
@@ -1772,6 +1773,7 @@ struct DistributionTests {
         let grant = KeyGrant(.development, repository: repository)
         let report = try await keys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
         let granted = try #require(report.keys.first)
+        #expect(try await keys.developmentRepository(repository.id) == repository)
         #expect(try await keys.developmentSigning(for: repository) == material)
         #expect(try await keys.developmentSigning(for: moved) == nil)
         #expect(try await keys.developmentSigning(for: publicRepo) == nil)
@@ -1790,14 +1792,16 @@ struct DistributionTests {
         #expect(!profile.includes("other", at: .now))
         #expect(!profile.includes("runner", at: profile.expires))
         #expect(throws: HostSettingsError.self) { try profile.summary(for: Data([4]), team: "TEAM") }
-        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
+        let folder = files.profiles
         let data = Data("fixture".utf8)
-        try await DevelopmentSigning.withProfiles([data], in: folder) {
+        try await files.withProfiles([data]) {
             let original = try FileManager.default.contentsOfDirectory(atPath: folder.path)
             try #require(original.count == 1)
             await #expect(throws: CancellationError.self) {
-                try await DevelopmentSigning.withProfiles([data], in: folder) {
+                try await files.withProfiles([data]) {
                     #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
                     throw CancellationError()
                 }
@@ -1805,6 +1809,33 @@ struct DistributionTests {
             #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == original)
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
+    }
+
+    @Test func runnerRestartRemovesOnlyItsOwnDevelopmentSigningFiles() async throws {
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
+        try files.recover()
+        try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: files.profiles, withIntermediateDirectories: true)
+        let profile = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+        let unmanaged = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+        try Data().write(to: files.directory.appending(component: profile))
+        try Data().write(to: files.profiles.appending(component: profile))
+        try Data().write(to: files.profiles.appending(component: unmanaged))
+        let path = files.directory.appending(component: UUID().uuidString + ".keychain-db")
+        var temporary: SecKeychain?
+        try #require(SecKeychainCreate(path.path, 4, "test", false, nil, &temporary) == errSecSuccess)
+        let keychain = try #require(temporary)
+        defer { if FileManager.default.fileExists(atPath: path.path) { SecKeychainDelete(keychain) } }
+        try ReleaseIdentity.includeInSearchList(keychain)
+        try files.recover()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.profiles.path) == [unmanaged])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
+        let listing = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["list-keychains", "-d", "user"],
+                                               output: .string(limit: 65536))
+        #expect(!listing.standardOutput.contains(path.lastPathComponent))
     }
 
     @Test func sharedSecretReportsAreWriteOnlyAndPrivateRunsRequireExplicitAccess() async throws {

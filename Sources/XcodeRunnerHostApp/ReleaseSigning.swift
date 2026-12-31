@@ -336,6 +336,7 @@ extension NativeSigningSocket {
     @MainActor func serveDevelopment(_ job: DevelopmentSigningJob?, on host: HostSettingsModel?,
                                      coordinator: HostPairing?, runner: String) async {
         guard let job, let host else { return }
+        let installation = host.installation
         await withTaskGroup(of: Void.self) { group in
             defer { group.cancelAll() }
             while !Task.isCancelled {
@@ -355,7 +356,7 @@ extension NativeSigningSocket {
                             _ = try await wire.receive(Bool.self, timeout: nil)
                         }
                         if let signing {
-                            try await signing.withIdentity(on: runner, in: self.directory, perform: run)
+                            try await signing.withIdentity(on: runner, installation: installation, perform: run)
                         } else {
                             try await run()
                         }

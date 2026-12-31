@@ -418,16 +418,19 @@ extension HostPairingTests {
             clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
         )))
-        let (host, _, shown, _, _) = try await hostAndCheckout(at: root, githubRepository: repository, github: { installation in
+        let (host, _, shown, _, _) = try await hostAndCheckout(at: root, githubRepository: .init(id: repository.id, fullName: repository.fullName), github: { installation in
             GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
         })
         defer { await host.management.shutDown(); await closeAuditLogs(host) }
-        await host.github.restore()
+        host.github.startRestoring()
         host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
         var operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
                                         command: .xcode(.init(.test)), githubRepository: repository.fullName)
         let id = try #require(host.registerDevelopmentTests(operation, from: shown.id, on: nil))
+        #expect(host.developmentTests[id]?.repository.id == repository.id)
+        await host.github.restore()
+        #expect(host.github.selectedPrivateRepository(repository.id) == repository)
         operation.command = .xcode(.init(.test, arguments: ["--package=Modules"]))
         #expect(host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
         await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .paired(id), on: UUID()) }

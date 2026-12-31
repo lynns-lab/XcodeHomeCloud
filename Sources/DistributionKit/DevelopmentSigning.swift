@@ -2,6 +2,7 @@ import Foundation
 import Security
 import Subprocess
 import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
 
 /// Safe to show to an administrator. The profiles themselves contain device identifiers.
 package struct DevelopmentIdentity: Codable, Equatable, Sendable {
@@ -100,46 +101,88 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         return Self(identity: .init(certificate: identity, profiles: summaries), archive: archive, profiles: files)
     }
 
-    @concurrent package func withIdentity(on runner: String, in directory: URL,
+    @concurrent package func withIdentity(on runner: String, installation: HostInstallation,
                                           perform: @Sendable () async throws -> Void) async throws {
         guard let expires = identity.certificate.expiration, expires > .now else {
             throw HostSettingsError("The Apple Development certificate expired. Replace it in Release Keys.")
         }
         let selected = try await profiles(on: runner)
-        let folder = URL.homeDirectory.appending(path: "Library/Developer/Xcode/UserData/Provisioning Profiles")
-        try await Self.withProfiles(selected, in: folder) {
-            try await archive.withSigningKeychain(in: directory, forXcode: true) { _ in
+        let files = Files(installation)
+        try await files.withProfiles(selected) {
+            try await archive.withSigningKeychain(in: files.directory, forXcode: true) { _ in
                 try await perform()
             }
         }
     }
 
-    static func withProfiles(_ profiles: [Data], in folder: URL, perform: @Sendable () async throws -> Void) async throws {
-        guard !profiles.isEmpty else { return try await perform() }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var installed: [URL] = []
-        var failure: (any Error)?
-        do {
-            for profile in profiles {
-                // Xcode indexes the embedded UUID. Give concurrent builds and
-                // already installed profiles independent file lifetimes.
-                let file = folder.appending(component: "XcodeHomeCloud-\(UUID().uuidString).provisionprofile")
-                try profile.write(to: file, options: .withoutOverwriting)
-                installed.append(file)
+    package struct Files: Sendable {
+        let directory: URL
+        let profiles: URL
+
+        package init(_ installation: HostInstallation) {
+            directory = installation.hostRoot.appending(path: "DevelopmentSigning")
+            profiles = installation.homeDirectory.appending(path: "Library/Developer/Xcode/UserData/Provisioning Profiles")
+        }
+
+        func withProfiles(_ selected: [Data], perform: @Sendable () async throws -> Void) async throws {
+            let files = FileManager.default
+            try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            if !selected.isEmpty { try files.createDirectory(at: profiles, withIntermediateDirectories: true) }
+            var markers: [URL] = []
+            var failure: (any Error)?
+            do {
+                for profile in selected {
+                    // Xcode indexes the embedded UUID. Each build owns its own file.
+                    // Record ownership before writing outside the host directory.
+                    let name = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+                    let marker = directory.appending(component: name)
+                    try Data().write(to: marker, options: .withoutOverwriting)
+                    markers.append(marker)
+                    try profile.write(to: profiles.appending(component: name), options: .withoutOverwriting)
+                }
+                try await perform()
+            } catch { failure = error }
+            try remove(markers, after: failure)
+        }
+
+        /// The service holds its exclusive installation lock and has not yet started accepting jobs.
+        package func recover() throws {
+            let leftovers: [URL]
+            do { leftovers = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+            try remove(leftovers, after: nil)
+        }
+
+        private func remove(_ items: [URL], after failure: (any Error)?) throws {
+            var problems: [String] = []
+            for item in items {
+                do {
+                    let stem = item.deletingPathExtension().lastPathComponent
+                    switch item.pathExtension {
+                    case "provisionprofile" where stem.hasPrefix("XcodeHomeCloud-") &&
+                        UUID(uuidString: String(stem.dropFirst("XcodeHomeCloud-".count))) != nil:
+                        // A marker can survive a crash on either side of the profile write or removal.
+                        let file = profiles.appending(component: item.lastPathComponent)
+                        if unlink(file.path) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                        try FileManager.default.removeItem(at: item)
+                    case "keychain-db" where UUID(uuidString: stem) != nil:
+                        guard try item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+                        var keychain: SecKeychain?
+                        let status = SecKeychainOpen(item.path, &keychain)
+                        guard status == errSecSuccess, let keychain else {
+                            throw HostSettingsError("Could not open a temporary signing keychain (OSStatus \(status)).")
+                        }
+                        try ReleaseIdentity.deleteTemporaryKeychain(keychain)
+                    default: continue
+                    }
+                } catch { problems.append("\(item.lastPathComponent) (\(error.localizedDescription))") }
             }
-            try await perform()
-        } catch { failure = error }
-        var leftovers: [String] = []
-        for file in installed {
-            do { try FileManager.default.removeItem(at: file) }
-            catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
-            catch { leftovers.append("\(file.lastPathComponent) (\(error.localizedDescription))") }
+            if !problems.isEmpty {
+                let original = failure.map { "\($0.localizedDescription) " } ?? ""
+                throw HostSettingsError(original + "Could not clean up development signing files: " + problems.joined(separator: ", "))
+            }
+            if let failure { throw failure }
         }
-        if !leftovers.isEmpty {
-            let original = failure.map { "\($0.localizedDescription) " } ?? ""
-            throw HostSettingsError(original + "Could not remove temporary development profiles: " + leftovers.joined(separator: ", "))
-        }
-        if let failure { throw failure }
     }
 
     @concurrent private static func provisioningID() async throws -> String {
@@ -177,15 +220,24 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
 }
 
 extension ReleaseKeychain {
-    package func developmentSigning(for repository: GitHubRepository) throws -> DevelopmentSigning? {
-        guard repository.allowsNativeRunner else { return nil }
+    private func developmentGrant(for id: Int) throws -> (entry: Entry, repository: GitHubRepository)? {
         for entry in try localKeys() {
             guard case .development = entry.key.kind,
-                  entry.key.permissions.contains(where: { $0.operation == .development && $0.repository == repository }) else { continue }
-            // Only issue a key while the admin can still revoke access.
-            _ = try registry()
-            return try DevelopmentSigning.stored(in: entry)
+                  let grant = entry.key.permissions.first(where: { $0.operation == .development && $0.repository.id == id }),
+                  grant.repository.allowsNativeRunner else { continue }
+            return (entry, grant.repository)
         }
         return nil
+    }
+
+    package func developmentRepository(_ id: Int) throws -> GitHubRepository? {
+        try developmentGrant(for: id)?.repository
+    }
+
+    package func developmentSigning(for repository: GitHubRepository) throws -> DevelopmentSigning? {
+        guard let grant = try developmentGrant(for: repository.id), grant.repository == repository else { return nil }
+        // Only issue a key while the admin can still revoke access.
+        _ = try registry()
+        return try DevelopmentSigning.stored(in: grant.entry)
     }
 }

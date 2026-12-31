@@ -1214,7 +1214,9 @@ final class GitHubHostSettings {
     // a live GitHub check are still required before sending a signing key.
     func testRepository(named name: String) -> GitHubRepository? {
         if isRestoringRepositories {
-            return configuration.repositories.first { $0.allowsNativeRunner && $0.fullName.caseInsensitiveCompare(name) == .orderedSame }
+            return configuration.repositories.first {
+                approvedScope($0) == .privateRunners && $0.fullName.caseInsensitiveCompare(name) == .orderedSame
+            }
         }
         guard let repository = try? report.privateEnvironmentRepository(named: name),
               selectedPrivateRepository(repository.id) == repository else { return nil }

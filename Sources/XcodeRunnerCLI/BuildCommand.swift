@@ -716,8 +716,10 @@ extension XcodeBuildRequest {
         if case .package = source { return nil }
         var targets = RunnerWorkload.forwardedDestinations(in: arguments)
         if case .specifier(let primary) = destination { targets.append(primary) }
+        let settings = buildArguments
         guard targets.contains(where: RunnerWorkload.isMacDestination),
-              Self.setting("CODE_SIGNING_ALLOWED", in: buildArguments)?.uppercased() != "NO" else { return nil }
+              Self.setting("CODE_SIGNING_ALLOWED", in: settings)?.uppercased() != "NO",
+              Self.setting("CODE_SIGN_IDENTITY", in: settings) != "-" else { return nil }
         return socket
     }
 }

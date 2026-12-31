@@ -11,7 +11,7 @@ extension ReleaseIdentity {
     // also updates that list, so serialize it with additions from overlapping jobs.
     private static let searchList = Mutex<Void>(())
 
-    private static func includeInSearchList(_ keychain: SecKeychain) throws {
+    static func includeInSearchList(_ keychain: SecKeychain) throws {
         try searchList.withLock { _ in
             var result: CFArray?
             let read = SecKeychainCopyDomainSearchList(.user, &result)
@@ -59,14 +59,21 @@ extension ReleaseIdentity {
         } catch { failure = error }
         // Security calls remain synchronous even after cancellation. Delete before
         // submission and let the workspace owner clean up any remaining files.
-        let lock = SecKeychainLock(keychain)
-        do { try check(Self.searchList.withLock { _ in SecKeychainDelete(keychain) }, "delete") }
+        do { try Self.deleteTemporaryKeychain(keychain) }
         catch {
             let original = failure.map { "\($0.localizedDescription) " } ?? ""
-            let extra = lock == errSecSuccess ? "" : " Lock failed (OSStatus \(lock))."
-            throw HostSettingsError(original + error.localizedDescription + extra)
+            throw HostSettingsError(original + error.localizedDescription)
         }
         if let failure { throw failure }
+    }
+
+    static func deleteTemporaryKeychain(_ keychain: SecKeychain) throws {
+        let lock = SecKeychainLock(keychain)
+        let status = searchList.withLock { _ in SecKeychainDelete(keychain) }
+        guard status == errSecSuccess else {
+            let extra = lock == errSecSuccess ? "" : " Lock failed (OSStatus \(lock))."
+            throw HostSettingsError("Could not delete the temporary signing keychain (OSStatus \(status))." + extra)
+        }
     }
 
     @concurrent func checkSigning(selector: String) async throws {
