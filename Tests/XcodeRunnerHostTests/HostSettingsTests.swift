@@ -161,7 +161,7 @@ struct HostSettingsTests {
             Issue.record("The service enabled public VMs during setup.")
             return
         }
-        #expect(reason.contains("Prepare and verify a public VM image"))
+        #expect(reason.contains("Prepare and verify a VM image"))
         continuation.finish()
         var iterator = stream.makeAsyncIterator()
         guard case .create(_, let selected, "/Volumes/Tahoe.ipsw", true, true, let builds) = await iterator.next()?.request else {
@@ -1610,7 +1610,7 @@ struct HostSettingsTests {
         let history = settings.operations.history
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
         let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
-        let services = " Quitting stops runner services and public VMs on this Mac."
+        let services = " Quitting stops runner services and VMs on this Mac."
         let relay = " This includes work on managed runners."
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == nil)
         settings.signingRequests = 1
@@ -1635,7 +1635,7 @@ struct HostSettingsTests {
         history.interrupt(local.id)
         controls.activeSlots = [1, 2]
         #expect(settings.quitConsequence(githubJobs: 1, clientJobs: jobs) ==
-            "1 GitHub Actions job on this Mac will stop. 2 GitHub Actions jobs on public VMs will stop." + services)
+            "1 GitHub Actions job on this Mac will stop. 2 GitHub Actions jobs on VMs will stop." + services)
         controls.activeSlots = []
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == nil)
         await history.flush()
@@ -1645,7 +1645,7 @@ struct HostSettingsTests {
         #expect(HostSettingsModel.quitMessage(hosted: nil, client: .init(stages: [.unpacking])) == """
             XcodeHomeRunner will finish saving results for 1 run before quitting.
 
-            Quitting stops runner services and public VMs on this Mac.
+            Quitting stops runner services and VMs on this Mac.
             """)
     }
 
@@ -1919,7 +1919,7 @@ struct HostSettingsTests {
         let jobs = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
         let vm = Int64(2_000_000_000).formatted(.byteCount(style: .decimal))
         let jobWarning = "Job storage is low on space (\(jobs) free). Remove unused files."
-        let both = jobWarning + " Public VM storage is low on space (\(vm) free). Remove unused files."
+        let both = jobWarning + " VM storage is low on space (\(vm) free). Remove unused files."
         #expect(warning() == jobWarning)
         host.publicVM?.details?.volumeUUID = UUID().uuidString
         #expect(warning() == both)
@@ -1953,8 +1953,8 @@ struct HostSettingsTests {
         var mac = RunnerMacStatus(name: "Mini", slots: .init(state: .unavailable), publicVM: vm)
         let activity = RunnerActivity(sample: mac, report: nil)
         #expect(activity.sidebarStatus?.warning?.contains("Memory pressure is critical.") == true)
-        #expect(activity.sidebarStatus?.warning?.contains("Public VM storage is low on space") == true)
-        #expect(activity.sidebarStatus?.warning?.contains("A public VM is waiting for memory.") == true)
+        #expect(activity.sidebarStatus?.warning?.contains("VM storage is low on space") == true)
+        #expect(activity.sidebarStatus?.warning?.contains("A VM is waiting for memory.") == true)
         let unreachable = RunnerActivity(sample: mac, report: nil, connection: .unreachable("Timed out."))
         #expect(unreachable.sidebarStatus?.warning == "Timed out.")
         #expect(RunnerActivity(sample: mac, report: nil, connection: .checking).sidebarStatus == nil)
@@ -1963,7 +1963,7 @@ struct HostSettingsTests {
     }
 
     @Test func aPublicVMCanWaitForMemoryWithoutDetailsOrWhileAnotherVMRuns() {
-        let message = "A public VM is waiting for memory. It will retry automatically."
+        let message = "A VM is waiting for memory. It will retry automatically."
         var vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .waitingForMemory)
         func activity() -> RunnerActivity {
             let mac = RunnerMacStatus(name: "Mini", slots: .init(state: .unavailable, reason: vm.state.rawValue), publicVM: vm)
@@ -2000,7 +2000,7 @@ struct HostSettingsTests {
                            hostSample: sampler.sample(), vmCount: 1, hosted: true))
         let activity = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
-        #expect(activity.sidebarStatus?.warning == "A public VM needs attention.")
+        #expect(activity.sidebarStatus?.warning == "A VM needs attention.")
 
         host.runnerScanError = "Could not read the folder."
         host.publicVM?.details?.vmCount = 2
@@ -2010,7 +2010,7 @@ struct HostSettingsTests {
         ]
         let combined = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(host.publicVM?.availability == "1 of 2 ready")
-        #expect(combined.sidebarStatus?.warning == "Could not check GitHub runners. A public VM needs attention.")
+        #expect(combined.sidebarStatus?.warning == "Could not check GitHub runners. A VM needs attention.")
     }
 
     @Test func publicRunnerReadinessRequiresIndividualVMReports() {
@@ -2039,11 +2039,11 @@ struct HostSettingsTests {
         let idle = RunnerSlots(state: .available, available: 1, limit: 1, active: 0, waiting: 0)
         let activity = RunnerActivity(sample: RunnerMacStatus(name: "Coordinator", slots: idle, publicVM: vm), report: nil)
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
-        #expect(activity.sidebarStatus?.warning == "A public VM needs attention.")
+        #expect(activity.sidebarStatus?.warning == "A VM needs attention.")
 
         let disabled = RunnerSlots(state: .busy, limit: 0, active: 0, waiting: 0)
         let vmOnly = RunnerActivity(sample: RunnerMacStatus(name: "Coordinator", slots: disabled, publicVM: vm), report: nil)
-        #expect(vmOnly.sidebarStatus?.warning == "A public VM needs attention.")
+        #expect(vmOnly.sidebarStatus?.warning == "A VM needs attention.")
 
         var offline = vm
         offline.state = .offline

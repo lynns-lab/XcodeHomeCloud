@@ -79,7 +79,7 @@ private struct VMSetupSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Set Up Public VMs on \(model.mac.subject)").font(.title2.bold())
+            Text("Set Up Actions VMs on \(model.mac.subject)").font(.title2.bold())
             Picker("Image", selection: $existing) {
                 Text("Create New").tag(false)
                 Text("Use Existing").tag(true)
@@ -137,7 +137,7 @@ private struct VMSetupSheet: View {
                 }
                 Section {
                     if existing {
-                        Text("Only use a trusted template prepared with XcodeHomeRunner. Each public job starts from a copy of this image.")
+                        Text("Only use a trusted template prepared with XcodeHomeRunner. Each VM job starts from a copy of this image.")
                     } else {
                         if !restore.isEmpty {
                             Toggle("For macOS 26, I’m authorized to accept the macOS license in this guest.", isOn: $acceptedMacOS)
@@ -148,9 +148,9 @@ private struct VMSetupSheet: View {
                     }
                 } footer: {
                     if model.report?.vmReplacement != nil {
-                        Text("Setup runs on \(model.mac.object) and verifies two isolated guests using one VM slot. Other public jobs can continue until the image switches. Native jobs keep running, and the VM count and pause settings stay as configured.")
+                        Text("Setup runs on \(model.mac.object) and verifies two isolated guests using one VM slot. Other VM jobs can continue until the image switches. Native jobs keep running, and the VM count and pause settings stay as configured.")
                     } else {
-                        Text("Setup runs on \(model.mac.object) and verifies two isolated guests. Public jobs stay off until you choose a VM count and save.")
+                        Text("Setup runs on \(model.mac.object) and verifies two isolated guests. VM jobs stay off until you choose a VM count and save.")
                     }
                 }
             }

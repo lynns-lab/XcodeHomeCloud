@@ -128,7 +128,7 @@ private struct RunnerTable: View {
             TableColumn("Simulator") { capacity($0, .simulator) }.width(min: 63)
             TableColumn("macOS") { capacity($0, .macOS) }.width(min: 48)
             TableColumn("Short checks") { capacity($0, .checks) }.width(min: 78)
-            TableColumn("Public VMs") { mac in
+            TableColumn("Actions VMs") { mac in
                 if let vm = mac.publicVM, let value = vm.availability {
                     Text(value).monospacedDigit()
                         .foregroundStyle(vm.details?.isPaused == true ? .secondary : .primary)

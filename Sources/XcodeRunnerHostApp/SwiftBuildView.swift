@@ -157,7 +157,7 @@ struct SwiftBuildView: View {
                     Text("Build Service for New Jobs")
                 } footer: {
                     if model.selection.mode == .github {
-                        Text("Use a trusted public repository. The coordinator checks the download and pins the release for native runners and public VMs. Choose Latest at Save again to update.")
+                        Text("Use a trusted public repository. The coordinator checks the download and pins the release for native runners and VMs. Choose Latest at Save again to update.")
                     } else {
                         Text("Each Mac uses its own build service or the one included with Xcode.")
                     }

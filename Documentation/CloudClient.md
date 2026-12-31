@@ -31,7 +31,7 @@ let inventory = try await cloud.compute.runners()
 if let warning = inventory.warning { print(warning) }
 for runner in inventory.runners {
     print(runner.name, runner.slots.summary)
-    if let vm = runner.publicVM { print("Public VMs", vm.state) }
+    if let vm = runner.publicVM { print("Actions VMs", vm.state) }
 }
 
 let request = CloudBuildRequest(

@@ -361,12 +361,14 @@ struct GitHubHostSettingsTests {
         #expect(HostLinkRequest.github(.idleJobs(nil)).requiresAdmin)
     }
 
-    @Test func idleJobsContinueAfterTheQuietPeriod() async throws {
+    @Test(arguments: [false, true])
+    func idleJobsContinueAfterTheQuietPeriod(isPrivate: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}]}"#
+        let visibility = isPrivate ? "private" : "public"
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":\#(isPrivate),"visibility":"\#(visibility)","owner":{"id":42}}]}"#
         let path = "/repositories/1/actions/workflows/mutations.yml/dispatches"
-        let (github, transport) = try await actionsHost(at: root, isPrivate: false, listing: listing, replies: [
+        let (github, transport) = try await actionsHost(at: root, isPrivate: isPrivate, listing: listing, replies: [
             .init(path: path, body: #"{"workflow_run_id":200}"#),
             .init(path: "/repositories/1/actions/runs/200", body: #"{"status":"in_progress"}"#),
             .init(path: "/repositories/1/actions/runs/200", body: #"{"status":"completed","conclusion":"success"}"#),
@@ -379,12 +381,24 @@ struct GitHubHostSettingsTests {
         host.hostState = .running
         let slots = await host.readRunnerSlots()
         try #require(slots.active == 0 && slots.waiting == 0)
-        let (intake, _) = try await publicIntake(1, at: root, runners: [])
+        if isPrivate {
+            #expect(github.idleQueuesReady)
+            let controls = PublicRunnerControls(installation: host.installation)
+            host.vmControls = controls
+            #expect(!github.idleQueuesReady)
+            controls.hostedCount = 0
+            #expect(github.idleQueuesReady)
+            host.vmControls = nil
+        }
+        let (intake, _) = try await publicIntake(1, at: root, runners: [], labels: [PublicRunnerStatus.label])
         github.dispatch.open(intake)
         let offer = Task { try await github.dispatch.offer(.init(mac: UUID(), number: 1), pinned: 1) { _ in } }
         defer { offer.cancel(); _ = await offer.result }
         try await waitUntil { github.dispatch.canOfferIdleWork(in: 1) }
-        let jobs = ["api", "runtime"].map { IdleWorkflow(repository: 1, file: "mutations.yml", ref: "main", inputs: ["profile": $0]) }
+        let jobs = ["api", "runtime"].map {
+            IdleWorkflow(repository: 1, file: "mutations.yml", ref: "main", inputs: ["profile": $0],
+                         runsOn: isPrivate ? [PublicRunnerStatus.label.uppercased()] : nil)
+        }
         let repeated = IdleSchedule(workflows: [jobs[0], jobs[0], jobs[1]])
         let next = repeated.next(after: 1) { _ in true }
         #expect(next == 2)
@@ -603,6 +617,90 @@ struct GitHubHostSettingsTests {
         }
     }
 
+    @Test func dedicatedVMAndNativeJobsShareOnlyTheirRepositoryCache() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mac = PairedMac(pairing: HostPairing(id: UUID(), name: "VM host", key: Data(count: 32)), hostID: UUID())
+        let slot = GitHubJobDispatch.Slot(mac: mac.id, number: 1)
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private","owner":{"id":42}}]}"#
+        let path = "/repositories/1"
+        let grant: [GitHubTestTransport.Reply] = [
+            .init(path: path + "/actions/runs/8", body: #"{"id":8,"run_attempt":1,"event":"push","head_repository":{"id":1},"head_branch":"main","head_sha":"current"}"#),
+            .init(path: path, body: #"{"id":1,"visibility":"private","owner":{"id":42},"default_branch":"main"}"#),
+            .init(path: path + "/branches/main", body: #"{"name":"main","protected":false,"commit":{"sha":"current"}}"#),
+            .init(path: path + "/git/matching-refs/tags/main", body: "[]")
+        ]
+        let completed = GitHubTestTransport.Reply(path: path + "/actions/runs/8/jobs", body: #"""
+            {"jobs":[{"runner_id":11,"runner_name":"simulator","status":"completed","conclusion":"success"},
+                     {"runner_id":12,"runner_name":"\#(slot.name)","status":"completed","conclusion":"success"}]}
+            """#)
+        let replies = grant + grant + [completed] + grant + grant + [completed]
+        let (github, _) = try await actionsHost(at: root, listing: listing, replies: replies)
+        let host = try coordinator(at: root, github: github, peers: [mac])
+        defer { await closeAuditLogs(host) }
+        let cache = host.sharedCompilerCache
+        cache.attach(try host.installation.initializeStorage(at: root.appending(path: "Storage"))) { _ in
+            CacheVolume(available: 30_000_000_000, total: 100_000_000_000)
+        }
+        let scope = CompilerScope(repository: 1, owner: 42, isPublic: false)
+        let native = try #require(await cache.open(repository: 1, isPublic: false, job: .init(run: 8, runner: 11, name: "simulator")))
+        let key = CacheKey(.action, hashing: Data("simulator inputs".utf8))
+        var output = CompilerActionResult()
+        output.primary.embedded = Data("result".utf8)
+        var action = CompilerActionValue()
+        action.entries = ["value": try output.serializedData()]
+        let value = try action.serializedData()
+        _ = await native.handle(.stage(key, value))
+        await native.finish()
+        await cache.upload?.value
+
+        let peers = host.managedMacs
+        let probe = CompilerRequest.open(repository: 1, isPublic: false, job: nil)
+        #expect(!peers.allowsCompilerCache(probe, from: mac.pairing))
+        let (intake, _) = try await publicIntake(1, at: root, runners: [12], assigned: 1, after: [
+            .init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)
+        ])
+        try github.dispatch.restore(in: root)
+        github.dispatch.open(.init(set: intake.set, trace: intake.trace, privateVM: true) {
+            .init(ownerID: 42, policy: nil)
+        })
+        let assigned = try await github.dispatch.offer(slot, pinned: nil) { _ in
+            let interrupted = GitHubJobDispatch()
+            try interrupted.restore(in: root)
+            #expect(!interrupted.servesPrivateCache(scope, on: mac.id))
+        }
+        let job = CompilerJobID(run: 8, runner: assigned.runnerID, name: slot.name)
+        #expect(peers.allowsCompilerCache(probe, from: mac.pairing))
+        #expect(!peers.allowsCompilerCache(.openClient("owner/Project1"), from: mac.pairing))
+        #expect(!peers.allowsCompilerCache(.read(.init(repository: 2, owner: 42, isPublic: false), key), from: mac.pairing))
+        #expect(!peers.allowsCompilerCache(.read(.init(repository: 1, owner: 43, isPublic: false), key), from: mac.pairing))
+        let restored = GitHubJobDispatch()
+        try restored.restore(in: root)
+        #expect(restored.servesPrivateCache(scope, on: mac.id, job: job))
+        #expect(!restored.servesPrivateCache(scope, on: UUID()))
+        try await peers.answerPackageRequest(.compilerCache(.open(repository: 1, isPublic: false, job: job)), from: mac.pairing,
+            reply: { guard case .compilerCache(.available(scope, true)) = $0 else { throw HostLinkError.unexpectedReply } },
+            next: { throw CancellationError() })
+        try await peers.answerPackageRequest(.compilerCache(.read(scope, key)), from: mac.pairing, reply: {
+            guard case .compilerCache(.data(let payload)) = $0 else { throw HostLinkError.unexpectedReply }
+            #expect(payload?.bytes == value)
+        }, next: { throw CancellationError() })
+        try await github.dispatch.finish(slot, id: assigned.id, error: nil)
+        #expect(!peers.allowsCompilerCache(.read(scope, key), from: mac.pairing))
+
+        let other = CacheKey(.action, hashing: Data("VM inputs".utf8))
+        let offer = CompilerRequest.offer(scope, [.init(job: job, keys: [other])])
+        try await peers.answerPackageRequest(.compilerCache(offer), from: mac.pairing, reply: { reply in
+            switch reply {
+            case .compilerCache(.missing(let keys)): #expect(keys == [other])
+            case .completed: break
+            default: throw HostLinkError.unexpectedReply
+            }
+        }, next: { .compilerCache(.upload(other, CompilerPayload(value))) })
+        let reader = try #require(await cache.open(repository: 1, isPublic: false, job: nil))
+        #expect(await reader.handle(.read(other)) == value)
+    }
+
     @Test(arguments: [true, false])
     func compilerOutputsWaitForTheExactPullRequestHeadToMerge(isPrivate: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -819,9 +917,9 @@ struct GitHubHostSettingsTests {
         #expect(restored.estimates(for: mac).seconds == [peer.id: 25])
     }
 
-    private func admissionReplies(publicVM: Bool, repositoryID: Int = 1) -> [GitHubTestTransport.Reply] {
+    private func admissionReplies(isPublic: Bool, repositoryID: Int = 1) -> [GitHubTestTransport.Reply] {
         let path = "/repositories/\(repositoryID)"
-        return publicVM ? [
+        return isPublic ? [
             .init(path: path, body: #"{"id":\#(repositoryID),"full_name":"owner/Project\#(repositoryID)","private":false,"visibility":"public"}"#),
             .init(path: path + "/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#)
         ] : [
@@ -835,7 +933,7 @@ struct GitHubHostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs"
-        let admission = admissionReplies(publicVM: publicVM)
+        let admission = admissionReplies(isPublic: publicVM)
         let (pending, release) = AsyncStream<Void>.makeStream()
         defer { release.finish() }
         let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Peer", key: Data()), hostID: UUID())
@@ -863,7 +961,7 @@ struct GitHubHostSettingsTests {
                               jobName: "listener", jobRepositoryID: 1)]
         func accept() async throws {
             if publicVM {
-                _ = try await model.publicJobPolicy(1, ownerID: nil)
+                _ = try await model.admitVMJob(1, scope: .publicRunners, ownerID: nil)
             } else {
                 try await model.acceptNativeJob(1)
             }
@@ -900,7 +998,7 @@ struct GitHubHostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs"
-        let admission = admissionReplies(publicVM: false)
+        let admission = admissionReplies(isPublic: false)
         let now = Date.now
         func run(_ id: Int, attempt: Int = 1) -> String {
             let updated = now.addingTimeInterval(Double(id - 42)).ISO8601Format()
@@ -945,17 +1043,17 @@ struct GitHubHostSettingsTests {
         await host.operations.history.flush()
     }
 
-    private func publicScaleSetLookup(in repositoryID: Int) -> [GitHubTestTransport.Reply] {
-        admissionReplies(publicVM: true, repositoryID: repositoryID) + [
+    private func vmScaleSetLookup(in repositoryID: Int, isPrivate: Bool = false) -> [GitHubTestTransport.Reply] {
+        admissionReplies(isPublic: !isPrivate, repositoryID: repositoryID) + [
             .init(path: "/repositories/\(repositoryID)/actions/runners/registration-token", body: #"{"token":"host-only"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: "/_apis/runtime/runnerscalesets", body: #"{"value":[]}"#)
         ]
     }
 
-    private func publicSession(_ session: UUID, assigned: Int, repositoryID: Int = 1) -> [GitHubTestTransport.Reply] {
+    private func vmSession(_ session: UUID, assigned: Int, repositoryID: Int = 1, isPrivate: Bool = false) -> [GitHubTestTransport.Reply] {
         let sets = "/_apis/runtime/runnerscalesets"
-        return publicScaleSetLookup(in: repositoryID) + [
+        return vmScaleSetLookup(in: repositoryID, isPrivate: isPrivate) + [
             .init(path: sets, body: #"{"id":73,"labels":[]}"#),
             .init(path: sets + "/73/sessions",
                   body: #"{"sessionId":"\#(session)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned)}}"#)
@@ -974,7 +1072,7 @@ struct GitHubHostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let session = UUID()
         let sets = "/_apis/runtime/runnerscalesets"
-        let (model, transport) = try await actionsHost(at: root, replies: admissionReplies(publicVM: false) + [
+        let (model, transport) = try await actionsHost(at: root, replies: admissionReplies(isPublic: false) + [
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[]}"#),
@@ -992,8 +1090,8 @@ struct GitHubHostSettingsTests {
         let service = UUID()
         let local = host.management.hostID
         let labels: Set<String> = ["xcode-27.3", "ios-simulator-27"]
-        _ = try await model.nativePlan(.init(service: service, labels: [.simulator: [1: labels.union(["ios-simulator-27.1"])]]), from: local)
-        _ = try await model.nativePlan(.init(service: UUID(), labels: [.simulator: [1: labels.union(["ios-simulator-27.2"])]]), from: peer.id)
+        _ = try await model.nativePlan(.init(service: service, labels: [.simulator: [1: labels.union(["ios-simulator-27.1", PublicRunnerStatus.label])]]), from: local)
+        _ = try await model.nativePlan(.init(service: UUID(), labels: [.simulator: [1: labels.union(["ios-simulator-27.2", PublicRunnerStatus.label])]]), from: peer.id)
         let restarted = GitHubJobDispatch(workload: .simulator)
         let listener = Task { await model.listen(for: restarted, timeline: GitHubJobTimeline(logsDirectory: root)) }
         defer { listener.cancel() }
@@ -1025,7 +1123,7 @@ struct GitHubHostSettingsTests {
         let assigned = 1 - available
         let counts = #"{"totalAssignedJobs":\#(assigned),"totalAvailableJobs":\#(available),"totalAcquiredJobs":0,"totalRunningJobs":0,"totalRegisteredRunners":0}"#
         let empty = #"{"totalAssignedJobs":0,"totalAvailableJobs":0,"totalAcquiredJobs":0,"totalRunningJobs":0,"totalRegisteredRunners":0}"#
-        let admission = admissionReplies(publicVM: false)
+        let admission = admissionReplies(isPublic: false)
         let lookup = admission + [
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
@@ -1184,6 +1282,55 @@ struct GitHubHostSettingsTests {
         #expect(removed.map { $0.url?.path } == [runner, sets + "/73"])
     }
 
+    @Test func privateVMUsesItsOwnLabelAndRechecksPrivateForkPolicyAtDispatch() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = UUID()
+        let sets = "/_apis/runtime/runnerscalesets"
+        let replies = vmSession(session, assigned: 1, isPrivate: true) + [
+            .init(path: sets + "/73/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"new/Project1","private":true,"visibility":"private","owner":{"id":43}}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: ""),
+            .init(path: sets + "/73", body: #"{"statistics":{"totalAssignedJobs":0}}"#),
+            .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
+        ]
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private","owner":{"id":42}}]}"#
+        let (model, transport) = try await actionsHost(at: root, listing: listing, replies: replies, poll: { _ in
+            try await Task.sleep(for: .seconds(90))
+            throw URLError(.timedOut)
+        })
+        let management = HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false)
+        model.management = management
+        let native = try model.signingRepository(1, publicVM: false)
+        #expect(try model.signingRepository(1, publicVM: true) == native)
+        let listener = Task { await model.listen(for: model.dispatch, timeline: GitHubJobTimeline(logsDirectory: root)) }
+        defer { listener.cancel() }
+        let legacy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let old = Task {
+            try await model.dispatch.offer(legacy, pinned: nil, supportsPrivateVM: false) { _ in
+                Issue.record("A public-only VM received a private job.")
+            }
+        }
+        defer { old.cancel(); _ = await old.result }
+        try await waitUntil { model.publicPlan(for: legacy.mac).readySlots == [legacy.number] }
+        #expect(model.idleQueuesReady)
+        #expect(model.publicPlan(for: legacy.mac).listening.isEmpty)
+        let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let job = try await model.dispatch.offer(slot, pinned: nil) { _ in }
+        #expect(job.privateVM == true && job.repositoryID == 1 && job.jit == "one-job")
+        #expect(model.dispatch.servesPrivateCache(.init(repository: 1, owner: 43, isPublic: false), on: slot.mac))
+        #expect(!model.dispatch.servesPrivateCache(.init(repository: 1, owner: 42, isPublic: false), on: slot.mac))
+        let body = try #require(await transport.requests.first { $0.url?.path == sets && $0.httpMethod == "POST" }?.httpBody)
+        let definition = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let labels = try #require(definition["labels"] as? [[String: String]])
+        #expect(labels.compactMap { $0["name"] } == [PublicRunnerStatus.label])
+        try await model.dispatch.finish(slot, id: job.id, error: nil)
+        listener.cancel()
+        await listener.value
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+    }
+
     @Test func coordinatorsListenToTheSamePublicRepositoryWithDistinctNames() async throws {
         let first = try await publicListenerName()
         let second = try await publicListenerName()
@@ -1195,7 +1342,7 @@ struct GitHubHostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let sets = "/_apis/runtime/runnerscalesets"
         let session = UUID()
-        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: publicSession(session, assigned: 0) + [
+        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: vmSession(session, assigned: 0) + [
             .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(60)) }),
             .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
         ])
@@ -1234,7 +1381,7 @@ struct GitHubHostSettingsTests {
         let first = UUID()
         let second = UUID()
         let id = Int.max
-        let replies = publicSession(first, assigned: 0) + publicSession(second, assigned: 0, repositoryID: id) + [
+        let replies = vmSession(first, assigned: 0) + vmSession(second, assigned: 0, repositoryID: id) + [
             .init(path: sets + "/73/sessions/" + second.uuidString, body: ""),
             .init(path: "/repositories/\(id)/actions/runners/registration-token", body: #"{"token":"cleanup"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
@@ -1309,7 +1456,7 @@ struct GitHubHostSettingsTests {
         let body = hasMessage
             ? #"{"typeName":"ArgumentException","message":"Invalid scale set name","token":"private","encodedJITConfig":"private-jit"}"#
             : #"{"token":"private","encodedJITConfig":"private-jit"}"#
-        let replies = publicScaleSetLookup(in: 1) + [
+        let replies = vmScaleSetLookup(in: 1) + [
             .init(path: "/_apis/runtime/runnerscalesets", body: body, status: 400)
         ]
         let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: replies)
@@ -1331,10 +1478,10 @@ struct GitHubHostSettingsTests {
         let sets = "/_apis/runtime/runnerscalesets"
         let agents = "/_apis/distributedtask/pools/0/agents"
         let close = sets + "/73/sessions/" + session.uuidString
-        var replies = publicSession(session, assigned: 2)
+        var replies = vmSession(session, assigned: 2)
         for id in [9, 10] {
             replies.append(.init(path: sets + "/73/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":\#(id)}}"#))
-            replies += admissionReplies(publicVM: true)
+            replies += admissionReplies(isPublic: true)
         }
         replies += [.init(path: close, body: ""), .init(path: agents + "/9", body: ""), .init(path: agents + "/10", body: "")]
         for status in [503, 204] {
@@ -1398,7 +1545,7 @@ struct GitHubHostSettingsTests {
         ]
         let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: Array(repeating: admission, count: 4).flatMap { $0 })
         func accepted() async throws -> VMNetworkPolicy? {
-            try await model.publicJobPolicy(1, ownerID: 42)
+            try await model.admitVMJob(1, scope: .publicRunners, ownerID: 42).policy
         }
         #expect(try await accepted() == nil)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -3489,9 +3636,11 @@ struct GitHubHostSettingsTests {
         #expect(model.report.changedVisibility == [1])
         #expect(model.report.selectionSummary(in: .privateRunners) == "2 selected · 1 awaiting approval")
         #expect(model.report.selectionSummary(in: .publicRunners) == "1 selected")
-        #expect(model.selectedPublicRepositories.map(\.id) == [2])
+        #expect(Set(model.publicPlan(for: UUID()).repositories.map(\.id)) == [2, 3])
         #expect(model.compilerScope(repository: 2, isPublic: nil) == CompilerScope(repository: 2, owner: 42, isPublic: true))
         #expect(model.compilerScope(repository: 2, isPublic: false) == nil)
+        #expect(throws: HostSettingsError.self) { try model.signingRepository(2, publicVM: false) }
+        #expect(try model.signingRepository(2, publicVM: true).id == 2)
         #expect(try GitHubHostConfiguration.load(from: record).repositories.first == saved)
         await #expect(throws: HostSettingsError.self) { try await model.acceptNativeJob(1) }
         try model.saveSelection([2])

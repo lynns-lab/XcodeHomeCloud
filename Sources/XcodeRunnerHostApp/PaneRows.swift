@@ -123,7 +123,7 @@ private extension PublicRunnerStatus {
 
     var warnings: [String] {
         guard state != .offline else { return [] }
-        var warnings = needsAttention ? ["A public VM needs attention."] : []
+        var warnings = needsAttention ? ["A VM needs attention."] : []
         for repository in details?.repositories ?? [] {
             if let error = repository.error { warnings.append("\(repository.fullName): \(error)") }
         }
@@ -216,10 +216,10 @@ struct RunnerActivity {
         }
         checkStorage("Job storage", freeBytes: report?.jobStorageFreeBytes)
         if let details = onlineVM?.details, details.volumeUUID == nil || details.volumeUUID != report?.jobStorageVolumeUUID {
-            checkStorage("Public VM storage", freeBytes: details.volumeFreeBytes)
+            checkStorage("VM storage", freeBytes: details.volumeFreeBytes)
         }
         if onlineVM?.waitsForMemory == true {
-            warnings.append("A public VM is waiting for memory. It will retry automatically.")
+            warnings.append("A VM is waiting for memory. It will retry automatically.")
         }
         return warnings
     }

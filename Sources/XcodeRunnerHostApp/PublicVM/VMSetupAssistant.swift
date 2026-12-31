@@ -9,7 +9,7 @@ import XcodeRunnerHostProtocol
 struct VMSetupAssistant {
     static func requireConsent(_ accepted: Bool) throws {
         guard accepted else {
-            throw HostSettingsError("To set up macOS 26, authorize macOS license acceptance in Set Up Public VMs or pass --accept-guest-macos-license.")
+            throw HostSettingsError("To set up macOS 26, authorize macOS license acceptance in Set Up Actions VMs or pass --accept-guest-macos-license.")
         }
     }
 

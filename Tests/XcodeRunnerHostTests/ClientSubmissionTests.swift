@@ -185,7 +185,7 @@ extension HostPairingTests {
         #expect(host.quitConsequence(githubJobs: 0, clientJobs: jobs) == """
             1 run you started will stop.
 
-            Quitting stops runner services and public VMs on this Mac.
+            Quitting stops runner services and VMs on this Mac.
             """)
         test.stop()
         await test.task?.value
@@ -275,18 +275,18 @@ extension HostPairingTests {
         try #require(job.output.contains("started"))
         #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop."))
         #expect(worker.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) ==
-            "1 run will stop. Quitting stops runner services and public VMs on this Mac.")
+            "1 run will stop. Quitting stops runner services and VMs on this Mac.")
         #expect(worker.quitConsequence(githubJobs: 0, clientJobs: jobs) == """
             1 run you started will stop.
 
-            Quitting stops runner services and public VMs on this Mac.
+            Quitting stops runner services and VMs on this Mac.
             """)
         #expect(worker.quitConsequence(githubJobs: 1, clientJobs: jobs) == """
             1 GitHub Actions job on this Mac will stop.
 
             1 run you started will stop.
 
-            Quitting stops runner services and public VMs on this Mac.
+            Quitting stops runner services and VMs on this Mac.
             """)
         await jobs.shutDown()
         await host.management.shutDown()
@@ -346,7 +346,7 @@ extension HostPairingTests {
         #expect(worker.quitConsequence(githubJobs: 0, clientJobs: client.clientJobs) == """
             Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
 
-            Quitting stops runner services and public VMs on this Mac.
+            Quitting stops runner services and VMs on this Mac.
             """)
         #expect(await client.removalImpact(of: shown.listed) == "1 result transfer may stop.")
         let transfer = job.task

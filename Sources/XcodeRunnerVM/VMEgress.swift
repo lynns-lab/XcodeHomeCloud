@@ -36,6 +36,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
     }
 
     package let ownerID: Int
+    private var isPrivate: Bool?
     let pypi: Bool?
     let release: Release?
     let jobs: Rules?
@@ -71,11 +72,12 @@ package struct VMNetworkPolicy: Codable, Sendable {
         return services
     }
 
-    package static func load(at file: URL) throws -> Self? {
+    package static func load(at file: URL, isPrivate: Bool = false) throws -> Self? {
         let data: Data
         do { data = try Data(contentsOf: file) }
         catch CocoaError.fileReadNoSuchFile { return nil }
-        let policy = try JSONDecoder().decode(Self.self, from: data)
+        var policy = try JSONDecoder().decode(Self.self, from: data)
+        policy.isPrivate = isPrivate
         // Synthesized decoding ignores unknown keys, which can silently discard a misspelled denial.
         var keyCount = 0
         func check(_ value: Any?, keys: Set<String>) throws {
@@ -126,7 +128,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
         }
         let workflow = "\(claims.repository)/.github/workflows/\(release.workflow)@\(claims.ref)"
         guard claims.repository_id == String(repositoryID), claims.repository_owner_id == String(ownerID),
-              claims.repository_visibility == "public", claims.runner_environment == "self-hosted",
+              claims.repository_visibility == (isPrivate == true ? "private" : "public"), claims.runner_environment == "self-hosted",
               claims.workflow_ref.utf8.elementsEqual(workflow.utf8),
               claims.job_workflow_ref?.utf8.elementsEqual(workflow.utf8) != false,
               claims.workflow_sha == claims.sha else { throw denied }
