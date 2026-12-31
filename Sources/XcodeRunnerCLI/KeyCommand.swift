@@ -46,7 +46,7 @@ enum KeyClient {
         while reply.last != 10 {
             try Task.checkCancellation()
             if let deadline, ContinuousClock.now >= deadline {
-                throw ValidationError("Timed out waiting for development signing on the runner.")
+                throw HostSettingsError("Timed out waiting for development signing on the runner.")
             }
             let count = recv(socket.fileDescriptor, &buffer, buffer.count, MSG_DONTWAIT)
             if count == -1 && errno == EINTR { continue }
@@ -55,7 +55,7 @@ enum KeyClient {
                 continue
             }
             guard count > 0, reply.count < 32 * 1024 * 1024 else {
-                throw ValidationError("Lost connection to Coordinator Keychain.")
+                throw HostSettingsError("Lost connection to Coordinator Keychain.")
             }
             reply.append(contentsOf: buffer.prefix(count))
         }
@@ -70,15 +70,15 @@ enum KeyClient {
         }
         @Sendable func status() async throws -> DevelopmentSigningStatus {
             let status = try await receive(DevelopmentSigningStatus.self, from: socket, timeout: timeout)
-            if case .failure(let message) = status { throw ValidationError(message) }
+            if case .failure(let message) = status { throw HostSettingsError(message) }
             return status
         }
-        guard case .ready = try await status() else { throw ValidationError("The development identity is unavailable.") }
+        guard case .ready = try await status() else { throw HostSettingsError("The development identity is unavailable.") }
         return {
             defer { try? socket.close() }
             if Task.isCancelled { return }
             try socket.write(contentsOf: Data("true\n".utf8))
-            guard case .finished = try await status() else { throw ValidationError("Development signing cleanup was not confirmed.") }
+            guard case .finished = try await status() else { throw HostSettingsError("Development signing cleanup was not confirmed.") }
         }
     }
 
@@ -129,19 +129,19 @@ enum KeyClient {
     static func connectToRunner(_ path: String?) throws -> FileHandle {
         func open<Address>(_ address: inout Address, domain: Int32) throws -> FileHandle {
             let fd = Darwin.socket(domain, SOCK_STREAM, 0)
-            guard fd >= 0 else { throw ValidationError("No XcodeHomeCloud runner available.") }
+            guard fd >= 0 else { throw HostSettingsError("No XcodeHomeCloud runner available.") }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             let status = withUnsafePointer(to: &address) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<Address>.size)) }
             }
-            guard status == 0 else { throw ValidationError("Cannot connect to Coordinator Keychain.") }
+            guard status == 0 else { throw HostSettingsError("Cannot connect to Coordinator Keychain.") }
             return handle
         }
         if let path {
             var address = sockaddr_un()
             address.sun_family = sa_family_t(AF_UNIX)
             address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-            guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw ValidationError("Invalid signing socket.") }
+            guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw HostSettingsError("Invalid signing socket.") }
             withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
             return try open(&address, domain: AF_UNIX)
         }

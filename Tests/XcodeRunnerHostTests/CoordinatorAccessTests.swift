@@ -10,7 +10,7 @@ import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
-import XcodeRunnerKit
+@testable import XcodeRunnerKit
 import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 @testable import XcodeRunnerCLI
@@ -405,8 +405,11 @@ extension HostPairingTests {
 
     @Test func developmentSigningWaitEndsOnTimeoutOrCancellation() async throws {
         let service = try NativeSigningSocket()
-        await #expect(throws: (any Error).self) {
+        do {
             _ = try await KeyClient.prepareDevelopmentSigning(at: service.path, timeout: .milliseconds(50))
+            Issue.record("The runner did not answer the signing request.")
+        } catch {
+            #expect(XcodeBuildFailure(underlyingError: error).localizedDescription.contains("Timed out waiting for development signing"))
         }
         let waiting = try NativeSigningSocket()
         let task = Task { try await KeyClient.prepareDevelopmentSigning(at: waiting.path, timeout: .seconds(2)) }
@@ -481,7 +484,12 @@ extension HostPairingTests {
             let finish = try await KeyClient.prepareDevelopmentSigning(at: path)
             try await finish()
         }
-        await #expect(throws: (any Error).self) { try await requestSigning(service.path) }
+        do {
+            try await requestSigning(service.path)
+            Issue.record("The revoked permission allowed signing.")
+        } catch {
+            #expect(XcodeBuildFailure(underlyingError: error).localizedDescription.contains("Check Release Keys on the coordinator"))
+        }
         guard case .audit(let revoked) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {
             throw HostLinkError.unexpectedReply
         }
