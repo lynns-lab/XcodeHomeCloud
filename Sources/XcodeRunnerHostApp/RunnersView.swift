@@ -118,6 +118,7 @@ struct RunnerCardData: Identifiable {
         guard hasSlotSample, !mac.isDedicatedVM else { return false }
         switch activity.connection {
         case .online, .checking, .unreachable:
+            if let vm = mac.publicVM, vm.state != .offline { return true }
             return mac.slots.active != nil || mac.slots.waiting != nil || mac.slots.workloads != nil
         case .notFound, .incompatible, .rejected: return false
         }
@@ -146,6 +147,7 @@ struct RunnerCardData: Identifiable {
         if let service = activity.serviceDetail { return service }
         if mac.publicVM?.state == .offline { return "VM status unavailable" }
         if let running, running > 0 { return "\(running) running" }
+        if let jobs = mac.publicVM?.occupiedCount(), jobs > 0 { return "\(jobs) running in VMs" }
         if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
             return vm.readyCount > 0 ? "Idle" : vm.state.rawValue
         }

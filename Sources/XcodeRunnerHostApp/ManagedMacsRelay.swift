@@ -217,8 +217,8 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     func withNativeCapacity(from poll: [RunnerMacStatus], managedBy macs: (any MacList)? = nil) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
         var latest = publicVM
-        // Until the first settings read, the slot probe is the only source of hosted VM activity.
-        if latest == nil, let id, let macs, macs.settings(of: id)?.report == nil {
+        // Only a current settings report can confirm that the Mac has no hosted VM.
+        if latest == nil, let id, let macs, macs.status(of: id) != .online || macs.settings(of: id)?.report == nil {
             latest = sample.publicVM
         }
         if id != nil && sample.slots.status == .unknown && sample.publicVM == nil {

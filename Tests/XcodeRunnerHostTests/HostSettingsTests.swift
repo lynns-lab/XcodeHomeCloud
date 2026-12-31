@@ -2005,6 +2005,11 @@ struct HostSettingsTests {
         let checking = RunnerActivity(sample: early, report: nil, connection: .checking)
         let pending = RunnerCardData(mac: early, activity: checking, hasSlotSample: true)
         #expect(pending.running == 1 && pending.status == "1 running")
+        let vmSample = RunnerMacStatus(id: peer.id, name: peer.name, slots: .init(state: .unknown), publicVM: vm)
+        let timeout = RunnerActivity(sample: vmSample, report: nil, connection: .unreachable("Settings timed out"))
+        let partial = RunnerCardData(mac: vmSample, activity: timeout, hasSlotSample: true)
+        #expect(partial.isReporting && partial.running == nil && partial.waiting == nil)
+        #expect(partial.status == "1 running in VMs")
     }
 
     @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {

@@ -756,6 +756,18 @@ extension HostPairingTests {
         #expect(live.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
+        // A VM may start after the last native settings read.
+        var timeout = host.managedMacsRelay.report(for: shown.id, on: host)
+        timeout.macs = [.init(id: mac.id, name: mac.name, status: .unreachable("Settings timed out"),
+                              settings: native, readAt: .now)]
+        managed.show(timeout)
+        let probe = RunnerMacStatus(id: mac.id, name: mac.name, slots: native.runnerSlots, publicVM: host.publicVM)
+        let pending = managed.runnerStatus(of: mac.listed).withNativeCapacity(from: [probe], managedBy: managed)
+        #expect(pending.publicVM?.readyCount == 1)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
+        let refreshed = managed.runnerStatus(of: mac.listed).withNativeCapacity(from: [probe], managedBy: managed)
+        #expect(refreshed.publicVM == nil)
+
         // The VM service uses only the outbound pairing. It never advertises a native runner.
         let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) {
             request, reply, next in
