@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ParameterStoreKit
 import Subprocess
 import Testing
 import XcodeRunnerHostProtocol
@@ -13,17 +14,29 @@ struct HostTransferTests {
 
     @Test func onlyMacAppTestBuildsRequestDevelopmentSigning() throws {
         let environment = [DevelopmentSigningStatus.variable: "socket"]
-        func signing(_ options: [String], _ action: XcodeBuildAction = .test, settings: [String: String] = [:]) throws -> String? {
-            let parsed = try BuildOptions.parse(["--scheme", "App"] + options)
-            return parsed.developmentSigningSocket(for: action, settings: settings, environment: environment)
+        var request = XcodeBuildRequest(source: .workspace(URL(filePath: "App.xcworkspace")), scheme: "App",
+                                        outputDirectory: .temporaryDirectory)
+        func signing(_ action: XcodeBuildAction = .test) -> String? {
+            request.developmentSigningSocket(for: action, environment: environment)
         }
-        let workspace = ["--workspace", "App.xcworkspace"]
-        #expect(try signing(workspace) == "socket")
-        #expect(try signing(["--project", "App.xcodeproj"], .buildForTesting) == "socket")
-        #expect(try signing(workspace, .build) == nil)
-        #expect(try signing(workspace, settings: ["CODE_SIGNING_ALLOWED": "NO"]) == nil)
-        #expect(try signing(workspace + ["--destination", "platform=iOS Simulator"]) == nil)
-        #expect(try signing(["--package", "."]) == nil)
+        #expect(signing() == "socket")
+        #expect(signing(.buildForTesting) == "socket")
+        #expect(signing(.build) == nil)
+        var defaults = HostJobOptions()
+        defaults.buildSettings = [.init(name: "CODE_SIGNING_ALLOWED", value: "NO")]
+        try defaults.apply(to: &request)
+        #expect(signing() == nil)
+        request.arguments.append("CODE_SIGNING_ALLOWED=YES")
+        #expect(signing() == "socket")
+        request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
+        #expect(signing() == nil)
+        request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
+        request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
+        #expect(signing() == nil)
+        request.arguments += ["-destination", "platform=macOS"]
+        #expect(signing() == "socket")
+        request.source = .package(.currentDirectory())
+        #expect(signing() == nil)
     }
 
     @Test(arguments: [SIGINT, SIGTERM, SIGHUP])

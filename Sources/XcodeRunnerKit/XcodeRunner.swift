@@ -234,21 +234,13 @@ public struct XcodeRunner: Sendable {
                 )
             }
             // Among command-line assignments, xcodebuild uses the last one.
-            func assignments(_ settings: [String: String]) -> [String] {
-                settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-            }
             var arguments = [action.rawValue] + commandSource.arguments + [
                 "-scheme", request.scheme,
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
                 "-resultBundlePath", bundleURL.path(percentEncoded: false),
-            ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
-            let swiftCacheOverride = arguments.reversed().lazy.compactMap { argument -> String? in
-                let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                guard assignment.count == 2,
-                      assignment[0].trimmingCharacters(in: .whitespaces) == CompilationCache.enableSwiftSetting else { return nil }
-                return assignment[1].trimmingCharacters(in: .whitespaces)
-            }.first
+            ] + packageArguments + XcodeBuildRequest.assignments(cacheSettings) + request.buildArguments
+            let swiftCacheOverride = XcodeBuildRequest.setting(CompilationCache.enableSwiftSetting, in: arguments)
             let configurationVariable = "XCODE_XCCONFIG_FILE"
             let configurationOverride = environment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
             let hasConfigurationOverride = arguments.contains("-xcconfig") || (configurationOverride?.isEmpty == false)
@@ -318,7 +310,7 @@ public struct XcodeRunner: Sendable {
                 guard case .exited(let code) = status, code != 0, action != .testWithoutBuilding else { break }
                 let diagnostics = execution.closureResult
                 if observeCacheWarmup == nil && canReplayCachedDiagnostics && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
-                    let uncachedSettings = assignments(CompilationCache.disabledSettings)
+                    let uncachedSettings = XcodeBuildRequest.assignments(CompilationCache.disabledSettings)
                     if hasConfigurationOverride {
                         // Both -xcconfig and XCODE_XCCONFIG_FILE take precedence over command-line settings.
                         let override = directory.appending(path: "CompilationCacheRetry.xcconfig")
@@ -610,5 +602,21 @@ private func removeBuildDirectory(_ url: URL) throws {
         }
         try unlockDirectories(url)
         try files.removeItem(at: url)
+    }
+}
+
+extension XcodeBuildRequest {
+    static func assignments(_ settings: [String: String]) -> [String] {
+        settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+    }
+
+    package var buildArguments: [String] { arguments + Self.assignments(buildSettings) }
+
+    package static func setting(_ name: String, in arguments: [String]) -> String? {
+        arguments.reversed().lazy.compactMap { argument -> String? in
+            let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard assignment.count == 2, assignment[0].trimmingCharacters(in: .whitespaces) == name else { return nil }
+            return assignment[1].trimmingCharacters(in: .whitespaces)
+        }.first
     }
 }

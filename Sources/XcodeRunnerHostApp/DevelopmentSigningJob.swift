@@ -14,7 +14,8 @@ enum DevelopmentSigningJob: Codable, Sendable {
 
     @MainActor func load(on host: HostSettingsModel, coordinator: HostPairing?) async throws -> DevelopmentSigning? {
         if let coordinator {
-            switch try await coordinator.sendToCoordinator(.developmentSigning(self)) {
+            let request = HostLinkRequest.developmentSigning(self)
+            switch try await coordinator.sendToCoordinator(request, timeout: request.replyTimeout) {
             case .developmentSigning(let signing): return signing
             case .refused(let message): throw HostSettingsError(message)
             default: throw HostLinkError.unexpectedReply
@@ -28,8 +29,7 @@ extension HostSettingsModel {
     func registerDevelopmentTests(_ operation: RemoteOperation, from client: UUID, on mac: UUID?) -> UUID? {
         guard management.coordinator == nil, management.client(client) != nil,
               let name = operation.githubRepository,
-              let repository = try? github.report.privateEnvironmentRepository(named: name),
-              github.selectedPrivateRepository(repository.id) == repository else { return nil }
+              let repository = github.testRepository(named: name) else { return nil }
         switch operation.command {
         case .xcode(let build):
             guard build.buildsMacAppTests else { return nil }
@@ -53,8 +53,7 @@ extension HostSettingsModel {
                 return repository
             case .paired(let id):
                 guard let entry = developmentTests[id], entry.mac == mac,
-                      management.client(entry.client) != nil, github.selectedPrivateRepository(entry.repository.id) == entry.repository
-                else { throw HostLinkError.rejected }
+                      management.client(entry.client) != nil else { throw HostLinkError.rejected }
                 return entry.repository
             }
         }
@@ -66,9 +65,13 @@ extension HostSettingsModel {
         event.repository = String(repo.id)
         event.restricted = true
         defer { submitAudit(event) }
+        if github.isRestoringRepositories {
+            github.retryRepositoryRestoreIfNeeded()
+            await github.restore()
+        }
         try await github.verifyPrivateRepository(repo)
         guard try await releaseKeys.developmentSigning(for: repo) == signing,
-              try repository() == repo else { throw HostLinkError.rejected }
+              github.selectedPrivateRepository(repo.id) == repo, try repository() == repo else { throw HostLinkError.rejected }
         event.outcome = "authorized"
         return signing
     }

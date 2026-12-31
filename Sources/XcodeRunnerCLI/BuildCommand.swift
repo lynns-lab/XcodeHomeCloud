@@ -234,15 +234,6 @@ struct BuildOptions: ParsableArguments {
         }
     }
 
-    func developmentSigningSocket(for action: XcodeBuildAction, settings: [String: String], environment: [String: String]) -> String? {
-        guard action == .test || action == .buildForTesting, package == nil,
-              simulatorRuntime == nil,
-              (destinations.isEmpty || (destinations + RunnerWorkload.forwardedDestinations(in: additionalArguments))
-                  .contains(where: RunnerWorkload.isMacDestination)),
-              settings["CODE_SIGNING_ALLOWED"] != "NO", !additionalArguments.contains("CODE_SIGNING_ALLOWED=NO") else { return nil }
-        return environment[DevelopmentSigningStatus.variable]
-    }
-
     func run(_ action: XcodeBuildAction, warmCache: Bool = false) async throws {
         let requestedAt = Date()
         if warmCache && (derivedData != nil || additionalArguments.contains(where: {
@@ -465,7 +456,7 @@ struct BuildOptions: ParsableArguments {
         try configureExecutionPools(of: &runner, host: host.map { ($0.poolDirectory, $0.hostRoot, $0.isWorkflow) }, environment: processEnvironment)
         // The Git adapter may start after xcodebuild has already been reaped.
         request.environment["XCODE_RUNNER_BUILD_SUPERVISOR_PID"] = String(getpid())
-        let signingSocket = developmentSigningSocket(for: action, settings: request.buildSettings, environment: processEnvironment)
+        let signingSocket = request.developmentSigningSocket(for: action, environment: processEnvironment)
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
         let task = Task {
@@ -715,5 +706,18 @@ struct BuildOptions: ParsableArguments {
             result[String(pieces[0])] = String(pieces[1])
         }
         return result
+    }
+}
+
+extension XcodeBuildRequest {
+    func developmentSigningSocket(for action: XcodeBuildAction, environment: [String: String]) -> String? {
+        guard let socket = environment[DevelopmentSigningStatus.variable],
+              action == .test || action == .buildForTesting else { return nil }
+        if case .package = source { return nil }
+        var targets = RunnerWorkload.forwardedDestinations(in: arguments)
+        if case .specifier(let primary) = destination { targets.append(primary) }
+        guard targets.contains(where: RunnerWorkload.isMacDestination),
+              Self.setting("CODE_SIGNING_ALLOWED", in: buildArguments)?.uppercased() != "NO" else { return nil }
+        return socket
     }
 }

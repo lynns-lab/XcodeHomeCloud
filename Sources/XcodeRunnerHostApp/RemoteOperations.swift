@@ -1740,12 +1740,11 @@ extension HostSettingsModel {
             }
             // Wait for the account that supplies workflow IDs and repository environments.
             // Local storage and discovery are evaluated per candidate below.
-            let appTest = if case .xcode(let build) = operation.command { build.buildsMacAppTests } else { false }
             let needsRepositories = includingManagedMacs && (operation.repositoryEnvironment != nil
-                || ((appTest || operation.workflow != nil) && operation.githubRepository != nil))
+                || (operation.workflow != nil && operation.githubRepository != nil))
             if operation.submissionHold != nil, needsRepositories {
                 github.retryRepositoryRestoreIfNeeded()
-                if github.isRestoringRepositories, appTest || operation.repositoryEnvironment != nil || operation.waitForRepositoryContext == true {
+                if github.isRestoringRepositories, operation.repositoryEnvironment != nil || operation.waitForRepositoryContext == true {
                     return try await send(deferred, nil)
                 }
             }

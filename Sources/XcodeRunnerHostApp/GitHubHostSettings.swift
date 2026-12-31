@@ -1210,6 +1210,17 @@ final class GitHubHostSettings {
         return allowed
     }
 
+    // The saved selection pins the repository during startup. A grant and
+    // a live GitHub check are still required before sending a signing key.
+    func testRepository(named name: String) -> GitHubRepository? {
+        if isRestoringRepositories {
+            return configuration.repositories.first { $0.allowsNativeRunner && $0.fullName.caseInsensitiveCompare(name) == .orderedSame }
+        }
+        guard let repository = try? report.privateEnvironmentRepository(named: name),
+              selectedPrivateRepository(repository.id) == repository else { return nil }
+        return repository
+    }
+
     func selectedPrivateRepository(_ id: Int) -> GitHubRepository? {
         guard management?.coordinator == nil, !isShuttingDown, account != nil,
               let approved = configuration.repositories.first(where: { $0.id == id }),
