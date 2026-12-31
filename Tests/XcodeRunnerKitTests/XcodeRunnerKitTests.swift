@@ -197,7 +197,7 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
-    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam, unavailable }
+    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID }
 
     @Test(arguments: SigningConfiguration.allCases)
     func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
@@ -208,14 +208,15 @@ struct XcodeRunnerKitTests {
         case " $* " in
             *" -showBuildSettings "*)
                 case " $* " in
-                    *" -destination platform=macOS -showBuildSettings "*) ;;
+                    *" -destination platform=macOS -showBuildSettings "*|*" -destination name=My Mac -showBuildSettings "*) platform=macosx ;;
+                    *" -destination id=fixture -showBuildSettings "*) platform=iphonesimulator ;;
                     *) exit 2 ;;
                 esac
                 case " $* " in *" -destination "*" -destination "*) exit 2 ;; esac
                 case " $* " in *" -retry-tests-on-failure "*|*" -test-iterations "*) exit 2 ;; esac
                 [ "$RESOLVED" != "unavailable" ] || exit 1
                 echo 'Loading build settings'
-                printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","PRIVATE_VALUE":"hidden",%s}}]' "$RESOLVED"
+                printf '[{"buildSettings":{"PLATFORM_NAME":"%s","PRIVATE_VALUE":"hidden",%s}}]' "$platform" "$RESOLVED"
                 exit 0 ;;
         esac
         case " $* " in *" -test-iterations 3 -retry-tests-on-failure "*) ;; *) exit 2 ;; esac
@@ -223,13 +224,15 @@ struct XcodeRunnerKitTests {
         """#, at: root)
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
                                         outputDirectory: root)
-        let enabled = configuration == .argument || configuration == .mixed
+        let enabled = configuration == .argument || configuration == .mixed || configuration == .byName
         request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: nil, team: "TEAM")
-        request.environment["RESOLVED"] = enabled
+        request.environment["RESOLVED"] = enabled || configuration == .simulatorID
             ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
             : #""CODE_SIGNING_ALLOWED":"NO","CODE_SIGN_IDENTITY":"Apple Development""#
         switch configuration {
         case .project: break
+        case .byName: request.destination = .specifier("name=My Mac")
+        case .simulatorID: request.destination = .specifier("id=fixture")
         case .unavailable: request.environment["RESOLVED"] = "unavailable"
         case .noIdentity:
             request.arguments = ["CODE_SIGN_IDENTITY="]

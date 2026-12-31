@@ -448,6 +448,7 @@ extension HostPairingTests {
         var operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
                                         command: .xcode(.init(.test)), submission: .init(id: submission, requestedAt: .now),
                                         githubRepository: repository.fullName)
+        operation.command = .xcode(.init(.test, arguments: ["--destination=name=My Mac"]))
         let offer = try #require(await host.registerDevelopmentTests(operation, from: shown.id, on: nil))
         let id = offer.id
         #expect(host.developmentTests[id]?.repository.id == repository.id)

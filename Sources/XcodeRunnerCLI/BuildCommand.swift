@@ -717,7 +717,7 @@ extension XcodeBuildRequest {
         if case .package = source { return nil }
         var targets = RunnerWorkload.forwardedDestinations(in: arguments)
         if case .specifier(let primary) = destination { targets.append(primary) }
-        guard targets.contains(where: RunnerWorkload.isMacDestination) else { return nil }
+        guard targets.contains(where: RunnerWorkload.mayTargetMac) else { return nil }
         return try JSONDecoder().decode(DevelopmentSigningConnection.self, from: Data(connection.utf8))
     }
 }

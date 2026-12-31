@@ -43,6 +43,10 @@ struct HostTransferTests {
             #expect(try requiresSigning(allowed) == true)
         }
         #expect(try requiresSigning("Apple Development", team: "OTHER") == false)
+        for destination in ["name=My Mac", "id=fixture"] {
+            request.destination = .specifier(destination)
+            #expect(try signing() == "socket")
+        }
         request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
         #expect(try signing() == nil)
         request.arguments += ["-destination", "platform=macOS"]

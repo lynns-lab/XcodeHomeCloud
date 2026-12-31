@@ -2261,16 +2261,18 @@ extension XcodeInvocation {
         return RunnerWorkload(destination: destination, additionalArguments: additionalArguments)
     }
 
-    fileprivate var testsOnMacOS: Bool { (action == .test || action == .testWithoutBuilding) && includesMacOS }
-
-    var buildsMacAppTests: Bool {
-        (action == .test || action == .buildForTesting) && includesMacOS && !projectArgument.hasPrefix("--package=")
+    private var buildDestinations: [String] {
+        (destination.map { [$0] } ?? []) + RunnerWorkload.forwardedDestinations(in: additionalArguments)
     }
 
-    private var includesMacOS: Bool {
+    fileprivate var testsOnMacOS: Bool {
         // A mixed run uses a Simulator slot but still launches xctest on the Mac.
-        return destination.map(RunnerWorkload.isMacDestination) == true
-            || RunnerWorkload.forwardedDestinations(in: additionalArguments).contains(where: RunnerWorkload.isMacDestination)
+        (action == .test || action == .testWithoutBuilding) && buildDestinations.contains(where: RunnerWorkload.isMacDestination)
+    }
+
+    var buildsMacAppTests: Bool {
+        (action == .test || action == .buildForTesting) && !projectArgument.hasPrefix("--package=")
+            && buildDestinations.contains(where: RunnerWorkload.mayTargetMac)
     }
 
     /// The paired Mac joins each option to its value, except for empty values, which ArgumentParser reads separately.

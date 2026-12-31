@@ -39,13 +39,23 @@ package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    package static func isMacDestination(_ destination: String) -> Bool {
-        let platform = destination.split(separator: ",").compactMap { part -> String? in
+    private static func platform(of destination: String) -> String? {
+        destination.split(separator: ",").compactMap { part -> String? in
             let field = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard field.count == 2, field[0] == "platform" || field[0] == "generic/platform" else { return nil }
             return field[1]
         }.first
-        return platform == "macOS"
+    }
+
+    package static func isMacDestination(_ destination: String) -> Bool {
+        platform(of: destination) == "macOS"
+    }
+
+    // A name or ID alone can select a Mac or a Simulator. Let Xcode
+    // resolve the platform before deciding whether to request an identity.
+    package static func mayTargetMac(_ destination: String) -> Bool {
+        guard let platform = platform(of: destination) else { return true }
+        return platform.caseInsensitiveCompare("macOS") == .orderedSame
     }
 
     package func pool(in base: HostExecutionPool) -> HostExecutionPool {

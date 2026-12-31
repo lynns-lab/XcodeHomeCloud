@@ -294,7 +294,7 @@ public struct XcodeRunner: Sendable {
                         if !argument.hasPrefix("-destination=") { optionsOnly.append(argument) }
                     }
                 }
-                for mac in destinations where RunnerWorkload.isMacDestination(mac) {
+                for mac in destinations where RunnerWorkload.mayTargetMac(mac) {
                     let query = optionsOnly + ["-destination", mac, "-showBuildSettings", "-json"]
                     let result = try await Subprocess.run(
                         .path(.init(executableURL.path(percentEncoded: false))),
