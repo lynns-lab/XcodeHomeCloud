@@ -2,7 +2,6 @@ import Foundation
 import Observation
 import XcodeRunnerHostProtocol
 import XcodeRunnerKit
-import XcodeRunnerVM
 
 /// One repository runner's GitHub scale set. An offer remains on GitHub until the runner acquires it.
 package struct GitHubRunnerScaleSet: Sendable {
@@ -319,11 +318,11 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     @MainActor func listen(
-        for dispatch: GitHubJobDispatch, trace context: GitHubJobTimeline.Context,
-        authorize: @escaping @MainActor () async throws -> VMNetworkPolicy?
+        for dispatch: GitHubJobDispatch, trace context: GitHubJobTimeline.Context, privateVM: Bool = false,
+        authorize: @escaping @MainActor () async throws -> GitHubJobDispatch.VMAdmission?
     ) async throws {
         let trace = opened(context)
-        let intake = GitHubJobDispatch.Intake(set: self, trace: trace, authorize: authorize)
+        let intake = GitHubJobDispatch.Intake(set: self, trace: trace, privateVM: privateVM, authorize: authorize)
         defer { trace.record(.sessionStopped) }
         try await dispatch.retryRemovals(for: trace.repositoryID) { try await removeRunner($0) }
         dispatch.open(intake)

@@ -337,30 +337,26 @@ struct GitHubClient: Sendable {
 
     /// Admission uses the selected repository ID for visibility, fork policy, and the registration token.
     /// Names can be reused after a transfer or rename.
-    func admittedRepository(_ repositoryID: Int, publicVM: Bool, accessToken: String) async throws -> ListedRepository {
+    func admittedRepository(_ repositoryID: Int, scope: RepositoryScope, accessToken: String) async throws -> ListedRepository {
         let path = "repositories/\(repositoryID)"
         let entry: ListedRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         guard entry.repository.id == repositoryID else { throw ProvisioningError("The selected GitHub repository changed.") }
-        try await RunnerAdmission.authorize(entry.repository, publicVM: publicVM) { policy in
+        try await RunnerAdmission.authorize(entry.repository, scope: scope) { policy in
             try await forkPolicy(path: path, policy: policy, accessToken: accessToken)
         }
         return entry
     }
 
-    func authorizeJob(in repositoryID: Int, publicVM: Bool = false, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant {
-        let entry = try await admittedRepository(repositoryID, publicVM: publicVM, accessToken: accessToken)
+    func authorizeJob(in repositoryID: Int, scope: RepositoryScope = .privateRunners, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant {
+        let entry = try await admittedRepository(repositoryID, scope: scope, accessToken: accessToken)
         let token = try await registrationToken(path: "repositories/\(repositoryID)", accessToken: accessToken)
         return .init(repository: entry.repository.fullName, registrationToken: token, ownerID: entry.ownerID)
     }
 
     /// Reads the repository settings GitHub uses before it assigns a fork workflow to a runner.
     func requireForkApproval(for repository: GitHubRepository, accessToken: String) async throws {
-        try await requireNativeRunner(for: repository, path: "repos/\(repository.fullName)", accessToken: accessToken)
-    }
-
-    private func requireNativeRunner(for repository: GitHubRepository, path: String, accessToken: String) async throws {
-        try await RunnerAdmission.requireNativeRunner(for: repository) { policy in
-            try await forkPolicy(path: path, policy: policy, accessToken: accessToken)
+        try await RunnerAdmission.authorize(repository, scope: .privateRunners) { policy in
+            try await forkPolicy(path: "repos/\(repository.fullName)", policy: policy, accessToken: accessToken)
         }
     }
 

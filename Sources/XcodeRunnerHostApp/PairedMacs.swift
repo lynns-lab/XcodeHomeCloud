@@ -86,13 +86,13 @@ final class PairedMacSettings {
     @discardableResult
     func requestPublicChange(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws -> PublicRunnerChange.Receipt {
         guard publicVM?.target == target, publicVM?.state != .offline else {
-            throw HostSettingsError("The public runner changed or went offline. Check its settings before trying again.")
+            throw HostSettingsError("The VM runner changed or went offline. Check its settings before trying again.")
         }
         if case .setVMCount = operation, publicVM?.details?.vmCount == nil {
-            throw HostSettingsError("Update the public runner before changing its VM count.")
+            throw HostSettingsError("Update the VM runner before changing its VM count.")
         }
         if case .saveStorage = operation, publicVM?.details?.storage == nil {
-            throw HostSettingsError("Update the public runner before changing its storage.")
+            throw HostSettingsError("Update the VM runner before changing its storage.")
         }
         let change = PublicRunnerChange(id: AuditOperation.current?.id ?? UUID(), operation: operation)
         let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
@@ -863,8 +863,16 @@ final class PairedMacs: MacList {
     func allowsCompilerCache(_ request: CompilerRequest, from pairing: HostPairing) -> Bool {
         guard let mac = mac(pairing.id), mac.pairing == pairing else { return false }
         switch request {
-        case .open(_, let isPublic, _): return isPublic == true || activeGrant(for: mac) != nil
-        case .read(let scope, _, _), .offer(let scope, _): return scope.isPublic || activeGrant(for: mac) != nil
+        case .open(let repository, let isPublic, let job):
+            if isPublic == true || activeGrant(for: mac) != nil { return true }
+            guard isPublic == false, let github = managingHost?.github,
+                  let scope = github.compilerScope(repository: repository, isPublic: false) else { return false }
+            return github.dispatch.servesPrivateCache(scope, on: mac.id, job: job)
+        case .read(let scope, _, _):
+            return scope.isPublic || activeGrant(for: mac) != nil ||
+                managingHost?.github.dispatch.servesPrivateCache(scope, on: mac.id) == true
+        case .offer(let scope, _):
+            return scope.isPublic || activeGrant(for: mac) != nil || request.isVMOffer(from: mac.id)
         case .upload: return false // Only accepted inside the original offer.
         }
     }
@@ -883,6 +891,16 @@ final class PairedMacs: MacList {
             try await owner.receiveAudit(batch, from: pairing)
             try await reply(.completed)
             return
+        }
+        func vmPlan(pinned: Int?, supportsPrivateVM: Bool?) -> PublicRunnerPlan {
+            var plan = owner.github.publicPlan(for: pairing.id)
+            plan.repositories.removeAll { repository in
+                (pinned != nil && repository.id != pinned) || (repository.allowsNativeRunner && supportsPrivateVM != true)
+            }
+            let ids = Set(plan.repositories.map(\.id))
+            plan.listening.formIntersection(ids)
+            plan.errors = plan.errors.filter { ids.contains($0.key) }
+            return plan
         }
         func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
             if settings[pairing.id]?.publicVM?.state != state {
@@ -923,12 +941,13 @@ final class PairedMacs: MacList {
             do { try await owner.github.finishNative(.init(mac: pairing.id, number: number), workload: kind, id: id, error: error, usage: usage) }
             catch { return try await reply(.refused(error.localizedDescription)) }
             return try await reply(.completed)
-        case .publicRepositories:
-            return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: nil))
-        case .publicVMReady(let number, let pinned, let supportsSwiftBuild):
+        case .publicRepositories(let pinned, let supportsPrivateVM):
+            return try await reply(.publicRunnerPlan(vmPlan(pinned: pinned, supportsPrivateVM: supportsPrivateVM), change: nil))
+        case .publicVMReady(let number, let pinned, let supportsSwiftBuild, let supportsPrivateVM):
             guard PublicRunnerStatus.supportedVMCounts.contains(number) else { throw HostLinkError.rejected }
             let slot = GitHubJobDispatch.Slot(mac: pairing.id, number: number)
-            try await owner.github.dispatch.transfer(slot, pinned: pinned, supportsSwiftBuild: supportsSwiftBuild, reply: reply, next: next) {
+            try await owner.github.dispatch.transfer(slot, pinned: pinned, supportsSwiftBuild: supportsSwiftBuild,
+                                                      supportsPrivateVM: supportsPrivateVM == true, reply: reply, next: next) {
                 self.mac(pairing.id)?.pairing == pairing && owner.management.coordinator == nil
             }
             return
@@ -944,7 +963,7 @@ final class PairedMacs: MacList {
             report.receipt?.nativeRepositoryIDs = nil
             recordVM(id, state, details: report, activity: activity)
             let change = settings[pairing.id]?.publicRunnerChange(nativeRepositoryIDs: details.receipt?.nativeRepositoryIDs)
-            return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: change))
+            return try await reply(.publicRunnerPlan(vmPlan(pinned: id, supportsPrivateVM: details.supportsPrivateVM), change: change))
         default: break
         }
         if case .signingJob(let repository, let runner, let publicVM, let first) = request {
@@ -960,7 +979,8 @@ final class PairedMacs: MacList {
         if case .compilerCache(let operation) = request {
             do {
                 guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
-                if case .offer(let scope, _) = operation, !scope.isPublic, settings[pairing.id]?.runnerInventory == nil {
+                if case .offer(let scope, _) = operation, !scope.isPublic, !operation.isVMOffer(from: pairing.id),
+                   settings[pairing.id]?.runnerInventory == nil {
                     throw HostAvailability.busy
                 }
                 try await owner.sharedCompilerCache.respond(to: operation, paired: {

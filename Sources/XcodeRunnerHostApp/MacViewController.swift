@@ -23,7 +23,7 @@ struct MacPaneView: View {
     private enum Tab: String, CaseIterable {
         case jobs = "Activity & Jobs"
         case xcode = "Xcode & Simulators"
-        case vms = "Public VMs"
+        case vms = "Actions VMs"
         case storage = "Storage"
     }
     @State private var tab = Tab.jobs
@@ -64,7 +64,7 @@ struct MacPaneView: View {
                         LabeledContent("Service", value: vm.state.rawValue)
                         TakeJobsToggle(model: model, vm: vm)
                     }
-                    Section("Public VMs") {
+                    Section("Actions VMs") {
                         if let count = vm.details?.vmCount, let target = vm.target {
                             Picker("Concurrent VMs", selection: Binding(
                                 get: { count },
@@ -226,7 +226,7 @@ private struct PublicVMSection: View {
                 .disabled(model.isSaving(.pool) || (maximum == 0 && draft.pool.vmCount == 0))
                 .accessibilityIdentifier("public-vm-count")
                 if maximum > 0 || draft.pool.shareSimulatorSlots || draft.pool.base.shareSimulatorSlots == true {
-                    Toggle("Share Simulator slots with public VMs", isOn: $draft.pool.shareSimulatorSlots)
+                    Toggle("Share Simulator slots with VMs", isOn: $draft.pool.shareSimulatorSlots)
                         .disabled(model.isSaving(.pool))
                 }
             }
@@ -236,7 +236,7 @@ private struct PublicVMSection: View {
                 VMRows(vm: vm)
             }
         } header: {
-            Text("Public VMs")
+            Text("Actions VMs")
         } footer: {
             if report.vmError == nil {
                 if let warning = report.vmSetupWarning {
@@ -267,7 +267,7 @@ private struct TakeJobsToggle: View {
     }
 
     private func toggle(paused: Bool, publicOnly: Bool, setPaused: @escaping (Bool) -> Void) -> some View {
-        let title: LocalizedStringKey = publicOnly ? "Take new public jobs" : "Take new jobs"
+        let title: LocalizedStringKey = publicOnly ? "Take new VM jobs" : "Take new jobs"
         return LabeledContent(title) {
             if let error = publicOnly ? model.vmPauseError : model.pauseError {
                 StatusDetails(title: error, messages: [error])

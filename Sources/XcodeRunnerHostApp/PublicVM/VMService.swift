@@ -108,7 +108,7 @@ final class PublicRunnerControls {
 
     func updateRepositories(_ selected: [GitHubRepository]) {
         let eligible = selected.filter {
-            RepositoryScope($0) == .publicRunners && (pinnedRepositoryID == nil || $0.id == pinnedRepositoryID)
+            RepositoryScope($0) != .other && (pinnedRepositoryID == nil || $0.id == pinnedRepositoryID)
         }
         if repositories != eligible { repositories = eligible }
     }
@@ -172,7 +172,7 @@ final class PublicRunnerControls {
                 remaining = try await HostLink.within(PairedMacs.settingsInterval) {
                     try await installation.withStorageLock {
                         guard let native = try Self.nativeRepositoryIDs(in: installation) else {
-                            throw HostSettingsError("The public VM service cannot verify native runner removal.")
+                            throw HostSettingsError("The VM service cannot verify native runner removal.")
                         }
                         return native.intersection(ids)
                     }
@@ -346,7 +346,8 @@ final class PublicRunnerControls {
             do {
                 if let coordinator {
                     return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
-                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned, supportsSwiftBuild: supportsSwiftBuild))
+                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned, supportsSwiftBuild: supportsSwiftBuild,
+                                                          supportsPrivateVM: true))
                         guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
                         try await self.claim(job.repositoryID, name: job.repository)
                         try await HostLink.within(PairedMacs.changeTimeout) {
@@ -535,7 +536,7 @@ extension VMImage {
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw HostSettingsError("Stop the native service before serving public VMs on this Mac.")
+            throw HostSettingsError("Stop the native service before serving VMs on this Mac.")
         }
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
         let coordinator = try HostManagement.dedicatedCoordinator(in: store)
@@ -573,7 +574,7 @@ extension VMImage {
             do {
                 cache.attach(try installation.storage() ?? HostInstallation.Storage(directory: installation.hostRoot))
             } catch {
-                SharedCompilerCache.log.notice("Runner storage unavailable. Serving public jobs from the coordinator cache.")
+                SharedCompilerCache.log.notice("Runner storage unavailable. Using the coordinator cache when available.")
             }
         }
         var storage = initialStorage
@@ -642,7 +643,7 @@ extension VMImage {
                 volumeUUID: disk?.volumeUUID,
                 guest: reports.compactMap(\.guest).first, hostSample: sample,
                 isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
+                vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true, supportsPrivateVM: true
             )
             let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
             return .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
@@ -725,7 +726,7 @@ extension VMImage {
                     }
                     let selected: PublicRunnerPlan
                     if let coordinator {
-                        let response = try await coordinator.sendToCoordinator(.publicRepositories)
+                        let response = try await coordinator.sendToCoordinator(.publicRepositories(repositoryID: repositoryID, supportsPrivateVM: true))
                         guard case .publicRunnerPlan(let repositories, _) = response else { throw HostLinkError.unexpectedReply }
                         selected = repositories
                     } else { selected = settings.github.publicPlan(for: pairing) }
@@ -833,10 +834,11 @@ extension VMImage {
                                     await signing.serve(listener.signingWire, coordinator: coordinator, settings: settings, localVM: pairing)
                                 }()
                                 try await Self.dispatchJob(on: wire, job: job, root: installation.hostRoot, cacheWire: listener.cacheWire, openCache: { runner in
-                                    guard let cache, await cache.hasPublicCache(for: job.repositoryID) else { return nil }
+                                    let isPublic = job.privateVM != true
+                                    guard let cache, await cache.hasCache(for: job.repositoryID, isPublic: isPublic) else { return nil }
                                     return CompilerJobSession { run in
                                         let identity = CompilerJobID(run: run, runner: runner, name: location.name)
-                                        return await cache.open(repository: job.repositoryID, isPublic: true, job: identity)
+                                        return await cache.open(repository: job.repositoryID, isPublic: isPublic, job: identity)
                                     }
                                 }, measured: { usage = $0 }, audit: audit, launched: { record(.runnerLaunched) }, monitor: {
                                     try await slot.monitor(job, audit: audit, started: { listener.workerStarted }) {
@@ -880,7 +882,7 @@ extension VMImage {
             try await withTaskCancellationHandler {
                 while !Task.isCancelled {
                     if controls.incompatibleCoordinator {
-                        throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
+                        throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving VMs.")
                     }
                     controls.replacement.activateIfReady {
                         for slot in slots { try slot.discardInterruptedGuest(in: image, storage: storage) }

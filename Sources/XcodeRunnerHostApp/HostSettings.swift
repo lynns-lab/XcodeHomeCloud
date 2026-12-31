@@ -395,7 +395,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         guard publicVM == nil else { return nil }
         if let publicVMUnavailableReason { return publicVMUnavailableReason }
         guard vmSetup?.isRunning != true, vmReplacement?.isRunning != true else { return nil }
-        return vmError ?? (vmSetup == nil ? nil : "No public VM image is attached.")
+        return vmError ?? (vmSetup == nil ? nil : "No VM image is attached.")
     }
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
@@ -780,7 +780,7 @@ final class HostSettingsModel {
     }
 
     static func quitMessage(hosted: String?, client: ClientJobs.QuitConfirmation?) -> String? {
-        let services = "Quitting stops runner services and public VMs on this Mac."
+        let services = "Quitting stops runner services and VMs on this Mac."
         if let client {
             return [hosted, client.runMessage, services].compactMap { $0 }.joined(separator: "\n\n")
         }
@@ -1852,7 +1852,7 @@ final class HostSettingsModel {
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
             case .restart:
                 guard vmControls?.activeSlots.isEmpty != false else {
-                    throw HostSettingsError("Public jobs are running. Wait for them to finish or confirm a restart that stops jobs.")
+                    throw HostSettingsError("VM jobs are running. Wait for them to finish or confirm a restart that stops jobs.")
                 }
                 try acceptRestart()
             case .restartStoppingVMs: try acceptRestart()
@@ -1935,7 +1935,7 @@ final class HostSettingsModel {
     private func savePoolConfiguration(_ changes: HostExecutionPool.ConfigurationUpdate) async throws -> HostExecutionPool.Configuration {
         try requireConfigurationAdmission()
         if let count = changes.vmCount, count > maximumVMCount {
-            throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
+            throw HostSettingsError("Prepare and verify a VM image on this Mac before enabling VM jobs.")
         }
         if let count = changes.vmCount, count > 0, let storage = vmControls?.storage {
             try storage.checkActive()

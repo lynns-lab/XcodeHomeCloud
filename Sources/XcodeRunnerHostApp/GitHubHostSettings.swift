@@ -647,10 +647,10 @@ final class GitHubHostSettings {
         })
     }
 
-    var selectedPublicRepositories: [GitHubRepository] {
+    private var selectedVMRepositories: [GitHubRepository] {
         guard account != nil else { return [] }
         let selected = savedRepositoryIDs.subtracting(changedVisibility)
-        return repositories.filter { selected.contains($0.id) && RepositoryScope($0) == .publicRunners }
+        return repositories.filter { selected.contains($0.id) && RepositoryScope($0) != .other }
     }
 
     var repositorySettings: HostGitHubRepositorySettings {
@@ -974,7 +974,7 @@ final class GitHubHostSettings {
             // A selected repository can still have a native registration from before it became public.
             guard !unlinked.isEmpty else { return [] }
             do {
-                guard let target = settings.publicVM?.target else { throw HostSettingsError("Update the public runner to check native registrations.") }
+                guard let target = settings.publicVM?.target else { throw HostSettingsError("Update the VM runner to check native registrations.") }
                 let receipt = try await settings.requestPublicChange(.checkNativeRunners(Set(unlinked.map(\.id))), target: target)
                 guard let ids = receipt.nativeRepositoryIDs else { throw HostSettingsError("Could not verify native runner removal.") }
                 return Self.unreconciled([], unlinked: unlinked.filter { ids.contains($0.id) },
@@ -1760,7 +1760,7 @@ extension GitHubHostSettings {
     }
 
     func signingRepository(_ id: Int, publicVM: Bool) throws -> GitHubRepository {
-        guard compilerScope(repository: id, isPublic: publicVM) != nil,
+        guard compilerScope(repository: id, isPublic: publicVM ? nil : false) != nil,
               let repo = repositories.first(where: { $0.id == id }) else {
             throw HostSettingsError("Choose an active repository on the coordinator.")
         }
@@ -1835,36 +1835,37 @@ extension GitHubHostSettings {
     func acceptNativeJob(_ id: Int) async throws {
         if let probe { _ = try await probe.authorize(id, false); return }
         try await authorize(id, scope: .privateRunners, accepting: true) { token in
-            _ = try await client.admittedRepository(id, publicVM: false, accessToken: token)
+            _ = try await client.admittedRepository(id, scope: .privateRunners, accessToken: token)
         }
     }
 
-    private func grant(_ id: Int, publicVM: Bool) async throws -> GitHubRunnerScaleSet.Grant {
-        if !publicVM, let probe {
+    private func grant(_ id: Int, scope: RepositoryScope) async throws -> GitHubRunnerScaleSet.Grant {
+        if scope == .privateRunners, let probe {
             guard let grant = try await probe.authorize(id, true) else { throw GitHubError.invalidResponse }
             return grant
         }
-        return try await authorize(id, scope: publicVM ? .publicRunners : .privateRunners, accepting: false) { token in
-            try await client.authorizeJob(in: id, publicVM: publicVM, accessToken: token)
+        return try await authorize(id, scope: scope, accepting: false) { token in
+            try await client.authorizeJob(in: id, scope: scope, accessToken: token)
         }
     }
 
-    func publicJobPolicy(_ id: Int, ownerID: Int?) async throws -> VMNetworkPolicy? {
-        try await authorize(id, scope: .publicRunners, accepting: true) { token in
-            let entry = try await client.admittedRepository(id, publicVM: true, accessToken: token)
-            let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
+    func admitVMJob(_ id: Int, scope: RepositoryScope, ownerID: Int?) async throws -> GitHubJobDispatch.VMAdmission {
+        try await authorize(id, scope: scope, accepting: true) { token in
+            let entry = try await client.admittedRepository(id, scope: scope, accessToken: token)
+            let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"),
+                                                  isPrivate: scope == .privateRunners)
             if let policy {
                 guard entry.ownerID == policy.ownerID else {
                     throw HostSettingsError("Check the owner ID in the coordinator’s network policy for repository \(id).")
                 }
                 guard ownerID == policy.ownerID else { throw HostSettingsError("The repository owner changed before VM dispatch.") }
             }
-            return policy
+            return GitHubJobDispatch.VMAdmission(ownerID: entry.ownerID, policy: policy)
         }
     }
 
     func publicPlan(for mac: UUID) -> PublicRunnerPlan {
-        var plan = dispatch.plan(selectedPublicRepositories, for: mac)
+        var plan = dispatch.plan(selectedVMRepositories, for: mac)
         plan.isRestoringRepositories = !hasRestored ? true : nil
         return plan
     }
@@ -1873,7 +1874,7 @@ extension GitHubHostSettings {
         for jobs in jobQueues {
             do { try jobs.restoreIfNeeded(in: installation.hostRoot) }
             catch {
-                throw HostSettingsError("Could not restore GitHub assignments for \(jobs.workload?.rawValue ?? "public VMs"): \(error.localizedDescription) Resolve the saved runner registry before updating.")
+                throw HostSettingsError("Could not restore GitHub assignments for \(jobs.workload?.rawValue ?? "VMs"): \(error.localizedDescription) Resolve the saved runner registry before updating.")
             }
         }
         if let coordinator = management?.coordinator, jobQueues.contains(where: { !$0.assignedMacs.isEmpty }) {
@@ -1902,8 +1903,19 @@ extension GitHubHostSettings {
     }
 
     private enum ScaleSetOperation: Equatable {
-        case listen([String])
+        case listen(RepositoryScope, [String])
         case remove
+    }
+
+    private func hasPrivateVMRunner(for repository: Int) -> Bool {
+        if let local = management?.settings?.vmControls, local.vmCount > 0,
+           local.pinnedRepositoryID == nil || local.pinnedRepositoryID == repository { return true }
+        guard let pairedMacs else { return false }
+        return pairedMacs.listedMacs.contains { mac in
+            guard let vm = pairedMacs.runnerStatus(of: mac).publicVM, vm.state != .offline,
+                  vm.details?.supportsPrivateVM == true, vm.details?.vmCount != 0 else { return false }
+            return vm.repositoryID == PublicRunnerStatus.poolTarget || vm.repositoryID == repository
+        }
     }
 
     private func operations(for jobs: GitHubJobDispatch) -> [Int: ScaleSetOperation] {
@@ -1912,19 +1924,23 @@ extension GitHubHostSettings {
         let members = Set((pairedMacs?.macs.map(\.id) ?? []) + [management.hostID])
         if probe != nil, jobs.workload != nil {
             for id in jobs.labels[management.hostID]?.keys ?? [:].keys {
-                if let labels = jobs.commonLabels(for: id, on: members) { operations[id] = .listen(labels) }
+                if let labels = jobs.commonLabels(for: id, on: members) { operations[id] = .listen(.privateRunners, labels) }
             }
             return operations
         }
         guard account != nil, configurationReadError == nil else { return [:] }
         if jobs.workload == nil {
-            for repository in selectedPublicRepositories {
-                operations[repository.id] = .listen(["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label])
+            for repository in selectedVMRepositories {
+                if repository.allowsNativeRunner, !jobs.needsPrivateVMListener(for: repository.id),
+                   !hasPrivateVMRunner(for: repository.id) { continue }
+                // Generic labels must keep routing existing private workflows to native Macs.
+                let labels = repository.allowsNativeRunner ? [PublicRunnerStatus.label] : ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label]
+                operations[repository.id] = .listen(RepositoryScope(repository), labels)
             }
         } else {
             for repository in repositories where selectedPrivateRepository(repository.id) != nil {
                 if let labels = jobs.commonLabels(for: repository.id, on: members) {
-                    operations[repository.id] = .listen(labels)
+                    operations[repository.id] = .listen(.privateRunners, labels)
                 }
             }
         }
@@ -1991,24 +2007,24 @@ extension GitHubHostSettings {
                 if probe == nil { try management.prepareLocalSubmission() }
                 let workload = dispatch.workload
                 let name = PublicRunnerStatus.scaleSetName(coordinator: management.hostID, workload: workload)
-                guard case .listen(let labels) = operation else {
+                guard case .listen(let scope, let labels) = operation else {
                     try await removeScaleSet(name, repositoryID: id, jobs: dispatch)
                     try dispatch.updateScaleSetRegistration(for: id, name: nil)
                     return
                 }
                 let context = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: workload ?? .macOS, listener: .init(name: name))
                 trace = context
-                let grant = try await grant(id, publicVM: workload == nil)
+                let grant = try await grant(id, scope: scope)
                 let set = try await GitHubRunnerScaleSet.connect(
                     grant: grant, name: name, labels: labels,
                     owner: name, sessionFile: installation.hostRoot.appending(path: "\(name)-\(id).json"),
-                    renewGrant: { try await self.grant(id, publicVM: workload == nil) },
+                    renewGrant: { try await self.grant(id, scope: scope) },
                     transport: probe?.transport ?? client.transport
                 )
                 do {
                     try dispatch.updateScaleSetRegistration(for: id, name: name)
-                    try await set.listen(for: dispatch, trace: context) {
-                        if workload == nil { return try await self.publicJobPolicy(id, ownerID: grant.ownerID) }
+                    try await set.listen(for: dispatch, trace: context, privateVM: workload == nil && scope == .privateRunners) {
+                        if workload == nil { return try await self.admitVMJob(id, scope: scope, ownerID: grant.ownerID) }
                         try await self.acceptNativeJob(id)
                         return nil
                     }
@@ -2025,7 +2041,7 @@ extension GitHubHostSettings {
                 if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                 dispatch.errors[id] = error.localizedDescription
                 trace?.record(.listenerUnavailable)
-                let source = dispatch.workload?.rawValue ?? "Public"
+                let source = dispatch.workload?.rawValue ?? "VM"
                 FileHandle.standardError.write(Data("\(source) repository \(id): \(error.localizedDescription)\n".utf8))
                 do {
                     if let probe { try await probe.waitForRetry(id) }
@@ -2231,8 +2247,10 @@ extension GitHubHostSettings {
         guard let repo = try? idleRepository(job.repository) else { return false }
         let labels = job.runsOn ?? []
         if repo.allowsNativeRunner && labels.isEmpty { return false }
-        let queue = repo.allowsNativeRunner ? native[RunnerWorkload(labels: labels)] : dispatch
-        return queue?.canOfferIdleWork(in: repo.id, labels: labels) == true
+        if !repo.allowsNativeRunner || labels.contains(where: { $0.lowercased() == PublicRunnerStatus.label }) {
+            return dispatch.canOfferIdleWork(in: repo.id, labels: labels)
+        }
+        return native[RunnerWorkload(labels: labels)]?.canOfferIdleWork(in: repo.id, labels: labels) == true
     }
 
     func checkIdleJobs(now: () -> Date = { .now }) async {

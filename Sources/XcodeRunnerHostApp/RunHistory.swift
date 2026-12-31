@@ -205,7 +205,7 @@ struct InterruptedWork {
         stop(uploads, "TestFlight upload")
         stop(signingRequests, "signing request")
         stop(githubJobs, "GitHub Actions job", location: "this Mac")
-        stop(vmJobs, "GitHub Actions job", location: "public VMs")
+        stop(vmJobs, "GitHub Actions job", location: "VMs")
         return sentences.isEmpty ? nil : sentences.joined(separator: " ")
     }
 }

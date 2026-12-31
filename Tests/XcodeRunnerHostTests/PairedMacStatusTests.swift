@@ -1206,6 +1206,40 @@ extension HostPairingTests {
         await client.shutDown()
     }
 
+    @Test func vmPlansOnlyExposeRepositoriesTheWorkerCanServe() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = try await actionsCoordinator(at: root, repositories: [
+            .init(id: 1, fullName: "owner/Public", isPrivate: false, visibility: "public"),
+            .init(id: 2, fullName: "owner/Private", isPrivate: true, visibility: "private")
+        ])
+        let worker = managedMac(named: "Worker", at: root.appending(path: "Worker"))
+        defer { await host.managedMacs.shutDown(); await worker.management.shutDown(); await closeAuditLogs(host, worker) }
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        for id in [1, 2] {
+            let (intake, _) = try await publicIntake(id, at: root, runners: [])
+            host.github.dispatch.open(intake)
+            host.github.dispatch.errors[id] = "Error for repository \(id)"
+        }
+        func check(_ request: HostLinkRequest, ids: Set<Int>) async throws {
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: { reply in
+                guard case .publicRunnerPlan(let plan, _) = reply else { throw HostLinkError.unexpectedReply }
+                #expect(Set(plan.repositories.map(\.id)) == ids)
+                #expect(plan.listening == ids)
+                #expect(Set(plan.errors.keys) == ids)
+            }, next: { throw CancellationError() })
+        }
+        let legacy = try JSONDecoder().decode(HostLinkRequest.self, from: Data(#"{"publicRepositories":{}}"#.utf8))
+        try await check(legacy, ids: [1])
+        try await check(.publicRepositories(repositoryID: nil, supportsPrivateVM: true), ids: [1, 2])
+        var sampler = RunnerMetricSampler()
+        var details = PublicRunnerStatus.Details(cpuCount: 1, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil, hostSample: sampler.sample())
+        try await check(.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: []), ids: [1])
+        details.supportsPrivateVM = true
+        try await check(.publicRunnerReport(repositoryID: 1, state: .waitingForJob, details: details, activity: []), ids: [1])
+        try await check(.publicRunnerReport(repositoryID: 2, state: .waitingForJob, details: details, activity: []), ids: [2])
+    }
+
     @Test func aClientSignsACoordinatorInToGitHubAndChoosesItsRepositories() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1358,7 +1392,7 @@ extension HostPairingTests {
         try await waitForObservation { !native.isSaving && !host.github.isSavingSelection }
         #expect(settings.githubError == nil && !native.hasEdits)
         #expect(host.github.savedRepositoryIDs == [repository.id, privateRepo.id, publicRepo.id])
-        #expect(host.github.selectedPublicRepositories == [publicRepo])
+        #expect(Set(host.github.publicPlan(for: host.management.hostID).repositories.map(\.id)) == [publicRepo.id, privateRepo.id])
         #expect(other.hasEdits)
         other.revert()
         #expect(other.selection == [repository.id])

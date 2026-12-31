@@ -18,24 +18,17 @@ package struct ProvisioningError: LocalizedError {
 }
 
 package enum RunnerAdmission {
-    package static func authorize(_ repository: GitHubRepository, publicVM: Bool, fetch: (String) async throws -> Data) async throws {
-        if publicVM {
-            guard repository.isPrivate == false, repository.visibility == "public" else {
-                throw ProvisioningError("A public VM requires a verified public repository.")
-            }
+    package static func authorize(_ repository: GitHubRepository, scope: RepositoryScope, fetch: (String) async throws -> Data) async throws {
+        guard scope != .other, RepositoryScope(repository) == scope else {
+            throw ProvisioningError("The repository visibility no longer matches the approved selection. Refresh the repository list.")
+        }
+        if scope == .publicRunners {
             struct Policy: Decodable { let approval_policy: String }
             let policy: Policy = try JSONDecoder().decode(Policy.self, from: await fetch("fork-pr-contributor-approval"))
             guard policy.approval_policy == "all_external_contributors" else {
                 throw ProvisioningError("Require approval for all external contributors on GitHub before serving public jobs.")
             }
-        } else {
-            try await requireNativeRunner(for: repository, fetch: fetch)
-        }
-    }
-
-    package static func requireNativeRunner(for repository: GitHubRepository, fetch: (String) async throws -> Data) async throws {
-        guard repository.allowsNativeRunner else {
-            throw ProvisioningError("Native runners require a verified private repository. Use an isolated VM for public repositories.")
+            return
         }
         struct Policy: Decodable {
             let run_workflows_from_fork_pull_requests: Bool

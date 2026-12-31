@@ -128,6 +128,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var slots: [Slot]?
         var repositories: [Repository]?
         var hosted: Bool?
+        var supportsPrivateVM: Bool?
     }
 
     struct Repository: Codable, Equatable, Sendable, Identifiable {
@@ -394,7 +395,7 @@ final class ManagedMacsRelay {
                     if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
                         host.recordChange("configuration." + field, "refused", mac: mac)
                     }
-                    throw HostSettingsError("The public runner changed. Refresh its settings and try again.")
+                    throw HostSettingsError("The VM runner changed. Refresh its settings and try again.")
                 }
                 if case .setPaused = operation {
                     try await dedicated.requestPublicChange(operation, target: target)

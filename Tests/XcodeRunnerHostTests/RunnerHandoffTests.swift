@@ -1087,11 +1087,11 @@ extension HostPairingTests {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
-        let second = GitHubRepository(id: 2, fullName: "owner/B", isPrivate: false, visibility: "public")
+        let second = GitHubRepository(id: 2, fullName: "owner/B", isPrivate: true, visibility: "private")
         let activities = RunActivityCounter()
         let slot = PublicVMSlot(1, controls: controls, beginActivity: activities.begin)
         controls.updateRepositories([first, second, .init(id: 3, fullName: "o/Unknown"),
-                                     .init(id: 4, fullName: "o/Private", isPrivate: true, visibility: "private")])
+                                     .init(id: 4, fullName: "o/Internal", isPrivate: true, visibility: "internal")])
         #expect(controls.repositoryIDs == [1, 2])
         try await slot.withFreshGuest {
             try await slot.claim(first.id, name: first.fullName)

@@ -9,7 +9,7 @@ extension HostSettingsModel {
     nonisolated static var publicVMUnavailableReason: String? {
         #if arch(arm64)
         if #available(macOS 27, *) { return nil }
-        return "Public VMs require macOS 27 or later."
+        return "Actions VMs require macOS 27 or later."
         #else
         return "Public macOS VMs require Apple silicon."
         #endif
@@ -456,7 +456,7 @@ extension VMDeployment {
                 }
                 if prepared == nil { try activeStorage.checkActive() }
                 if let prepared {
-                    settings.vmSetup?.phase = .running("Waiting for public jobs and VM cleanup before switching images")
+                    settings.vmSetup?.phase = .running("Waiting for VM jobs and VM cleanup before switching images")
                     try await controls.replacement.switchWhenDrained {
                         guard settings.management.coordinator == coordinator, !controls.incompatibleCoordinator else { throw HostLinkError.rejected }
                         try save(prepared, settings: settings, file: settings.installation.hostRoot.appending(path: "public-vm.json"))
@@ -490,7 +490,7 @@ extension VMDeployment {
                 try settings.management.restorePairingsIfNeeded()
                 try submission.checkCoordinator(in: settings)
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
-                    throw HostSettingsError("Turn off public VMs before registering an image.")
+                    throw HostSettingsError("Turn off VMs before registering an image.")
                 }
                 guard let prepared = try await prepareImage(submission.request, settings: settings, usingGuest: { operation in
                     try await submission.withInitialGuest(in: settings, operation: operation)

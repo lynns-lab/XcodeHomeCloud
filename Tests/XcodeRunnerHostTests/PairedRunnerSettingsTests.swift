@@ -1097,7 +1097,7 @@ extension HostPairingTests {
             #expect(coordinator.github.runnerStatuses.first?.errorMessage?.contains("Managed") == true)
         }
         let unlinkMessage = try await coordinator.github.updateRepositorySelection([])
-        let problem = switchesToVM ? "Update the public runner" : "The Mac could not be reached"
+        let problem = switchesToVM ? "Update the VM runner" : "The Mac could not be reached"
         #expect(unlinkMessage?.contains("Managed: \(problem)") == true)
         #expect(try RunnerDirectory(url: existing).isRemoved())
         #expect(try !RunnerDirectory(url: newRunnerFolder).isRemoved())
