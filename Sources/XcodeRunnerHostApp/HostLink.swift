@@ -123,8 +123,7 @@ enum HostLinkRequest: Codable, Sendable {
     case runnerReceived(UUID)
     case publicVMFinished(slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
     case publicRepositories(repositoryID: Int?, supportsPrivateVM: Bool?)
-    case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample],
-                            supportsPrivateVM: Bool? = nil)
+    case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)

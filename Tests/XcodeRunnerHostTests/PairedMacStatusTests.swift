@@ -1233,10 +1233,11 @@ extension HostPairingTests {
         try await check(legacy, ids: [1])
         try await check(.publicRepositories(repositoryID: nil, supportsPrivateVM: true), ids: [1, 2])
         var sampler = RunnerMetricSampler()
-        let details = PublicRunnerStatus.Details(cpuCount: 1, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil, hostSample: sampler.sample())
+        var details = PublicRunnerStatus.Details(cpuCount: 1, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil, hostSample: sampler.sample())
         try await check(.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: []), ids: [1])
-        try await check(.publicRunnerReport(repositoryID: 1, state: .waitingForJob, details: details, activity: [], supportsPrivateVM: true), ids: [1])
-        try await check(.publicRunnerReport(repositoryID: 2, state: .waitingForJob, details: details, activity: [], supportsPrivateVM: true), ids: [2])
+        details.supportsPrivateVM = true
+        try await check(.publicRunnerReport(repositoryID: 1, state: .waitingForJob, details: details, activity: []), ids: [1])
+        try await check(.publicRunnerReport(repositoryID: 2, state: .waitingForJob, details: details, activity: []), ids: [2])
     }
 
     @Test func aClientSignsACoordinatorInToGitHubAndChoosesItsRepositories() async throws {

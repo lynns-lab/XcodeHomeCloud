@@ -957,13 +957,13 @@ final class PairedMacs: MacList {
                 try await owner.github.dispatch.finish(.init(mac: pairing.id, number: number), id: id, error: error, usage: usage)
             } catch { return try await reply(.refused(error.localizedDescription)) }
             return try await reply(.completed)
-        case .publicRunnerReport(let id, let state, let details, let activity, let supportsPrivateVM):
+        case .publicRunnerReport(let id, let state, let details, let activity):
             // Only the requesting coordinator receives the result, never a paired Mac or a guest.
             var report = details
             report.receipt?.nativeRepositoryIDs = nil
             recordVM(id, state, details: report, activity: activity)
             let change = settings[pairing.id]?.publicRunnerChange(nativeRepositoryIDs: details.receipt?.nativeRepositoryIDs)
-            return try await reply(.publicRunnerPlan(vmPlan(pinned: id, supportsPrivateVM: supportsPrivateVM), change: change))
+            return try await reply(.publicRunnerPlan(vmPlan(pinned: id, supportsPrivateVM: details.supportsPrivateVM), change: change))
         default: break
         }
         if case .signingJob(let repository, let runner, let publicVM, let first) = request {

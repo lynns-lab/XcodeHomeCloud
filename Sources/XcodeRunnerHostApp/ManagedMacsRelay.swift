@@ -128,6 +128,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var slots: [Slot]?
         var repositories: [Repository]?
         var hosted: Bool?
+        var supportsPrivateVM: Bool?
     }
 
     struct Repository: Codable, Equatable, Sendable, Identifiable {

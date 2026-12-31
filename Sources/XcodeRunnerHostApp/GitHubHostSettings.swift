@@ -1849,7 +1849,7 @@ extension GitHubHostSettings {
         }
     }
 
-    func vmJobPolicy(_ id: Int, scope: RepositoryScope, ownerID: Int?) async throws -> VMNetworkPolicy? {
+    func admitVMJob(_ id: Int, scope: RepositoryScope, ownerID: Int?) async throws -> GitHubJobDispatch.VMAdmission {
         try await authorize(id, scope: scope, accepting: true) { token in
             let entry = try await client.admittedRepository(id, scope: scope, accessToken: token)
             let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"),
@@ -1860,7 +1860,7 @@ extension GitHubHostSettings {
                 }
                 guard ownerID == policy.ownerID else { throw HostSettingsError("The repository owner changed before VM dispatch.") }
             }
-            return policy
+            return GitHubJobDispatch.VMAdmission(ownerID: entry.ownerID, policy: policy)
         }
     }
 
@@ -1907,6 +1907,17 @@ extension GitHubHostSettings {
         case remove
     }
 
+    private func hasPrivateVMRunner(for repository: Int) -> Bool {
+        if let local = management?.settings?.vmControls, local.vmCount > 0,
+           local.pinnedRepositoryID == nil || local.pinnedRepositoryID == repository { return true }
+        guard let pairedMacs else { return false }
+        return pairedMacs.listedMacs.contains { mac in
+            guard let vm = pairedMacs.runnerStatus(of: mac).publicVM, vm.state != .offline,
+                  vm.details?.supportsPrivateVM == true, vm.details?.vmCount != 0 else { return false }
+            return vm.repositoryID == PublicRunnerStatus.poolTarget || vm.repositoryID == repository
+        }
+    }
+
     private func operations(for jobs: GitHubJobDispatch) -> [Int: ScaleSetOperation] {
         guard let management, management.coordinator == nil else { return [:] }
         var operations: [Int: ScaleSetOperation] = [:]
@@ -1920,6 +1931,8 @@ extension GitHubHostSettings {
         guard account != nil, configurationReadError == nil else { return [:] }
         if jobs.workload == nil {
             for repository in selectedVMRepositories {
+                if repository.allowsNativeRunner, !jobs.needsPrivateVMListener(for: repository.id),
+                   !hasPrivateVMRunner(for: repository.id) { continue }
                 // Generic labels must keep routing existing private workflows to native Macs.
                 let labels = repository.allowsNativeRunner ? [PublicRunnerStatus.label] : ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label]
                 operations[repository.id] = .listen(RepositoryScope(repository), labels)
@@ -2011,7 +2024,7 @@ extension GitHubHostSettings {
                 do {
                     try dispatch.updateScaleSetRegistration(for: id, name: name)
                     try await set.listen(for: dispatch, trace: context, privateVM: workload == nil && scope == .privateRunners) {
-                        if workload == nil { return try await self.vmJobPolicy(id, scope: scope, ownerID: grant.ownerID) }
+                        if workload == nil { return try await self.admitVMJob(id, scope: scope, ownerID: grant.ownerID) }
                         try await self.acceptNativeJob(id)
                         return nil
                     }
@@ -2224,23 +2237,9 @@ extension GitHubHostSettings {
     var idleQueuesReady: Bool {
         jobQueues.allSatisfy { queue in
             operations(for: queue).allSatisfy { repository, operation in
-                guard case .listen(let scope, _) = operation, !queue.listening(in: repository) else { return true }
-                // Private VM listeners are registered even on a native-only installation.
-                guard queue.workload == nil, scope == .privateRunners else { return false }
-                return !hasPrivateVMRunner(for: repository)
+                if case .listen = operation { return queue.listening(in: repository) }
+                return true
             }
-        }
-    }
-
-    private func hasPrivateVMRunner(for repository: Int) -> Bool {
-        if dispatch.hasPrivateVMOffer(for: repository) { return true }
-        if let local = management?.settings?.vmControls, local.vmCount > 0,
-           local.pinnedRepositoryID == nil || local.pinnedRepositoryID == repository { return true }
-        guard let pairedMacs else { return false }
-        return pairedMacs.listedMacs.contains { mac in
-            guard let vm = pairedMacs.runnerStatus(of: mac).publicVM, vm.details?.vmCount != 0 else { return false }
-            if vm.repositoryID != PublicRunnerStatus.poolTarget { return vm.repositoryID == repository }
-            return vm.details?.repositories?.contains { $0.id == repository } ?? true
         }
     }
 

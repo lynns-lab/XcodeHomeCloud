@@ -97,11 +97,16 @@ final class GitHubJobDispatch {
         var name: String { PublicRunnerStatus.listenerName(pairing: mac, slot: number) }
     }
 
+    struct VMAdmission: Sendable {
+        let ownerID: Int?
+        let policy: VMNetworkPolicy?
+    }
+
     @MainActor @Observable final class Intake {
         let set: GitHubRunnerScaleSet
         let trace: GitHubJobTimeline.Context
         let privateVM: Bool
-        let authorize: @MainActor () async throws -> VMNetworkPolicy?
+        let authorize: @MainActor () async throws -> VMAdmission?
         var failure: (any Error)?
         fileprivate let routingLabels: Set<String>
         fileprivate var statistics: GitHubRunnerScaleSet.Statistics? {
@@ -133,7 +138,7 @@ final class GitHubJobDispatch {
         var repository: Int { trace.repositoryID }
 
         init(set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context, privateVM: Bool = false,
-             authorize: @escaping @MainActor () async throws -> VMNetworkPolicy?) {
+             authorize: @escaping @MainActor () async throws -> VMAdmission?) {
             self.set = set
             self.privateVM = privateVM
             routingLabels = Set(set.labels.map { $0.lowercased() })
@@ -563,8 +568,10 @@ final class GitHubJobDispatch {
         waiting.count { canUse($0, for: id) }
     }
 
-    func hasPrivateVMOffer(for repository: Int) -> Bool {
-        waiting.contains { $0.supportsPrivateVM && $0.repositories?.contains(repository) != false }
+    func needsPrivateVMListener(for repository: Int) -> Bool {
+        // Keep the session through runner cleanup, even when the last VM slot is disabled.
+        active.values.contains { $0.repository == repository } || removals[repository] != nil ||
+            waiting.contains { $0.supportsPrivateVM && $0.repositories?.contains(repository) != false }
     }
 
     func capacity(for id: Int) -> Int {
@@ -820,6 +827,7 @@ final class GitHubJobDispatch {
                 target = RunnerTarget(name: slot.name, workFolder: "_work")
             }
             let job: GitHubRunnerJob
+            let admission: VMAdmission?
             do {
                 if native != nil { _ = try await intake.authorize() }
                 try Task.checkCancellation()
@@ -831,9 +839,9 @@ final class GitHubJobDispatch {
                 }.value
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
-                let policy = native == nil ? try await intake.authorize() : nil
+                admission = native == nil ? try await intake.authorize() : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
-                                      runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
+                                      runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: admission?.policy,
                                       privateVM: intake.privateVM ? true : nil,
                                       swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild)
             } catch {
@@ -849,10 +857,9 @@ final class GitHubJobDispatch {
             }
             // A pre-delivery registration can be restored for cleanup without a receipt.
             // Persist private cache access only after the worker acknowledges this job.
-            let owner = intake.privateVM ? host?.github.compilerScope(repository: intake.repository, isPublic: false)?.owner : nil
             try await deliver(job)
             run.deliveredAt = now()
-            run.privateVMOwner = owner
+            run.privateVMOwner = intake.privateVM ? admission?.ownerID : nil
             // The runner already owns the job. Report a failed write through the listener
             // without removing the registration saved before delivery.
             do { try saveRegistrations() }

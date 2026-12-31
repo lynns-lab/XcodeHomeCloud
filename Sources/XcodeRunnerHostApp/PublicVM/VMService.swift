@@ -643,7 +643,7 @@ extension VMImage {
                 volumeUUID: disk?.volumeUUID,
                 guest: reports.compactMap(\.guest).first, hostSample: sample,
                 isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
+                vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true, supportsPrivateVM: true
             )
             let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
             return .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
@@ -687,8 +687,7 @@ extension VMImage {
                     }
                     guard let coordinator else { return }
                     let reply = try await coordinator.sendToCoordinator(.publicRunnerReport(
-                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered),
-                        supportsPrivateVM: true
+                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
                     guard case .publicRunnerPlan(let plan, let change) = reply else { throw HostLinkError.unexpectedReply }
                     controls.update(plan)

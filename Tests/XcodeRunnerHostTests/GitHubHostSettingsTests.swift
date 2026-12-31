@@ -627,7 +627,9 @@ struct GitHubHostSettingsTests {
             .init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)
         ])
         try github.dispatch.restore(in: root)
-        github.dispatch.open(.init(set: intake.set, trace: intake.trace, privateVM: true, authorize: { nil }))
+        github.dispatch.open(.init(set: intake.set, trace: intake.trace, privateVM: true) {
+            .init(ownerID: 42, policy: nil)
+        })
         let assigned = try await github.dispatch.offer(slot, pinned: nil) { _ in
             let interrupted = GitHubJobDispatch()
             try interrupted.restore(in: root)
@@ -924,7 +926,7 @@ struct GitHubHostSettingsTests {
                               jobName: "listener", jobRepositoryID: 1)]
         func accept() async throws {
             if publicVM {
-                _ = try await model.vmJobPolicy(1, scope: .publicRunners, ownerID: nil)
+                _ = try await model.admitVMJob(1, scope: .publicRunners, ownerID: nil)
             } else {
                 try await model.acceptNativeJob(1)
             }
@@ -1251,8 +1253,9 @@ struct GitHubHostSettingsTests {
         let session = UUID()
         let sets = "/_apis/runtime/runnerscalesets"
         let replies = vmSession(session, assigned: 1, isPrivate: true) + [
-            .init(path: sets + "/73/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#)
-        ] + admissionReplies(isPublic: false) + [
+            .init(path: sets + "/73/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"new/Project1","private":true,"visibility":"private","owner":{"id":43}}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/_apis/distributedtask/pools/0/agents/9", body: ""),
             .init(path: sets + "/73", body: #"{"statistics":{"totalAssignedJobs":0}}"#),
             .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
@@ -1275,18 +1278,18 @@ struct GitHubHostSettingsTests {
             }
         }
         defer { old.cancel(); _ = await old.result }
-        try await waitUntil {
-            let plan = model.publicPlan(for: legacy.mac)
-            return plan.listening == [1] && plan.readySlots == [legacy.number]
-        }
-        #expect(model.dispatch.capacity(for: 1) == 0)
+        try await waitUntil { model.publicPlan(for: legacy.mac).readySlots == [legacy.number] }
+        #expect(model.idleQueuesReady)
+        #expect(model.publicPlan(for: legacy.mac).listening.isEmpty)
+        let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let job = try await model.dispatch.offer(slot, pinned: nil) { _ in }
+        #expect(job.privateVM == true && job.repositoryID == 1 && job.jit == "one-job")
+        #expect(model.dispatch.servesPrivateCache(.init(repository: 1, owner: 43, isPublic: false), on: slot.mac))
+        #expect(!model.dispatch.servesPrivateCache(.init(repository: 1, owner: 42, isPublic: false), on: slot.mac))
         let body = try #require(await transport.requests.first { $0.url?.path == sets && $0.httpMethod == "POST" }?.httpBody)
         let definition = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let labels = try #require(definition["labels"] as? [[String: String]])
         #expect(labels.compactMap { $0["name"] } == [PublicRunnerStatus.label])
-        let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
-        let job = try await model.dispatch.offer(slot, pinned: nil) { _ in }
-        #expect(job.privateVM == true && job.repositoryID == 1 && job.jit == "one-job")
         try await model.dispatch.finish(slot, id: job.id, error: nil)
         listener.cancel()
         await listener.value
@@ -1507,7 +1510,7 @@ struct GitHubHostSettingsTests {
         ]
         let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: Array(repeating: admission, count: 4).flatMap { $0 })
         func accepted() async throws -> VMNetworkPolicy? {
-            try await model.vmJobPolicy(1, scope: .publicRunners, ownerID: 42)
+            try await model.admitVMJob(1, scope: .publicRunners, ownerID: 42).policy
         }
         #expect(try await accepted() == nil)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
