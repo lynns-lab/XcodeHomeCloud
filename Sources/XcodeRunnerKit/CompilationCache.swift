@@ -49,7 +49,7 @@ extension URL {
 
 /// Shares compiler outputs while keeping each job's build database isolated.
 public struct CompilationCache: Sendable {
-    static let enableSetting = "COMPILATION_CACHE_ENABLE_CACHING"
+    package static let enableSetting = "COMPILATION_CACHE_ENABLE_CACHING"
     static let enableSwiftSetting = "SWIFT_ENABLE_COMPILE_CACHE"
     static let disabledSettings = [enableSetting: "NO", enableSwiftSetting: "NO", "CLANG_ENABLE_COMPILE_CACHE": "NO"]
 
@@ -154,6 +154,7 @@ public struct CompilationCache: Sendable {
             "$(DERIVED_DATA_DIR)=/^xcodeRunnerDerivedData",
         ]
         var values = baseSettings
+        values[Self.enableSetting] = "$(XCODE_RUNNER_CACHING:default=YES)"
         values["XCODE_RUNNER_CAS_IDE"] = values.removeValue(forKey: "COMPILATION_CACHE_CAS_PATH")
         let mode = "$(XCODE_RUNNER_CACHE_MODE:default=IDE)"
         values["COMPILATION_CACHE_CAS_PATH"] = "$(XCODE_RUNNER_CAS_\(mode))"

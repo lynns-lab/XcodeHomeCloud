@@ -49,6 +49,13 @@ struct Cache: AsyncParsableCommand {
                 try await Cache.showStatus(record)
             } else {
                 print("Repository    \(checkout.githubRepository ?? checkout.name)")
+                if try locations.load(checkout.root) != nil {
+                    throw HostSettingsError("""
+                        The remote or local settings changed. If you edited \(LocalCompilationCache.filename), move it aside first.
+                        Run 'xcode-runner cache enable' to refresh the settings or 'xcode-runner cache disable' to remove them.
+                        """)
+                }
+                try CacheProject.checkForUnregisteredSettings(in: checkout)
                 print("Status        Disabled")
             }
         }
@@ -73,7 +80,7 @@ struct Cache: AsyncParsableCommand {
             _ = try await NSWorkspace.shared.openApplication(at: app, configuration: configuration)
         }
         let deadline = ContinuousClock.now + .seconds(5)
-        while try locations.socket(record.root) == nil, ContinuousClock.now < deadline {
+        while try locations.socket(record) == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
     }
@@ -96,7 +103,7 @@ struct Cache: AsyncParsableCommand {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var cache = CompilationCache(directory: directory)
         cache.usesLocalPlugin = true
-        cache.serviceSocket = try locations.socket(record.root)
+        cache.serviceSocket = try locations.socket(record)
         cache.localBatchSetting = try locations.batch(record).map(GitHubBuildCache.swiftBatchSetting)
         return cache
     }
@@ -118,6 +125,9 @@ struct Cache: AsyncParsableCommand {
         }
 
         var options: [String] = []
+        if let value = setting(CompilationCache.enableSetting) {
+            options.append("XCODE_RUNNER_CACHING=" + value)
+        }
         if cache != nil || mapsSources == false { options.append("XCODE_RUNNER_MAPPING_MODE=CLI") }
         // Only mirror unconditional assignments. Conditional settings belong
         // to the supplied xcconfig, where Xcode evaluates the SDK and architecture.
@@ -146,7 +156,7 @@ struct Cache: AsyncParsableCommand {
     private static func showStatus(_ record: LocalCompilationCache) async throws {
         print("Repository    \(record.repository ?? record.root.lastPathComponent)")
         print("Status        Enabled")
-        if let socket = try locations.socket(record.root) {
+        if let socket = try locations.socket(record) {
             do {
                 let response = try await CompilerService.localStatus(at: socket)
                 let status = try JSONDecoder().decode(LocalCompilationCache.Status.self, from: response)

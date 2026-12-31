@@ -101,8 +101,8 @@ package struct LocalCompilationCache: Codable, Sendable {
             return registrations.appending(component: LocalCompilationCache.identifier(identity) + ".usage")
         }
 
-        package func connection(_ root: URL) -> URL {
-            registration(root).deletingPathExtension().appendingPathExtension("xcconfig")
+        package func connection(_ record: LocalCompilationCache) -> URL {
+            metrics(record).deletingPathExtension().appendingPathExtension("xcconfig")
         }
 
         package static let serviceSetting = "XCODE_RUNNER_REMOTE_IDE = "
@@ -134,9 +134,9 @@ package struct LocalCompilationCache: Codable, Sendable {
             } catch CocoaError.fileReadNoSuchFile { return nil }
         }
 
-        package func socket(_ root: URL) throws -> String? {
+        package func socket(_ record: LocalCompilationCache) throws -> String? {
             do {
-                let contents = try String(contentsOf: connection(root), encoding: .utf8)
+                let contents = try String(contentsOf: connection(record), encoding: .utf8)
                 guard contents.hasPrefix(Self.serviceSetting) else { throw HostSettingsError("Invalid compiler connection settings.") }
                 return String(contents.dropFirst(Self.serviceSetting.count).prefix(while: { !$0.isNewline }))
             } catch CocoaError.fileReadNoSuchFile { return nil }

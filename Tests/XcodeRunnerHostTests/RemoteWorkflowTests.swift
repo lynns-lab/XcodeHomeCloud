@@ -63,6 +63,9 @@ extension HostPairingTests {
         var again = try CacheProject(checkout, locations: locations)
         let second = try await again.enable()
         #expect(first.additions == second.additions)
+        let vendor = directory.appending(path: "App/HomeCloud.xcconfig")
+        try "VENDOR = YES\n".write(to: vendor, atomically: true, encoding: .utf8)
+        try "#include \"App/HomeCloud.xcconfig\"\n".write(to: directory.appending(component: "Extra.xcconfig"), atomically: true, encoding: .utf8)
         let changed = try String(contentsOf: settings, encoding: .utf8)
         #expect(changed == "SETTING = value\n#include? \"../HomeCloud.local.xcconfig\"\n")
         try (changed.replacingOccurrences(of: "value", with: "changed") + "SECOND = later\n").write(to: settings, atomically: true, encoding: .utf8)
@@ -73,6 +76,8 @@ extension HostPairingTests {
         #expect(try String(contentsOf: legacy, encoding: .utf8) == pbx)
         #expect(try String(contentsOf: ignore, encoding: .utf8) == "ignored\n*.xcconfig")
         #expect(!FileManager.default.fileExists(atPath: first.configuration.path))
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(component: "HomeCloud.xcconfig").path))
+        #expect(FileManager.default.fileExists(atPath: vendor.path))
         #expect(try locations.load(checkout.root) == nil)
     }
 
@@ -211,6 +216,40 @@ extension HostPairingTests {
         #expect(restored.components(separatedBy: "baseConfigurationReference").count == 2)
     }
 
+    @Test func disablingKeepsARequiredIncludeAndReportsAMovedCheckout() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root)
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        let file = directory.appending(path: "App.xcodeproj/project.xcproj")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = #"{"configurations":[{"name":"Debug"}]}"#
+        try original.write(to: file, atomically: true, encoding: .utf8)
+        var project = try CacheProject(checkout, locations: locations)
+        let record = try await project.enable()
+        let moved = root.appending(component: "Renamed")
+        try FileManager.default.moveItem(at: directory, to: moved)
+        var missing = try await CacheProject(Checkout.containing(moved), locations: locations)
+        await #expect(throws: HostSettingsError.self) { try await missing.disable() }
+        try FileManager.default.moveItem(at: moved, to: directory)
+        try await git("config", "--local", "submodule.recurse", "true", in: directory)
+        try await git("config", "--local", "color.grep", "always", in: directory)
+        try "#include \"../HomeCloud.xcconfig\"\n".write(to: directory.appending(path: "App/Extra.xcconfig"), atomically: true, encoding: .utf8)
+        let base = directory.appending(component: "HomeCloud.xcconfig")
+        let generated = try String(contentsOf: base, encoding: .utf8)
+        try generated.replacingOccurrences(of: "#include?", with: "#include").write(to: base, atomically: true, encoding: .utf8)
+        var modified = try CacheProject(checkout, locations: locations)
+        await #expect(throws: HostSettingsError.self) { try await modified.disable() }
+        #expect(FileManager.default.fileExists(atPath: record.configuration.path))
+        try generated.write(to: base, atomically: true, encoding: .utf8)
+        var disable = try CacheProject(checkout, locations: locations)
+        try await disable.disable()
+        #expect(try String(contentsOf: file, encoding: .utf8) == original)
+        #expect(FileManager.default.fileExists(atPath: directory.appending(component: "HomeCloud.xcconfig").path))
+        #expect(!FileManager.default.fileExists(atPath: record.configuration.path))
+    }
+
     @Test func localCacheRejectsConflictingFilesBeforeEditing() async throws {
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -239,27 +278,27 @@ extension HostPairingTests {
         let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         services.start(client)
         defer { services.stop() }
-        try await waitUntil { try locations.socket(checkout.root) != nil }
+        try await waitUntil { try locations.socket(record) != nil }
         let cache = try Cache.compilationCache(for: record, locations: locations)
         let socket = try #require(cache.serviceSocket)
         let data = try await CompilerService.localStatus(at: socket)
         let status = try JSONDecoder().decode(LocalCompilationCache.Status.self, from: data)
         #expect(status.coordinator == nil && status.error != nil)
         services.stop()
-        #expect(try locations.socket(checkout.root) == nil)
+        #expect(try locations.socket(record) == nil)
         let offline = try Cache.compilationCache(for: record, locations: locations)
         #expect(offline.usesLocalPlugin)
         #expect(offline.localBatchSetting == GitHubBuildCache.swiftBatchSetting(7))
         services.start(client)
-        try await waitUntil { try locations.socket(checkout.root) != nil }
+        try await waitUntil { try locations.socket(record) != nil }
         try await git("remote", "set-url", "origin", "https://github.com/owner/Other.git", in: directory)
-        try await waitUntil { try locations.socket(checkout.root) == nil }
+        try await waitUntil { try locations.socket(record) == nil }
         try await git("remote", "set-url", "origin", "https://github.com/owner/Project.git", in: directory)
-        try await waitUntil { try locations.socket(checkout.root) != nil }
+        try await waitUntil { try locations.socket(record) != nil }
         var disable = try CacheProject(checkout, locations: locations)
         try await disable.disable()
         await services.synchronize()
-        #expect(try locations.socket(checkout.root) == nil)
+        #expect(try locations.socket(record) == nil)
     }
 
     @Test func localCacheDoesNotFollowAReplacementCheckout() async throws {
@@ -279,6 +318,8 @@ extension HostPairingTests {
         var other = record
         other.repository = "owner/Other"
         #expect(locations.metrics(record) != locations.metrics(other))
+        try (LocalCompilationCache.Locations.serviceSetting + "/tmp/old\n").write(to: locations.connection(record), atomically: true, encoding: .utf8)
+        #expect(try Cache.compilationCache(for: other, locations: locations).serviceSocket == nil)
         try await git("remote", "set-url", "origin", "https://github.com/owner/project.git", in: directory)
         try FileManager.default.removeItem(at: record.configuration)
         #expect(try await Cache.enabled(for: directory, locations: locations) == nil)
@@ -360,9 +401,10 @@ extension HostPairingTests {
         request.buildSettings = [:]
         Cache.configureOverrides(in: &request, cache: nil, record: record, mapsSources: nil)
         #expect(request.arguments.count == 1)
-        request.arguments = ["COMPILATION_CACHE_REMOTE_SERVICE_PATH=", "COMPILATION_CACHE_PLUGIN_PATH="]
+        request.arguments = ["COMPILATION_CACHE_REMOTE_SERVICE_PATH=", "COMPILATION_CACHE_PLUGIN_PATH=", "COMPILATION_CACHE_ENABLE_CACHING=NO"]
         Cache.configureOverrides(in: &request, cache: CompilationCache(directory: .temporaryDirectory), record: record, mapsSources: nil)
         #expect(request.arguments.contains("XCODE_RUNNER_PLUGIN_CLI=NO"))
+        #expect(request.arguments.contains("XCODE_RUNNER_CACHING=NO"))
         #expect(command.options.workspace == "App.xcworkspace")
         #expect(command.options.destinations == ["generic/platform=iOS Simulator"])
         #expect(command.options.additionalArguments == ["-configuration", "Debug", "CODE_SIGNING_ALLOWED=NO"])

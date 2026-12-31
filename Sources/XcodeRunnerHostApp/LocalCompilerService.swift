@@ -128,7 +128,7 @@ final class LocalCompilerConnection {
 @MainActor
 final class LocalCompilerServices: NSObject {
     private let locations: LocalCompilationCache.Locations
-    private var services: [URL: (name: String, service: CompilerService)] = [:]
+    private var services: [URL: CompilerService] = [:]
     private var monitors: [URL: [DispatchSourceFileSystemObject]] = [:]
     private var refresh: Task<Void, Never>?
     private weak var paired: PairedMacs?
@@ -156,12 +156,12 @@ final class LocalCompilerServices: NSObject {
         refresh?.cancel()
         for sources in monitors.values { sources.forEach { $0.cancel() } }
         monitors.removeAll()
-        for root in services.keys { removeConnection(root) }
-        services.removeAll()
+        for url in services.keys { removeConnection(url) }
     }
 
-    private func removeConnection(_ root: URL) {
-        do { try FileManager.default.removeItem(at: locations.connection(root)) }
+    private func removeConnection(_ url: URL) {
+        services[url] = nil
+        do { try FileManager.default.removeItem(at: url) }
         catch CocoaError.fileNoSuchFile {}
         catch { NSLog("Could not remove the local compiler connection: %@", error.localizedDescription) }
     }
@@ -204,8 +204,9 @@ final class LocalCompilerServices: NSObject {
             do {
                 let record = try JSONDecoder().decode(LocalCompilationCache.self, from: Data(contentsOf: url))
                 guard locations.registration(record.root).lastPathComponent == url.lastPathComponent, let name = record.repository else { continue }
+                let config = locations.connection(record)
                 guard try record.isCurrentCheckout(), try record.hasLocalConfiguration() else {
-                    removeConnection(record.root)
+                    removeConnection(config)
                     continue
                 }
                 registered.insert(record.root)
@@ -213,13 +214,12 @@ final class LocalCompilerServices: NSObject {
                 let checkout = try await Checkout.containing(record.root)
                 try Task.checkCancellation()
                 guard checkout.githubRepository?.lowercased() == name.lowercased() else {
-                    removeConnection(record.root)
+                    removeConnection(config)
                     continue
                 }
-                keep.insert(record.root)
-                if services[record.root]?.name == name { continue }
-                removeConnection(record.root)
-                services[record.root] = nil
+                keep.insert(config)
+                if services[config] != nil { continue }
+                removeConnection(config)
                 let connection = LocalCompilerConnection(destination: { [weak self] in
                     self?.host?.id
                 }, open: { [weak self] in
@@ -238,8 +238,8 @@ final class LocalCompilerServices: NSObject {
                 guard !Task.isCancelled else { return }
                 let socket = service.socket.path
                 let text = LocalCompilationCache.Locations.serviceSetting + socket + "\n"
-                try text.write(to: locations.connection(record.root), atomically: true, encoding: .utf8)
-                services[record.root] = (name, service)
+                try text.write(to: config, atomically: true, encoding: .utf8)
+                services[config] = service
             } catch {
                 if Task.isCancelled { return }
                 NSLog("Could not start a local compiler connection: %@", error.localizedDescription)
@@ -248,9 +248,8 @@ final class LocalCompilerServices: NSObject {
         for root in monitors.keys where !registered.contains(root) {
             monitors.removeValue(forKey: root)?.forEach { $0.cancel() }
         }
-        for root in services.keys where !keep.contains(root) {
-            removeConnection(root)
-            services[root] = nil
+        for url in services.keys where !keep.contains(url) {
+            removeConnection(url)
         }
     }
 
