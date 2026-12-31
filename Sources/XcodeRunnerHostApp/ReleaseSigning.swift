@@ -351,12 +351,14 @@ extension NativeSigningSocket {
                     guard let wire = try? VMWire(fd) else { return }
                     do {
                         let signing = try await job.load(on: host, coordinator: coordinator)
+                        guard wire.isWaiting else { return }
                         try await signing.withIdentity(on: runner, installation: installation) {
                             try await wire.send(DevelopmentSigningStatus.ready)
                             _ = try await wire.receive(Bool.self, timeout: nil)
                         }
                         try await wire.send(DevelopmentSigningStatus.finished)
                     } catch {
+                        if let cleanup = error as? DevelopmentSigning.CleanupFailure { await host.recordSigningCleanup(cleanup) }
                         try? await wire.send(DevelopmentSigningStatus.failure(error.localizedDescription))
                     }
                 }

@@ -403,6 +403,19 @@ extension HostPairingTests {
         }
     }
 
+    @Test func developmentSigningWaitEndsOnTimeoutOrCancellation() async throws {
+        let service = try NativeSigningSocket()
+        await #expect(throws: (any Error).self) {
+            _ = try await KeyClient.prepareDevelopmentSigning(at: service.path, timeout: .milliseconds(50))
+        }
+        let waiting = try NativeSigningSocket()
+        let task = Task { try await KeyClient.prepareDevelopmentSigning(at: waiting.path, timeout: .seconds(2)) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        withExtendedLifetime((service, waiting)) {}
+    }
+
     @Test func developmentSigningIsBoundToTheSelectedMacAndLiveTest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -451,9 +464,9 @@ extension HostPairingTests {
         #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
         let service = try NativeSigningSocket()
         async let _: Void = service.serveDevelopment(.paired(id), on: host, coordinator: nil, runner: "Mac")
-        @concurrent func requestSigning(_ path: String) async throws {
-            let finish = try KeyClient.prepareDevelopmentSigning(at: path)
-            try finish()
+        func requestSigning(_ path: String) async throws {
+            let finish = try await KeyClient.prepareDevelopmentSigning(at: path)
+            try await finish()
         }
         await #expect(throws: (any Error).self) { try await requestSigning(service.path) }
         guard case .audit(let revoked) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {

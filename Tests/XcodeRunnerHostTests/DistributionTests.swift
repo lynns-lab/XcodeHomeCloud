@@ -1834,6 +1834,39 @@ struct DistributionTests {
         #expect(!listing.standardOutput.contains(path.lastPathComponent))
     }
 
+    @Test func disconnectedSigningCleanupRetriesOnlyTheInterruptedJobsFiles() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let files = DevelopmentSigning.Files(host.installation)
+        let data = Data("fixture".utf8)
+        do {
+            try await files.withProfiles([data]) {
+                let name = try #require(FileManager.default.contentsOfDirectory(atPath: files.profiles.path).first)
+                let blocked = files.profiles.appending(component: name)
+                try FileManager.default.removeItem(at: blocked)
+                try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)
+                throw CancellationError()
+            }
+            Issue.record("Profile cleanup should have failed.")
+        } catch let error as DevelopmentSigning.CleanupFailure {
+            host.recordSigningCleanup(error)
+        }
+        await host.retrySigningCleanup()
+        #expect(HostSettingsReport(host).storageError?.contains("Retrying") == true)
+        #expect(throws: HostAvailability.self) { try host.jobStorage(for: .macOS, command: .xcode(.init(.test))) }
+        let name = try #require(FileManager.default.contentsOfDirectory(atPath: files.profiles.path).first)
+        try FileManager.default.removeItem(at: files.profiles.appending(component: name))
+        try await files.withProfiles([data]) {
+            await host.retrySigningCleanup()
+            let stillActive = try FileManager.default.contentsOfDirectory(atPath: files.profiles.path)
+            #expect(stillActive.count == 1 && !stillActive.contains(name))
+        }
+        #expect(host.developmentSigningCleanupError == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
+    }
+
     @Test func startupWaitsForSigningCleanupAndRetriesWhenTheFileIsAvailable() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

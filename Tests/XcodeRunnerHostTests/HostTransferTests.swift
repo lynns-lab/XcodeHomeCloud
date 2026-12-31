@@ -28,8 +28,10 @@ struct HostTransferTests {
         #expect(!request.requiresDevelopmentSigning)
         request.arguments.append("CODE_SIGNING_ALLOWED=YES")
         #expect(request.requiresDevelopmentSigning)
-        request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
-        #expect(!request.requiresDevelopmentSigning)
+        for disabled in ["NO", "false", "0"] {
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = disabled
+            #expect(!request.requiresDevelopmentSigning)
+        }
         request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
         request.arguments += ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY = -"]
         #expect(!request.requiresDevelopmentSigning)

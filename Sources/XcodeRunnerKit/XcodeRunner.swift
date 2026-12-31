@@ -15,7 +15,7 @@ public struct XcodeRunner: Sendable {
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
-    package var prepareDevelopmentSigning: (@Sendable () throws -> @Sendable () throws -> Void)?
+    package var prepareDevelopmentSigning: (@Sendable () async throws -> @Sendable () async throws -> Void)?
     package var removesImplicitDerivedData = false
     /// Collect cache summaries before masking. Do not persist or display these bytes.
     package var observeCacheWarmup: (@Sendable (Data) -> Void)?
@@ -166,7 +166,7 @@ public struct XcodeRunner: Sendable {
         var cleanupErrors: [any Error] = []
         var log: FileHandle?
         var packageWorkspace: PackageWorkspace?
-        var finishSigning: (@Sendable () throws -> Void)?
+        var finishSigning: (@Sendable () async throws -> Void)?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -294,7 +294,7 @@ public struct XcodeRunner: Sendable {
                     // If the project cannot load, preserve explicit overrides and the build's normal diagnostics.
                     let resolved = result.terminationStatus.isSuccess ? try Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
                     if resolved ?? request.requiresDevelopmentSigning {
-                        finishSigning = try prepareDevelopmentSigning()
+                        finishSigning = try await prepareDevelopmentSigning()
                         break
                     }
                 }
@@ -383,7 +383,7 @@ public struct XcodeRunner: Sendable {
             executionError = error
         }
 
-        do { try finishSigning?() } catch { cleanupErrors.append(error) }
+        do { try await finishSigning?() } catch { cleanupErrors.append(error) }
         if status == .exited(0) {
             do { try await packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
         }
@@ -668,7 +668,7 @@ extension XcodeBuildRequest {
     }
 
     static func requiresDevelopmentSigning(allowed: String?, identity: String?) -> Bool {
-        allowed?.uppercased() != "NO" && identity != "-"
+        (allowed.map { ($0 as NSString).boolValue } ?? true) && identity != "-"
     }
 
     var buildArguments: [String] { arguments + Self.assignments(buildSettings) }

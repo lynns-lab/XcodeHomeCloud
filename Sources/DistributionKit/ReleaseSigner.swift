@@ -69,6 +69,9 @@ extension ReleaseIdentity {
         do { try Self.deleteTemporaryKeychain(keychain) }
         catch {
             let original = failure.map { "\($0.localizedDescription) " } ?? ""
+            if forXcode {
+                throw DevelopmentSigning.CleanupFailure(items: [path], message: original + error.localizedDescription)
+            }
             throw HostSettingsError(original + error.localizedDescription)
         }
         if let failure { throw failure }

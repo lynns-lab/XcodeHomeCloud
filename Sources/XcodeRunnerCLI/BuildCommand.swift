@@ -457,7 +457,7 @@ struct BuildOptions: ParsableArguments {
         // The Git adapter may start after xcodebuild has already been reaped.
         request.environment["XCODE_RUNNER_BUILD_SUPERVISOR_PID"] = String(getpid())
         if let socket = request.developmentSigningSocket(for: action, environment: processEnvironment) {
-            runner.prepareDevelopmentSigning = { try KeyClient.prepareDevelopmentSigning(at: socket) }
+            runner.prepareDevelopmentSigning = { try await KeyClient.prepareDevelopmentSigning(at: socket) }
         }
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }

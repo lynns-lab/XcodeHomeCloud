@@ -1003,6 +1003,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         monitoring = Task {
             while !Task.isCancelled {
                 do {
+                    await settings.retrySigningCleanup()
                     try await reconcile()
                     scanned = true
                     try await Task.sleep(for: .seconds(2))
@@ -1239,6 +1240,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func requireJobStorage() async throws {
+        if let problem = settings.developmentSigningCleanupError { throw HostSettingsError(problem) }
         guard let storage = settings.operations.storage else { throw HostSettingsError("Runner storage is unavailable.") }
         try await RemoteOperations.requireStorage(storage)
     }
@@ -1345,7 +1347,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard !stopping, !Task.isCancelled else { return }
         let coordinator = settings.management.coordinator
         let report = NativeReport(service: nativeService, folders: folders.values)
-        guard settings.runnerScanError == nil, settings.poolError == nil, scanned else {
+        guard settings.runnerScanError == nil, settings.poolError == nil, settings.developmentSigningCleanupError == nil, scanned else {
             withdrawOffers()
             return
         }

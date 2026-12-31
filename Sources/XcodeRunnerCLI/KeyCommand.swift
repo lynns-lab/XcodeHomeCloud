@@ -39,12 +39,21 @@ extension Host {
 enum KeyClient {
     // FileHandle.read(upToCount:) can wait for the whole buffer on a socket.
     // The runner keeps the connection open while it waits for our next frame.
-    private static func receive<T: Decodable>(_ type: T.Type, from socket: FileHandle) throws -> T {
+    private static func receive<T: Decodable>(_ type: T.Type, from socket: FileHandle, timeout: Duration? = nil) async throws -> T {
+        let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         var reply = Data()
         var buffer = [UInt8](repeating: 0, count: 65536)
         while reply.last != 10 {
-            let count = recv(socket.fileDescriptor, &buffer, buffer.count, 0)
+            try Task.checkCancellation()
+            if let deadline, ContinuousClock.now >= deadline {
+                throw ValidationError("Timed out waiting for development signing on the runner.")
+            }
+            let count = recv(socket.fileDescriptor, &buffer, buffer.count, MSG_DONTWAIT)
             if count == -1 && errno == EINTR { continue }
+            if count == -1 && errno == EAGAIN {
+                try await Task.sleep(for: .milliseconds(50))
+                continue
+            }
             guard count > 0, reply.count < 32 * 1024 * 1024 else {
                 throw ValidationError("Lost connection to Coordinator Keychain.")
             }
@@ -53,22 +62,23 @@ enum KeyClient {
         return try JSONDecoder().decode(type, from: reply)
     }
 
-    static func prepareDevelopmentSigning(at path: String) throws -> @Sendable () throws -> Void {
+    static func prepareDevelopmentSigning(at path: String, timeout: Duration = .seconds(300)) async throws -> @Sendable () async throws -> Void {
         let socket = try connectToRunner(path)
         let fd = socket.fileDescriptor
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
-        @Sendable func status() throws -> DevelopmentSigningStatus {
-            let status = try receive(DevelopmentSigningStatus.self, from: socket)
+        @Sendable func status() async throws -> DevelopmentSigningStatus {
+            let status = try await receive(DevelopmentSigningStatus.self, from: socket, timeout: timeout)
             if case .failure(let message) = status { throw ValidationError(message) }
             return status
         }
-        guard case .ready = try status() else { throw ValidationError("The development identity is unavailable.") }
+        guard case .ready = try await status() else { throw ValidationError("The development identity is unavailable.") }
         return {
             defer { try? socket.close() }
+            if Task.isCancelled { return }
             try socket.write(contentsOf: Data("true\n".utf8))
-            guard case .finished = try status() else { throw ValidationError("Development signing cleanup was not confirmed.") }
+            guard case .finished = try await status() else { throw ValidationError("Development signing cleanup was not confirmed.") }
         }
     }
 
@@ -100,7 +110,7 @@ enum KeyClient {
             var data = try JSONEncoder().encode(frame)
             data.append(10)
             try socket.write(contentsOf: data)
-            let result = try receive(Frame.self, from: socket)
+            let result = try await receive(Frame.self, from: socket)
             if result.error != nil { throw ValidationError("Coordinator Keychain declined or stopped the operation. Check Runs.") }
             if result.done == true { return result }
             guard let audience = result.challenge else { frame = Frame(); continue }

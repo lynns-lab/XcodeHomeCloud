@@ -480,7 +480,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         savedStorageDirectory = settings.savedStorageDirectory
         activeStorageDirectory = settings.activeStorageDirectory
         externalVolumes = settings.externalVolumes
-        storageError = settings.storageError
+        storageError = settings.storageError ?? settings.developmentSigningCleanupError
         storageReadError = settings.storageReadError
         savedDeveloperDirectory = settings.savedDeveloperDirectory
         installedXcodes = settings.installedXcodes
@@ -897,6 +897,11 @@ final class HostSettingsModel {
     }
 
     private(set) var storageError: String?
+    private var signingCleanup: [UUID: DevelopmentSigning.CleanupFailure] = [:]
+    var developmentSigningCleanupError: String? {
+        guard !signingCleanup.isEmpty else { return nil }
+        return signingCleanup.values.map(\.localizedDescription).sorted().joined(separator: " ") + " Retrying automatically."
+    }
     private(set) var storageReadError: String?
     private(set) var savedStorageDirectory: URL? {
         didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory, wasUnreadable: storageReadError != nil) }
@@ -1093,6 +1098,26 @@ final class HostSettingsModel {
         for queue in self.github.jobQueues {
             queue.host = self
             queue.audit = audit
+        }
+    }
+
+    func recordSigningCleanup(_ error: DevelopmentSigning.CleanupFailure) {
+        signingCleanup[UUID()] = error
+        FileHandle.standardError.write(Data("Development signing cleanup: \(error.localizedDescription)\n".utf8))
+    }
+
+    func retrySigningCleanup() async {
+        guard !signingCleanup.isEmpty else { return }
+        let files = DevelopmentSigning.Files(installation)
+        for (id, previous) in signingCleanup {
+            do {
+                try await files.retry(previous)
+                signingCleanup[id] = nil
+            } catch let remaining as DevelopmentSigning.CleanupFailure {
+                signingCleanup[id] = remaining
+            } catch {
+                FileHandle.standardError.write(Data("Development signing cleanup: \(error.localizedDescription)\n".utf8))
+            }
         }
     }
 

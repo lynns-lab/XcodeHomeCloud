@@ -115,6 +115,12 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         }
     }
 
+    package struct CleanupFailure: LocalizedError, Sendable {
+        let items: [URL]
+        let message: String
+        package var errorDescription: String? { message }
+    }
+
     package struct Files: Sendable {
         let directory: URL
         let profiles: URL
@@ -153,8 +159,14 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
             try remove(leftovers, after: nil)
         }
 
+        // The runner may be signing other jobs. Only retry this request's files.
+        @concurrent package func retry(_ failure: CleanupFailure) async throws {
+            try remove(failure.items, after: nil)
+        }
+
         private func remove(_ items: [URL], after failure: (any Error)?) throws {
             var problems: [String] = []
+            var leftovers = (failure as? CleanupFailure)?.items ?? []
             for item in items {
                 do {
                     let stem = item.deletingPathExtension().lastPathComponent
@@ -175,11 +187,17 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
                         try ReleaseIdentity.deleteTemporaryKeychain(keychain)
                     default: continue
                     }
-                } catch { problems.append("\(item.lastPathComponent) (\(error.localizedDescription))") }
+                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                    continue
+                } catch {
+                    leftovers.append(item)
+                    problems.append("\(item.lastPathComponent) (\(error.localizedDescription))")
+                }
             }
             if !problems.isEmpty {
                 let original = failure.map { "\($0.localizedDescription) " } ?? ""
-                throw HostSettingsError(original + "Could not clean up development signing files: " + problems.joined(separator: ", "))
+                let message = original + "Could not clean up development signing files: " + problems.joined(separator: ", ")
+                throw CleanupFailure(items: leftovers, message: message)
             }
             if let failure { throw failure }
         }
