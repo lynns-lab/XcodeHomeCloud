@@ -11,6 +11,7 @@ import XcodeRunnerHostSupport
 @MainActor
 final class LocalCompilerConnection {
     struct Reader: Sendable {
+        let id = UUID()
         let coordinator: String
         let batchCount: Int?
         let read: @Sendable (CacheKey) async throws -> Data?
@@ -104,7 +105,7 @@ final class LocalCompilerConnection {
             }
             return result
         } catch {
-            guard current == generation, pairing == destination() else { return nil }
+            guard current == generation, pairing == destination(), self.reader?.id == reader.id else { return nil }
             disconnected(error)
             return nil
         }

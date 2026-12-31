@@ -887,10 +887,40 @@ final class SharedCompilerCache {
     /// A developer pairing can look up published results but cannot claim a CI job.
     func clientReply(_ operation: CompilerRequest) async throws -> CompilerReply {
         switch operation {
-        case .openClient, .read(_, _, nil):
-            return try await request(operation, coordinator: currentCoordinator)
+        case .openClient:
+            let coordinator = currentCoordinator
+            let reply = try await request(operation, coordinator: coordinator)
+            guard currentCoordinator == coordinator else { throw HostLinkError.rejected }
+            return reply
+        case .read(_, _, nil) where currentCoordinator == nil:
+            return try await local(operation)
         default: throw HostLinkError.rejected
         }
+    }
+
+    /// Each CompilerReader sends only reads for one scope over its connection.
+    /// Keep the upstream reader alive exactly as long as that downstream stream.
+    func serveClient(_ request: CompilerRequest, at endpoint: NWEndpoint? = nil, authorized: @MainActor () -> Bool,
+                     reply: @Sendable (HostLinkReply) async throws -> Void,
+                     next: @Sendable () async throws -> HostLinkRequest) async throws {
+        guard case .read(let scope, let first, nil) = request, let coordinator = currentCoordinator else {
+            let result = try await clientReply(request)
+            guard authorized() else { throw HostLinkError.rejected }
+            try await reply(.compilerCache(result))
+            return
+        }
+        let reader = CompilerReader(coordinator: coordinator, at: endpoint ?? coordinator.coordinatorEndpoint, scope: scope)
+        var key = first
+        while authorized(), currentCoordinator == coordinator {
+            let value = try await reader.read(key)
+            guard authorized(), currentCoordinator == coordinator else { throw HostLinkError.rejected }
+            try await reply(.compilerCache(.data(value.map(CompilerPayload.init))))
+            guard case .compilerCache(.read(scope, let following, nil)) = try await next() else {
+                throw HostLinkError.rejected
+            }
+            key = following
+        }
+        throw HostLinkError.rejected
     }
 
     private func local(_ request: CompilerRequest) async throws -> CompilerReply {

@@ -364,8 +364,8 @@ struct BuildOptions: ParsableArguments {
         }
         // Command-line mappings know the actual DerivedData and cloned package
         // directories. Don't also inherit the IDE's default mappings.
-        if enabled != nil {
-            Cache.configureOverrides(in: &request, cache: cache, mapsSources: mapSourceDirectory)
+        if let enabled {
+            Cache.configureOverrides(in: &request, cache: cache, record: enabled, mapsSources: mapSourceDirectory)
         }
         if var cache {
             if let batch = cache.localBatchSetting {

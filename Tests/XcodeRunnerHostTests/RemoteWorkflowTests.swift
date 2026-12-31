@@ -151,13 +151,15 @@ extension HostPairingTests {
         var project = try CacheProject(checkout, locations: locations)
         let record = try await project.enable()
         let formatted = """
-        {"configurations": [{ "file": "HomeCloud.xcconfig","name":"Debug"},{"name":"Release", "file" : "HomeCloud.xcconfig"}],
+        {"configurations": [{ "file": "HomeCloud.xcconfig","name":"Debug"},{"name":"Release", "file" : "HomeCloud.xcconfig" /* selection */ // generated, keep this last
+         , "settings": {}}],
          "files":[{"path":"HomeCloud.xcconfig"}]}
         """
         try formatted.write(to: projectFile, atomically: true, encoding: .utf8)
         var disable = try CacheProject(checkout, locations: locations)
         try await disable.disable()
         let restoredText = try String(contentsOf: projectFile, encoding: .utf8)
+        #expect(restoredText.contains("/* selection */ // generated, keep this last"))
         #expect(restoredText.contains(#"{ "file": "HomeCloud.xcconfig","name":"Debug"}"#))
         #expect(restoredText.components(separatedBy: "HomeCloud.xcconfig").count == 3)
         #expect(try String(contentsOf: shared, encoding: .utf8) == base)
@@ -183,23 +185,30 @@ extension HostPairingTests {
         { objects = {
             A = { isa = PBXProject; mainGroup = B; buildConfigurationList = C; };
             B = { isa = PBXGroup; children = (); sourceTree = "<group>"; };
-            C = { isa = XCConfigurationList; buildConfigurations = (D); };
-            D = { isa = XCBuildConfiguration; name = Debug; };
+            X = { isa = PBXFileReference; path = Sources//Example.swift; };
+            Y = { isa = PBXShellScriptBuildPhase; shellScript = "echo \\
+        'ok'"; };
+            Z = { isa = PBXShellScriptBuildPhase; shellScript = 'echo {'; };
+            C = { isa = XCConfigurationList; buildConfigurations = (App-Debug /* Debug */); };
+            App-Debug = { isa = XCBuildConfiguration; name = Debug; };
         }; rootObject = A; }
         """.write(to: project, atomically: true, encoding: .utf8)
         var enable = try CacheProject(checkout, locations: locations)
         let record = try await enable.enable()
         let reference = try #require(record.additions.values.joined().compactMap(\.fileID).first)
-        let copy = "E = { isa = XCBuildConfiguration; name = Copy; baseConfigurationReference = \(reference); };"
-        let edited = try String(contentsOf: project, encoding: .utf8).replacingOccurrences(of: "(D);", with: "(D,E);")
-            .replacingOccurrences(of: "D = {", with: copy + "\nD = {")
+        let copy = "E /* Copy */ = {\n\t\t\tbaseConfigurationReference = \(reference) /* HomeCloud.xcconfig */; isa = XCBuildConfiguration; name = Copy; };"
+        let edited = try String(contentsOf: project, encoding: .utf8)
+            .replacingOccurrences(of: "baseConfigurationReference =", with: "'baseConfigurationReference' =")
+            .replacingOccurrences(of: "/* HomeCloud.xcconfig */;", with: "/* HomeCloud.xcconfig */ /* Keep this note */;")
+            .replacingOccurrences(of: "(App-Debug /* Debug */); };\n", with: "(App-Debug /* Debug */, E /* Copy */); }; " + copy + " ")
         try edited.write(to: project, atomically: true, encoding: .utf8)
         var disable = try CacheProject(checkout, locations: locations)
         try await disable.disable()
         let restored = try String(contentsOf: project, encoding: .utf8)
         #expect(restored.contains(copy))
+        #expect(restored.contains("/* Keep this note */"))
         #expect(restored.contains("\(reference) /* HomeCloud.xcconfig */ = {isa = PBXFileReference;"))
-        #expect(restored.components(separatedBy: "baseConfigurationReference =").count == 2)
+        #expect(restored.components(separatedBy: "baseConfigurationReference").count == 2)
     }
 
     @Test func localCacheRejectsConflictingFilesBeforeEditing() async throws {
@@ -305,11 +314,55 @@ extension HostPairingTests {
         #expect(status.lookups == CompilationCacheUsage(hits: 1, cacheableTasks: 1))
     }
 
+    @Test func aLateFailureDoesNotDiscardARefreshedCompilerConnection() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        let opens = Mutex(0)
+        let connection = LocalCompilerConnection(destination: { nil }) {
+            let first = opens.withLock { $0 += 1; return $0 == 1 }
+            return .init(coordinator: "Mac", batchCount: nil) { _ in
+                if first {
+                    started.continuation.finish()
+                    for await _ in resume.stream {}
+                    throw HostLinkError.timedOut
+                }
+                return Data([2])
+            }
+        }
+        let message = CacheMessage(.read(.init(.action, hashing: Data([1]))))
+        async let pending = connection.handle(message)
+        for await _ in started.stream {}
+        _ = try await connection.status()
+        resume.continuation.finish()
+        let earlier = await pending
+        #expect(earlier == nil)
+        #expect(await connection.handle(message) == Data([2]))
+        #expect(opens.withLock { $0 } == 2)
+    }
+
     @Test func cacheWarmKeepsBuildOptionsAndLocalStatus() async throws {
         let parsed = try BuildOptions.commandArguments(["cache", "warm", "-workspace", "App.xcworkspace",
                                                        "-scheme", "App", "-destination", "generic/platform=iOS Simulator",
                                                        "-configuration", "Debug", "CODE_SIGNING_ALLOWED=NO"])
         let command = try #require(try RunnerCommand.parseAsRoot(parsed) as? Cache.Warm)
+        var request = XcodeBuildRequest(source: .package(.currentDirectory()), scheme: "App",
+                                        destination: .specifier("platform=macOS"), outputDirectory: .temporaryDirectory)
+        request.buildSettings = ["COMPILATION_CACHE_REMOTE_SERVICE_PATH ": " /tmp/other"]
+        let record = try LocalCompilationCache(root: .temporaryDirectory, repository: nil)
+        Cache.configureOverrides(in: &request, cache: nil, record: record, mapsSources: nil)
+        #expect(request.arguments.contains("XCODE_RUNNER_PLUGIN_CLI=YES"))
+        #expect(request.arguments.contains("XCODE_RUNNER_REMOTE_CLI=/tmp/other"))
+        request.arguments = []
+        request.buildSettings = ["COMPILATION_CACHE_CAS_PATH": "/tmp/first", "COMPILATION_CACHE_CAS_PATH ": "/tmp/last"]
+        Cache.configureOverrides(in: &request, cache: nil, record: record, mapsSources: nil)
+        #expect(request.arguments.contains("XCODE_RUNNER_CAS_CLI=/tmp/last"))
+        request.arguments = ["COMPILATION_CACHE_REMOTE_SERVICE_PATH[sdk=iphoneos*]=/tmp/other"]
+        request.buildSettings = [:]
+        Cache.configureOverrides(in: &request, cache: nil, record: record, mapsSources: nil)
+        #expect(request.arguments.count == 1)
+        request.arguments = ["COMPILATION_CACHE_REMOTE_SERVICE_PATH=", "COMPILATION_CACHE_PLUGIN_PATH="]
+        Cache.configureOverrides(in: &request, cache: CompilationCache(directory: .temporaryDirectory), record: record, mapsSources: nil)
+        #expect(request.arguments.contains("XCODE_RUNNER_PLUGIN_CLI=NO"))
         #expect(command.options.workspace == "App.xcworkspace")
         #expect(command.options.destinations == ["generic/platform=iOS Simulator"])
         #expect(command.options.additionalArguments == ["-configuration", "Debug", "CODE_SIGNING_ALLOWED=NO"])
@@ -328,6 +381,36 @@ extension HostPairingTests {
         let status = try JSONDecoder().decode(LocalCompilationCache.Status.self, from: data)
         #expect(status.lookups == CompilationCacheUsage(hits: 1, cacheableTasks: 2))
         #expect(status.coordinator == "Coordinator")
+    }
+
+    @Test func aRunnerRelaysOneCompilerStreamWithoutChangingScope() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        let other = CompilerScope(repository: 4, owner: 2, isPublic: false)
+        let server = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { first, reply, next in
+            guard case .compilerCache(.read(scope, let a, nil)) = first else { throw HostLinkError.unexpectedReply }
+            try await reply(.compilerCache(.data(CompilerPayload(a.digest))))
+            guard case .compilerCache(.read(scope, let b, nil)) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(.compilerCache(.data(CompilerPayload(b.digest))))
+        }
+        defer { server.task.cancel() }
+        let cache = SharedCompilerCache(coordinator: pairing)
+        let first = CacheKey(.action, hashing: Data([1]))
+        let second = CacheKey(.object, hashing: Data([2]))
+        let replies = Mutex<[Data]>([])
+        let requests = Mutex<[HostLinkRequest]>([.compilerCache(.read(scope, second)), .compilerCache(.read(other, first))])
+        await #expect(throws: HostLinkError.rejected) {
+            try await cache.serveClient(.read(scope, first), at: server.endpoint, authorized: { true }, reply: { response in
+                guard case .compilerCache(.data(let result?)) = response else { throw HostLinkError.unexpectedReply }
+                replies.withLock { $0.append(result.bytes) }
+            }, next: {
+                try requests.withLock { remaining in
+                    guard !remaining.isEmpty else { throw HostLinkError.unexpectedReply }
+                    return remaining.removeFirst()
+                }
+            })
+        }
+        #expect(replies.withLock { $0 } == [first.digest, second.digest])
     }
 
     @Test func concurrentCompilerLookupsReceiveTheirOwnReplies() async throws {

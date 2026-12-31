@@ -434,9 +434,9 @@ final class HostManagement {
                     case .compilerCache(let operation):
                         guard role == .client, let settings = await self.settings else { throw HostLinkError.rejected }
                         do {
-                            let result = try await settings.sharedCompilerCache.clientReply(operation)
-                            guard await self.accepts(pairing, as: role) else { throw HostLinkError.rejected }
-                            try await reply(.compilerCache(result))
+                            try await settings.sharedCompilerCache.serveClient(operation, authorized: {
+                                self.accepts(pairing, as: role)
+                            }, reply: reply, next: next)
                         } catch {
                             try await reply(.refused("Compiler cache unavailable. Check the coordinator’s repository selection."))
                         }

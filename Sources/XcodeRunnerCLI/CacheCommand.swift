@@ -103,9 +103,12 @@ struct Cache: AsyncParsableCommand {
 
     // An -xcconfig can itself import the generated settings. Xcode applies
     // that file last, so select the same values through its CLI macros too.
-    static func configureOverrides(in request: inout XcodeBuildRequest, cache: CompilationCache?, mapsSources: Bool?) {
+    static func configureOverrides(in request: inout XcodeBuildRequest, cache: CompilationCache?, record: LocalCompilationCache, mapsSources: Bool?) {
         func setting(_ key: String) -> String? {
-            if let value = request.buildSettings[key] { return value }
+            // XcodeRunner appends settings in sorted order after raw arguments.
+            if let name = request.buildSettings.keys.filter({ $0.trimmingCharacters(in: .whitespaces) == key }).max() {
+                return request.buildSettings[name]?.trimmingCharacters(in: .whitespaces)
+            }
             for argument in request.arguments.reversed() {
                 guard let separator = argument.firstIndex(of: "="),
                       argument[..<separator].trimmingCharacters(in: .whitespaces) == key else { continue }
@@ -116,9 +119,17 @@ struct Cache: AsyncParsableCommand {
 
         var options: [String] = []
         if cache != nil || mapsSources == false { options.append("XCODE_RUNNER_MAPPING_MODE=CLI") }
-        if let directory = setting("COMPILATION_CACHE_CAS_PATH") ?? cache?.directory.path(percentEncoded: false) {
-            let plugin = setting("COMPILATION_CACHE_ENABLE_PLUGIN") ?? (cache?.usesLocalPlugin == true ? "YES" : "NO")
-            let socket = setting("COMPILATION_CACHE_REMOTE_SERVICE_PATH") ?? cache?.serviceSocket ?? ""
+        // Only mirror unconditional assignments. Conditional settings belong
+        // to the supplied xcconfig, where Xcode evaluates the SDK and architecture.
+        let path = setting("COMPILATION_CACHE_CAS_PATH")
+        let service = setting("COMPILATION_CACHE_REMOTE_SERVICE_PATH")
+        let enabled = setting("COMPILATION_CACHE_ENABLE_PLUGIN")
+        let pluginPath = setting("COMPILATION_CACHE_PLUGIN_PATH")
+        if cache != nil || path != nil || service != nil || enabled != nil || pluginPath != nil {
+            let directory = path ?? (cache?.directory ?? locations.directory(record)).path(percentEncoded: false)
+            let usingPlugin = cache?.usesLocalPlugin == true || pluginPath?.isEmpty == false || service?.isEmpty == false
+            let plugin = enabled ?? (usingPlugin ? "YES" : "NO")
+            let socket = service ?? cache?.serviceSocket ?? ""
             options += ["XCODE_RUNNER_CACHE_MODE=CLI", "XCODE_RUNNER_CAS_CLI=" + directory,
                         "XCODE_RUNNER_PLUGIN_CLI=" + plugin, "XCODE_RUNNER_REMOTE_CLI=" + socket]
             if cache?.usesLocalPlugin != true {
