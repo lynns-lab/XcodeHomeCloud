@@ -24,7 +24,7 @@ struct RunnerCommand: AsyncParsableCommand {
             Use --local to stay on this Mac. Logs and result bundles go to XcodeRunnerOutput by default.
             """,
         version: version,
-        subcommands: [InstallSkill.self, Build.self, BuildForTesting.self, Test.self, TestWithoutBuilding.self, Workflow.self, Pool.self, Host.self, SettingsMCP.self]
+        subcommands: [InstallSkill.self, Build.self, BuildForTesting.self, Test.self, TestWithoutBuilding.self, Cache.self, Workflow.self, Pool.self, Host.self, SettingsMCP.self]
     )
 
     private static var version: String {

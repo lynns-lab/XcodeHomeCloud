@@ -12,8 +12,255 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
+@testable import XcodeRunnerCLI
 
 extension HostPairingTests {
+    @Test func localCachePreservesExistingProjectSettingsAndUserEdits() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root, githubRepository: .init(id: 1, fullName: "owner/Project"))
+        let checkout = try await Checkout.containing(directory.appending(path: "App"))
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        let modern = directory.appending(path: "App/App.xcodeproj/project.xcproj")
+        let legacy = directory.appending(path: "Legacy.xcodeproj/project.pbxproj")
+        let settings = directory.appending(path: "App/Debug.xcconfig")
+        let original = """
+        { "configurations": [
+            { "name": "Debug", "file": "Debug.xcconfig" },
+            { "name": "Release" }, // Xcode preserves trailing commas.
+        ], "files": /* Products */ [{ "path": "Debug.xcconfig" }], "targets": [] }
+        """
+        let pbx = """
+        // !$*UTF8*$!
+        { objects = {
+            A = { isa = PBXProject; mainGroup = B; buildConfigurationList = C; };
+            B = { isa = PBXGroup; children = (); sourceTree = "<group>"; };
+            C = { isa = XCConfigurationList; buildConfigurations = (D, E); };
+            D /* Debug */ = { isa = XCBuildConfiguration; name = Debug; };
+            E = { isa = XCBuildConfiguration; name = Release; };
+        }; rootObject = A; }
+        """
+        for (file, text) in [(modern, original), (legacy, pbx), (settings, "SETTING = value")] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let ignore = directory.appending(path: ".gitignore")
+        try "ignored\n*.xcconfig".write(to: ignore, atomically: true, encoding: .utf8)
+        var project = try CacheProject(checkout, locations: locations)
+        let first = try await project.enable()
+        let local = try #require(try await Cache.enabled(for: directory, locations: locations))
+        #expect(local.repository == "owner/project")
+        let files = try await checkout.files()
+        #expect(!files.contains(LocalCompilationCache.filename))
+        #expect(files.contains("HomeCloud.xcconfig"))
+        #expect(try String(contentsOf: modern, encoding: .utf8).components(separatedBy: "\"files\"").count == 2)
+        #expect(try String(contentsOf: local.configuration, encoding: .utf8).contains("$(DERIVED_DATA_DIR)/SourcePackages=/^xcodeRunnerPackages"))
+        #expect(try String(contentsOf: modern, encoding: .utf8).components(separatedBy: "../HomeCloud.xcconfig").count == 3)
+        #expect(try String(contentsOf: legacy, encoding: .utf8).components(separatedBy: "baseConfigurationReference =").count == 3)
+        // Git can restore only the tracked files, leaving the local configuration.
+        try "ignored\n*.xcconfig".write(to: ignore, atomically: true, encoding: .utf8)
+        try original.write(to: modern, atomically: true, encoding: .utf8)
+        var again = try CacheProject(checkout, locations: locations)
+        let second = try await again.enable()
+        #expect(first.additions == second.additions)
+        let changed = try String(contentsOf: settings, encoding: .utf8)
+        #expect(changed == "SETTING = value\n#include? \"../HomeCloud.local.xcconfig\"\n")
+        try (changed.replacingOccurrences(of: "value", with: "changed") + "SECOND = later\n").write(to: settings, atomically: true, encoding: .utf8)
+        var disable = try CacheProject(checkout, locations: locations)
+        try disable.disable()
+        #expect(try String(contentsOf: settings, encoding: .utf8) == "SETTING = changed\nSECOND = later\n")
+        #expect(try String(contentsOf: modern, encoding: .utf8) == original)
+        #expect(try String(contentsOf: legacy, encoding: .utf8) == pbx)
+        #expect(try String(contentsOf: ignore, encoding: .utf8) == "ignored\n*.xcconfig")
+        #expect(!FileManager.default.fileExists(atPath: first.configuration.path))
+        #expect(try locations.load(checkout.root) == nil)
+    }
+
+    @Test func disablingPreservesLongerPathsAndCommentedIncludes() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root)
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        let file = directory.appending(path: "App.xcodeproj/project.xcproj")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let text = """
+        {"configurations": [{"name":"Debug","file":"Debug.xcconfig"},{"name":"Release"}],
+         "files":[{"path":"Debug.xcconfig"},{"path":"HomeCloud.xcconfig"}]}
+        """
+        try text.write(to: file, atomically: true, encoding: .utf8)
+        let ignore = directory.appending(component: ".gitignore")
+        let config = directory.appending(component: "Debug.xcconfig")
+        let paths = "Subproject/HomeCloud.local.xcconfig\n.build/\n"
+        let lines = "// #include? \"HomeCloud.local.xcconfig\"\nSETTING = value\n"
+        try paths.write(to: ignore, atomically: true, encoding: .utf8)
+        try lines.write(to: config, atomically: true, encoding: .utf8)
+        var project = try CacheProject(checkout, locations: locations)
+        _ = try await project.enable()
+        #expect(try String(contentsOf: file, encoding: .utf8).components(separatedBy: "HomeCloud.xcconfig").count == 3)
+        var disable = try CacheProject(checkout, locations: locations)
+        try disable.disable()
+        #expect(try String(contentsOf: file, encoding: .utf8) == text)
+        #expect(try String(contentsOf: ignore, encoding: .utf8) == paths)
+        #expect(try String(contentsOf: config, encoding: .utf8) == lines)
+    }
+
+    @Test func disableOnlyRemovesTheReferenceAddedToRelease() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root)
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        let projectFile = directory.appending(path: "App.xcodeproj/project.xcproj")
+        try FileManager.default.createDirectory(at: projectFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let text = """
+        {"configurations": [{ "file": "HomeCloud.xcconfig","name":"Debug"},{"name":"Release"}],
+         "files":[{"path":"HomeCloud.xcconfig"}]}
+        """
+        try text.write(to: projectFile, atomically: true, encoding: .utf8)
+        let shared = directory.appending(component: "HomeCloud.xcconfig")
+        let base = "// Generated by xcode-runner cache enable\n#include? \"HomeCloud.local.xcconfig\"\n"
+        try base.write(to: shared, atomically: true, encoding: .utf8)
+        var project = try CacheProject(checkout, locations: locations)
+        let record = try await project.enable()
+        var disable = try CacheProject(checkout, locations: locations)
+        try disable.disable()
+        #expect(try String(contentsOf: projectFile, encoding: .utf8) == text)
+        #expect(try String(contentsOf: shared, encoding: .utf8) == base)
+        var second = try CacheProject(checkout, locations: locations)
+        _ = try await second.enable()
+        try text.write(to: projectFile, atomically: true, encoding: .utf8)
+        var restored = try CacheProject(checkout, locations: locations)
+        try restored.disable()
+        #expect(!FileManager.default.fileExists(atPath: record.configuration.path))
+        #expect(try locations.load(checkout.root) == nil)
+    }
+
+    @Test func localCacheRejectsConflictingFilesBeforeEditing() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root)
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        let config = directory.appending(component: LocalCompilationCache.filename)
+        try Data("personal".utf8).write(to: config)
+        var project = try CacheProject(checkout, locations: locations)
+        await #expect(throws: HostSettingsError.self) { try await project.enable() }
+        #expect(try String(contentsOf: config, encoding: .utf8) == "personal")
+        #expect(try String(contentsOf: directory.appending(path: ".gitignore"), encoding: .utf8) == "ignored\n")
+        #expect(try locations.load(checkout.root) == nil)
+    }
+
+    @Test func localCacheConnectionFollowsTheAppAndCheckout() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root, githubRepository: .init(id: 1, fullName: "owner/Project"))
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        var project = try CacheProject(checkout, locations: locations)
+        let record = try await project.enable()
+        let services = LocalCompilerServices(locations: locations)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        services.start(client)
+        defer { services.stop() }
+        try await waitUntil { try locations.socket(checkout.root) != nil }
+        let cache = try Cache.compilationCache(for: record, locations: locations)
+        let socket = try #require(cache.serviceSocket)
+        let data = try await CompilerService.localStatus(at: socket)
+        let status = try JSONDecoder().decode(LocalCompilationCache.Status.self, from: data)
+        #expect(status.coordinator == nil && status.error != nil)
+        services.stop()
+        #expect(try locations.socket(checkout.root) == nil)
+        #expect(try Cache.compilationCache(for: record, locations: locations).usesLocalPlugin)
+        services.start(client)
+        try await waitUntil { try locations.socket(checkout.root) != nil }
+        try await git("remote", "set-url", "origin", "https://github.com/owner/Other.git", in: directory)
+        try await waitUntil { try locations.socket(checkout.root) == nil }
+        try await git("remote", "set-url", "origin", "https://github.com/owner/Project.git", in: directory)
+        try await waitUntil { try locations.socket(checkout.root) != nil }
+        var disable = try CacheProject(checkout, locations: locations)
+        try disable.disable()
+        await services.synchronize()
+        #expect(try locations.socket(checkout.root) == nil)
+    }
+
+    @Test func localCacheDoesNotFollowAReplacementCheckout() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root, githubRepository: .init(id: 1, fullName: "owner/Project"))
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        var project = try CacheProject(checkout, locations: locations)
+        let record = try await project.enable()
+        try FileManager.default.removeItem(at: locations.registration(checkout.root))
+        var recover = try CacheProject(checkout, locations: locations)
+        _ = try await recover.enable()
+        #expect(try await Cache.enabled(for: directory, locations: locations) != nil)
+        try await git("remote", "set-url", "origin", "https://github.com/owner/Other.git", in: directory)
+        #expect(try await Cache.enabled(for: directory, locations: locations) == nil)
+        var other = record
+        other.repository = "owner/Other"
+        #expect(locations.metrics(record) != locations.metrics(other))
+        try await git("remote", "set-url", "origin", "https://github.com/owner/project.git", in: directory)
+        try FileManager.default.removeItem(at: record.configuration)
+        #expect(try await Cache.enabled(for: directory, locations: locations) == nil)
+        try FileManager.default.moveItem(at: directory, to: root.appending(component: "Original"))
+        _ = try await makeCheckout(at: root)
+        #expect(try locations.load(checkout.root) == nil)
+    }
+
+    @Test func localCompilerDiscardsRepliesFromAnEarlierPairing() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        let first = UUID()
+        let current = Mutex(first)
+        let connection = LocalCompilerConnection(destination: { current.withLock { $0 } }) {
+            let old = current.withLock { $0 == first }
+            return .init(coordinator: old ? "A" : "B", batchCount: nil) { _ in
+                if old {
+                    started.continuation.finish()
+                    for await _ in resume.stream {}
+                }
+                return Data([old ? 1 : 2])
+            }
+        }
+        let message = CacheMessage(.read(.init(.action, hashing: Data([1]))))
+        async let pending = connection.handle(message)
+        for await _ in started.stream {}
+        current.withLock { $0 = UUID() }
+        #expect(await connection.handle(message) == Data([2]))
+        resume.continuation.finish()
+        let previous = await pending
+        #expect(previous == nil)
+        let status = try JSONDecoder().decode(LocalCompilationCache.Status.self, from: await connection.status())
+        #expect(status.lookups == CompilationCacheUsage(hits: 1, cacheableTasks: 1))
+    }
+
+    @Test func cacheWarmKeepsBuildOptionsAndLocalStatus() async throws {
+        let parsed = try BuildOptions.commandArguments(["cache", "warm", "-workspace", "App.xcworkspace",
+                                                       "-scheme", "App", "-destination", "generic/platform=iOS Simulator",
+                                                       "-configuration", "Debug", "CODE_SIGNING_ALLOWED=NO"])
+        let command = try #require(try RunnerCommand.parseAsRoot(parsed) as? Cache.Warm)
+        #expect(command.options.workspace == "App.xcworkspace")
+        #expect(command.options.destinations == ["generic/platform=iOS Simulator"])
+        #expect(command.options.additionalArguments == ["-configuration", "Debug", "CODE_SIGNING_ALLOWED=NO"])
+        let key = CacheKey(.action, hashing: Data([1]))
+        let connection = LocalCompilerConnection(destination: { nil }) {
+            .init(coordinator: "Coordinator", batchCount: 2) { $0 == key ? Data([1]) : nil }
+        }
+        let service = try await CompilerService.start(root: .temporaryDirectory, status: {
+            try await connection.status()
+        }) { await connection.handle($0) }
+        #expect(await connection.handle(.init(.read(key))) == Data([1]))
+        #expect(await connection.handle(.init(.read(.init(.action, hashing: Data([2]))))) == nil)
+        #expect(await connection.handle(.init(.read(.init(.object, hashing: Data([3]))))) == nil)
+        #expect(try await CompilerService.warmCache(at: service.socket.path) == nil)
+        let data = try await CompilerService.localStatus(at: service.socket.path)
+        let status = try JSONDecoder().decode(LocalCompilationCache.Status.self, from: data)
+        #expect(status.lookups == CompilationCacheUsage(hits: 1, cacheableTasks: 2))
+        #expect(status.coordinator == "Coordinator")
+    }
+
     @Test func concurrentCompilerLookupsReceiveTheirOwnReplies() async throws {
         let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 4, count: 32))
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: false)

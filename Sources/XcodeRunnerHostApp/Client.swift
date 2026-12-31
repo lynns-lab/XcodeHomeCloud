@@ -175,6 +175,7 @@ struct ClientLoginToggle: View {
 @MainActor
 final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let pairing: PairedMacs
+    private let localCaches = LocalCompilerServices()
     private var windowController: NSWindowController?
     private lazy var login = ClientLogin()
     private var content: ClientSplitViewController? { windowController?.contentViewController as? ClientSplitViewController }
@@ -197,6 +198,7 @@ final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemV
         installMainMenu()
         installStatusItem()
         pairing.start()
+        localCaches.start(pairing)
         // A CLI command can change the pairing in a separate process.
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(hostChangedByCommand(_:)), name: HostControl.clientHostChangedNotification,
@@ -221,6 +223,7 @@ final class Client: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemV
             return .terminateCancel
         }
         Task {
+            localCaches.stop()
             await pairing.shutDown()
             stopped = true
             NSApplication.shared.reply(toApplicationShouldTerminate: true)

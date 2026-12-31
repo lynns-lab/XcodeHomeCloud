@@ -121,20 +121,21 @@ package final class CompilerService: Sendable {
     private let server: GRPCServer<HTTP2ServerTransport.Posix>
     private let serving: Task<Void, Error>
 
-    private init(folder: URL, root: URL, github: Bool, acceptsWrites: @escaping @Sendable () async -> Bool, exchange: @escaping CacheExchange) {
+    private init(folder: URL, root: URL, github: Bool, status: (@Sendable () async throws -> Data)?, acceptsWrites: @escaping @Sendable () async -> Bool, exchange: @escaping CacheExchange) {
         socket = folder.appending(path: "cache.sock")
         let server = GRPCServer(
             transport: .http2NIOPosix(address: .unixDomainSocket(path: socket.path), transportSecurity: .plaintext,
                                      // Leave room for the key and protobuf framing before enforcing the object limit.
                                      config: .defaults { $0.rpc.maxRequestPayloadSize = 2 * CacheKey.maxBytes }),
             services: [Endpoints(root: root, warm: github ? folder.appending(component: "warm") : nil,
-                                 acceptsWrites: acceptsWrites, exchange: exchange)]
+                                 status: status, acceptsWrites: acceptsWrites, exchange: exchange)]
         )
         self.server = server
         serving = Task { try await server.serve() }
     }
 
     package static func start(root: URL, github: Bool = false,
+                              status: (@Sendable () async throws -> Data)? = nil,
                               acceptsWrites: @escaping @Sendable () async -> Bool = { false },
                               exchange: @escaping CacheExchange) async throws -> CompilerService {
         // The per-user temporary directory plus a UUID can exceed sockaddr_un.sun_path.
@@ -142,7 +143,7 @@ package final class CompilerService: Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = folder.appending(component: "job")
         let pickup = github ? Pickup(file: file) : nil
-        let service = CompilerService(folder: folder, root: root, github: github, acceptsWrites: {
+        let service = CompilerService(folder: folder, root: root, github: github, status: status, acceptsWrites: {
             if let pickup, await pickup.current()?.canStage != true { return false }
             return await acceptsWrites()
         }) { request in
@@ -170,6 +171,16 @@ package final class CompilerService: Sendable {
 
     /// Ask the job's own cache service before bypassing the persistent compiler cache.
     package static func warmCache(at socket: String) async throws -> String? {
+        let reply = try await query(Endpoints.warmup, at: socket)
+        guard case .filePath(let path) = reply.contents else { return nil }
+        return path
+    }
+
+    package static func localStatus(at socket: String) async throws -> Data {
+        try await query(Endpoints.localStatus, at: socket).data
+    }
+
+    private static func query(_ descriptor: MethodDescriptor, at socket: String) async throws -> CompilerBlob {
         try await withGRPCClient(
             transport: .http2NIOPosix(target: .unixDomainSocket(path: socket), transportSecurity: .plaintext)
         ) { client in
@@ -177,13 +188,10 @@ package final class CompilerService: Sendable {
             // A VM may wait for one outstanding request and then for its own reply.
             options.timeout = guestRequestTimeout * 2 + .seconds(1)
             return try await client.unary(
-                request: ClientRequest(message: CompilerBlob()), descriptor: Endpoints.warmup,
+                request: ClientRequest(message: CompilerBlob()), descriptor: descriptor,
                 serializer: Endpoints.Codec<CompilerBlob>(), deserializer: Endpoints.Codec<CompilerBlob>(),
                 options: options
-            ) { response in
-                guard case .filePath(let path) = try response.message.contents else { return nil }
-                return path
-            }
+            ) { try $0.message }
         }
     }
 
@@ -202,8 +210,10 @@ package final class CompilerService: Sendable {
 
 private struct Endpoints: RegistrableRPCService {
     static let warmup = MethodDescriptor(fullyQualifiedService: "xcode_runner.CompilerCache", method: "WarmCache")
+    static let localStatus = MethodDescriptor(fullyQualifiedService: "xcode_runner.CompilerCache", method: "LocalStatus")
     let root: URL
     let warm: URL?
+    let status: (@Sendable () async throws -> Data)?
     let acceptsWrites: @Sendable () async -> Bool
     let exchange: CacheExchange
 
@@ -227,6 +237,14 @@ private struct Endpoints: RegistrableRPCService {
                 let request = try await ServerRequest(stream: stream)
                 let result = try await handler(request.message)
                 return StreamingServerResponse(single: ServerResponse(message: result, metadata: [:]))
+            }
+        }
+        if let status {
+            router.registerHandler(forMethod: Self.localStatus, deserializer: Codec<CompilerBlob>(), serializer: Codec<CompilerBlob>()) { stream, _ in
+                _ = try await ServerRequest(stream: stream)
+                var response = CompilerBlob()
+                response.data = try await status()
+                return StreamingServerResponse(single: ServerResponse(message: response, metadata: [:]))
             }
         }
         router.registerHandler(forMethod: Self.warmup, deserializer: Codec<CompilerBlob>(), serializer: Codec<CompilerBlob>()) { stream, _ in

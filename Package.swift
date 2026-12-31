@@ -86,7 +86,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerCLI",
             dependencies: [
-                "RunnerBuildKit",
+                "RunnerBuildKit", "CompilerCacheKit",
                 "ParameterStoreKit",
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 "XcodeRunnerSkill",

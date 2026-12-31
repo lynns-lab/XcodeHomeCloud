@@ -168,6 +168,32 @@ A failure before transfer can be retried. If a transfer is unconfirmed, check it
 
 On the coordinator or an Admin Mac, run `xcode-runner host audit list --category signing --json` and follow an `operationID` with `host audit trace --operation ID --json`. The actor identifies the requesting Mac. GitHub run checks supply the original and triggering accounts, commit, run ID and attempt. The trace separates authorization checks, input, signing, notarization, product transfer and the coordinator sending its receipt. Apple’s `notarizationID` remains visible if a later step fails. A sent receipt alone cannot confirm that a job saved the product.
 
+### Use the shared cache in Xcode on this Mac
+
+Update the coordinator, runners and paired Macs together. From a Git checkout, run the bundled CLI once, then build or test in Xcode as usual.
+
+```sh
+xcode-runner cache enable
+xcode-runner cache status
+```
+
+`enable` adds an optional include to the project's existing configuration files. For configurations without a base file it adds a reference to `HomeCloud.xcconfig`. Review the project, configuration and `.gitignore` changes before committing them. Each developer runs `enable` in their own checkout to create the ignored `HomeCloud.local.xcconfig`. Run it again after adding a project or changing the GitHub remote.
+
+Keep XcodeHomeRunner open for shared lookups. The app uses your pairing to read published results for the GitHub repository selected on the coordinator. The local compiler handles misses and keeps working offline. Local builds never publish results. Without a recognized GitHub remote, only the local cache is available.
+
+`build --local`, `build-for-testing --local` and `test --local` use the same cache. For a standalone Swift package, use `--package` with the CLI. Opening `Package.swift` directly in Xcode doesn't load a project's configuration. [Source mapping](#shared-compilation-cache) affects paths in debugging information and tests that open files using `#filePath`.
+
+Before working offline, warm the local cache for a scheme and destination. This builds the tests in fresh DerivedData, fetching cached results and compiling missing inputs on this Mac. It keeps the compiler cache, log and result bundle, then discards the test products.
+
+```sh
+xcode-runner cache warm --workspace App.xcworkspace --scheme App \
+  --destination 'generic/platform=iOS Simulator'
+```
+
+`cache status` shows the local cache size and checks the coordinator connection. **Remote hits** counts requests sent to the coordinator since the local cache service started. Local hits skip the service. **Last CLI run** shows Xcode's latest measured hit rate for the local CLI, including local hits. **Not measured** means no counts are available. If you chose a custom compilation cache location in Xcode, local CLI builds use it too. The size then includes all projects using that location's compiler plugin.
+
+Run `xcode-runner cache disable` to remove the settings that `enable` added in this checkout. This leaves cached compiler results on disk and preserves any configuration already present when you enabled the cache.
+
 ### Warm the compilation cache
 
 A regular pull request build can fill the [shared compilation cache](#shared-compilation-cache). The coordinator publishes new results after it verifies the merge. No separate warm job is required.

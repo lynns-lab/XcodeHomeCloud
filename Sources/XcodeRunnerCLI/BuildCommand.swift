@@ -68,6 +68,10 @@ struct BuildOptions: ParsableArguments {
     /// Keep option values together while moving the action and separating runner options from Xcode arguments.
     static func commandArguments(_ input: [String]) throws -> [String] {
         guard let first = input.first else { return input }
+        if input.starts(with: ["cache", "warm"]) {
+            let arguments = try commandArguments(["build-for-testing"] + input.dropFirst(2))
+            return ["cache", "warm"] + arguments.dropFirst()
+        }
         if first == "-version" { return ["--version"] }
         if first.hasPrefix("--generate-completion-script") || first == "--experimental-dump-help" || first == "--help-hidden" {
             return input
@@ -281,8 +285,14 @@ struct BuildOptions: ParsableArguments {
             ?? HostApp.executable()
         let usesPublicCache = host == nil && publicCache != nil && (compilationCache == nil || compilationCache == publicCache)
         let usesRepositoryMapping = isClientJob ? clientNamespace != nil : host != nil || usesPublicCache
+        let enabled: LocalCompilationCache?
+        if host == nil, !usesPublicCache, processEnvironment["GITHUB_ACTIONS"] != "true" {
+            enabled = try await Cache.enabled(for: source.workingDirectory)
+        } else { enabled = nil }
         let checkoutRoot: URL?
-        if let clientCheckout {
+        if let enabled {
+            checkoutRoot = enabled.root
+        } else if let clientCheckout {
             checkoutRoot = Self.url(clientCheckout)
         } else if let workspace = processEnvironment["GITHUB_WORKSPACE"].map(Self.url),
                   (usesRepositoryMapping && mapSourceDirectory == nil) || testSourceRootVariable != nil {
@@ -290,7 +300,7 @@ struct BuildOptions: ParsableArguments {
         } else {
             checkoutRoot = nil
         }
-        let cache: CompilationCache?
+        var cache: CompilationCache?
         if let compilationCache {
             cache = CompilationCache(directory: Self.url(compilationCache))
         } else if let host, let clientNamespace {
@@ -346,7 +356,27 @@ struct BuildOptions: ParsableArguments {
             let values = try JSONDecoder().decode(RepositoryValues.self, from: input)
             values.apply(to: &request)
         }
+        let localCache = enabled.flatMap { record in
+            compilationCache == nil && !GitHubBuildCache.overridesCacheLocation(request) ? record : nil
+        }
+        if let localCache {
+            cache = try Cache.compilationCache(for: localCache)
+        }
+        // Command-line mappings know the actual DerivedData and cloned package
+        // directories. Don't also inherit the IDE's default mappings.
+        if enabled != nil, cache != nil || mapSourceDirectory == false {
+            request.arguments.insert("XCODE_RUNNER_MAPPING_MODE=CLI", at: 0)
+            if compilationCache != nil, let cache {
+                request.arguments.insert(contentsOf: ["XCODE_RUNNER_CACHE_MODE=CUSTOM",
+                                                      "XCODE_RUNNER_CAS_CUSTOM=" + cache.directory.path(percentEncoded: false),
+                                                      "COMPILATION_CACHE_ENABLE_PLUGIN=NO",
+                                                      "COMPILATION_CACHE_REMOTE_SERVICE_PATH="], at: 0)
+            }
+        }
         if var cache {
+            if case .package = source, let batch = cache.localBatchSetting {
+                request.arguments.insert(batch, at: 0)
+            }
             if usesPublicCache || (host != nil && publicCache == nil && compilationCache == nil) {
                 // Xcode never offers local hits to the coordinator. Select the CAS after
                 // applying job overrides, once the service has permission to contribute.
@@ -360,7 +390,7 @@ struct BuildOptions: ParsableArguments {
             cache.enablesDiagnosticRemarks = cacheDiagnostics
             cache.mapsSourceDirectory = mapSourceDirectory == true
             cache.keepsPackageSourcePaths = mapSourceDirectory == false
-            if mapSourceDirectory == nil, usesRepositoryMapping {
+            if mapSourceDirectory == nil, usesRepositoryMapping || localCache != nil {
                 cache.repositoryRoot = checkoutRoot
             }
             cache.prefixMappings = try Self.assignments(prefixMappings).sorted(by: { $0.key < $1.key }).map {
@@ -371,7 +401,7 @@ struct BuildOptions: ParsableArguments {
             }
             request.compilationCache = cache
         } else if warmCache {
-            throw ValidationError("Use a runner or specify --compilation-cache to warm a local cache.")
+            throw ValidationError("Run xcode-runner cache enable in the checkout, use a runner or specify --compilation-cache to warm a local cache.")
         } else if cacheDiagnostics || mapSourceDirectory == true || !prefixMappings.isEmpty {
             throw ValidationError("Specify --compilation-cache with cache diagnostics, source directory mapping, or prefix mappings.")
         }
@@ -438,11 +468,19 @@ struct BuildOptions: ParsableArguments {
             do {
                 let result = try await configuredRunner.run(action, request: request, requestedAt: requestedAt) { data in
                     packageFailure?.observe(data)
-                    if !warmCache { try FileHandle.standardOutput.write(contentsOf: data) }
+                    if !warmCache {
+                        if localCache != nil { cacheNotes.withLock { $0.append(data) } }
+                        try FileHandle.standardOutput.write(contentsOf: data)
+                    }
                 }
                 print("Log: \(result.logURL.path(percentEncoded: false))")
+                let usage = cacheNotes.withLock { $0.finish() }
+                if let localCache, let usage {
+                    do { try Cache.save(usage, for: localCache) }
+                    catch { Self.writeError("Could not save local cache metrics: " + error.localizedDescription) }
+                }
                 if warmCache {
-                    guard let usage = cacheNotes.withLock({ $0.finish() }) else {
+                    guard let usage else {
                         Self.replayLog(result.logURL)
                         throw ValidationError("Xcode did not report any cacheable tasks. Check the scheme and compilation cache settings.")
                     }

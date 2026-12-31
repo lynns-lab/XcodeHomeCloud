@@ -1415,7 +1415,7 @@ struct HostSettingsTests {
         await oldHost.setPaused(true, workload: .macOS, on: "Old host") { _ in sent = true }
         #expect(!sent && oldHost.workloadPauseErrors[.macOS]?.contains("Update XcodeHomeRunner") == true)
         #expect(!host.installation.isPaused())
-        #expect(HostLink.version == 77)
+        #expect(HostLink.version == 78)
         let future = RunnerSlots(state: .available, workloads: [.init(id: RunnerWorkload.macOS.rawValue, limit: 2,
                                  active: 0, waiting: 0, admission: .unknown("Maintenance"))])
         let futureReport = try JSONDecoder().decode(RunnerSlots.self, from: JSONEncoder().encode(future))

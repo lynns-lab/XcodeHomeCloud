@@ -71,6 +71,8 @@ public struct CompilationCache: Sendable {
     package var repositoryRoot: URL?
     package var keepsPackageSourcePaths = false
     package var serviceSocket: String?
+    package var usesLocalPlugin = false
+    package var localBatchSetting: String?
     let parentDirectory: URL?
 
     /// Uses the supplied directory without creating missing ancestors.
@@ -105,6 +107,20 @@ public struct CompilationCache: Sendable {
         prefixMappings.append(PrefixMapping(source: source, replacement: replacement))
     }
 
+    private var baseSettings: [String: String] {
+        var settings = [
+            Self.enableSetting: "YES",
+            "COMPILATION_CACHE_CAS_PATH": directory.path(percentEncoded: false),
+            "SWIFT_ENABLE_PREFIX_MAPPING": "YES",
+            "CLANG_ENABLE_PREFIX_MAPPING": "YES",
+        ]
+        if usesLocalPlugin || serviceSocket != nil { settings["COMPILATION_CACHE_ENABLE_PLUGIN"] = "YES" }
+        if let serviceSocket {
+            settings["COMPILATION_CACHE_REMOTE_SERVICE_PATH"] = serviceSocket
+        }
+        return settings
+    }
+
     func buildSettings(sourceDirectory: URL, derivedDataDirectory: URL, packagesDirectory: URL) -> [String: String] {
         var mappings = prefixMappings
         // Clang's CAS dependency scanner can reject a prefix mapped to itself. Leave
@@ -112,17 +128,8 @@ public struct CompilationCache: Sendable {
         if !keepsPackageSourcePaths || !Self.mapsPackages(in: derivedDataDirectory, packages: packagesDirectory) {
             mappings.append(PrefixMapping(source: derivedDataDirectory, replacement: "/^xcodeRunnerDerivedData"))
         }
-        var settings = [
-            Self.enableSetting: "YES",
-            "COMPILATION_CACHE_CAS_PATH": directory.path(percentEncoded: false),
-            "COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS": enablesDiagnosticRemarks ? "YES" : "NO",
-            "SWIFT_ENABLE_PREFIX_MAPPING": "YES",
-            "CLANG_ENABLE_PREFIX_MAPPING": "YES",
-        ]
-        if let serviceSocket {
-            settings["COMPILATION_CACHE_ENABLE_PLUGIN"] = "YES"
-            settings["COMPILATION_CACHE_REMOTE_SERVICE_PATH"] = serviceSocket
-        }
+        var settings = baseSettings
+        settings["COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS"] = enablesDiagnosticRemarks ? "YES" : "NO"
         if mapsSourceDirectory {
             // Xcode reserves /^workspace for a package's generated workspace.
             mappings.append(PrefixMapping(source: sourceDirectory, replacement: "/^xcodeRunnerSource"))
@@ -137,6 +144,32 @@ public struct CompilationCache: Sendable {
         settings["SWIFT_OTHER_PREFIX_MAPPINGS"] = values
         settings["CLANG_OTHER_PREFIX_MAPPINGS"] = values
         return settings
+    }
+
+    /// The IDE chooses its DerivedData directory at build time. Match the
+    /// repository and package roots used by hosted command-line builds.
+    package func localConfiguration(repository: URL, connection: URL) -> String {
+        let mappings = repository.compilerVisiblePaths.map { $0 + "=/^xcodeRunnerRepository" } + [
+            "$(DERIVED_DATA_DIR)/SourcePackages=/^xcodeRunnerPackages",
+            "$(DERIVED_DATA_DIR)=/^xcodeRunnerDerivedData",
+        ]
+        var values = baseSettings
+        values["XCODE_RUNNER_CAS_IDE"] = values.removeValue(forKey: "COMPILATION_CACHE_CAS_PATH")
+        let mode = "$(XCODE_RUNNER_CACHE_MODE:default=IDE)"
+        values["COMPILATION_CACHE_CAS_PATH"] = "$(XCODE_RUNNER_CAS_\(mode))"
+        values["COMPILATION_CACHE_REMOTE_SERVICE_PATH"] = "$(XCODE_RUNNER_REMOTE_\(mode))"
+        values["XCODE_RUNNER_PLUGIN_IDE"] = "YES"
+        values["XCODE_RUNNER_PLUGIN_CUSTOM"] = "NO"
+        values["COMPILATION_CACHE_ENABLE_PLUGIN"] = "$(XCODE_RUNNER_PLUGIN_\(mode))"
+        // An explicit -xcconfig can include this file and outrank command-line
+        // assignments. Select the mappings through a separate CLI-only setting.
+        values["XCODE_RUNNER_PREFIXES_IDE"] = mappings.map(Self.quotedListElement).joined(separator: " ")
+        for compiler in ["SWIFT", "CLANG"] {
+            values[compiler + "_OTHER_PREFIX_MAPPINGS"] = "$(inherited) $(XCODE_RUNNER_PREFIXES_$(XCODE_RUNNER_MAPPING_MODE:default=IDE))"
+        }
+        var lines = values.map { "\($0.key) = \($0.value)" }.sorted()
+        lines.append("#include? \"\(connection.path(percentEncoded: false))\"")
+        return lines.joined(separator: "\n") + "\n"
     }
 
     private static func mapsPackages(in derivedData: URL, packages: URL) -> Bool {

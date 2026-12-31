@@ -111,6 +111,7 @@ struct CompilerPayload: Codable, Sendable {
 }
 
 enum CompilerRequest: Codable, Sendable {
+    case openClient(String)
     case open(repository: Int, isPublic: Bool?, job: CompilerJobID?)
     case read(CompilerScope, CacheKey, hasObject: Bool? = nil)
     case offer(CompilerScope, [CompilerManifest])
@@ -118,6 +119,7 @@ enum CompilerRequest: Codable, Sendable {
 }
 
 enum CompilerReply: Codable, Sendable {
+    case client(CompilerScope, swiftBatchCount: Int?)
     case available(CompilerScope, writable: Bool)
     case review(CompilerScope)
     case data(CompilerPayload?)
@@ -882,9 +884,22 @@ final class SharedCompilerCache {
         return try await local(message)
     }
 
+    /// A developer pairing can look up published results but cannot claim a CI job.
+    func clientReply(_ operation: CompilerRequest) async throws -> CompilerReply {
+        switch operation {
+        case .openClient, .read(_, _, nil):
+            return try await request(operation, coordinator: currentCoordinator)
+        default: throw HostLinkError.rejected
+        }
+    }
+
     private func local(_ request: CompilerRequest) async throws -> CompilerReply {
         guard let settings, let store else { throw HostLinkError.rejected }
         switch request {
+        case .openClient(let name):
+            guard let id = await settings.github.compilationCacheRepositoryID(for: name),
+                  let scope = settings.github.compilerScope(repository: id, isPublic: nil) else { throw HostLinkError.rejected }
+            return .client(scope, swiftBatchCount: settings.jobOptions?.swiftBatchCount)
         case .open(let id, let isPublic, let job):
             guard let scope = settings.github.compilerScope(repository: id, isPublic: isPublic) else { throw HostLinkError.rejected }
             var writable = false

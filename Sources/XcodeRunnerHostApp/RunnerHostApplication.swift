@@ -773,6 +773,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var windowController: NSWindowController?
     private var statusObservation: PortableObservationTracking.Token?
     private let clientPairing: PairedMacs
+    private lazy var localCaches = LocalCompilerServices(locations: .init(installation: installation))
     private var monitoring: Task<Void, Never>?
     private var virtualMachines: Task<Void, Never>?
     private var vmShutdown: AsyncStream<Void>?
@@ -848,6 +849,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settings.github.startRestoring()
         settingsServer?.start()
         settings.management.start()
+        localCaches.start(clientPairing, settings: settings)
         settings.bindAuditDestination()
         settings.managedMacs.start()
         auditMaintenance = Task { [settings] in await settings.audit.maintain() }
@@ -1110,6 +1112,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func beginShutdown() {
         guard !stopping else { return }
         stopping = true
+        localCaches.stop()
         settings.hostState = .stopping
         settingsServer?.stop()
         virtualMachines?.cancel()
