@@ -574,6 +574,83 @@ struct GitHubHostSettingsTests {
         }
     }
 
+    @Test func dedicatedVMAndNativeJobsShareOnlyTheirRepositoryCache() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mac = PairedMac(pairing: HostPairing(id: UUID(), name: "VM host", key: Data(count: 32)), hostID: UUID())
+        let slot = GitHubJobDispatch.Slot(mac: mac.id, number: 1)
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private","owner":{"id":42}}]}"#
+        let path = "/repositories/1"
+        let grant: [GitHubTestTransport.Reply] = [
+            .init(path: path + "/actions/runs/8", body: #"{"id":8,"run_attempt":1,"event":"push","head_repository":{"id":1},"head_branch":"main","head_sha":"current"}"#),
+            .init(path: path, body: #"{"id":1,"visibility":"private","owner":{"id":42},"default_branch":"main"}"#),
+            .init(path: path + "/branches/main", body: #"{"name":"main","protected":false,"commit":{"sha":"current"}}"#),
+            .init(path: path + "/git/matching-refs/tags/main", body: "[]")
+        ]
+        let completed = GitHubTestTransport.Reply(path: path + "/actions/runs/8/jobs", body: #"""
+            {"jobs":[{"runner_id":11,"runner_name":"simulator","status":"completed","conclusion":"success"},
+                     {"runner_id":12,"runner_name":"\#(slot.name)","status":"completed","conclusion":"success"}]}
+            """#)
+        let replies = grant + grant + [completed] + grant + grant + [completed]
+        let (github, _) = try await actionsHost(at: root, listing: listing, replies: replies)
+        let host = try coordinator(at: root, github: github, peers: [mac])
+        defer { await closeAuditLogs(host) }
+        let cache = host.sharedCompilerCache
+        cache.attach(try host.installation.initializeStorage(at: root.appending(path: "Storage"))) { _ in
+            CacheVolume(available: 30_000_000_000, total: 100_000_000_000)
+        }
+        let scope = CompilerScope(repository: 1, owner: 42, isPublic: false)
+        let native = try #require(await cache.open(repository: 1, isPublic: false, job: .init(run: 8, runner: 11, name: "simulator")))
+        let key = CacheKey(.action, hashing: Data("simulator inputs".utf8))
+        var output = CompilerActionResult()
+        output.primary.embedded = Data("result".utf8)
+        var action = CompilerActionValue()
+        action.entries = ["value": try output.serializedData()]
+        let value = try action.serializedData()
+        _ = await native.handle(.stage(key, value))
+        await native.finish()
+        await cache.upload?.value
+
+        let peers = host.managedMacs
+        let probe = CompilerRequest.open(repository: 1, isPublic: false, job: nil)
+        #expect(!peers.allowsCompilerCache(probe, from: mac.pairing))
+        let (intake, _) = try await publicIntake(1, at: root, runners: [12], assigned: 1, after: [
+            .init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)
+        ])
+        try github.dispatch.restore(in: root)
+        github.dispatch.open(.init(set: intake.set, trace: intake.trace, privateVM: true, authorize: { nil }))
+        let assigned = try await github.dispatch.offer(slot, pinned: nil) { _ in }
+        let job = CompilerJobID(run: 8, runner: assigned.runnerID, name: slot.name)
+        #expect(peers.allowsCompilerCache(probe, from: mac.pairing))
+        #expect(!peers.allowsCompilerCache(.read(.init(repository: 2, owner: 42, isPublic: false), key), from: mac.pairing))
+        #expect(!peers.allowsCompilerCache(.read(.init(repository: 1, owner: 43, isPublic: false), key), from: mac.pairing))
+        let restored = GitHubJobDispatch()
+        try restored.restore(in: root)
+        #expect(restored.servesPrivateCache(scope, on: mac.id, job: job))
+        #expect(!restored.servesPrivateCache(scope, on: UUID()))
+        try await peers.answerPackageRequest(.compilerCache(.open(repository: 1, isPublic: false, job: job)), from: mac.pairing,
+            reply: { guard case .compilerCache(.available(scope, true)) = $0 else { throw HostLinkError.unexpectedReply } },
+            next: { throw CancellationError() })
+        try await peers.answerPackageRequest(.compilerCache(.read(scope, key)), from: mac.pairing, reply: {
+            guard case .compilerCache(.data(let payload)) = $0 else { throw HostLinkError.unexpectedReply }
+            #expect(payload?.bytes == value)
+        }, next: { throw CancellationError() })
+        try await github.dispatch.finish(slot, id: assigned.id, error: nil)
+        #expect(!peers.allowsCompilerCache(.read(scope, key), from: mac.pairing))
+
+        let other = CacheKey(.action, hashing: Data("VM inputs".utf8))
+        let offer = CompilerRequest.offer(scope, [.init(job: job, keys: [other])])
+        try await peers.answerPackageRequest(.compilerCache(offer), from: mac.pairing, reply: { reply in
+            switch reply {
+            case .compilerCache(.missing(let keys)): #expect(keys == [other])
+            case .completed: break
+            default: throw HostLinkError.unexpectedReply
+            }
+        }, next: { .compilerCache(.upload(other, CompilerPayload(value))) })
+        let reader = try #require(await cache.open(repository: 1, isPublic: false, job: nil))
+        #expect(await reader.handle(.read(other)) == value)
+    }
+
     @Test(arguments: [true, false])
     func compilerOutputsWaitForTheExactPullRequestHeadToMerge(isPrivate: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

@@ -1182,6 +1182,7 @@ struct GitHubClientTests {
             return coordinator
         }
         #expect(try restart().plan([], for: mac).withdrawn.isEmpty)
+        #expect(try !restart().servesPrivateCache(.init(repository: 1, owner: 42, isPublic: false), on: mac))
         time.withLock { $0.addTimeInterval(240) }
         try restart().open(intake)
         time.withLock { $0.addTimeInterval(60) }

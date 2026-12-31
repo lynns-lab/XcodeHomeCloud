@@ -863,8 +863,16 @@ final class PairedMacs: MacList {
     func allowsCompilerCache(_ request: CompilerRequest, from pairing: HostPairing) -> Bool {
         guard let mac = mac(pairing.id), mac.pairing == pairing else { return false }
         switch request {
-        case .open(_, let isPublic, _): return isPublic == true || activeGrant(for: mac) != nil
-        case .read(let scope, _, _), .offer(let scope, _): return scope.isPublic || activeGrant(for: mac) != nil
+        case .open(let repository, let isPublic, let job):
+            if isPublic == true || activeGrant(for: mac) != nil { return true }
+            guard isPublic == false, let github = managingHost?.github,
+                  let scope = github.compilerScope(repository: repository, isPublic: false) else { return false }
+            return github.dispatch.servesPrivateCache(scope, on: mac.id, job: job)
+        case .read(let scope, _, _):
+            return scope.isPublic || activeGrant(for: mac) != nil ||
+                managingHost?.github.dispatch.servesPrivateCache(scope, on: mac.id) == true
+        case .offer(let scope, _):
+            return scope.isPublic || activeGrant(for: mac) != nil || request.isVMOffer(from: mac.id)
         case .upload: return false // Only accepted inside the original offer.
         }
     }
@@ -971,7 +979,8 @@ final class PairedMacs: MacList {
         if case .compilerCache(let operation) = request {
             do {
                 guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
-                if case .offer(let scope, _) = operation, !scope.isPublic, settings[pairing.id]?.runnerInventory == nil {
+                if case .offer(let scope, _) = operation, !scope.isPublic, !operation.isVMOffer(from: pairing.id),
+                   settings[pairing.id]?.runnerInventory == nil {
                     throw HostAvailability.busy
                 }
                 try await owner.sharedCompilerCache.respond(to: operation, paired: {

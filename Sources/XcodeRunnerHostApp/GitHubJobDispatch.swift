@@ -199,6 +199,7 @@ final class GitHubJobDispatch {
         let failedDelivery: UUID?
         let completed: Bool?
         let service: UUID?
+        let privateVMOwner: Int?
     }
 
     @MainActor private final class Reservation {
@@ -208,6 +209,7 @@ final class GitHubJobDispatch {
         let demand: Demand
         let service: UUID?
         var runner: Int?
+        var privateVMOwner: Int?
         var history: PickupRetry
         var pickedUp: JobIdentity?
         var workflowRunID: Int64? { pickedUp?.workflowRunID ?? demand.event?.details?.workflowRunId }
@@ -233,6 +235,7 @@ final class GitHubJobDispatch {
             id = saved.id
             repository = saved.repository
             runner = saved.runner
+            privateVMOwner = saved.privateVMOwner
             pickedUp = saved.pickedUp
             history = saved.retry ?? PickupRetry(scaleSetID: nil)
             completed = saved.completed ?? false
@@ -432,7 +435,7 @@ final class GitHubJobDispatch {
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
                                           pickedUp: run.pickedUp, retry: run.history, failedDelivery: run.demand.previousDispatch,
-                                          completed: run.completed, service: run.service) }
+                                          completed: run.completed, service: run.service, privateVMOwner: run.privateVMOwner) }
         }
         // Until GitHub creates the runner, a reservation has no entry in running.
         var pending = retries
@@ -520,6 +523,16 @@ final class GitHubJobDispatch {
 
     func owns(repository: Int, runner: Int, mac: UUID) -> Bool {
         assignment(repository: repository, runner: runner, mac: mac) != nil
+    }
+
+    func servesPrivateCache(_ scope: CompilerScope, on mac: UUID, job: CompilerJobID? = nil) -> Bool {
+        active.contains { slot, run in
+            guard slot.mac == mac, run.repository == scope.repository, run.privateVMOwner == scope.owner,
+                  run.delivered, !run.completed, run.removal == nil, run.withdrawal == nil,
+                  !run.pickupTimedOut(at: now()) else { return false }
+            guard let job else { return true }
+            return run.runner == job.runner && slot.name == job.name
+        }
     }
 
     func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int)? {
@@ -815,6 +828,9 @@ final class GitHubJobDispatch {
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
                 let policy = native == nil ? try await intake.authorize() : nil
+                if intake.privateVM {
+                    run.privateVMOwner = host?.github.compilerScope(repository: intake.repository, isPublic: false)?.owner
+                }
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                       runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
                                       privateVM: intake.privateVM ? true : nil,

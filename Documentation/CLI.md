@@ -232,7 +232,7 @@ Client runs and manual workflow dispatches can read shared results. The coordina
 - A successful `push` job on the selected branch can populate the cache directly. Tag and release dispatches cannot contribute.
 - Public repositories require a protected destination branch. The [branch setting](NativeHost.md#compiler-cache) follows GitHub’s current default unless an administrator selects another branch.
 
-VMs discard their writable disk overlays after every job. For a private repository, the VM host needs an active client grant to use the coordinator’s private cache remotely. A dedicated VM service runs private jobs with the image’s cache seed.
+Simulator jobs, native macOS jobs and VMs use the same coordinator cache for a given repository. During a private job, a dedicated VM host can read that repository’s cache without a native client grant. The coordinator checks the paired Mac’s VM runner name, runner ID and GitHub job result before accepting compiler output, even when it arrives after the VM shuts down. Each VM discards its writable disk overlays after the job.
 
 For public repositories, after the coordinator grants read access, a paired Mac can serve results it previously fetched from the coordinator for the same pairing, owner and repository. The guest never mounts the Mac’s cache. Writes from the guest stay out of this local copy. Pull request jobs can reuse these local copies while collecting newly compiled results for the coordinator. A trusted push that can contribute checks the coordinator for missing entries. The Mac also keeps the results that the coordinator returns during these jobs for the next guest. The Mac reclaims idle copies under the same storage limits as the shared cache.
 

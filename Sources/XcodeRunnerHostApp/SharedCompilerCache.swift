@@ -13,10 +13,14 @@ struct CompilerJobID: Codable, Hashable, Sendable {
     let runner: Int
     let name: String
 
-    func belongs(to pairing: UUID, scope: CompilerScope, runners: [RunnerSettingsRow]) -> Bool {
-        if PublicRunnerStatus.supportedVMCounts.contains(where: {
+    func isVM(on pairing: UUID) -> Bool {
+        PublicRunnerStatus.supportedVMCounts.contains {
             name == PublicRunnerStatus.listenerName(pairing: pairing, slot: $0)
-        }) { return true }
+        }
+    }
+
+    func belongs(to pairing: UUID, scope: CompilerScope, runners: [RunnerSettingsRow]) -> Bool {
+        if isVM(on: pairing) { return true }
         guard !scope.isPublic else { return false }
         return runners.contains { $0.jobName == name && $0.jobRepositoryID == scope.repository }
     }
@@ -114,6 +118,13 @@ enum CompilerRequest: Codable, Sendable {
     case read(CompilerScope, CacheKey, hasObject: Bool? = nil)
     case offer(CompilerScope, [CompilerManifest])
     case upload(CacheKey, CompilerPayload)
+
+    // VM uploads can arrive after the assignment ends. The coordinator verifies
+    // each runner ID, name and job conclusion with GitHub before requesting data.
+    func isVMOffer(from pairing: UUID) -> Bool {
+        guard case .offer(_, let manifests) = self, !manifests.isEmpty else { return false }
+        return manifests.allSatisfy { $0.job.isVM(on: pairing) }
+    }
 }
 
 enum CompilerReply: Codable, Sendable {
