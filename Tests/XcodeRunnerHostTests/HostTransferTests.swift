@@ -1,7 +1,9 @@
 import Darwin
 import Foundation
+import ParameterStoreKit
 import Subprocess
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 @testable import XcodeRunnerKit
 @testable import XcodeRunnerCLI
@@ -9,6 +11,49 @@ import XcodeRunnerHostSupport
 @Suite(.timeLimit(.minutes(1)))
 struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
+
+    @Test func onlyMacAppTestBuildsRequestDevelopmentSigning() throws {
+        let selector = String(repeating: "A", count: 40)
+        let name = "Apple Development: Fixture"
+        let identity = DevelopmentSigningIdentity(name: name, selector: selector, team: "TEAM")
+        let connection = try #require(try identity.connection(to: "socket"))
+        #expect(!connection.contains(name))
+        let environment = [DevelopmentSigningStatus.variable: connection]
+        var request = XcodeBuildRequest(source: .workspace(URL(filePath: "App.xcworkspace")), scheme: "App",
+                                        outputDirectory: .temporaryDirectory)
+        func signing(_ action: XcodeBuildAction = .test) throws -> String? {
+            try request.developmentSigningConnection(for: action, environment: environment)?.socket
+        }
+        request.developmentIdentity = try request.developmentSigningConnection(for: .test, environment: environment)?.identity
+        #expect(try signing() == "socket")
+        #expect(try signing(.buildForTesting) == "socket")
+        #expect(try signing(.build) == nil)
+        func requiresSigning(_ selection: String, allowed: String = "YES", team: String = "TEAM") throws -> Bool? {
+            let settings = ["PLATFORM_NAME": "macosx", "CODE_SIGNING_ALLOWED": allowed,
+                            "CODE_SIGN_IDENTITY": selection, "DEVELOPMENT_TEAM": team]
+            return request.requiresDevelopmentSigning(in: try JSONEncoder().encode([["buildSettings": settings]]))
+        }
+        for disabled in ["NO", "false", "0"] {
+            #expect(try requiresSigning("Apple Development", allowed: disabled) == false)
+        }
+        for other in ["-", "Developer ID Application: Owner", "Apple Distribution", "", "Apple Development: Other", String(repeating: "B", count: 40)] {
+            #expect(try requiresSigning(other) == false)
+        }
+        for allowed in ["Apple Development", name, selector.lowercased()] {
+            #expect(try requiresSigning(allowed) == true)
+        }
+        #expect(try requiresSigning("Apple Development", team: "OTHER") == false)
+        for destination in ["name=My Mac", "id=fixture"] {
+            request.destination = .specifier(destination)
+            #expect(try signing() == "socket")
+        }
+        request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
+        #expect(try signing() == nil)
+        request.arguments += ["-destination", "platform=macOS"]
+        #expect(try signing() == "socket")
+        request.source = .package(.currentDirectory())
+        #expect(try signing() == nil)
+    }
 
     @Test(arguments: [SIGINT, SIGTERM, SIGHUP])
     func preparationCancellationStopsTheWholeProcessGroup(_ number: Int32) async throws {

@@ -10,9 +10,10 @@ import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
-import XcodeRunnerKit
+@testable import XcodeRunnerKit
 import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
+@testable import XcodeRunnerCLI
 
 extension HostPairingTests {
     @Test func archivePreparationRequiresARepositoryAndEndsWhenTheSheetCloses() async throws {
@@ -406,6 +407,101 @@ extension HostPairingTests {
         guard case .dispatchInProgress = try await admission(named, on: shown, at: endpoint) else {
             throw HostLinkError.unexpectedReply
         }
+    }
+
+    @Test func developmentSigningWaitEndsOnTimeoutOrCancellation() async throws {
+        let service = try NativeSigningSocket()
+        do {
+            _ = try await KeyClient.prepareDevelopmentSigning(at: service.path, timeout: .milliseconds(50))
+            Issue.record("The runner did not answer the signing request.")
+        } catch {
+            #expect(XcodeBuildFailure(underlyingError: error).localizedDescription.contains("Timed out waiting for development signing"))
+        }
+        let waiting = try NativeSigningSocket()
+        let task = Task { try await KeyClient.prepareDevelopmentSigning(at: waiting.path, timeout: .seconds(2)) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        withExtendedLifetime((service, waiting)) {}
+    }
+
+    @Test func developmentSigningIsBoundToTheSelectedMacAndLiveTest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories",
+                  body: #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":true,"visibility":"private"}]}"#),
+            .init(path: "/repositories/101", body: #"{"id":101,"full_name":"Owner/Project","private":true,"visibility":"private"}"#)
+        ])
+        let client = await transport.client
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let (host, _, shown, _, _) = try await hostAndCheckout(at: root, githubRepository: .init(id: repository.id, fullName: repository.fullName), github: { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                               client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+        })
+        defer { await host.management.shutDown(); await closeAuditLogs(host) }
+        let localKeys = MemorySecretStore()
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: localKeys)
+        let (key, material) = try await host.releaseKeys.addDevelopmentFixture()
+        let grant = KeyGrant(.development, repository: repository)
+        let report = try await host.releaseKeys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
+        let granted = try #require(report.keys.first)
+        let submission = UUID()
+        host.github.startRestoring()
+        var operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+                                        command: .xcode(.init(.test)), submission: .init(id: submission, requestedAt: .now),
+                                        githubRepository: repository.fullName)
+        operation.command = .xcode(.init(.test, arguments: ["--destination=name=My Mac"]))
+        let offer = try #require(await host.registerDevelopmentTests(operation, from: shown.id, on: nil))
+        let id = offer.id
+        #expect(host.developmentTests[id]?.repository.id == repository.id)
+        #expect(try await host.developmentSigning(for: .paired(id), on: nil) == material)
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(page.events.contains { $0.event == "signing.development" && $0.outcome == "authorized" })
+        operation.command = .xcode(.init(.test, arguments: ["--package=Modules"]))
+        #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .paired(id), on: UUID()) }
+        let missing = UUID()
+        let attempt = DevelopmentSigningJob.actions(repository: 101, runner: 1, dispatch: missing, workerObserved: true)
+        await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: attempt, on: nil) }
+        guard case .audit(let refused) = await host.answerAudit(.list(.init(dispatchID: missing.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(refused.events.contains { $0.outcome == "refused" && $0.reason == "assignmentMissing" })
+
+        _ = try await host.releaseKeys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
+        operation.command = .xcode(.init(.test))
+        #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        let saved = try #require(localKeys.read())
+        try localKeys.write(Data("unreadable".utf8))
+        #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        try localKeys.write(saved)
+        let service = try NativeSigningSocket()
+        async let _: Void = service.serveDevelopment({ .paired(id) }, on: host, coordinator: nil, runner: "Mac")
+        func requestSigning(_ path: String) async throws {
+            let finish = try await KeyClient.prepareDevelopmentSigning(at: path)
+            try await finish()
+        }
+        do {
+            try await requestSigning(service.path)
+            Issue.record("The revoked permission allowed signing.")
+        } catch {
+            #expect(XcodeBuildFailure(underlyingError: error).localizedDescription.contains("Check Release Keys on the coordinator"))
+        }
+        guard case .audit(let revoked) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(revoked.events.contains { $0.outcome == "refused" && $0.reason == "permissionRevoked" })
+        host.developmentTests[id] = nil
+        await #expect(throws: (any Error).self) { try await requestSigning(service.path) }
     }
 
     @Test func repositoryEnvironmentStaysOnTheCoordinatorUntilAnOptedInRun() async throws {

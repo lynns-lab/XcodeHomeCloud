@@ -596,6 +596,11 @@ final class RemoteOperations {
         hostEnvironment = HostExecutionContext.operation(lease: folders.record.appending(path: "lease")).adding(to: hostEnvironment)
         let environment = hostEnvironment
         let runner = runnerName
+        let coordinator = host?.management.coordinator
+        let localSigning = coordinator == nil ? await host?.registerDevelopmentTests(operation, from: client, on: nil) : nil
+        defer { if let localSigning { host?.developmentTests[localSigning.id] = nil } }
+        let signingOffer = coordinator == nil ? localSigning : (coordinator?.id == client ? operation.developmentSigning : nil)
+        let signingHost = host
         let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)
         let receive: @Sendable () async throws -> HostLinkRequest = {
             return try await contact.receive(next, reply: reply)
@@ -673,6 +678,10 @@ final class RemoteOperations {
                     }
                     defer { withExtendedLifetime(service) {} }
                     jobEnvironment[CompilerService.variable] = service?.socket.path
+                    let signing = try signingOffer.map { _ in try NativeSigningSocket() }
+                    jobEnvironment[DevelopmentSigningStatus.variable] = try signingOffer?.identity.connection(to: signing?.path)
+                    async let _: Void = signing?.serveDevelopment({ signingOffer.map { .paired($0.id) } },
+                                                                 on: signingHost, coordinator: coordinator, runner: runner) ?? ()
                     try await Self.requireStorage(storage)
                     try Task.checkCancellation()
                     try await Self.execute(
@@ -1666,6 +1675,7 @@ enum HostAvailability: Error {
 
 extension HostSettingsModel {
     func jobStorage(for workload: RunnerWorkload, command: RemoteOperation.Command) throws -> HostInstallation.Storage? {
+        if let problem = developmentSigningCleanupError { throw HostAvailability.unavailable(problem) }
         // A workflow can run macOS tests even when a Simulator job determined the slot.
         switch command {
         case .workflow: return macOSStorage ?? operations.storage
@@ -1919,6 +1929,9 @@ extension HostSettingsModel {
                     operations.activeForwardings += 1
                     defer { operations.activeForwardings -= 1 }
                     expectsRetry = true
+                    let signingOffer = await registerDevelopmentTests(operation, from: client, on: mac.id)
+                    routed.developmentSigning = signingOffer
+                    defer { if let signingOffer { developmentTests[signingOffer.id] = nil } }
                     try await RemoteOperations.forward(
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in
@@ -2248,11 +2261,18 @@ extension XcodeInvocation {
         return RunnerWorkload(destination: destination, additionalArguments: additionalArguments)
     }
 
+    private var buildDestinations: [String] {
+        (destination.map { [$0] } ?? []) + RunnerWorkload.forwardedDestinations(in: additionalArguments)
+    }
+
     fileprivate var testsOnMacOS: Bool {
-        guard action == .test || action == .testWithoutBuilding else { return false }
         // A mixed run uses a Simulator slot but still launches xctest on the Mac.
-        return destination.map(RunnerWorkload.isMacDestination) == true
-            || RunnerWorkload.forwardedDestinations(in: additionalArguments).contains(where: RunnerWorkload.isMacDestination)
+        (action == .test || action == .testWithoutBuilding) && buildDestinations.contains(where: RunnerWorkload.isMacDestination)
+    }
+
+    var buildsMacAppTests: Bool {
+        (action == .test || action == .buildForTesting) && !projectArgument.hasPrefix("--package=")
+            && buildDestinations.contains(where: RunnerWorkload.mayTargetMac)
     }
 
     /// The paired Mac joins each option to its value, except for empty values, which ArgumentParser reads separately.

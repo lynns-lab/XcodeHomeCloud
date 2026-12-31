@@ -15,6 +15,7 @@ public struct XcodeRunner: Sendable {
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
+    package var prepareDevelopmentSigning: (@Sendable () async throws -> @Sendable () async throws -> Void)?
     package var removesImplicitDerivedData = false
     /// Collect cache summaries before masking. Do not persist or display these bytes.
     package var observeCacheWarmup: (@Sendable (Data) -> Void)?
@@ -165,6 +166,7 @@ public struct XcodeRunner: Sendable {
         var cleanupErrors: [any Error] = []
         var log: FileHandle?
         var packageWorkspace: PackageWorkspace?
+        var finishSigning: (@Sendable () async throws -> Void)?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -237,12 +239,13 @@ public struct XcodeRunner: Sendable {
             func assignments(_ settings: [String: String]) -> [String] {
                 settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             }
-            var arguments = [action.rawValue] + commandSource.arguments + [
+            let projectArguments = [action.rawValue] + commandSource.arguments + [
                 "-scheme", request.scheme,
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
-                "-resultBundlePath", bundleURL.path(percentEncoded: false),
-            ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
+            ]
+            let buildArguments = packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
+            var arguments = projectArguments + ["-resultBundlePath", bundleURL.path(percentEncoded: false)] + buildArguments
             let swiftCacheOverride = arguments.reversed().lazy.compactMap { argument -> String? in
                 let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                 guard assignment.count == 2,
@@ -271,6 +274,46 @@ public struct XcodeRunner: Sendable {
                     for descriptor in leases {
                         let error = posix_spawn_file_actions_addinherit_np(&fileActions, descriptor)
                         guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                    }
+                }
+            }
+            if let prepareDevelopmentSigning {
+                // Xcode resolves project, target and xcconfig settings for one
+                // destination at a time. Keep the settings dump out of job logs.
+                let values = environment.merging(request.secretEnvironment) { _, secret in secret }
+                let settingsArguments = projectArguments + buildArguments
+                let destinations = RunnerWorkload.forwardedDestinations(in: settingsArguments)
+                // Test repetition flags print progress before Xcode's JSON.
+                var optionsOnly: [String] = []
+                var optionsIterator = settingsArguments.makeIterator()
+                while let argument = optionsIterator.next() {
+                    switch argument {
+                    case "-destination", "-test-iterations", "-test-repetition-relaunch-enabled": _ = optionsIterator.next()
+                    case "-json", "-retry-tests-on-failure", "-run-tests-until-failure": continue
+                    default:
+                        if !argument.hasPrefix("-destination=") { optionsOnly.append(argument) }
+                    }
+                }
+                for mac in destinations where RunnerWorkload.mayTargetMac(mac) {
+                    let query = optionsOnly + ["-destination", mac, "-showBuildSettings", "-json"]
+                    let result = try await Subprocess.run(
+                        .path(.init(executableURL.path(percentEncoded: false))),
+                        arguments: .init(query),
+                        environment: .inherit.updating(Dictionary(uniqueKeysWithValues: values.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
+                        workingDirectory: .init(commandSource.workingDirectory.path(percentEncoded: false)),
+                        platformOptions: options, input: .none, output: .bytes(limit: .max), error: .discarded
+                    )
+                    try Task.checkCancellation()
+                    // A failed settings query cannot authorize a key. Let the build
+                    // run so that it can report its original diagnostics.
+                    guard result.terminationStatus.isSuccess,
+                          let needsIdentity = request.requiresDevelopmentSigning(in: Data(result.standardOutput)) else {
+                        try writeOutput(Data("XcodeRunner: Could not resolve signing settings. Continuing without the development identity.\n".utf8))
+                        continue
+                    }
+                    if needsIdentity {
+                        finishSigning = try await prepareDevelopmentSigning()
+                        break
                     }
                 }
             }
@@ -358,6 +401,7 @@ public struct XcodeRunner: Sendable {
             executionError = error
         }
 
+        do { try await finishSigning?() } catch { cleanupErrors.append(error) }
         if status == .exited(0) {
             do { try await packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
         }
@@ -610,5 +654,56 @@ private func removeBuildDirectory(_ url: URL) throws {
         }
         try unlockDirectories(url)
         try files.removeItem(at: url)
+    }
+}
+
+/// The job only needs to compare explicit selectors. Keep the certificate
+/// holder's name out of workflow environments and build logs.
+package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
+    private let selectors: Set<Data>
+    private let team: Data?
+
+    package init(name: String, selector: String?, team: String?) {
+        selectors = Set([name, selector].compactMap { $0 }.map(Self.digest))
+        self.team = team.map(Self.digest)
+    }
+
+    private static func digest(_ selector: String) -> Data {
+        Data(SHA256.hash(data: Data(selector.lowercased().utf8)))
+    }
+
+    func matches(_ selector: String, team requested: String?) -> Bool {
+        if let requested, !requested.isEmpty, let team, Self.digest(requested) != team { return false }
+        switch selector.lowercased() {
+        case "apple development", "mac developer", "iphone developer": return true
+        default: return selectors.contains(Self.digest(selector))
+        }
+    }
+}
+
+extension XcodeBuildRequest {
+    func requiresDevelopmentSigning(in data: Data) -> Bool? {
+        struct Target: Decodable {
+            struct Settings: Decodable {
+                let PLATFORM_NAME: String?
+                let CODE_SIGNING_ALLOWED: String?
+                let CODE_SIGN_IDENTITY: String?
+                let DEVELOPMENT_TEAM: String?
+            }
+            let buildSettings: Settings
+        }
+        // Some xcodebuild versions also prefix successful JSON with notes.
+        guard let start = data.firstIndex(of: UInt8(ascii: "[")),
+              let settings = try? JSONDecoder().decode([Target].self, from: data[start...]) else { return nil }
+        // An explicitly cleared setting is absent in Xcode's JSON. Only
+        // an enabled Mac target with a signing identity needs this key.
+        return settings.contains { target in
+            let values = target.buildSettings
+            guard values.PLATFORM_NAME == "macosx",
+                  let allowed = values.CODE_SIGNING_ALLOWED,
+                  let identity = values.CODE_SIGN_IDENTITY else { return false }
+            return (allowed as NSString).boolValue &&
+                developmentIdentity?.matches(identity.trimmingCharacters(in: .whitespaces), team: values.DEVELOPMENT_TEAM) == true
+        }
     }
 }

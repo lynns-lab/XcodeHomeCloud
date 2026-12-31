@@ -183,8 +183,12 @@ extension ReleaseKeyRequest {
 
 extension KeyGrant {
     var auditFields: [String: String] {
-        var fields = ["grant": id.uuidString, "operation": operation.rawValue, "workflow": workflow,
-                      "environment": environment, "branch": branch, "repositoryID": String(repository.id)]
+        var fields = ["grant": id.uuidString, "operation": operation.rawValue, "repositoryID": String(repository.id)]
+        if !operation.workflow.isEmpty {
+            fields["workflow"] = workflow
+            fields["environment"] = environment
+            fields["branch"] = branch
+        }
         fields["userID"] = user.map { String($0.id) }
         return fields
     }
@@ -219,6 +223,9 @@ extension ReleaseKey {
                       "users": Set(permissions.compactMap { $0.user.map { String($0.id) } }).sorted().joined(separator: ",")]
         fields["teamID"] = signing?.teamID
         switch kind {
+        case .development(let identity):
+            fields["type"] = "development"
+            fields["fingerprint"] = identity.certificate.id
         case .developerID(let identity):
             fields["type"] = "developerID"
             fields["fingerprint"] = identity.id

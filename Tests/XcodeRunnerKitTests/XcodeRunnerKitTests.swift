@@ -197,6 +197,73 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
+    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID }
+
+    @Test(arguments: SigningConfiguration.allCases)
+    func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
+        let root = URL.temporaryDirectory.appending(path: "Signing " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try script(#"""
+        case " $* " in
+            *" -showBuildSettings "*)
+                case " $* " in
+                    *" -destination platform=macOS -showBuildSettings "*|*" -destination name=My Mac -showBuildSettings "*) platform=macosx ;;
+                    *" -destination id=fixture -showBuildSettings "*) platform=iphonesimulator ;;
+                    *) exit 2 ;;
+                esac
+                case " $* " in *" -destination "*" -destination "*) exit 2 ;; esac
+                case " $* " in *" -retry-tests-on-failure "*|*" -test-iterations "*) exit 2 ;; esac
+                [ "$RESOLVED" != "unavailable" ] || exit 1
+                echo 'Loading build settings'
+                printf '[{"buildSettings":{"PLATFORM_NAME":"%s","PRIVATE_VALUE":"hidden",%s}}]' "$platform" "$RESOLVED"
+                exit 0 ;;
+        esac
+        case " $* " in *" -test-iterations 3 -retry-tests-on-failure "*) ;; *) exit 2 ;; esac
+        if [ -f signing ]; then echo signed; else echo unsigned; fi
+        """#, at: root)
+        var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
+                                        outputDirectory: root)
+        let enabled = configuration == .argument || configuration == .mixed || configuration == .byName
+        request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: nil, team: "TEAM")
+        request.environment["RESOLVED"] = enabled || configuration == .simulatorID
+            ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
+            : #""CODE_SIGNING_ALLOWED":"NO","CODE_SIGN_IDENTITY":"Apple Development""#
+        switch configuration {
+        case .project: break
+        case .byName: request.destination = .specifier("name=My Mac")
+        case .simulatorID: request.destination = .specifier("id=fixture")
+        case .unavailable: request.environment["RESOLVED"] = "unavailable"
+        case .noIdentity:
+            request.arguments = ["CODE_SIGN_IDENTITY="]
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES""#
+        case .otherTeam:
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"OTHER""#
+        case .argument:
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
+            request.arguments = ["-xcconfig", "Development.xcconfig"]
+        case .environment:
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
+            request.environment["XCODE_XCCONFIG_FILE"] = "Unsigned.xcconfig"
+        case .mixed:
+            request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
+            request.destination = .specifier("platform=iOS Simulator")
+            request.arguments = ["-destination", "platform=macOS", "-xcconfig", "Development.xcconfig"]
+        }
+        var runner = XcodeRunner(executableURL: executable)
+        request.arguments += ["-test-iterations", "3", "-retry-tests-on-failure"]
+        let marker = root.appending(path: "signing")
+        runner.prepareDevelopmentSigning = {
+            try Data().write(to: marker)
+            return { try FileManager.default.removeItem(at: marker) }
+        }
+        let result = try await runner.run(.test, request: request)
+        let log = try String(contentsOf: result.logURL, encoding: .utf8)
+        #expect(log.split(separator: "\n").last == (enabled ? "signed" : "unsigned"))
+        #expect(!log.contains("PRIVATE_VALUE"))
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
     @Test(arguments: [false, true])
     func explicitBuildServiceOverridesEnvironmentWhenConfigured(_ isConfigured: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: "Build service " + UUID().uuidString)

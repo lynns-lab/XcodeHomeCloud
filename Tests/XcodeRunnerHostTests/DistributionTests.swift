@@ -7,6 +7,7 @@ import Foundation
 import Network
 import SecretsManagerKit
 import Security
+import Subprocess
 import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
@@ -1751,6 +1752,173 @@ struct DistributionTests {
         _ = try await keys.access(target, upload: false, repository: repo, actor: 42)
     }
 
+    @Test func developmentSigningFollowsPrivateRepositoryGrantsWithoutSharingKeyMaterial() async throws {
+        let repository = GitHubRepository(id: 1, fullName: "org/app", isPrivate: true, visibility: "private")
+        let moved = GitHubRepository(id: 1, fullName: "other/app", isPrivate: true, visibility: "private")
+        let publicRepo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: false, visibility: "public")
+        let store = MemorySecretStore()
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: store, cloud: MemoryReleaseCloud())
+        let (key, material) = try await keys.addDevelopmentFixture()
+        let stored = try PropertyListEncoder().encode(material)
+        #expect(try await keys.developmentGrant(for: repository.id, named: repository.fullName) == nil)
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.answer(.grant(key.id, key.revision, KeyGrant(.development, repository: publicRepo), login: "")) { [publicRepo] }
+        }
+        let grant = KeyGrant(.development, repository: repository)
+        let report = try await keys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
+        let granted = try #require(report.keys.first)
+        #expect(grant.auditFields["workflow"] == nil && grant.auditFields["branch"] == nil && grant.auditFields["environment"] == nil)
+        let offered = try #require(try await keys.developmentGrant(for: repository.id, named: repository.fullName))
+        #expect(try await keys.developmentRepository(repository.id, grant: offered) == repository)
+        #expect(try await keys.developmentSigning(for: repository, grant: offered) == material)
+        #expect(try await keys.developmentSigning(for: moved, grant: offered) == nil)
+        #expect(try await keys.developmentSigning(for: publicRepo, grant: offered) == nil)
+        #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repository).secrets.isEmpty)
+        #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains(stored.base64EncodedString()))
+        let next = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"two","name":"Test","teamID":"TEAM"}"#.utf8))
+        var rotated = granted
+        rotated.kind = .development(DevelopmentIdentity(certificate: next, profiles: material.identity.profiles))
+        try await keys.saveLocal([.init(key: rotated, privateKey: nil)])
+        #expect(try await keys.developmentSigning(for: repository, grant: offered) == nil)
+        try await keys.saveLocal([.init(key: granted, privateKey: stored)])
+        _ = try await keys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
+        #expect(try await keys.developmentSigning(for: repository, grant: offered) == nil)
+    }
+
+    @Test func macDevelopmentProfilesMatchTheSigningCertificateAndSurviveOverlappingTests() async throws {
+        let certificate = Data([1, 2, 3])
+        let profile = DevelopmentSigning.Profile(uuid: UUID(), teams: ["TEAM"], expires: .distantFuture,
+            entitlements: .init(application: "TEAM.*"), certificates: [certificate], devices: ["runner"])
+        #expect(try profile.summary(for: certificate, team: "TEAM").bundle == "*")
+        #expect(profile.includes("RUNNER", at: .now))
+        #expect(!profile.includes("other", at: .now))
+        #expect(!profile.includes("runner", at: profile.expires))
+        #expect(throws: HostSettingsError.self) { try profile.summary(for: Data([4]), team: "TEAM") }
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
+        let folder = files.profiles
+        let data = Data("fixture".utf8)
+        try await files.withProfiles([data]) {
+            let original = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            try #require(original.count == 1)
+            await #expect(throws: CancellationError.self) {
+                try await files.withProfiles([data]) {
+                    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+                    throw CancellationError()
+                }
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == original)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
+    }
+
+    @Test func adminStartupSkipsActiveImportsAndRemovesAbandonedKeychains() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try DevelopmentIdentity.recoverRegistrations(temporaryDirectory: root)
+        let folder = DevelopmentIdentity.registrationFolder(in: root)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appending(component: UUID().uuidString + ".keychain-db")
+        var temporary: SecKeychain?
+        try #require(SecKeychainCreate(path.path, 4, "test", false, nil, &temporary) == errSecSuccess)
+        let keychain = try #require(temporary)
+        defer { if FileManager.default.fileExists(atPath: path.path) { SecKeychainDelete(keychain) } }
+        do {
+            let lock = open(folder.path, O_DIRECTORY | O_RDONLY)
+            try #require(lock >= 0)
+            defer { close(lock) }
+            try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
+            try DevelopmentIdentity.recoverRegistrations(temporaryDirectory: root)
+            #expect(FileManager.default.fileExists(atPath: path.path))
+        }
+        try DevelopmentIdentity.recoverRegistrations(temporaryDirectory: root)
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+    }
+
+    @Test func runnerRestartRemovesOnlyItsOwnDevelopmentSigningFiles() async throws {
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
+        try await files.recover()
+        try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: files.profiles, withIntermediateDirectories: true)
+        let profile = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+        let unmanaged = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+        try Data().write(to: files.directory.appending(component: profile))
+        try Data().write(to: files.profiles.appending(component: profile))
+        try Data().write(to: files.profiles.appending(component: unmanaged))
+        let path = files.directory.appending(component: UUID().uuidString + ".keychain-db")
+        var temporary: SecKeychain?
+        try #require(SecKeychainCreate(path.path, 4, "test", false, nil, &temporary) == errSecSuccess)
+        let keychain = try #require(temporary)
+        defer { if FileManager.default.fileExists(atPath: path.path) { SecKeychainDelete(keychain) } }
+        try ReleaseIdentity.includeInSearchList(keychain)
+        try await files.recover()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.profiles.path) == [unmanaged])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
+        let listing = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["list-keychains", "-d", "user"],
+                                               output: .string(limit: 65536))
+        #expect(!listing.standardOutput.contains(path.lastPathComponent))
+    }
+
+    @Test func disconnectedSigningCleanupRetriesOnlyTheInterruptedJobsFiles() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let files = DevelopmentSigning.Files(host.installation)
+        let data = Data("fixture".utf8)
+        do {
+            try await files.withProfiles([data]) {
+                let name = try #require(FileManager.default.contentsOfDirectory(atPath: files.profiles.path).first)
+                let blocked = files.profiles.appending(component: name)
+                try FileManager.default.removeItem(at: blocked)
+                try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)
+                throw CancellationError()
+            }
+            Issue.record("Profile cleanup should have failed.")
+        } catch let error as DevelopmentSigning.CleanupFailure {
+            host.recordSigningCleanup(error)
+        }
+        await host.retrySigningCleanup()
+        #expect(HostSettingsReport(host).storageError?.contains("Retrying") == true)
+        #expect(throws: HostAvailability.self) { try host.jobStorage(for: .macOS, command: .xcode(.init(.test))) }
+        let name = try #require(FileManager.default.contentsOfDirectory(atPath: files.profiles.path).first)
+        try FileManager.default.removeItem(at: files.profiles.appending(component: name))
+        try await files.withProfiles([data]) {
+            await host.retrySigningCleanup()
+            let stillActive = try FileManager.default.contentsOfDirectory(atPath: files.profiles.path)
+            #expect(stillActive.count == 1 && !stillActive.contains(name))
+        }
+        #expect(host.developmentSigningCleanupError == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
+    }
+
+    @Test func startupWaitsForSigningCleanupAndRetriesWhenTheFileIsAvailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let files = DevelopmentSigning.Files(host.installation)
+        let name = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
+        try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        let marker = files.directory.appending(component: name)
+        try Data().write(to: marker)
+        let blocked = files.profiles.appending(component: name)
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        async let recovery: Void = host.recoverDevelopmentSigningFiles()
+        try await waitUntil { host.hostState == .waitingForStorage }
+        #expect(host.storageError?.contains(name) == true)
+        #expect(host.operations.storage == nil && !host.github.storageIsReady)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        try FileManager.default.removeItem(at: blocked)
+        try await recovery
+        #expect(host.storageError == nil && host.hostState == .preparingStorage)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
     @Test func sharedSecretReportsAreWriteOnlyAndPrivateRunsRequireExplicitAccess() async throws {
         let repo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: true, visibility: "private")
         let publicRepo = GitHubRepository(id: 2, fullName: "org/tool", isPrivate: false, visibility: "public")
@@ -2052,7 +2220,20 @@ struct DistributionTests {
             try #require(CFGetTypeID(item as CFTypeRef) == SecIdentityGetTypeID())
             return item as! SecIdentity
         }
-        let original = try identity(Data(contentsOf: root.appending(path: "fixture.p12")), "fixture", target: keychain)
+        let input = try Data(contentsOf: root.appending(path: "fixture.p12"))
+        let original = try identity(input, "fixture", target: keychain)
+        let material = try await DevelopmentIdentity.registration(input, password: "fixture", profiles: [], temporaryDirectory: root)
+        let registration = DevelopmentIdentity.registrationFolder(in: root)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: registration.path).isEmpty)
+        guard case .development(let prepared?, _) = material, prepared.data != input, prepared.password != "fixture" else {
+            throw HostSettingsError("Registration reused the supplied archive or password.")
+        }
+        let rewrapped = try identity(prepared.data, prepared.password)
+        var originalLeaf: SecCertificate?
+        var rewrappedLeaf: SecCertificate?
+        try #require(SecIdentityCopyCertificate(original, &originalLeaf) == errSecSuccess)
+        try #require(SecIdentityCopyCertificate(rewrapped, &rewrappedLeaf) == errSecSuccess)
+        #expect(originalLeaf == rewrappedLeaf)
         let transfer = try ReleaseIdentity.export(original)
         let restored = try identity(transfer.data, transfer.password)
         var privateKey: SecKey?
@@ -2085,7 +2266,20 @@ struct DistributionTests {
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
         await #expect(throws: CancellationError.self) {
-            try await transfer.withSigningKeychain(in: work) { _ in throw CancellationError() }
+            try await transfer.withSigningKeychain(in: work, forXcode: true) { temporary in
+                var reference: SecKeychain?
+                try #require(SecKeychainOpen(temporary.path, &reference) == errSecSuccess)
+                var settings = SecKeychainSettings(version: UInt32(SEC_KEYCHAIN_SETTINGS_VERS1),
+                                                   lockOnSleep: true, useLockInterval: true, lockInterval: 0)
+                try #require(SecKeychainCopySettings(reference, &settings) == errSecSuccess)
+                // SecKeychainCopySettings leaves the caller's useLockInterval untouched.
+                #expect(!settings.lockOnSleep.boolValue)
+                #expect(settings.lockInterval == UInt32(Int32.max))
+                let listing = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["list-keychains", "-d", "user"],
+                                                       output: .string(limit: 65536))
+                #expect(listing.standardOutput.contains(temporary.lastPathComponent))
+                throw CancellationError()
+            }
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
     }
@@ -2615,5 +2809,18 @@ struct DistributionTests {
         update.apiKey = Data("invalid".utf8)
         let old = environment()
         await #expect(throws: (any Error).self) { _ = try await update.prepare(old, previous: old) }
+    }
+}
+
+extension ReleaseKeychain {
+    func addDevelopmentFixture() throws -> (ReleaseKey, DevelopmentSigning) {
+        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"one","name":"Test","teamID":"TEAM"}"#.utf8))
+        let identity = DevelopmentIdentity(certificate: certificate, profiles: [.init(id: UUID(), bundle: "*", expires: .distantFuture)])
+        let key = ReleaseKey(id: UUID(), revision: UUID(), name: "App Tests", kind: .development(identity), localOnly: true)
+        let material = DevelopmentSigning(identity: identity, archive: .init(data: Data([1, 2, 3]), password: "test-value"),
+                                          profiles: [Data("profile data".utf8)])
+        let stored = try PropertyListEncoder().encode(material)
+        try saveLocal([.init(key: key, privateKey: stored)])
+        return (key, material)
     }
 }

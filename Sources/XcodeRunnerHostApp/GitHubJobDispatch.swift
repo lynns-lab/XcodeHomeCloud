@@ -1,3 +1,4 @@
+import DistributionKit
 import Foundation
 import Observation
 import XcodeRunnerHostProtocol
@@ -45,6 +46,7 @@ struct GitHubRunnerJob: Codable, Sendable {
     var privateVM: Bool?
     var swiftBatchCount: Int?
     var swiftBuild: SwiftBuildRelease?
+    var developmentSigning: DevelopmentSigningIdentity?
 
     /// A dedicated VM host only has this reverse connection. A native Mac may also
     /// receive a job before the latest settings have reached it.
@@ -205,6 +207,7 @@ final class GitHubJobDispatch {
         let completed: Bool?
         let service: UUID?
         let privateVMOwner: Int?
+        let developmentGrant: DevelopmentSigningGrant?
     }
 
     @MainActor private final class Reservation {
@@ -215,6 +218,7 @@ final class GitHubJobDispatch {
         let service: UUID?
         var runner: Int?
         var privateVMOwner: Int?
+        var developmentGrant: DevelopmentSigningGrant?
         var history: PickupRetry
         var pickedUp: JobIdentity?
         var workflowRunID: Int64? { pickedUp?.workflowRunID ?? demand.event?.details?.workflowRunId }
@@ -241,6 +245,7 @@ final class GitHubJobDispatch {
             repository = saved.repository
             runner = saved.runner
             privateVMOwner = saved.privateVMOwner
+            developmentGrant = saved.developmentGrant
             pickedUp = saved.pickedUp
             history = saved.retry ?? PickupRetry(scaleSetID: nil)
             completed = saved.completed ?? false
@@ -254,6 +259,10 @@ final class GitHubJobDispatch {
         func pickupTimedOut(at now: Date) -> Bool {
             guard let deliveredAt, pickedUp == nil, !completed else { return false }
             return now.timeIntervalSince(deliveredAt) >= 5 * 60
+        }
+
+        func isLive(at time: Date) -> Bool {
+            delivered && !completed && removal == nil && withdrawal == nil && !pickupTimedOut(at: time)
         }
 
         func record(_ event: GitHubJobTimeline.Event, slot: Slot, outcome: GitHubJobTimeline.Outcome? = nil,
@@ -440,7 +449,8 @@ final class GitHubJobDispatch {
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
                                           pickedUp: run.pickedUp, retry: run.history, failedDelivery: run.demand.previousDispatch,
-                                          completed: run.completed, service: run.service, privateVMOwner: run.privateVMOwner) }
+                                          completed: run.completed, service: run.service, privateVMOwner: run.privateVMOwner,
+                                          developmentGrant: run.developmentGrant) }
         }
         // Until GitHub creates the runner, a reservation has no entry in running.
         var pending = retries
@@ -533,18 +543,23 @@ final class GitHubJobDispatch {
     func servesPrivateCache(_ scope: CompilerScope, on mac: UUID, job: CompilerJobID? = nil) -> Bool {
         active.contains { slot, run in
             guard slot.mac == mac, run.repository == scope.repository, run.privateVMOwner == scope.owner,
-                  run.delivered, !run.completed, run.removal == nil, run.withdrawal == nil,
-                  !run.pickupTimedOut(at: now()) else { return false }
+                  run.isLive(at: now()) else { return false }
             guard let job else { return true }
             return run.runner == job.runner && slot.name == job.name
         }
     }
 
-    func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int)? {
+    func assignment(repository: Int, runner: Int, mac: UUID,
+                    observedWorker: UUID? = nil) -> (id: UUID, slot: Int, developmentGrant: DevelopmentSigningGrant?)? {
         guard let (slot, job) = active.first(where: { slot, job in
-            slot.mac == mac && job.repository == repository && job.runner == runner && job.delivered && !job.completed
+            slot.mac == mac && job.repository == repository && job.runner == runner &&
+                job.delivered && !job.completed && job.removal == nil
         }) else { return nil }
-        return (job.id, slot.number)
+        // Release signing verifies the running job independently through GitHub.
+        // For development signing the paired service can confirm Runner.Worker
+        // even if GitHub never sent JobStarted with a runner ID.
+        let activeWorker = observedWorker == job.id || job.isLive(at: now())
+        return (job.id, slot.number, activeWorker ? job.developmentGrant : nil)
     }
 
     private func runningCount(for id: Int) -> Int {
@@ -651,6 +666,7 @@ final class GitHubJobDispatch {
             guard let run else { continue }
             if event.messageType == "JobStarted" {
                 run.pickedUp = JobIdentity(event)
+                run.withdrawal = nil
             } else {
                 run.completed = true
             }
@@ -828,6 +844,7 @@ final class GitHubJobDispatch {
             }
             let job: GitHubRunnerJob
             let admission: VMAdmission?
+            let signing: DevelopmentSigningGrant?
             do {
                 if native != nil { _ = try await intake.authorize() }
                 try Task.checkCancellation()
@@ -840,10 +857,13 @@ final class GitHubJobDispatch {
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
                 admission = native == nil ? try await intake.authorize() : nil
+                signing = workload == .macOS
+                    ? await host?.developmentGrant(for: intake.repository, named: intake.set.repository) : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                       runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: admission?.policy,
                                       privateVM: intake.privateVM ? true : nil,
-                                      swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild)
+                                      swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild,
+                                      developmentSigning: signing?.identity)
             } catch {
                 if !Task.isCancelled, !(error is CancellationError) { intake.failure = error }
                 throw error
@@ -859,6 +879,7 @@ final class GitHubJobDispatch {
             // Persist private cache access only after the worker acknowledges this job.
             try await deliver(job)
             run.deliveredAt = now()
+            run.developmentGrant = signing
             run.privateVMOwner = intake.privateVM ? admission?.ownerID : nil
             // The runner already owns the job. Report a failed write through the listener
             // without removing the registration saved before delivery.

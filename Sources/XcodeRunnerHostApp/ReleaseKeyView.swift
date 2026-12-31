@@ -5,11 +5,17 @@ import SecretsManagerKit
 import XcodeRunnerHostProtocol
 
 extension ReleaseKey {
+    var isDevelopment: Bool {
+        if case .development = kind { return true }
+        return false
+    }
+
     var typeName: String {
         switch kind {
         case .developerID: "Developer ID Application"
         case .notarization: "App Store Connect API Key"
         case .distribution: "Apple Distribution"
+        case .development: "Apple Development"
         case .shared: "Shared Secret"
         }
     }
@@ -17,14 +23,14 @@ extension ReleaseKey {
     var group: String {
         switch kind {
         case .notarization: "Apple Services"
-        case .distribution, .developerID: "Signing Identities"
+        case .distribution, .developerID, .development: "Signing Identities"
         case .shared: "Shared Secrets"
         }
     }
 
     var symbol: String {
         switch kind {
-        case .developerID: "signature"
+        case .developerID, .development: "signature"
         case .notarization: "key"
         case .distribution: "signature"
         case .shared: "lock"
@@ -195,6 +201,17 @@ struct ReleaseKeyView: View {
                     Text("Workflows receive the value under the name in Permissions. Replace the value in Edit Key.")
                 case .distribution(let fingerprint):
                     LabeledContent("Certificate SHA-1", value: fingerprint).textSelection(.enabled)
+                case .development(let identity):
+                    LabeledContent("Certificate", value: identity.certificate.name)
+                    LabeledContent("SHA-256", value: identity.certificate.id).textSelection(.enabled)
+                    if let date = identity.certificate.expiration {
+                        LabeledContent("Certificate expires", value: date.formatted(date: .long, time: .omitted))
+                    }
+                    ForEach(identity.profiles) { profile in
+                        LabeledContent(profile.bundle) {
+                            Text("Expires \(profile.expires.formatted(date: .long, time: .omitted))")
+                        }
+                    }
                 case .developerID(let identity):
                     LabeledContent("Certificate", value: identity.name)
                     LabeledContent("SHA-256", value: identity.id).textSelection(.enabled)
@@ -204,7 +221,7 @@ struct ReleaseKeyView: View {
                 }
                 if case .developerID = key.kind, key.localTest == true {
                     Label("GitHub OIDC Required for Releases", systemImage: "lock.fill")
-                } else if key.kind != .shared {
+                } else if key.kind != .shared && !key.isDevelopment {
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
                 }
                 if key.localOnly == true { Text("Stored only on this coordinator.").foregroundStyle(.secondary) }
@@ -225,6 +242,7 @@ struct ReleaseKeyView: View {
                     } message: {
                         switch key.kind {
                         case .shared: Text("Jobs will lose access to this secret.")
+                        case .development: Text("New tests will lose access to this development identity and its profiles.")
                         case .distribution, .developerID: Text("The signing identity stays installed on the coordinator.")
                         case .notarization: Text("This deletes the saved API key from the coordinator. Keep a backup of the .p8 file.")
                         }
@@ -270,7 +288,12 @@ private struct SigningAccess: View {
 }
 
 struct ReleaseKeyEditorDraft: Identifiable {
-    enum Source { case installed, thisMac, certificate, notarization, distribution, shared }
+    enum Source {
+        case installed, thisMac, certificate, notarization, distribution, shared, development, developmentHere
+
+        var isDevelopment: Bool { self == .development || self == .developmentHere }
+    }
+    var profiles: [Data] = []
     var secret = ""
     let id = UUID()
     let key: ReleaseKey?
@@ -290,6 +313,7 @@ struct ReleaseKeyEditorDraft: Identifiable {
         name = key?.name ?? ""
         switch key?.kind {
         case .distribution: source = .distribution
+        case .development: source = .development
         case .shared: source = .shared
         case .developerID(let existing): identity = existing.id
         case .notarization(let id, let issuerID):
@@ -316,6 +340,15 @@ struct ReleaseKeyEditorDraft: Identifiable {
         let material: ReleaseKeyRequest.Material?
         switch source {
         case .shared: material = secret.isEmpty && key != nil ? nil : .shared(secret)
+        case .development, .developmentHere:
+            if let local { material = local }
+            else if source == .developmentHere, key == nil {
+                throw HostSettingsError("Choose an Apple Development identity.")
+            } else if certificate == nil && profiles.isEmpty && key != nil {
+                material = nil
+            } else {
+                material = .development(archive: nil, profiles: profiles)
+            }
         case .distribution: material = certificate.map { .distribution($0, password: password) }
         case .installed:
             if case .developerID(let existing) = key?.kind, existing.id == identity { material = nil }
@@ -364,6 +397,9 @@ struct ReleaseKeyEditor: View {
                     Picker("Source", selection: $draft.source) {
                         if case .shared = draft.key?.kind {
                             Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
+                        } else if draft.key?.isDevelopment == true {
+                            Text("Apple Development on This Mac").tag(ReleaseKeyEditorDraft.Source.developmentHere)
+                            Text("Apple Development (.p12)").tag(ReleaseKeyEditorDraft.Source.development)
                         } else if case .distribution = draft.key?.kind {
                             Text("Apple Distribution (.p12)").tag(ReleaseKeyEditorDraft.Source.distribution)
                         } else if draft.source == .notarization && (draft.key != nil || stage != nil) {
@@ -375,6 +411,8 @@ struct ReleaseKeyEditor: View {
                             }
                             Text("Developer ID Application (.p12)").tag(ReleaseKeyEditorDraft.Source.certificate)
                             if draft.key == nil && stage == nil {
+                                Text("Apple Development on This Mac").tag(ReleaseKeyEditorDraft.Source.developmentHere)
+                                Text("Apple Development (.p12)").tag(ReleaseKeyEditorDraft.Source.development)
                                 Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
                                 Text("Apple Distribution (.p12)").tag(ReleaseKeyEditorDraft.Source.distribution)
                                 Text("App Store Connect (.p8)").tag(ReleaseKeyEditorDraft.Source.notarization)
@@ -384,10 +422,11 @@ struct ReleaseKeyEditor: View {
                 }
                 Section {
                     switch draft.source {
-                    case .installed, .thisMac:
+                    case .installed, .thisMac, .developmentHere:
                         if loading { ProgressView().controlSize(.small) }
                         else if identities.isEmpty && draft.currentIdentity == nil {
-                            Text("No Developer ID Application identities found on \(draft.source == .thisMac ? "this Mac" : model.coordinator.mac.object).")
+                            if draft.source == .developmentHere { Text("No Apple Development identities found on this Mac.") }
+                            else { Text("No Developer ID Application identities found on \(draft.source == .thisMac ? "this Mac" : model.coordinator.mac.object).") }
                         }
                         else {
                             Picker("Identity", selection: $draft.identity) {
@@ -408,12 +447,14 @@ struct ReleaseKeyEditor: View {
                         SecureField(draft.key == nil ? "Secret" : "Replacement value", text: $draft.secret)
                         Button("Import Text File…") { choose("pem") }
                         Text("Jobs receive this value. Register Apple keys under Apple Services or Signing Identities.")
-                    case .certificate, .distribution:
+                    case .certificate, .distribution, .development:
                         LabeledContent(draft.certificateName ?? "Certificate (.p12)") {
                             Button(draft.certificate == nil ? "Choose…" : "Replace…") { choose("p12") }
                         }
                         SecureField("Certificate password", text: $draft.password)
-                        Text("Save installs this identity on \(model.coordinator.mac.object). Native jobs under the same macOS account may use it independently of repository permissions.")
+                        if draft.source != .development {
+                            Text("Save installs this identity on \(model.coordinator.mac.object). Native jobs under the same macOS account may use it independently of repository permissions.")
+                        }
                     case .notarization:
                         LabeledContent(draft.apiKeyName ?? "Team API key (.p8)") {
                             Button(draft.apiKey == nil ? "Choose…" : "Replace…") { choose("p8") }
@@ -422,8 +463,16 @@ struct ReleaseKeyEditor: View {
                         TextField("Key ID", text: $draft.keyID)
                             .disabled(draft.key != nil && draft.apiKey == nil)
                     }
+                    if draft.source.isDevelopment {
+                        LabeledContent("Mac development profiles") {
+                            Button(draft.profiles.isEmpty ? (draft.key == nil ? "Choose…" : "Replace All…") : "\(draft.profiles.count) selected") {
+                                choose("provisionprofile")
+                            }
+                        }
+                        Text("Include the test host, its extensions and all runner Macs. The coordinator sends the identity and profiles to authorized native runners for testing.")
+                    }
                 } footer: {
-                    if draft.source == .shared || draft.source == .distribution || draft.key?.localOnly == true {
+                    if draft.source == .shared || draft.source == .distribution || draft.source.isDevelopment || draft.key?.localOnly == true {
                         Text("Stored only on this coordinator.")
                     } else if model.keychain.sync != nil {
                         Text("The coordinator saves release keys and permissions in iCloud Keychain.")
@@ -447,14 +496,21 @@ struct ReleaseKeyEditor: View {
         }
         .padding().frame(width: 490, height: 420)
         .disabled(model.keychain.saving || exporting).interactiveDismissDisabled(model.keychain.saving || exporting)
+        .onChange(of: draft.source) {
+            draft.certificate = nil
+            draft.certificateName = nil
+            draft.password = ""
+        }
         .task(id: draft.source) {
             issue = nil
             identities = []
             draft.identity = draft.currentIdentity ?? ""
-            guard draft.source == .installed || draft.source == .thisMac else { return }
+            guard draft.source == .installed || draft.source == .thisMac || draft.source == .developmentHere else { return }
             loading = true
             do {
-                let available = if draft.source == .thisMac {
+                let available = if draft.source == .developmentHere {
+                    try await DevelopmentIdentity.onThisMac()
+                } else if draft.source == .thisMac {
                     try await DeveloperIdentity.onThisMac()
                 } else {
                     try await model.coordinator.releaseKeys(.identities).identities
@@ -472,9 +528,15 @@ struct ReleaseKeyEditor: View {
     private func choose(_ ext: String) {
         let panel = NSOpenPanel()
         panel.message = "Choose a .\(ext) file."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.allowsMultipleSelection = ext == "provisionprofile"
+        guard panel.runModal() == .OK else { return }
         do {
-            guard ext == "pem" || url.pathExtension.lowercased() == ext else { throw HostSettingsError("Choose a .\(ext) file.") }
+            if ext == "provisionprofile" {
+                draft.profiles = try panel.urls.map { try Data(contentsOf: $0) }
+                issue = nil
+                return
+            }
+            guard let url = panel.url, ext == "pem" || url.pathExtension.lowercased() == ext else { throw HostSettingsError("Choose a .\(ext) file.") }
             let data = try Data(contentsOf: url)
             if ext == "pem" {
                 guard let secret = String(data: data, encoding: .utf8) else { throw HostSettingsError("Choose a UTF-8 text file.") }
@@ -496,7 +558,11 @@ struct ReleaseKeyEditor: View {
                 exporting = true
                 defer { exporting = false }
                 let local: ReleaseKeyRequest.Material?
-                if draft.source == .thisMac {
+                if draft.source == .developmentHere {
+                    local = try await DevelopmentIdentity.registration(draft.identity, profiles: draft.profiles)
+                } else if draft.source == .development, let certificate = draft.certificate {
+                    local = try await DevelopmentIdentity.registration(certificate, password: draft.password, profiles: draft.profiles)
+                } else if draft.source == .thisMac {
                     guard identities.contains(where: { $0.id == draft.identity }) else {
                         throw HostSettingsError("Select a signing identity on this Mac.")
                     }

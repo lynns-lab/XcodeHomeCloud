@@ -971,6 +971,15 @@ final class PairedMacs: MacList {
             return try await reply(.publicRunnerPlan(vmPlan(pinned: id, supportsPrivateVM: details.supportsPrivateVM), change: change))
         default: break
         }
+        if case .developmentSigning(let job) = request {
+            let value: HostLinkReply
+            do {
+                let signing = try await owner.developmentSigning(for: job, on: pairing.id)
+                guard mac(pairing.id)?.pairing == pairing else { throw HostLinkError.rejected }
+                value = .developmentSigning(signing)
+            } catch { value = .refused(error.localizedDescription) }
+            return try await reply(value)
+        }
         if case .signingJob(let repository, let runner, let publicVM, let first) = request {
             let signing = ReleaseSigning(repository: repository, runner: runner, publicVM: publicVM)
             try await signing.respond(to: first, on: owner, mac: pairing.id, paired: true, send: { try await reply(.signingFrame($0)) }) {
@@ -2318,7 +2327,7 @@ extension HostLinkRequest {
         case .applySettings, .deliverAudit, .audit(.retention): PairedMacs.changeTimeout
         case .audit(.list), .runs, .settings(.read), .syncJobOptions(_, nil), .installClientGrant, .github(.read):
             HostLink.requestTimeout
-        case .keyRequest, .cancelPreparation, .cancelKeyJob, .access, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions(_, .some), .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
+        case .keyRequest, .cancelPreparation, .cancelKeyJob, .access, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions(_, .some), .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .developmentSigning, .signingJob, .signingFrame:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The coordinator reads or changes one of its Macs before it answers, within its own time limits.

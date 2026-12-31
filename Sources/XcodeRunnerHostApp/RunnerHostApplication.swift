@@ -2,6 +2,7 @@ import AppKit
 import ArgumentParser
 import Darwin
 import CompilerCacheKit
+import DistributionKit
 import Foundation
 import Observation
 import ObservationBridge
@@ -223,6 +224,8 @@ public enum RunnerHostApplication {
                 Task { Darwin.exit(await command.value) }
                 withExtendedLifetime(signals) { dispatchMain() }
             }
+            do { try DevelopmentIdentity.recoverRegistrations() }
+            catch { FileHandle.standardError.write(Data("Development identity import cleanup: \(error.localizedDescription)\n".utf8)) }
             if !options.host {
                 guard let label = Bundle.main.bundleIdentifier, hasInstalledHost(label, in: installation) else {
                     let application = NSApplication.shared
@@ -532,6 +535,7 @@ extension NativeReport {
     private var reservation: HostExecutionPool.Reservation?
     var task: Task<Void, Never>?
     var finishing = false
+    private(set) var workerObserved = false
 
     init(service: UUID, workload: RunnerWorkload, number: Int, coordinator: HostPairing?, folders: [Int: NativeRunnerFolder]) {
         self.coordinator = coordinator
@@ -648,6 +652,7 @@ extension NativeReport {
                     }
                     return try worker()
                 }, observed: {
+                    self.workerObserved = true
                     audit?.workerObserved()
                     observed()
                 }) {
@@ -883,6 +888,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let prepareStorage = Task {
             defer { storageFinished.finish() }
             do {
+                try await settings.recoverDevelopmentSigningFiles()
                 await settings.github.preparePackageAccess()
                 try Task.checkCancellation()
                 let storage = try await waitForStorageForLaunch()
@@ -1002,6 +1008,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         monitoring = Task {
             while !Task.isCancelled {
                 do {
+                    await settings.retrySigningCleanup()
                     try await reconcile()
                     scanned = true
                     try await Task.sleep(for: .seconds(2))
@@ -1238,6 +1245,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func requireJobStorage() async throws {
+        if let problem = settings.developmentSigningCleanupError { throw HostSettingsError(problem) }
         guard let storage = settings.operations.storage else { throw HostSettingsError("Runner storage is unavailable.") }
         try await RemoteOperations.requireStorage(storage)
     }
@@ -1344,7 +1352,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard !stopping, !Task.isCancelled else { return }
         let coordinator = settings.management.coordinator
         let report = NativeReport(service: nativeService, folders: folders.values)
-        guard settings.runnerScanError == nil, settings.poolError == nil, scanned else {
+        guard settings.runnerScanError == nil, settings.poolError == nil, settings.developmentSigningCleanupError == nil, scanned else {
             withdrawOffers()
             return
         }
@@ -1453,10 +1461,15 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 let signing = try? NativeSigningSocket()
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
+                let development = folder.workload == .macOS && job.developmentSigning != nil ? try NativeSigningSocket() : nil
+                async let _: Void = development?.serveDevelopment({
+                    .actions(repository: job.repositoryID, runner: job.runnerID, dispatch: job.id, workerObserved: slot.workerObserved)
+                }, on: self.settings, coordinator: slot.coordinator, runner: self.settings.management.name) ?? ()
                 let launched: Result<Void, any Error>
                 do {
                     try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
-                                         slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
+                                         slot: descriptor, cache: service, signing: signing?.path, development: try job.developmentSigning?.connection(to: development?.path),
+                                         pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount, swiftBuild: job.swiftBuild,
                                          audit: audit, launched: { record(.runnerLaunched) })
                     launched = .success(())
@@ -1574,7 +1587,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
-                           slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
+                           slot: Int32, cache: CompilerService?, signing: String?, development: String?, pinnedDeveloperDirectory: String?,
                            measurements: GitHubBuildCache?, repository: Int, swiftBatchCount: Int?, swiftBuild: SwiftBuildRelease?, audit: RunnerAudit,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
@@ -1644,6 +1657,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             jobEnvironment["DEVELOPER_DIR"] = jobXcode ?? (try? installation.developerDirectory()?.path(percentEncoded: false))
         }
         jobEnvironment["XCODE_HOME_SIGNING_SOCKET"] = signing
+        jobEnvironment[DevelopmentSigningStatus.variable] = development
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }
         let helper = Subprocess.Configuration(

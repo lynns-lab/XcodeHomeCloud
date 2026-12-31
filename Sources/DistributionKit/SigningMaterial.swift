@@ -83,6 +83,13 @@ package struct SigningUpdate: Codable, Sendable {
         }
     }
 
+    static func decodeProfile<P: Decodable>(_ type: P.Type, data: Data) async throws -> P {
+        let result = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["cms", "-D"],
+            input: .array(Array(data)), output: .bytes(limit: 4_194_304), error: .discarded)
+        guard result.terminationStatus.isSuccess else { throw HostSettingsError("Could not decode the provisioning profile.") }
+        return try PropertyListDecoder().decode(type, from: Data(result.standardOutput))
+    }
+
     @concurrent func prepare(_ proposed: SigningEnvironment, previous: SigningEnvironment?) async throws -> (SigningEnvironment, [UUID: Data]) {
         var files: [UUID: Data] = [:]
         var entry = proposed
@@ -100,10 +107,7 @@ package struct SigningUpdate: Codable, Sendable {
         } else {
             entry.profiles = [:]
             for data in profiles {
-                let result = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["cms", "-D"],
-                    input: .array(Array(data)), output: .bytes(limit: 4_194_304), error: .discarded)
-                guard result.terminationStatus.isSuccess else { throw HostSettingsError("Could not decode the provisioning profile.") }
-                let profile = try PropertyListDecoder().decode(Profile.self, from: Data(result.standardOutput))
+                let profile = try await Self.decodeProfile(Profile.self, data: data)
                 let bundle = try profile.bundle(for: entry)
                 files[profile.uuid] = data
                 guard entry.profiles.updateValue(profile.uuid.uuidString, forKey: bundle) == nil else {

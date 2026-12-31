@@ -1,6 +1,7 @@
 import ArgumentParser
 import Darwin
 import Foundation
+import XcodeRunnerHostProtocol
 
 extension Host {
     struct AuthorizeKey: AsyncParsableCommand {
@@ -35,7 +36,52 @@ extension Host {
     }
 }
 
-private enum KeyClient {
+enum KeyClient {
+    // FileHandle.read(upToCount:) can wait for the whole buffer on a socket.
+    // The runner keeps the connection open while it waits for our next frame.
+    private static func receive<T: Decodable>(_ type: T.Type, from socket: FileHandle, timeout: Duration? = nil) async throws -> T {
+        let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
+        var reply = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while reply.last != 10 {
+            try Task.checkCancellation()
+            if let deadline, ContinuousClock.now >= deadline {
+                throw HostSettingsError("Timed out waiting for development signing on the runner.")
+            }
+            let count = recv(socket.fileDescriptor, &buffer, buffer.count, MSG_DONTWAIT)
+            if count == -1 && errno == EINTR { continue }
+            if count == -1 && errno == EAGAIN {
+                try await Task.sleep(for: .milliseconds(50))
+                continue
+            }
+            guard count > 0, reply.count < 32 * 1024 * 1024 else {
+                throw HostSettingsError("Lost connection to Coordinator Keychain.")
+            }
+            reply.append(contentsOf: buffer.prefix(count))
+        }
+        return try JSONDecoder().decode(type, from: reply)
+    }
+
+    static func prepareDevelopmentSigning(at path: String, timeout: Duration = .seconds(300)) async throws -> @Sendable () async throws -> Void {
+        let socket = try connectToRunner(path)
+        let fd = socket.fileDescriptor
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        @Sendable func status() async throws -> DevelopmentSigningStatus {
+            let status = try await receive(DevelopmentSigningStatus.self, from: socket, timeout: timeout)
+            if case .failure(let message) = status { throw HostSettingsError(message) }
+            return status
+        }
+        guard case .ready = try await status() else { throw HostSettingsError("The development identity is unavailable.") }
+        return {
+            defer { try? socket.close() }
+            if Task.isCancelled { return }
+            try socket.write(contentsOf: Data("true\n".utf8))
+            guard case .finished = try await status() else { throw HostSettingsError("Development signing cleanup was not confirmed.") }
+        }
+    }
+
     struct Frame: Codable {
         var authorization: UUID?
         var secret: String?
@@ -64,14 +110,7 @@ private enum KeyClient {
             var data = try JSONEncoder().encode(frame)
             data.append(10)
             try socket.write(contentsOf: data)
-            var reply = Data()
-            while reply.last != 10 {
-                guard let bytes = try socket.read(upToCount: 65536), !bytes.isEmpty, reply.count < 32 * 1024 * 1024 else {
-                    throw ValidationError("Lost connection to Coordinator Keychain.")
-                }
-                reply.append(bytes)
-            }
-            let result = try JSONDecoder().decode(Frame.self, from: reply)
+            let result = try await receive(Frame.self, from: socket)
             if result.error != nil { throw ValidationError("Coordinator Keychain declined or stopped the operation. Check Runs.") }
             if result.done == true { return result }
             guard let audience = result.challenge else { frame = Frame(); continue }
@@ -90,19 +129,19 @@ private enum KeyClient {
     static func connectToRunner(_ path: String?) throws -> FileHandle {
         func open<Address>(_ address: inout Address, domain: Int32) throws -> FileHandle {
             let fd = Darwin.socket(domain, SOCK_STREAM, 0)
-            guard fd >= 0 else { throw ValidationError("No XcodeHomeCloud runner available.") }
+            guard fd >= 0 else { throw HostSettingsError("No XcodeHomeCloud runner available.") }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             let status = withUnsafePointer(to: &address) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<Address>.size)) }
             }
-            guard status == 0 else { throw ValidationError("Cannot connect to Coordinator Keychain.") }
+            guard status == 0 else { throw HostSettingsError("Cannot connect to Coordinator Keychain.") }
             return handle
         }
         if let path {
             var address = sockaddr_un()
             address.sun_family = sa_family_t(AF_UNIX)
             address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-            guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw ValidationError("Invalid signing socket.") }
+            guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw HostSettingsError("Invalid signing socket.") }
             withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
             return try open(&address, domain: AF_UNIX)
         }

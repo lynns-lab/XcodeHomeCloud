@@ -72,6 +72,7 @@ public struct XcodeBuildRequest: Sendable {
     public var compilationCache: CompilationCache?
     public var environment: [String: String] = [:]
     package var secretEnvironment: [String: String] = [:]
+    package var developmentIdentity: DevelopmentSigningIdentity?
     public var buildSettings: [String: String] = [:]
     /// Additional xcodebuild arguments, including test filters and plugin options.
     public var arguments: [String] = []
