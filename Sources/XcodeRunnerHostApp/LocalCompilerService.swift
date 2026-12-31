@@ -110,8 +110,8 @@ final class LocalCompilerConnection {
         }
     }
 
-    func initialBatchCount() async -> Int? {
-        await ready(refresh: false)?.batchCount
+    func prepare() async {
+        _ = await ready(refresh: false)
     }
 
     func status() async throws -> Data {
@@ -225,19 +225,19 @@ final class LocalCompilerServices: NSObject {
                     guard let self else { throw CancellationError() }
                     return try await self.open(name)
                 })
-                let initialBatch = await connection.initialBatchCount()
+                connection.batchChanged = { [locations] count in
+                    do { try locations.saveBatch(count, for: record) }
+                    catch { NSLog("Could not save local compiler batch count: %@", error.localizedDescription) }
+                }
+                await connection.prepare()
                 guard !Task.isCancelled else { return }
                 let service = try await CompilerService.start(root: locations.directory(record), status: {
                     try await connection.status()
                 }) { await connection.handle($0) }
                 guard !Task.isCancelled else { return }
                 let socket = service.socket.path
-                connection.batchChanged = { [weak self] count in
-                    guard let self, services[record.root]?.service.socket.path == socket else { return }
-                    do { try publish(socket, for: record.root, batch: count) }
-                    catch { NSLog("Could not update local compiler settings: %@", error.localizedDescription) }
-                }
-                try publish(socket, for: record.root, batch: initialBatch)
+                let text = LocalCompilationCache.Locations.serviceSetting + socket + "\n"
+                try text.write(to: locations.connection(record.root), atomically: true, encoding: .utf8)
                 services[record.root] = (name, service)
             } catch {
                 if Task.isCancelled { return }
@@ -250,15 +250,6 @@ final class LocalCompilerServices: NSObject {
         for root in services.keys where !keep.contains(root) {
             removeConnection(root)
             services[root] = nil
-        }
-    }
-
-    private func publish(_ socket: String, for root: URL, batch: Int?) throws {
-        let file = locations.connection(root)
-        var text = LocalCompilationCache.Locations.serviceSetting + socket + "\n"
-        if let batch { text += GitHubBuildCache.swiftBatchSetting(batch) + "\n" }
-        if (try? String(contentsOf: file, encoding: .utf8)) != text {
-            try text.write(to: file, atomically: true, encoding: .utf8)
         }
     }
 

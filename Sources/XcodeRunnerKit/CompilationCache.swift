@@ -148,7 +148,7 @@ public struct CompilationCache: Sendable {
 
     /// The IDE chooses its DerivedData directory at build time. Match the
     /// repository and package roots used by hosted command-line builds.
-    package func localConfiguration(repository: URL, connection: URL) -> String {
+    package func localConfiguration(repository: URL, connection: URL, batch: URL) -> String {
         let mappings = repository.compilerVisiblePaths.map { $0 + "=/^xcodeRunnerRepository" } + [
             "$(DERIVED_DATA_DIR)/SourcePackages=/^xcodeRunnerPackages",
             "$(DERIVED_DATA_DIR)=/^xcodeRunnerDerivedData",
@@ -167,8 +167,10 @@ public struct CompilationCache: Sendable {
         for compiler in ["SWIFT", "CLANG"] {
             values[compiler + "_OTHER_PREFIX_MAPPINGS"] = "$(inherited) $(XCODE_RUNNER_PREFIXES_$(XCODE_RUNNER_MAPPING_MODE:default=IDE))"
         }
+        values["OTHER_SWIFT_FLAGS"] = "$(XCODE_RUNNER_BATCH_$(XCODE_RUNNER_MAPPING_MODE:default=IDE)) $(inherited)"
         var lines = values.map { "\($0.key) = \($0.value)" }.sorted()
         lines.append("#include? \"\(connection.path(percentEncoded: false))\"")
+        lines.append("#include? \"\(batch.path(percentEncoded: false))\"")
         return lines.joined(separator: "\n") + "\n"
     }
 

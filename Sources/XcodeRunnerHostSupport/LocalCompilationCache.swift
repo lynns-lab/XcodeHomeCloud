@@ -12,7 +12,12 @@ package struct LocalCompilationCache: Codable, Sendable {
         package let text: String
         package let configuration: String?
 
-        package init(_ text: String, configuration: String? = nil) {
+        package let isBaseReference: Bool
+        package let fileID: String?
+
+        package init(_ text: String, configuration: String? = nil, baseReference: Bool = false, fileID: String? = nil) {
+            self.isBaseReference = baseReference
+            self.fileID = fileID
             self.text = text
             self.configuration = configuration
         }
@@ -81,7 +86,10 @@ package struct LocalCompilationCache: Codable, Sendable {
         }
 
         package func directory(_ record: LocalCompilationCache) -> URL {
-            if let customCache { return customCache }
+            customCache ?? defaultDirectory(record)
+        }
+
+        package func defaultDirectory(_ record: LocalCompilationCache) -> URL {
             let name = LocalCompilationCache.identifier(record.repository?.lowercased() ?? record.root.path)
             return installation.homeDirectory.appending(path: "Library/Caches/lynnpd.xcodehomerunner/CompilationCache/" + name)
         }
@@ -97,17 +105,39 @@ package struct LocalCompilationCache: Codable, Sendable {
 
         package static let serviceSetting = "XCODE_RUNNER_REMOTE_IDE = "
 
-        package func activeSettings(_ root: URL) throws -> (socket: String, batch: String?)? {
+        package func batchConfiguration(_ record: LocalCompilationCache) -> URL {
+            metrics(record).deletingPathExtension().appendingPathExtension("batch.xcconfig")
+        }
+
+        private static let batchPrefix = "XCODE_RUNNER_BATCH_IDE = -driver-batch-count "
+
+        package func saveBatch(_ count: Int?, for record: LocalCompilationCache) throws {
+            let url = batchConfiguration(record)
+            guard try batch(record) != count else { return }
+            if let count {
+                try (Self.batchPrefix + String(count) + "\n").write(to: url, atomically: true, encoding: .utf8)
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+
+        package func batch(_ record: LocalCompilationCache) throws -> Int? {
+            do {
+                let text = try String(contentsOf: batchConfiguration(record), encoding: .utf8)
+                guard text.hasPrefix(Self.batchPrefix),
+                      let count = Int(text.dropFirst(Self.batchPrefix.count).trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    throw HostSettingsError("Invalid local compiler batch setting.")
+                }
+                return count
+            } catch CocoaError.fileReadNoSuchFile { return nil }
+        }
+
+        package func socket(_ root: URL) throws -> String? {
             do {
                 let contents = try String(contentsOf: connection(root), encoding: .utf8)
                 guard contents.hasPrefix(Self.serviceSetting) else { throw HostSettingsError("Invalid compiler connection settings.") }
-                let lines = contents.dropFirst(Self.serviceSetting.count).split(whereSeparator: \.isNewline)
-                guard let socket = lines.first else { throw HostSettingsError("Missing compiler socket.") }
-                return (String(socket), lines.dropFirst().first.map(String.init))
+                return String(contents.dropFirst(Self.serviceSetting.count).prefix(while: { !$0.isNewline }))
             } catch CocoaError.fileReadNoSuchFile { return nil }
-        }
-        package func socket(_ root: URL) throws -> String? {
-            try activeSettings(root)?.socket
         }
     }
 

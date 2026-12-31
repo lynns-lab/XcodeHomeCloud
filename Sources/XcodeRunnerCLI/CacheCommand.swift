@@ -35,7 +35,7 @@ struct Cache: AsyncParsableCommand {
         mutating func run() async throws {
             let checkout = try await Checkout.containing(.currentDirectory())
             var project = try CacheProject(checkout)
-            try project.disable()
+            try await project.disable()
             print("Disabled compilation caching for \(checkout.root.path).")
         }
     }
@@ -96,9 +96,8 @@ struct Cache: AsyncParsableCommand {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var cache = CompilationCache(directory: directory)
         cache.usesLocalPlugin = true
-        let active = try locations.activeSettings(record.root)
-        cache.serviceSocket = active?.socket
-        cache.localBatchSetting = active?.batch
+        cache.serviceSocket = try locations.socket(record.root)
+        cache.localBatchSetting = try locations.batch(record).map(GitHubBuildCache.swiftBatchSetting)
         return cache
     }
 

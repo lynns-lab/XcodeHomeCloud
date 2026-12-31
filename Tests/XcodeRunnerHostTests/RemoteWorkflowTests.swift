@@ -67,7 +67,7 @@ extension HostPairingTests {
         #expect(changed == "SETTING = value\n#include? \"../HomeCloud.local.xcconfig\"\n")
         try (changed.replacingOccurrences(of: "value", with: "changed") + "SECOND = later\n").write(to: settings, atomically: true, encoding: .utf8)
         var disable = try CacheProject(checkout, locations: locations)
-        try disable.disable()
+        try await disable.disable()
         #expect(try String(contentsOf: settings, encoding: .utf8) == "SETTING = changed\nSECOND = later\n")
         #expect(try String(contentsOf: modern, encoding: .utf8) == original)
         #expect(try String(contentsOf: legacy, encoding: .utf8) == pbx)
@@ -99,10 +99,37 @@ extension HostPairingTests {
         _ = try await project.enable()
         #expect(try String(contentsOf: file, encoding: .utf8).components(separatedBy: "HomeCloud.xcconfig").count == 3)
         var disable = try CacheProject(checkout, locations: locations)
-        try disable.disable()
+        try await disable.disable()
         #expect(try String(contentsOf: file, encoding: .utf8) == text)
         #expect(try String(contentsOf: ignore, encoding: .utf8) == paths)
         #expect(try String(contentsOf: config, encoding: .utf8) == lines)
+    }
+
+    @Test func aDuplicatedConfigurationKeepsItsSharedBaseFile() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try await makeCheckout(at: root)
+        let checkout = try await Checkout.containing(directory)
+        let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
+        let file = directory.appending(path: "App.xcodeproj/project.xcproj")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try #"{"configurations":[{"name":"Debug"}],"files":[]}"#.write(to: file, atomically: true, encoding: .utf8)
+        let ignore = directory.appending(component: ".gitignore")
+        let rules = "!/HomeCloud.xcconfig\n*.xcconfig\n/HomeCloud.local.xcconfig\n!/HomeCloud.local.xcconfig\n"
+        try rules.write(to: ignore, atomically: true, encoding: .utf8)
+        var project = try CacheProject(checkout, locations: locations)
+        let record = try await project.enable()
+        let files = try await checkout.files()
+        #expect(files.contains("HomeCloud.xcconfig"))
+        #expect(!files.contains(LocalCompilationCache.filename))
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let duplicate = source.replacingOccurrences(of: #""name":"Debug"}"#, with: #""name":"Debug"},{"file":"HomeCloud.xcconfig","name":"Copy"}"#)
+        try duplicate.write(to: file, atomically: true, encoding: .utf8)
+        var disable = try CacheProject(checkout, locations: locations)
+        try await disable.disable()
+        #expect(try await checkout.files().contains("HomeCloud.xcconfig"))
+        #expect(!FileManager.default.fileExists(atPath: record.configuration.path))
+        #expect(try String(contentsOf: file, encoding: .utf8).components(separatedBy: "HomeCloud.xcconfig").count == 3)
     }
 
     @Test func disableOnlyRemovesTheReferenceAddedToRelease() async throws {
@@ -124,14 +151,14 @@ extension HostPairingTests {
         var project = try CacheProject(checkout, locations: locations)
         let record = try await project.enable()
         var disable = try CacheProject(checkout, locations: locations)
-        try disable.disable()
+        try await disable.disable()
         #expect(try String(contentsOf: projectFile, encoding: .utf8) == text)
         #expect(try String(contentsOf: shared, encoding: .utf8) == base)
         var second = try CacheProject(checkout, locations: locations)
         _ = try await second.enable()
         try text.write(to: projectFile, atomically: true, encoding: .utf8)
         var restored = try CacheProject(checkout, locations: locations)
-        try restored.disable()
+        try await restored.disable()
         #expect(!FileManager.default.fileExists(atPath: record.configuration.path))
         #expect(try locations.load(checkout.root) == nil)
     }
@@ -159,6 +186,7 @@ extension HostPairingTests {
         let locations = LocalCompilationCache.Locations(installation: HostInstallation(homeDirectory: root))
         var project = try CacheProject(checkout, locations: locations)
         let record = try await project.enable()
+        try locations.saveBatch(7, for: record)
         let services = LocalCompilerServices(locations: locations)
         let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         services.start(client)
@@ -171,7 +199,9 @@ extension HostPairingTests {
         #expect(status.coordinator == nil && status.error != nil)
         services.stop()
         #expect(try locations.socket(checkout.root) == nil)
-        #expect(try Cache.compilationCache(for: record, locations: locations).usesLocalPlugin)
+        let offline = try Cache.compilationCache(for: record, locations: locations)
+        #expect(offline.usesLocalPlugin)
+        #expect(offline.localBatchSetting == GitHubBuildCache.swiftBatchSetting(7))
         services.start(client)
         try await waitUntil { try locations.socket(checkout.root) != nil }
         try await git("remote", "set-url", "origin", "https://github.com/owner/Other.git", in: directory)
@@ -179,7 +209,7 @@ extension HostPairingTests {
         try await git("remote", "set-url", "origin", "https://github.com/owner/Project.git", in: directory)
         try await waitUntil { try locations.socket(checkout.root) != nil }
         var disable = try CacheProject(checkout, locations: locations)
-        try disable.disable()
+        try await disable.disable()
         await services.synchronize()
         #expect(try locations.socket(checkout.root) == nil)
     }

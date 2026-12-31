@@ -374,7 +374,7 @@ struct BuildOptions: ParsableArguments {
             }
         }
         if var cache {
-            if case .package = source, let batch = cache.localBatchSetting {
+            if let batch = cache.localBatchSetting {
                 request.arguments.insert(batch, at: 0)
             }
             if usesPublicCache || (host != nil && publicCache == nil && compilationCache == nil) {
