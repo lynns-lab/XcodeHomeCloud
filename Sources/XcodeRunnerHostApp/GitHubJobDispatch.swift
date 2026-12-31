@@ -1,3 +1,4 @@
+import DistributionKit
 import Foundation
 import Observation
 import XcodeRunnerHostProtocol
@@ -206,6 +207,7 @@ final class GitHubJobDispatch {
         let completed: Bool?
         let service: UUID?
         let privateVMOwner: Int?
+        let developmentGrant: DevelopmentSigningGrant?
     }
 
     @MainActor private final class Reservation {
@@ -216,6 +218,7 @@ final class GitHubJobDispatch {
         let service: UUID?
         var runner: Int?
         var privateVMOwner: Int?
+        var developmentGrant: DevelopmentSigningGrant?
         var history: PickupRetry
         var pickedUp: JobIdentity?
         var workflowRunID: Int64? { pickedUp?.workflowRunID ?? demand.event?.details?.workflowRunId }
@@ -242,6 +245,7 @@ final class GitHubJobDispatch {
             repository = saved.repository
             runner = saved.runner
             privateVMOwner = saved.privateVMOwner
+            developmentGrant = saved.developmentGrant
             pickedUp = saved.pickedUp
             history = saved.retry ?? PickupRetry(scaleSetID: nil)
             completed = saved.completed ?? false
@@ -445,7 +449,8 @@ final class GitHubJobDispatch {
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
                                           pickedUp: run.pickedUp, retry: run.history, failedDelivery: run.demand.previousDispatch,
-                                          completed: run.completed, service: run.service, privateVMOwner: run.privateVMOwner) }
+                                          completed: run.completed, service: run.service, privateVMOwner: run.privateVMOwner,
+                                          developmentGrant: run.developmentGrant) }
         }
         // Until GitHub creates the runner, a reservation has no entry in running.
         var pending = retries
@@ -544,11 +549,11 @@ final class GitHubJobDispatch {
         }
     }
 
-    func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int)? {
+    func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int, developmentGrant: DevelopmentSigningGrant?)? {
         guard let (slot, job) = active.first(where: { slot, job in
             slot.mac == mac && job.repository == repository && job.runner == runner && job.isLive(at: now())
         }) else { return nil }
-        return (job.id, slot.number)
+        return (job.id, slot.number, job.developmentGrant)
     }
 
     private func runningCount(for id: Int) -> Int {
@@ -833,6 +838,7 @@ final class GitHubJobDispatch {
             }
             let job: GitHubRunnerJob
             let admission: VMAdmission?
+            let signing: DevelopmentSigningGrant?
             do {
                 if native != nil { _ = try await intake.authorize() }
                 try Task.checkCancellation()
@@ -845,13 +851,13 @@ final class GitHubJobDispatch {
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
                 admission = native == nil ? try await intake.authorize() : nil
-                let signing = workload == .macOS
-                    ? await host?.releaseKeys.developmentIdentity(for: intake.repository, named: intake.set.repository) : nil
+                signing = workload == .macOS
+                    ? await host?.developmentGrant(for: intake.repository, named: intake.set.repository) : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                       runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: admission?.policy,
                                       privateVM: intake.privateVM ? true : nil,
                                       swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild,
-                                      developmentSigning: signing)
+                                      developmentSigning: signing?.identity)
             } catch {
                 if !Task.isCancelled, !(error is CancellationError) { intake.failure = error }
                 throw error
@@ -867,6 +873,7 @@ final class GitHubJobDispatch {
             // Persist private cache access only after the worker acknowledges this job.
             try await deliver(job)
             run.deliveredAt = now()
+            run.developmentGrant = signing
             run.privateVMOwner = intake.privateVM ? admission?.ownerID : nil
             // The runner already owns the job. Report a failed write through the listener
             // without removing the registration saved before delivery.

@@ -28,31 +28,21 @@ struct HostTransferTests {
         #expect(try signing() == "socket")
         #expect(try signing(.buildForTesting) == "socket")
         #expect(try signing(.build) == nil)
-        var defaults = HostJobOptions()
-        defaults.buildSettings = [.init(name: "CODE_SIGNING_ALLOWED", value: "NO")]
-        try defaults.apply(to: &request)
-        #expect(!request.requiresDevelopmentSigning)
-        request.arguments.append("CODE_SIGNING_ALLOWED=YES")
-        #expect(request.requiresDevelopmentSigning)
-        for disabled in ["NO", "false", "0"] {
-            request.buildSettings["CODE_SIGNING_ALLOWED"] = disabled
-            #expect(!request.requiresDevelopmentSigning)
+        func requiresSigning(_ selection: String, allowed: String = "YES", team: String = "TEAM") throws -> Bool? {
+            let settings = ["PLATFORM_NAME": "macosx", "CODE_SIGNING_ALLOWED": allowed,
+                            "CODE_SIGN_IDENTITY": selection, "DEVELOPMENT_TEAM": team]
+            return request.requiresDevelopmentSigning(in: try JSONEncoder().encode([["buildSettings": settings]]))
         }
-        request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
-        request.arguments += ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY = -"]
-        #expect(!request.requiresDevelopmentSigning)
-        for other in ["Developer ID Application: Owner", "Apple Distribution", "", "Apple Development: Other", String(repeating: "B", count: 40)] {
-            request.buildSettings["CODE_SIGN_IDENTITY"] = other
-            #expect(!request.requiresDevelopmentSigning)
+        for disabled in ["NO", "false", "0"] {
+            #expect(try requiresSigning("Apple Development", allowed: disabled) == false)
+        }
+        for other in ["-", "Developer ID Application: Owner", "Apple Distribution", "", "Apple Development: Other", String(repeating: "B", count: 40)] {
+            #expect(try requiresSigning(other) == false)
         }
         for allowed in ["Apple Development", name, selector.lowercased()] {
-            request.buildSettings["CODE_SIGN_IDENTITY"] = allowed
-            #expect(request.requiresDevelopmentSigning)
+            #expect(try requiresSigning(allowed) == true)
         }
-        request.buildSettings["DEVELOPMENT_TEAM"] = "OTHER"
-        #expect(!request.requiresDevelopmentSigning)
-        request.buildSettings["DEVELOPMENT_TEAM"] = "TEAM"
-        #expect(request.requiresDevelopmentSigning)
+        #expect(try requiresSigning("Apple Development", team: "OTHER") == false)
         request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
         #expect(try signing() == nil)
         request.arguments += ["-destination", "platform=macOS"]

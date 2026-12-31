@@ -242,39 +242,43 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
     }
 }
 
+/// Pins the permission and certificate offered at dispatch. A profile renewal
+/// under the same certificate can take effect without restarting the job.
+package struct DevelopmentSigningGrant: Codable, Equatable, Sendable {
+    let permission: UUID
+    let certificate: String
+    package let identity: DevelopmentSigningIdentity
+}
+
 extension ReleaseKeychain {
-    private func developmentGrant(for id: Int) throws -> (entry: Entry, repository: GitHubRepository)? {
+    private func developmentKey(for id: Int) throws -> (entry: Entry, repository: GitHubRepository, grant: DevelopmentSigningGrant)? {
         for entry in try localKeys() {
-            guard case .development = entry.key.kind,
+            guard case .development(let identity) = entry.key.kind,
                   let grant = entry.key.permissions.first(where: { $0.operation == .development && $0.repository.id == id }),
                   grant.repository.allowsNativeRunner else { continue }
-            return (entry, grant.repository)
+            let certificate = identity.certificate
+            let selection = DevelopmentSigningIdentity(name: certificate.name, selector: certificate.selector, team: certificate.teamID)
+            return (entry, grant.repository, .init(permission: grant.id, certificate: certificate.id, identity: selection))
         }
         return nil
     }
 
-    package func developmentRepository(_ id: Int) throws -> GitHubRepository? {
-        try developmentGrant(for: id)?.repository
+    package func developmentGrant(for id: Int, named name: String) throws -> DevelopmentSigningGrant? {
+        guard let key = try developmentKey(for: id),
+              key.repository.fullName.caseInsensitiveCompare(name) == .orderedSame else { return nil }
+        return key.grant
     }
 
-    package func developmentIdentity(for id: Int, named name: String) -> DevelopmentSigningIdentity? {
-        do {
-            guard let grant = try developmentGrant(for: id),
-                  grant.repository.fullName.caseInsensitiveCompare(name) == .orderedSame,
-                  case .development(let identity) = grant.entry.key.kind else { return nil }
-            let certificate = identity.certificate
-            return DevelopmentSigningIdentity(name: certificate.name, selector: certificate.selector, team: certificate.teamID)
-        } catch {
-            // A Keychain read failure belongs to the signing request, if any.
-            // Leave the socket available for that check without blocking dispatch.
-            return DevelopmentSigningIdentity(name: nil, selector: nil, team: nil)
-        }
+    package func developmentRepository(_ id: Int, grant: DevelopmentSigningGrant) throws -> GitHubRepository? {
+        guard let key = try developmentKey(for: id), key.grant == grant else { return nil }
+        return key.repository
     }
 
-    package func developmentSigning(for repository: GitHubRepository) throws -> DevelopmentSigning? {
-        guard let grant = try developmentGrant(for: repository.id), grant.repository == repository else { return nil }
+    package func developmentSigning(for repository: GitHubRepository, grant: DevelopmentSigningGrant) throws -> DevelopmentSigning? {
+        guard let key = try developmentKey(for: repository.id),
+              key.grant == grant, key.repository == repository else { return nil }
         // Only issue a key while the admin can still revoke access.
         _ = try registry()
-        return try DevelopmentSigning.stored(in: grant.entry)
+        return try DevelopmentSigning.stored(in: key.entry)
     }
 }

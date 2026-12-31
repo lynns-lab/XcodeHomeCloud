@@ -437,7 +437,8 @@ extension HostPairingTests {
                                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
         })
         defer { await host.management.shutDown(); await closeAuditLogs(host) }
-        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let localKeys = MemorySecretStore()
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: localKeys)
         let (key, material) = try await host.releaseKeys.addDevelopmentFixture()
         let grant = KeyGrant(.development, repository: repository)
         let report = try await host.releaseKeys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
@@ -463,6 +464,10 @@ extension HostPairingTests {
         _ = try await host.releaseKeys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
         operation.command = .xcode(.init(.test))
         #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        let saved = try #require(localKeys.read())
+        try localKeys.write(Data("unreadable".utf8))
+        #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        try localKeys.write(saved)
         let service = try NativeSigningSocket()
         async let _: Void = service.serveDevelopment(.paired(id), on: host, coordinator: nil, runner: "Mac")
         func requestSigning(_ path: String) async throws {

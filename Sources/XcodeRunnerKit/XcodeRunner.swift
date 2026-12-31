@@ -236,14 +236,22 @@ public struct XcodeRunner: Sendable {
                 )
             }
             // Among command-line assignments, xcodebuild uses the last one.
+            func assignments(_ settings: [String: String]) -> [String] {
+                settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+            }
             let projectArguments = [action.rawValue] + commandSource.arguments + [
                 "-scheme", request.scheme,
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
             ]
-            let buildArguments = packageArguments + XcodeBuildRequest.assignments(cacheSettings) + request.buildArguments
+            let buildArguments = packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
             var arguments = projectArguments + ["-resultBundlePath", bundleURL.path(percentEncoded: false)] + buildArguments
-            let swiftCacheOverride = XcodeBuildRequest.setting(CompilationCache.enableSwiftSetting, in: arguments)
+            let swiftCacheOverride = arguments.reversed().lazy.compactMap { argument -> String? in
+                let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard assignment.count == 2,
+                      assignment[0].trimmingCharacters(in: .whitespaces) == CompilationCache.enableSwiftSetting else { return nil }
+                return assignment[1].trimmingCharacters(in: .whitespaces)
+            }.first
             let configurationVariable = "XCODE_XCCONFIG_FILE"
             let configurationOverride = environment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
             let hasConfigurationOverride = arguments.contains("-xcconfig") || (configurationOverride?.isEmpty == false)
@@ -296,9 +304,14 @@ public struct XcodeRunner: Sendable {
                         platformOptions: options, input: .none, output: .bytes(limit: .max), error: .discarded
                     )
                     try Task.checkCancellation()
-                    // If the project cannot load, preserve explicit overrides and the build's normal diagnostics.
-                    let resolved = result.terminationStatus.isSuccess ? request.requiresDevelopmentSigning(in: Data(result.standardOutput)) : nil
-                    if resolved ?? request.requiresDevelopmentSigning {
+                    // A failed settings query cannot authorize a key. Let the build
+                    // run so that it can report its original diagnostics.
+                    guard result.terminationStatus.isSuccess,
+                          let needsIdentity = request.requiresDevelopmentSigning(in: Data(result.standardOutput)) else {
+                        try writeOutput(Data("XcodeRunner: Could not resolve signing settings. Continuing without the development identity.\n".utf8))
+                        continue
+                    }
+                    if needsIdentity {
                         finishSigning = try await prepareDevelopmentSigning()
                         break
                     }
@@ -348,7 +361,7 @@ public struct XcodeRunner: Sendable {
                 guard case .exited(let code) = status, code != 0, action != .testWithoutBuilding else { break }
                 let diagnostics = execution.closureResult
                 if observeCacheWarmup == nil && canReplayCachedDiagnostics && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
-                    let uncachedSettings = XcodeBuildRequest.assignments(CompilationCache.disabledSettings)
+                    let uncachedSettings = assignments(CompilationCache.disabledSettings)
                     if hasConfigurationOverride {
                         // Both -xcconfig and XCODE_XCCONFIG_FILE take precedence over command-line settings.
                         let override = directory.appending(path: "CompilationCacheRetry.xcconfig")
@@ -650,7 +663,7 @@ package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
     private let selectors: Set<Data>
     private let team: Data?
 
-    package init(name: String?, selector: String?, team: String?) {
+    package init(name: String, selector: String?, team: String?) {
         selectors = Set([name, selector].compactMap { $0 }.map(Self.digest))
         self.team = team.map(Self.digest)
     }
@@ -669,10 +682,6 @@ package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
 }
 
 extension XcodeBuildRequest {
-    static func assignments(_ settings: [String: String]) -> [String] {
-        settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-    }
-
     func requiresDevelopmentSigning(in data: Data) -> Bool? {
         struct Target: Decodable {
             struct Settings: Decodable {
@@ -693,29 +702,8 @@ extension XcodeBuildRequest {
             guard values.PLATFORM_NAME == "macosx",
                   let allowed = values.CODE_SIGNING_ALLOWED,
                   let identity = values.CODE_SIGN_IDENTITY else { return false }
-            return requiresDevelopmentSigning(allowed: allowed, identity: identity, team: values.DEVELOPMENT_TEAM)
+            return (allowed as NSString).boolValue &&
+                developmentIdentity?.matches(identity.trimmingCharacters(in: .whitespaces), team: values.DEVELOPMENT_TEAM) == true
         }
-    }
-
-    var requiresDevelopmentSigning: Bool {
-        let settings = buildArguments
-        return requiresDevelopmentSigning(allowed: Self.setting("CODE_SIGNING_ALLOWED", in: settings) ?? "YES",
-                                          identity: Self.setting("CODE_SIGN_IDENTITY", in: settings) ?? "Apple Development",
-                                          team: Self.setting("DEVELOPMENT_TEAM", in: settings))
-    }
-
-    private func requiresDevelopmentSigning(allowed: String, identity: String, team: String?) -> Bool {
-        (allowed as NSString).boolValue &&
-            developmentIdentity?.matches(identity.trimmingCharacters(in: .whitespaces), team: team) == true
-    }
-
-    var buildArguments: [String] { arguments + Self.assignments(buildSettings) }
-
-    static func setting(_ name: String, in arguments: [String]) -> String? {
-        arguments.reversed().lazy.compactMap { argument -> String? in
-            let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard assignment.count == 2, assignment[0].trimmingCharacters(in: .whitespaces) == name else { return nil }
-            return assignment[1].trimmingCharacters(in: .whitespaces)
-        }.first
     }
 }

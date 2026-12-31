@@ -1760,8 +1760,7 @@ struct DistributionTests {
         let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: store, cloud: MemoryReleaseCloud())
         let (key, material) = try await keys.addDevelopmentFixture()
         let stored = try PropertyListEncoder().encode(material)
-        #expect(try await keys.developmentRepository(repository.id) == nil)
-        #expect(try await keys.developmentSigning(for: repository) == nil)
+        #expect(try await keys.developmentGrant(for: repository.id, named: repository.fullName) == nil)
         await #expect(throws: HostSettingsError.self) {
             try await keys.answer(.grant(key.id, key.revision, KeyGrant(.development, repository: publicRepo), login: "")) { [publicRepo] }
         }
@@ -1769,14 +1768,21 @@ struct DistributionTests {
         let report = try await keys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
         let granted = try #require(report.keys.first)
         #expect(grant.auditFields["workflow"] == nil && grant.auditFields["branch"] == nil && grant.auditFields["environment"] == nil)
-        #expect(try await keys.developmentRepository(repository.id) == repository)
-        #expect(try await keys.developmentSigning(for: repository) == material)
-        #expect(try await keys.developmentSigning(for: moved) == nil)
-        #expect(try await keys.developmentSigning(for: publicRepo) == nil)
+        let offered = try #require(try await keys.developmentGrant(for: repository.id, named: repository.fullName))
+        #expect(try await keys.developmentRepository(repository.id, grant: offered) == repository)
+        #expect(try await keys.developmentSigning(for: repository, grant: offered) == material)
+        #expect(try await keys.developmentSigning(for: moved, grant: offered) == nil)
+        #expect(try await keys.developmentSigning(for: publicRepo, grant: offered) == nil)
         #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repository).secrets.isEmpty)
         #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains(stored.base64EncodedString()))
+        let next = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"two","name":"Test","teamID":"TEAM"}"#.utf8))
+        var rotated = granted
+        rotated.kind = .development(DevelopmentIdentity(certificate: next, profiles: material.identity.profiles))
+        try await keys.saveLocal([.init(key: rotated, privateKey: nil)])
+        #expect(try await keys.developmentSigning(for: repository, grant: offered) == nil)
+        try await keys.saveLocal([.init(key: granted, privateKey: stored)])
         _ = try await keys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
-        #expect(try await keys.developmentSigning(for: repository) == nil)
+        #expect(try await keys.developmentSigning(for: repository, grant: offered) == nil)
     }
 
     @Test func macDevelopmentProfilesMatchTheSigningCertificateAndSurviveOverlappingTests() async throws {

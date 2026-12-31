@@ -197,7 +197,7 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
-    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam }
+    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam, unavailable }
 
     @Test(arguments: SigningConfiguration.allCases)
     func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
@@ -213,6 +213,7 @@ struct XcodeRunnerKitTests {
                 esac
                 case " $* " in *" -destination "*" -destination "*) exit 2 ;; esac
                 case " $* " in *" -retry-tests-on-failure "*|*" -test-iterations "*) exit 2 ;; esac
+                [ "$RESOLVED" != "unavailable" ] || exit 1
                 echo 'Loading build settings'
                 printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","PRIVATE_VALUE":"hidden",%s}}]' "$RESOLVED"
                 exit 0 ;;
@@ -229,6 +230,7 @@ struct XcodeRunnerKitTests {
             : #""CODE_SIGNING_ALLOWED":"NO","CODE_SIGN_IDENTITY":"Apple Development""#
         switch configuration {
         case .project: break
+        case .unavailable: request.environment["RESOLVED"] = "unavailable"
         case .noIdentity:
             request.arguments = ["CODE_SIGN_IDENTITY="]
             request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES""#
@@ -253,7 +255,9 @@ struct XcodeRunnerKitTests {
             return { try FileManager.default.removeItem(at: marker) }
         }
         let result = try await runner.run(.test, request: request)
-        #expect(try String(contentsOf: result.logURL, encoding: .utf8) == (enabled ? "signed\n" : "unsigned\n"))
+        let log = try String(contentsOf: result.logURL, encoding: .utf8)
+        #expect(log.split(separator: "\n").last == (enabled ? "signed" : "unsigned"))
+        #expect(!log.contains("PRIVATE_VALUE"))
         #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
