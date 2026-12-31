@@ -162,8 +162,21 @@ extension HostPairingTests {
         try await waitUntil { panes.visibleRunnerCards == [.managedMac(id)] }
         let back = ClientSplitViewController.backCommand()
         let forward = ClientSplitViewController.forwardCommand()
+        let stack = try #require(content.splitViewItems.last?.viewController.children.first)
         model.pane = .settings(.managedMac(id))
         try await waitUntil { content.title == "Mini" && content.validateMenuItem(back) }
+        let mini = try #require(stack.children.first { $0 is MacViewController })
+        content.goBack(nil)
+        try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
+        model.runnerQuery = ""
+        model.pane = .settings(.mac)
+        try await waitUntil { content.title == "Coordinator" && content.validateMenuItem(back) }
+        #expect(!content.validateMenuItem(forward))
+        content.goBack(nil)
+        try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
+        model.pane = .settings(.managedMac(id))
+        try await waitUntil { content.title == "Mini" && content.validateMenuItem(back) }
+        #expect(stack.children.contains { $0 === mini })
         content.goBack(nil)
         try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
         model.showRunners(host.managedMacsRelay.report(for: coordinator.id, on: host), on: coordinator.id)

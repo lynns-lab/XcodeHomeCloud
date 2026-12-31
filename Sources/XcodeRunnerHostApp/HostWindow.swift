@@ -230,13 +230,15 @@ extension CoordinatorSource {
         case .local(let settings):
             let own = RunnerMacStatus(name: settings.management.name, slots: settings.runnerSlots, publicVM: settings.publicVM)
             let managed = settings.managedMacs
-            return [own] + managed.listedMacs.map { managed.runnerStatus(of: $0).withNativeCapacity(from: samples ?? []) }
+            return [own] + managed.listedMacs.map {
+                managed.runnerStatus(of: $0).withNativeCapacity(from: samples ?? [], managedBy: managed)
+            }
         case .remote(let hosts, let host):
             let managed = hosts.macsManaged(by: host.id)
             if failed { return managed.runnerMacs }
             guard let samples else { return nil }
             guard session == managed.session else { return managed.runnerMacs }
-            return managed.runnerMacs?.map { $0.withNativeCapacity(from: samples) }
+            return managed.runnerMacs?.map { $0.withNativeCapacity(from: samples, managedBy: managed) }
         }
     }
 

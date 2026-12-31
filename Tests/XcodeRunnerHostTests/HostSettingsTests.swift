@@ -1998,6 +1998,13 @@ struct HostSettingsTests {
             workloads: [.init(id: workload.id, limit: 3, active: 0, waiting: 0, sharedVMJobs: 1)]))
         let maintenance = RunnerCardData(mac: reserved, activity: RunnerActivity(sample: reserved, report: nil))
         #expect(maintenance.running == 0 && maintenance.status == "Idle")
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
+        let peer = ListedMac(id: UUID(), name: "Mini")
+        let probe = RunnerMacStatus(id: peer.id, name: peer.name, slots: reserved.slots, publicVM: vm)
+        let early = macs.runnerStatus(of: peer).withNativeCapacity(from: [probe], managedBy: macs)
+        let checking = RunnerActivity(sample: early, report: nil, connection: .checking)
+        let pending = RunnerCardData(mac: early, activity: checking, hasSlotSample: true)
+        #expect(pending.running == 1 && pending.status == "1 running")
     }
 
     @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {

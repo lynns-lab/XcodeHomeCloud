@@ -516,6 +516,13 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
 
     func selectedPage(in controller: NSViewController) -> NSViewController { controller }
 
+    func cachedDetail(for pane: ClientPane, make: () -> NSViewController) -> NSViewController {
+        if let cached = controllers[pane] { return cached.detail }
+        let controller = make()
+        controllers[pane] = (controller, nil)
+        return controller
+    }
+
     private func update() {
         let pane = model.selectedPane
         for id in controllers.keys where !model.containsPane(id) { controllers[id] = nil }

@@ -213,9 +213,14 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     var isDedicatedVM: Bool { publicVM != nil && publicVM?.details?.hosted != true }
 
     /// An older poll cannot replace a new session or a newer update from the same runner.
-    func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
+    @MainActor
+    func withNativeCapacity(from poll: [RunnerMacStatus], managedBy macs: (any MacList)? = nil) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
         var latest = publicVM
+        // Until the first settings read, the slot probe is the only source of hosted VM activity.
+        if latest == nil, let id, let macs, macs.settings(of: id)?.report == nil {
+            latest = sample.publicVM
+        }
         if id != nil && sample.slots.status == .unknown && sample.publicVM == nil {
             latest?.state = .offline
         }
@@ -376,7 +381,7 @@ final class ManagedMacsRelay {
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
                 let slots = [own] + (await peers)
                 var inventory = report(for: client, on: host)
-                inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots) }
+                inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots, managedBy: macs) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refreshReport(refreshing) }

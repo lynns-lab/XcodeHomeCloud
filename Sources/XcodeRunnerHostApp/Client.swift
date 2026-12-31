@@ -1080,7 +1080,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             stack.goForward(animated: animate)
             return next
         }
-        let detail = MacViewController(model: mac, page: page)
+        let detail = cachedDetail(for: page) { MacViewController(model: mac, page: page) }
         if stack.canGoBack {
             stack.setViewControllers([root, detail], animated: false)
         } else {
