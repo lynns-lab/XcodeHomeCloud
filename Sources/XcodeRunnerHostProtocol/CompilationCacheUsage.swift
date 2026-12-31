@@ -131,13 +131,16 @@ package final class GitHubBuildCache: Sendable {
         if let config, !config.isEmpty, config != environment["XCODE_RUNNER_JOB_MEASUREMENTS"].map({ $0 + "/Defaults.xcconfig" }) {
             return false
         }
+        return !request.arguments.contains("-xcconfig") && !overridesCacheLocation(request)
+    }
+
+    package static func overridesCacheLocation(_ request: XcodeBuildRequest) -> Bool {
         func overridesCache(_ name: String) -> Bool {
             let key = name.prefix { $0 != "[" }.trimmingCharacters(in: .whitespaces)
             return key == "COMPILATION_CACHE_CAS_PATH" || pluginSettings.contains(key)
         }
-        if request.buildSettings.keys.contains(where: overridesCache) { return false }
-        return !request.arguments.contains { argument in
-            if argument == "-xcconfig" { return true }
+        if request.buildSettings.keys.contains(where: overridesCache) { return true }
+        return request.arguments.contains { argument in
             guard let separator = argument.firstIndex(of: "=") else { return false }
             return overridesCache(String(argument[..<separator]))
         }

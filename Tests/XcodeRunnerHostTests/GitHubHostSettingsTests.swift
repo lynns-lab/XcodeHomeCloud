@@ -513,6 +513,40 @@ struct GitHubHostSettingsTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    @Test func aDeveloperCanReadPublishedCompilerResultsWithoutContributing() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private","owner":{"id":42}}]}"#
+        let (github, _) = try await actionsHost(at: root, listing: listing, replies: [])
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        let storage = try host.installation.initializeStorage(at: root.appending(component: "Storage"))
+        host.storageDidBecomeAvailable(storage)
+        let scope = CompilerScope(repository: 1, owner: 42, isPublic: false)
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
+        var object = CompilerObject()
+        object.blob.data = Data("output".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        try await store.commit([key: bytes], expecting: [key], in: scope)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let shown = try await HostPairingTests().pair(client, with: host.management)
+        try await waitForObservation { host.management.ports[shown.id] != nil }
+        let endpoint = try local(host.management.ports[shown.id])
+        let reader = try await LocalCompilerConnection.connect("owner/project1", to: shown, at: endpoint)
+        #expect(try await reader.read(key) == bytes)
+        await #expect(throws: HostSettingsError.self) {
+            try await LocalCompilerConnection.connect("owner/other", to: shown, at: endpoint)
+        }
+        let job = CompilerJobID(run: 8, runner: 11, name: "vm")
+        for request in [CompilerRequest.open(repository: 1, isPublic: false, job: job), .offer(scope, []), .upload(key, .init(bytes))] {
+            let reply = try await HostLink.send(.compilerCache(request), to: endpoint, key: shown.pairing.symmetricKey,
+                                                identity: shown.id.uuidString)
+            guard case .refused = reply else { Issue.record("The client could submit a compiler result."); return }
+        }
+        await host.management.shutDown()
+    }
+
     @Test(arguments: [(false, "success"), (true, "success"), (true, "failure")])
     func aSmallCompilerUpdateReachesTheCoordinatorAfterOneJob(pending: Bool, conclusion: String) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -637,6 +671,7 @@ struct GitHubHostSettingsTests {
         }
         let job = CompilerJobID(run: 8, runner: assigned.runnerID, name: slot.name)
         #expect(peers.allowsCompilerCache(probe, from: mac.pairing))
+        #expect(!peers.allowsCompilerCache(.openClient("owner/Project1"), from: mac.pairing))
         #expect(!peers.allowsCompilerCache(.read(.init(repository: 2, owner: 42, isPublic: false), key), from: mac.pairing))
         #expect(!peers.allowsCompilerCache(.read(.init(repository: 1, owner: 43, isPublic: false), key), from: mac.pairing))
         let restored = GitHubJobDispatch()

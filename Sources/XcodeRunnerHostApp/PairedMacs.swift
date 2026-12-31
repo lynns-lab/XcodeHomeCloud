@@ -863,6 +863,7 @@ final class PairedMacs: MacList {
     func allowsCompilerCache(_ request: CompilerRequest, from pairing: HostPairing) -> Bool {
         guard let mac = mac(pairing.id), mac.pairing == pairing else { return false }
         switch request {
+        case .openClient: return activeGrant(for: mac) != nil
         case .open(let repository, let isPublic, let job):
             if isPublic == true || activeGrant(for: mac) != nil { return true }
             guard isPublic == false, let github = managingHost?.github,

@@ -431,7 +431,16 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
+                    case .compilerCache(let operation):
+                        guard role == .client, let settings = await self.settings else { throw HostLinkError.rejected }
+                        do {
+                            try await settings.sharedCompilerCache.serveClient(operation, authorized: {
+                                self.accepts(pairing, as: role)
+                            }, reply: reply, next: next)
+                        } catch {
+                            try await reply(.refused("Compiler cache unavailable. Check the coordinator’s repository selection."))
+                        }
+                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .signingJob, .signingFrame:
                         try await reply(.refused("Use the coordinator’s package service."))
                     case .deliverAudit(let batch):
                         guard role == .client, let settings = await self.settings else { throw HostLinkError.rejected }
