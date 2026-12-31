@@ -14,8 +14,10 @@ package struct LocalCompilationCache: Codable, Sendable {
 
         package let isBaseReference: Bool
         package let fileID: String?
+        package let basePath: String?
 
-        package init(_ text: String, configuration: String? = nil, baseReference: Bool = false, fileID: String? = nil) {
+        package init(_ text: String, configuration: String? = nil, baseReference: Bool = false, fileID: String? = nil, basePath: String? = nil) {
+            self.basePath = basePath
             self.isBaseReference = baseReference
             self.fileID = fileID
             self.text = text

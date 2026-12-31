@@ -101,6 +101,33 @@ struct Cache: AsyncParsableCommand {
         return cache
     }
 
+    // An -xcconfig can itself import the generated settings. Xcode applies
+    // that file last, so select the same values through its CLI macros too.
+    static func configureOverrides(in request: inout XcodeBuildRequest, cache: CompilationCache?, mapsSources: Bool?) {
+        func setting(_ key: String) -> String? {
+            if let value = request.buildSettings[key] { return value }
+            for argument in request.arguments.reversed() {
+                guard let separator = argument.firstIndex(of: "="),
+                      argument[..<separator].trimmingCharacters(in: .whitespaces) == key else { continue }
+                return argument[argument.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+            }
+            return nil
+        }
+
+        var options: [String] = []
+        if cache != nil || mapsSources == false { options.append("XCODE_RUNNER_MAPPING_MODE=CLI") }
+        if let directory = setting("COMPILATION_CACHE_CAS_PATH") ?? cache?.directory.path(percentEncoded: false) {
+            let plugin = setting("COMPILATION_CACHE_ENABLE_PLUGIN") ?? (cache?.usesLocalPlugin == true ? "YES" : "NO")
+            let socket = setting("COMPILATION_CACHE_REMOTE_SERVICE_PATH") ?? cache?.serviceSocket ?? ""
+            options += ["XCODE_RUNNER_CACHE_MODE=CLI", "XCODE_RUNNER_CAS_CLI=" + directory,
+                        "XCODE_RUNNER_PLUGIN_CLI=" + plugin, "XCODE_RUNNER_REMOTE_CLI=" + socket]
+            if cache?.usesLocalPlugin != true {
+                options += ["COMPILATION_CACHE_ENABLE_PLUGIN=" + plugin, "COMPILATION_CACHE_REMOTE_SERVICE_PATH=" + socket]
+            }
+        }
+        request.arguments.insert(contentsOf: options, at: 0)
+    }
+
     static func save(_ usage: CompilationCacheUsage, for record: LocalCompilationCache) throws {
         try JSONEncoder().encode(usage).write(to: locations.metrics(record), options: .atomic)
     }

@@ -364,14 +364,8 @@ struct BuildOptions: ParsableArguments {
         }
         // Command-line mappings know the actual DerivedData and cloned package
         // directories. Don't also inherit the IDE's default mappings.
-        if enabled != nil, cache != nil || mapSourceDirectory == false {
-            request.arguments.insert("XCODE_RUNNER_MAPPING_MODE=CLI", at: 0)
-            if compilationCache != nil, let cache {
-                request.arguments.insert(contentsOf: ["XCODE_RUNNER_CACHE_MODE=CUSTOM",
-                                                      "XCODE_RUNNER_CAS_CUSTOM=" + cache.directory.path(percentEncoded: false),
-                                                      "COMPILATION_CACHE_ENABLE_PLUGIN=NO",
-                                                      "COMPILATION_CACHE_REMOTE_SERVICE_PATH="], at: 0)
-            }
+        if enabled != nil {
+            Cache.configureOverrides(in: &request, cache: cache, mapsSources: mapSourceDirectory)
         }
         if var cache {
             if let batch = cache.localBatchSetting {

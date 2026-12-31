@@ -159,7 +159,6 @@ public struct CompilationCache: Sendable {
         values["COMPILATION_CACHE_CAS_PATH"] = "$(XCODE_RUNNER_CAS_\(mode))"
         values["COMPILATION_CACHE_REMOTE_SERVICE_PATH"] = "$(XCODE_RUNNER_REMOTE_\(mode))"
         values["XCODE_RUNNER_PLUGIN_IDE"] = "YES"
-        values["XCODE_RUNNER_PLUGIN_CUSTOM"] = "NO"
         values["COMPILATION_CACHE_ENABLE_PLUGIN"] = "$(XCODE_RUNNER_PLUGIN_\(mode))"
         // An explicit -xcconfig can include this file and outrank command-line
         // assignments. Select the mappings through a separate CLI-only setting.
