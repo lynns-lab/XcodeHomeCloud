@@ -410,7 +410,8 @@ extension HostPairingTests {
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories",
-                  body: #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":true,"visibility":"private"}]}"#)
+                  body: #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":true,"visibility":"private"}]}"#),
+            .init(path: "/repositories/101", body: #"{"id":101,"full_name":"Owner/Project","private":true,"visibility":"private"}"#)
         ])
         let client = await transport.client
         let credentials = MemorySecretStore()
@@ -423,27 +424,40 @@ extension HostPairingTests {
                                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
         })
         defer { await host.management.shutDown(); await closeAuditLogs(host) }
-        host.github.startRestoring()
         host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let (key, material) = try await host.releaseKeys.addDevelopmentFixture()
+        let grant = KeyGrant(.development, repository: repository)
+        let report = try await host.releaseKeys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
+        let granted = try #require(report.keys.first)
+        let submission = UUID()
+        host.github.startRestoring()
         var operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
-                                        command: .xcode(.init(.test)), githubRepository: repository.fullName)
-        let id = try #require(host.registerDevelopmentTests(operation, from: shown.id, on: nil))
+                                        command: .xcode(.init(.test)), submission: .init(id: submission, requestedAt: .now),
+                                        githubRepository: repository.fullName)
+        let id = try #require(await host.registerDevelopmentTests(operation, from: shown.id, on: nil))
         #expect(host.developmentTests[id]?.repository.id == repository.id)
-        await host.github.restore()
-        #expect(host.github.selectedPrivateRepository(repository.id) == repository)
+        #expect(try await host.developmentSigning(for: .paired(id), on: nil) == material)
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "signing", submissionID: submission.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(page.events.contains { $0.event == "signing.development" && $0.outcome == "authorized" })
         operation.command = .xcode(.init(.test, arguments: ["--package=Modules"]))
-        #expect(host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
         await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .paired(id), on: UUID()) }
         await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .actions(repository: 101, runner: 1), on: nil) }
 
+        _ = try await host.releaseKeys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
+        operation.command = .xcode(.init(.test))
+        #expect(await host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
         let service = try NativeSigningSocket()
         async let _: Void = service.serveDevelopment(.paired(id), on: host, coordinator: nil, runner: "Mac")
-        let result = try await KeyClient.withDevelopmentSigning(at: service.path) { @Sendable in "ordinary test" }
-        #expect(result == "ordinary test")
-        host.developmentTests[id] = nil
-        await #expect(throws: (any Error).self) {
-            try await KeyClient.withDevelopmentSigning(at: service.path) { @Sendable in Issue.record("Ran after the assignment ended.") }
+        @concurrent func requestSigning(_ path: String) async throws {
+            let finish = try KeyClient.prepareDevelopmentSigning(at: path)
+            try finish()
         }
+        try await requestSigning(service.path)
+        host.developmentTests[id] = nil
+        await #expect(throws: (any Error).self) { try await requestSigning(service.path) }
     }
 
     @Test func repositoryEnvironmentStaysOnTheCoordinatorUntilAnOptedInRun() async throws {

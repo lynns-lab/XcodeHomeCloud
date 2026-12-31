@@ -25,16 +25,16 @@ struct HostTransferTests {
         var defaults = HostJobOptions()
         defaults.buildSettings = [.init(name: "CODE_SIGNING_ALLOWED", value: "NO")]
         try defaults.apply(to: &request)
-        #expect(signing() == nil)
+        #expect(!request.requiresDevelopmentSigning)
         request.arguments.append("CODE_SIGNING_ALLOWED=YES")
-        #expect(signing() == "socket")
+        #expect(request.requiresDevelopmentSigning)
         request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
-        #expect(signing() == nil)
+        #expect(!request.requiresDevelopmentSigning)
         request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
         request.arguments += ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY = -"]
-        #expect(signing() == nil)
+        #expect(!request.requiresDevelopmentSigning)
         request.buildSettings["CODE_SIGN_IDENTITY"] = "Apple Development"
-        #expect(signing() == "socket")
+        #expect(request.requiresDevelopmentSigning)
         request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
         #expect(signing() == nil)
         request.arguments += ["-destination", "platform=macOS"]

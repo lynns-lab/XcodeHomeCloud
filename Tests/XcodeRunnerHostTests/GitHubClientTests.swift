@@ -668,6 +668,38 @@ struct GitHubClientTests {
         return try await dispatch.offer(slot, pinned: nil, deliver: deliver)
     }
 
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func nativeJobsOfferDevelopmentSigningOnlyForGrantedRepositories(granted: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairingTests().managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let dispatch = try #require(host.github.native[.macOS])
+        let (intake, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        defer { await intake.trace.timeline.flush() }
+        if granted {
+            let repository = GitHubRepository(id: 1, fullName: "owner/Project1", isPrivate: true, visibility: "private")
+            let (key, _) = try await host.releaseKeys.addDevelopmentFixture()
+            let grant = KeyGrant(.development, repository: repository)
+            _ = try await host.releaseKeys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
+        }
+        dispatch.open(intake)
+        let slot = GitHubJobDispatch.Slot(mac: host.management.hostID, number: 1)
+        let job = try await offer(slot, to: dispatch) { _ in }
+        #expect(job.developmentSigning == granted)
+        let request = DevelopmentSigningJob.actions(repository: job.repositoryID, runner: job.runnerID)
+        if granted {
+            await #expect(throws: HostSettingsError.self) { try await host.developmentSigning(for: request, on: nil) }
+            guard case .audit(let page) = await host.answerAudit(.list(.init(dispatchID: job.id.uuidString))) else {
+                throw HostLinkError.unexpectedReply
+            }
+            #expect(page.events.contains { $0.event == "signing.development" && $0.outcome == "refused" })
+        } else {
+            #expect(try await host.developmentSigning(for: request, on: nil) == nil)
+        }
+    }
+
     @MainActor @Test(.timeLimit(.minutes(1)))
     func nativeDispatchRequiresTheOpenScaleSetsLabels() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

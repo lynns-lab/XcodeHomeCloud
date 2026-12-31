@@ -45,6 +45,7 @@ struct GitHubRunnerJob: Codable, Sendable {
     var privateVM: Bool?
     var swiftBatchCount: Int?
     var swiftBuild: SwiftBuildRelease?
+    var developmentSigning: Bool?
 
     /// A dedicated VM host only has this reverse connection. A native Mac may also
     /// receive a job before the latest settings have reached it.
@@ -840,10 +841,13 @@ final class GitHubJobDispatch {
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
                 admission = native == nil ? try await intake.authorize() : nil
+                let signing = workload == .macOS
+                    ? await host?.releaseKeys.offersDevelopmentSigning(to: intake.repository, named: intake.set.repository) : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                       runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: admission?.policy,
                                       privateVM: intake.privateVM ? true : nil,
-                                      swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild)
+                                      swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild,
+                                      developmentSigning: signing)
             } catch {
                 if !Task.isCancelled, !(error is CancellationError) { intake.failure = error }
                 throw error

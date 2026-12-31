@@ -55,9 +55,13 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
         app = target?.appID
         bundle = target?.bundleID
         source = target?.branch
-        workflow = operation.workflow + ".yml"
+        workflow = operation.workflow.isEmpty ? "" : operation.workflow + ".yml"
         environment = operation == .sign || operation == .notarize ? "release-signing" : operation.workflow
-        branch = operation == .sign || operation == .notarize ? "Default branch or release tag" : "main"
+        switch operation {
+        case .privateRun, .development: branch = ""
+        case .sign, .notarize: branch = "Default branch or release tag"
+        default: branch = "main"
+        }
     }
 
     func validate(for key: ReleaseKey) throws {

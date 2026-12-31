@@ -43,6 +43,13 @@ extension ReleaseIdentity {
         guard let keychain = created else { throw HostSettingsError("Missing temporary signing keychain.") }
         var failure: (any Error)?
         do {
+            if forXcode {
+                // A clean build can spend several minutes compiling before the
+                // first signature. The job owns the unlock and deletion lifetime.
+                var settings = SecKeychainSettings(version: UInt32(SEC_KEYCHAIN_SETTINGS_VERS1),
+                                                   lockOnSleep: false, useLockInterval: false, lockInterval: UInt32(Int32.max))
+                try check(SecKeychainSetSettings(keychain, &settings), "configure")
+            }
             var tool: SecTrustedApplication?
             try check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &tool), "configure")
             guard let tool else { throw HostSettingsError("Could not identify codesign.") }

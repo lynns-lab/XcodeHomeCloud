@@ -53,31 +53,23 @@ enum KeyClient {
         return try JSONDecoder().decode(type, from: reply)
     }
 
-    static func withDevelopmentSigning<T>(at path: String?, perform: () async throws -> T) async throws -> T {
-        guard let path else { return try await perform() }
+    static func prepareDevelopmentSigning(at path: String) throws -> @Sendable () throws -> Void {
         let socket = try connectToRunner(path)
-        defer { try? socket.close() }
         let fd = socket.fileDescriptor
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
-        func status() throws -> DevelopmentSigningStatus {
+        @Sendable func status() throws -> DevelopmentSigningStatus {
             let status = try receive(DevelopmentSigningStatus.self, from: socket)
             if case .failure(let message) = status { throw ValidationError(message) }
             return status
         }
         guard case .ready = try status() else { throw ValidationError("The development identity is unavailable.") }
-        let result: Result<T, any Error>
-        do { result = .success(try await perform()) }
-        catch { result = .failure(error) }
-        do {
+        return {
+            defer { try? socket.close() }
             try socket.write(contentsOf: Data("true\n".utf8))
             guard case .finished = try status() else { throw ValidationError("Development signing cleanup was not confirmed.") }
-        } catch {
-            if case .success = result { throw error }
-            try FileHandle.standardError.write(contentsOf: Data("Development signing cleanup: \(error.localizedDescription)\n".utf8))
         }
-        return try result.get()
     }
 
     struct Frame: Codable {

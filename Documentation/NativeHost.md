@@ -146,9 +146,11 @@ An Admin can grant a private repository access to an Apple Development identity.
 2. In **Release Keys → Add Key…**, select **Apple Development on This Mac** and choose the certificate, or select **Apple Development (.p12)** and enter the file password. Select the matching `.provisionprofile` files together. Save and allow Keychain access if macOS asks.
 3. Select the new identity, choose **Add Permission…**, select the private repository and confirm **Sign macOS App Tests**. Check that the checkout’s GitHub remote uses the current owner and repository name.
 
-Run `xcode-runner test` or `build-for-testing` with a macOS destination and a project or workspace. In GitHub Actions, use a native `xcode-runnerkit-macos` job. Xcode selects the profiles for each target. Package tests and Simulator builds do not request this identity.
+Run `xcode-runner test` or `build-for-testing` with a macOS destination and a project or workspace. In GitHub Actions, use a native `xcode-runnerkit-macos` job. Xcode selects the profiles for each target. Package tests, Simulator-only builds and explicitly unsigned or ad hoc builds skip this identity.
 
-The coordinator stores the identity and profiles in its local Keychain. It verifies the repository and assignment before sending them over the selected runner’s paired connection. The runner adds the identity to a temporary keychain for Xcode, then removes the keychain and its copies of the profiles when the command exits. The CLI receives only a status. Revoking the permission stops new signing requests.
+The coordinator stores the identity and profiles in its local Keychain. It checks for a grant at dispatch and verifies the repository, grant and assignment when a build requests signing. The runner receives the identity over its paired connection and adds it to a temporary keychain. The CLI receives only a status. Revoking the permission stops new signing requests.
+
+The runner removes the keychain and its copies of the profiles when the command exits. After an interruption, the service cleans up leftover signing files on startup. To check whether the coordinator authorized a request, look for `signing.development` in `xcode-runner host audit trace --submission ID` for a paired run or `xcode-runner host audit trace --dispatch ID` for a GitHub job.
 
 When adding a Mac or renewing a profile, open **Edit Key…** and replace all the profiles together. Keep the certificate field empty to reuse the saved identity. If Xcode reports a missing profile, check the bundle ID in the error, including any extensions, and confirm that the profile includes this runner and the selected certificate.
 

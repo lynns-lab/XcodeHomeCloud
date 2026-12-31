@@ -597,7 +597,7 @@ final class RemoteOperations {
         let environment = hostEnvironment
         let runner = runnerName
         let coordinator = host?.management.coordinator
-        let localSigning = coordinator == nil ? host?.registerDevelopmentTests(operation, from: client, on: nil) : nil
+        let localSigning = coordinator == nil ? await host?.registerDevelopmentTests(operation, from: client, on: nil) : nil
         defer { if let localSigning { host?.developmentTests[localSigning] = nil } }
         let signingID = coordinator == nil ? localSigning : (coordinator?.id == client ? operation.developmentSigningID : nil)
         let signingHost = host
@@ -1928,7 +1928,7 @@ extension HostSettingsModel {
                     operations.activeForwardings += 1
                     defer { operations.activeForwardings -= 1 }
                     expectsRetry = true
-                    let signingID = registerDevelopmentTests(operation, from: client, on: mac.id)
+                    let signingID = await registerDevelopmentTests(operation, from: client, on: mac.id)
                     routed.developmentSigningID = signingID
                     defer { if let signingID { developmentTests[signingID] = nil } }
                     try await RemoteOperations.forward(

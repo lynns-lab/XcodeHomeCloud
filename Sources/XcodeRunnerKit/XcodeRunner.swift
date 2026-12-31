@@ -15,6 +15,7 @@ public struct XcodeRunner: Sendable {
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
+    package var prepareDevelopmentSigning: (@Sendable () throws -> @Sendable () throws -> Void)?
     package var removesImplicitDerivedData = false
     /// Collect cache summaries before masking. Do not persist or display these bytes.
     package var observeCacheWarmup: (@Sendable (Data) -> Void)?
@@ -165,6 +166,7 @@ public struct XcodeRunner: Sendable {
         var cleanupErrors: [any Error] = []
         var log: FileHandle?
         var packageWorkspace: PackageWorkspace?
+        var finishSigning: (@Sendable () throws -> Void)?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -234,12 +236,13 @@ public struct XcodeRunner: Sendable {
                 )
             }
             // Among command-line assignments, xcodebuild uses the last one.
-            var arguments = [action.rawValue] + commandSource.arguments + [
+            let projectArguments = [action.rawValue] + commandSource.arguments + [
                 "-scheme", request.scheme,
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
-                "-resultBundlePath", bundleURL.path(percentEncoded: false),
-            ] + packageArguments + XcodeBuildRequest.assignments(cacheSettings) + request.buildArguments
+            ]
+            let buildArguments = packageArguments + XcodeBuildRequest.assignments(cacheSettings) + request.buildArguments
+            var arguments = projectArguments + ["-resultBundlePath", bundleURL.path(percentEncoded: false)] + buildArguments
             let swiftCacheOverride = XcodeBuildRequest.setting(CompilationCache.enableSwiftSetting, in: arguments)
             let configurationVariable = "XCODE_XCCONFIG_FILE"
             let configurationOverride = environment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
@@ -265,6 +268,28 @@ public struct XcodeRunner: Sendable {
                         guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
                     }
                 }
+            }
+            if let prepareDevelopmentSigning {
+                var needsIdentity = request.requiresDevelopmentSigning
+                if hasConfigurationOverride {
+                    // Let Xcode resolve includes, variable expansion and SDK conditions.
+                    // Never log the settings dump or give it the build's result bundle.
+                    let values = environment.merging(request.secretEnvironment) { _, secret in secret }
+                    let query = (projectArguments + buildArguments).filter { $0 != "-json" } + ["-showBuildSettings", "-json"]
+                    let result = try await Subprocess.run(
+                        .path(.init(executableURL.path(percentEncoded: false))),
+                        arguments: .init(query),
+                        environment: .inherit.updating(Dictionary(uniqueKeysWithValues: values.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
+                        workingDirectory: .init(commandSource.workingDirectory.path(percentEncoded: false)),
+                        platformOptions: options, input: .none, output: .bytes(limit: .max), error: .discarded
+                    )
+                    // If the project cannot load, keep the build's normal diagnostics.
+                    if result.terminationStatus.isSuccess {
+                        needsIdentity = try Self.requiresDevelopmentSigning(in: Data(result.standardOutput)) ?? needsIdentity
+                    }
+                }
+                try Task.checkCancellation()
+                if needsIdentity { finishSigning = try prepareDevelopmentSigning() }
             }
             let masks = Array(request.secretEnvironment.values)
             var retriedWithoutCaching = false
@@ -350,6 +375,7 @@ public struct XcodeRunner: Sendable {
             executionError = error
         }
 
+        do { try finishSigning?() } catch { cleanupErrors.append(error) }
         if status == .exited(0) {
             do { try await packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
         }
@@ -373,6 +399,23 @@ public struct XcodeRunner: Sendable {
             return .failure(XcodeBuildFailure(result: result, underlyingError: executionError, cleanupErrors: cleanupErrors))
         }
         return XcodeBuildOutcome.success(result).addingCleanupErrors(cleanupErrors)
+    }
+
+    private static func requiresDevelopmentSigning(in data: Data) throws -> Bool? {
+        struct Target: Decodable {
+            struct Settings: Decodable {
+                let PLATFORM_NAME: String?
+                let CODE_SIGNING_ALLOWED: String?
+                let CODE_SIGN_IDENTITY: String?
+            }
+            let buildSettings: Settings
+        }
+        let targets = try JSONDecoder().decode([Target].self, from: data).filter { $0.buildSettings.PLATFORM_NAME == "macosx" }
+        guard !targets.isEmpty else { return nil }
+        return targets.contains {
+            XcodeBuildRequest.requiresDevelopmentSigning(allowed: $0.buildSettings.CODE_SIGNING_ALLOWED,
+                                                        identity: $0.buildSettings.CODE_SIGN_IDENTITY)
+        }
     }
 
     /// Creates a user-only directory without creating missing ancestors.
@@ -610,9 +653,19 @@ extension XcodeBuildRequest {
         settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
     }
 
-    package var buildArguments: [String] { arguments + Self.assignments(buildSettings) }
+    var requiresDevelopmentSigning: Bool {
+        let settings = buildArguments
+        return Self.requiresDevelopmentSigning(allowed: Self.setting("CODE_SIGNING_ALLOWED", in: settings),
+                                               identity: Self.setting("CODE_SIGN_IDENTITY", in: settings))
+    }
 
-    package static func setting(_ name: String, in arguments: [String]) -> String? {
+    static func requiresDevelopmentSigning(allowed: String?, identity: String?) -> Bool {
+        allowed?.uppercased() != "NO" && identity != "-"
+    }
+
+    var buildArguments: [String] { arguments + Self.assignments(buildSettings) }
+
+    static func setting(_ name: String, in arguments: [String]) -> String? {
         arguments.reversed().lazy.compactMap { argument -> String? in
             let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard assignment.count == 2, assignment[0].trimmingCharacters(in: .whitespaces) == name else { return nil }

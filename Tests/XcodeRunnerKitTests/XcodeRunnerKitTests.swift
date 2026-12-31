@@ -198,6 +198,36 @@ struct XcodeRunnerKitTests {
     }
 
     @Test(arguments: [false, true])
+    func developmentSigningUsesXcodesResolvedOverrides(_ enabled: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: "Signing " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try script(#"""
+        case " $* " in
+            *" -showBuildSettings "*)
+                printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","CODE_SIGNING_ALLOWED":"%s","PRIVATE_VALUE":"hidden"}}]' "$RESOLVED"
+                exit 0 ;;
+        esac
+        if [ -f signing ]; then echo signed; else echo unsigned; fi
+        """#, at: root)
+        var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
+                                        outputDirectory: root)
+        request.buildSettings["CODE_SIGNING_ALLOWED"] = enabled ? "NO" : "YES"
+        request.environment["RESOLVED"] = enabled ? "YES" : "NO"
+        if enabled { request.arguments = ["-xcconfig", "Development.xcconfig"] }
+        else { request.environment["XCODE_XCCONFIG_FILE"] = "Unsigned.xcconfig" }
+        var runner = XcodeRunner(executableURL: executable)
+        let marker = root.appending(path: "signing")
+        runner.prepareDevelopmentSigning = {
+            try Data().write(to: marker)
+            return { try FileManager.default.removeItem(at: marker) }
+        }
+        let result = try await runner.run(.test, request: request)
+        #expect(try String(contentsOf: result.logURL, encoding: .utf8) == (enabled ? "signed\n" : "unsigned\n"))
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test(arguments: [false, true])
     func explicitBuildServiceOverridesEnvironmentWhenConfigured(_ isConfigured: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: "Build service " + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

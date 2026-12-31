@@ -183,8 +183,12 @@ extension ReleaseKeyRequest {
 
 extension KeyGrant {
     var auditFields: [String: String] {
-        var fields = ["grant": id.uuidString, "operation": operation.rawValue, "workflow": workflow,
-                      "environment": environment, "branch": branch, "repositoryID": String(repository.id)]
+        var fields = ["grant": id.uuidString, "operation": operation.rawValue, "repositoryID": String(repository.id)]
+        if !operation.workflow.isEmpty {
+            fields["workflow"] = workflow
+            fields["environment"] = environment
+            fields["branch"] = branch
+        }
         fields["userID"] = user.map { String($0.id) }
         return fields
     }

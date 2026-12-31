@@ -1758,13 +1758,8 @@ struct DistributionTests {
         let publicRepo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: false, visibility: "public")
         let store = MemorySecretStore()
         let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: store, cloud: MemoryReleaseCloud())
-        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"one","name":"Test","teamID":"TEAM"}"#.utf8))
-        let identity = DevelopmentIdentity(certificate: certificate, profiles: [.init(id: UUID(), bundle: "*", expires: .distantFuture)])
-        let key = ReleaseKey(id: UUID(), revision: UUID(), name: "App Tests", kind: .development(identity), localOnly: true)
-        let material = DevelopmentSigning(identity: identity, archive: .init(data: Data([1, 2, 3]), password: "test-value"),
-                                          profiles: [Data("profile data".utf8)])
+        let (key, material) = try await keys.addDevelopmentFixture()
         let stored = try PropertyListEncoder().encode(material)
-        try await keys.saveLocal([.init(key: key, privateKey: stored)])
         #expect(try await keys.developmentRepository(repository.id) == nil)
         #expect(try await keys.developmentSigning(for: repository) == nil)
         await #expect(throws: HostSettingsError.self) {
@@ -1773,6 +1768,7 @@ struct DistributionTests {
         let grant = KeyGrant(.development, repository: repository)
         let report = try await keys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
         let granted = try #require(report.keys.first)
+        #expect(grant.auditFields["workflow"] == nil && grant.auditFields["branch"] == nil && grant.auditFields["environment"] == nil)
         #expect(try await keys.developmentRepository(repository.id) == repository)
         #expect(try await keys.developmentSigning(for: repository) == material)
         #expect(try await keys.developmentSigning(for: moved) == nil)
@@ -2173,6 +2169,14 @@ struct DistributionTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
         await #expect(throws: CancellationError.self) {
             try await transfer.withSigningKeychain(in: work, forXcode: true) { temporary in
+                var reference: SecKeychain?
+                try #require(SecKeychainOpen(temporary.path, &reference) == errSecSuccess)
+                var settings = SecKeychainSettings(version: UInt32(SEC_KEYCHAIN_SETTINGS_VERS1),
+                                                   lockOnSleep: true, useLockInterval: true, lockInterval: 0)
+                try #require(SecKeychainCopySettings(reference, &settings) == errSecSuccess)
+                // SecKeychainCopySettings leaves the caller's useLockInterval untouched.
+                #expect(!settings.lockOnSleep.boolValue)
+                #expect(settings.lockInterval == UInt32(Int32.max))
                 let listing = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["list-keychains", "-d", "user"],
                                                        output: .string(limit: 65536))
                 #expect(listing.standardOutput.contains(temporary.lastPathComponent))
@@ -2707,5 +2711,18 @@ struct DistributionTests {
         update.apiKey = Data("invalid".utf8)
         let old = environment()
         await #expect(throws: (any Error).self) { _ = try await update.prepare(old, previous: old) }
+    }
+}
+
+extension ReleaseKeychain {
+    func addDevelopmentFixture() throws -> (ReleaseKey, DevelopmentSigning) {
+        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"one","name":"Test","teamID":"TEAM"}"#.utf8))
+        let identity = DevelopmentIdentity(certificate: certificate, profiles: [.init(id: UUID(), bundle: "*", expires: .distantFuture)])
+        let key = ReleaseKey(id: UUID(), revision: UUID(), name: "App Tests", kind: .development(identity), localOnly: true)
+        let material = DevelopmentSigning(identity: identity, archive: .init(data: Data([1, 2, 3]), password: "test-value"),
+                                          profiles: [Data("profile data".utf8)])
+        let stored = try PropertyListEncoder().encode(material)
+        try saveLocal([.init(key: key, privateKey: stored)])
+        return (key, material)
     }
 }

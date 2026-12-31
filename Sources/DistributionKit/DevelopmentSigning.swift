@@ -234,6 +234,15 @@ extension ReleaseKeychain {
         try developmentGrant(for: id)?.repository
     }
 
+    package func offersDevelopmentSigning(to id: Int, named name: String) -> Bool {
+        do { return try developmentRepository(id)?.fullName.caseInsensitiveCompare(name) == .orderedSame }
+        catch {
+            // A Keychain read failure belongs to the signing request, if any.
+            // Leave the socket available for that check without blocking dispatch.
+            return true
+        }
+    }
+
     package func developmentSigning(for repository: GitHubRepository) throws -> DevelopmentSigning? {
         guard let grant = try developmentGrant(for: repository.id), grant.repository == repository else { return nil }
         // Only issue a key while the admin can still revoke access.
