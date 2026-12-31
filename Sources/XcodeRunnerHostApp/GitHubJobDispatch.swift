@@ -655,6 +655,7 @@ final class GitHubJobDispatch {
             guard let run else { continue }
             if event.messageType == "JobStarted" {
                 run.pickedUp = JobIdentity(event)
+                run.withdrawal = nil
             } else {
                 run.completed = true
             }

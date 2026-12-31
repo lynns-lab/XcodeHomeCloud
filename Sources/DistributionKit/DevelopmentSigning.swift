@@ -262,11 +262,12 @@ extension ReleaseKeychain {
             guard let grant = try developmentGrant(for: id),
                   grant.repository.fullName.caseInsensitiveCompare(name) == .orderedSame,
                   case .development(let identity) = grant.entry.key.kind else { return nil }
-            return DevelopmentSigningIdentity(name: identity.certificate.name, selector: identity.certificate.selector)
+            let certificate = identity.certificate
+            return DevelopmentSigningIdentity(name: certificate.name, selector: certificate.selector, team: certificate.teamID)
         } catch {
             // A Keychain read failure belongs to the signing request, if any.
             // Leave the socket available for that check without blocking dispatch.
-            return DevelopmentSigningIdentity(name: nil, selector: nil)
+            return DevelopmentSigningIdentity(name: nil, selector: nil, team: nil)
         }
     }
 

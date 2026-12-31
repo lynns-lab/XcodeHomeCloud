@@ -15,7 +15,7 @@ struct HostTransferTests {
     @Test func onlyMacAppTestBuildsRequestDevelopmentSigning() throws {
         let selector = String(repeating: "A", count: 40)
         let name = "Apple Development: Fixture"
-        let identity = DevelopmentSigningIdentity(name: name, selector: selector)
+        let identity = DevelopmentSigningIdentity(name: name, selector: selector, team: "TEAM")
         let connection = try #require(try identity.connection(to: "socket"))
         #expect(!connection.contains(name))
         let environment = [DevelopmentSigningStatus.variable: connection]
@@ -49,6 +49,10 @@ struct HostTransferTests {
             request.buildSettings["CODE_SIGN_IDENTITY"] = allowed
             #expect(request.requiresDevelopmentSigning)
         }
+        request.buildSettings["DEVELOPMENT_TEAM"] = "OTHER"
+        #expect(!request.requiresDevelopmentSigning)
+        request.buildSettings["DEVELOPMENT_TEAM"] = "TEAM"
+        #expect(request.requiresDevelopmentSigning)
         request.destination = .managedSimulator(.init(runtimeIdentifier: "iOS", deviceTypeIdentifier: "Phone"))
         #expect(try signing() == nil)
         request.arguments += ["-destination", "platform=macOS"]

@@ -810,6 +810,9 @@ extension HostPairingTests {
         let assigned = afterWithdrawal == .reassigned ? 1 : 0
         try simulator.receive(afterWithdrawal == .started ? events : [],
                               statistics: .init(totalAssignedJobs: assigned, totalAvailableJobs: 0), pollID: UUID(), in: builds)
+        if afterWithdrawal == .started {
+            #expect(simulator.owns(repository: 1, runner: job.runnerID, mac: busy.mac))
+        }
 
         let vm = host.github.dispatch
         let (checks, _) = try await publicIntake(2, at: root, runners: [10], setID: 2)

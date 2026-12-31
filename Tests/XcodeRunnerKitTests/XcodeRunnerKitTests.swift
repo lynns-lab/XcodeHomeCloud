@@ -197,7 +197,7 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
-    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed }
+    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam }
 
     @Test(arguments: SigningConfiguration.allCases)
     func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
@@ -214,7 +214,7 @@ struct XcodeRunnerKitTests {
                 case " $* " in *" -destination "*" -destination "*) exit 2 ;; esac
                 case " $* " in *" -retry-tests-on-failure "*|*" -test-iterations "*) exit 2 ;; esac
                 echo 'Loading build settings'
-                printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","CODE_SIGNING_ALLOWED":"%s","PRIVATE_VALUE":"hidden"}}]' "$RESOLVED"
+                printf '[{"buildSettings":{"PLATFORM_NAME":"macosx","PRIVATE_VALUE":"hidden",%s}}]' "$RESOLVED"
                 exit 0 ;;
         esac
         case " $* " in *" -test-iterations 3 -retry-tests-on-failure "*) ;; *) exit 2 ;; esac
@@ -223,9 +223,17 @@ struct XcodeRunnerKitTests {
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
                                         outputDirectory: root)
         let enabled = configuration == .argument || configuration == .mixed
-        request.environment["RESOLVED"] = enabled ? "YES" : "NO"
+        request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: nil, team: "TEAM")
+        request.environment["RESOLVED"] = enabled
+            ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
+            : #""CODE_SIGNING_ALLOWED":"NO","CODE_SIGN_IDENTITY":"Apple Development""#
         switch configuration {
         case .project: break
+        case .noIdentity:
+            request.arguments = ["CODE_SIGN_IDENTITY="]
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES""#
+        case .otherTeam:
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"OTHER""#
         case .argument:
             request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
             request.arguments = ["-xcconfig", "Development.xcconfig"]
