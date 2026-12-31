@@ -381,6 +381,15 @@ struct GitHubHostSettingsTests {
         host.hostState = .running
         let slots = await host.readRunnerSlots()
         try #require(slots.active == 0 && slots.waiting == 0)
+        if isPrivate {
+            #expect(github.idleQueuesReady)
+            let controls = PublicRunnerControls(installation: host.installation)
+            host.vmControls = controls
+            #expect(!github.idleQueuesReady)
+            controls.hostedCount = 0
+            #expect(github.idleQueuesReady)
+            host.vmControls = nil
+        }
         let (intake, _) = try await publicIntake(1, at: root, runners: [], labels: [PublicRunnerStatus.label])
         github.dispatch.open(intake)
         let offer = Task { try await github.dispatch.offer(.init(mac: UUID(), number: 1), pinned: 1) { _ in } }
@@ -619,7 +628,11 @@ struct GitHubHostSettingsTests {
         ])
         try github.dispatch.restore(in: root)
         github.dispatch.open(.init(set: intake.set, trace: intake.trace, privateVM: true, authorize: { nil }))
-        let assigned = try await github.dispatch.offer(slot, pinned: nil) { _ in }
+        let assigned = try await github.dispatch.offer(slot, pinned: nil) { _ in
+            let interrupted = GitHubJobDispatch()
+            try interrupted.restore(in: root)
+            #expect(!interrupted.servesPrivateCache(scope, on: mac.id))
+        }
         let job = CompilerJobID(run: 8, runner: assigned.runnerID, name: slot.name)
         #expect(peers.allowsCompilerCache(probe, from: mac.pairing))
         #expect(!peers.allowsCompilerCache(.read(.init(repository: 2, owner: 42, isPublic: false), key), from: mac.pairing))

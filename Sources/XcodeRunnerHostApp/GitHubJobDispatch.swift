@@ -563,6 +563,10 @@ final class GitHubJobDispatch {
         waiting.count { canUse($0, for: id) }
     }
 
+    func hasPrivateVMOffer(for repository: Int) -> Bool {
+        waiting.contains { $0.supportsPrivateVM && $0.repositories?.contains(repository) != false }
+    }
+
     func capacity(for id: Int) -> Int {
         runningCount(for: id) + (intakes[id]?.set.hasStaleRoutingLabels == true ? 0 : available(for: id))
     }
@@ -828,9 +832,6 @@ final class GitHubJobDispatch {
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
                 let policy = native == nil ? try await intake.authorize() : nil
-                if intake.privateVM {
-                    run.privateVMOwner = host?.github.compilerScope(repository: intake.repository, isPublic: false)?.owner
-                }
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                       runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
                                       privateVM: intake.privateVM ? true : nil,
@@ -846,8 +847,12 @@ final class GitHubJobDispatch {
                 intake.failure = error
                 throw error
             }
+            // A pre-delivery registration can be restored for cleanup without a receipt.
+            // Persist private cache access only after the worker acknowledges this job.
+            let owner = intake.privateVM ? host?.github.compilerScope(repository: intake.repository, isPublic: false)?.owner : nil
             try await deliver(job)
             run.deliveredAt = now()
+            run.privateVMOwner = owner
             // The runner already owns the job. Report a failed write through the listener
             // without removing the registration saved before delivery.
             do { try saveRegistrations() }

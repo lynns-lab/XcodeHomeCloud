@@ -2224,9 +2224,23 @@ extension GitHubHostSettings {
     var idleQueuesReady: Bool {
         jobQueues.allSatisfy { queue in
             operations(for: queue).allSatisfy { repository, operation in
-                if case .listen = operation { return queue.listening(in: repository) }
-                return true
+                guard case .listen(let scope, _) = operation, !queue.listening(in: repository) else { return true }
+                // Private VM listeners are registered even on a native-only installation.
+                guard queue.workload == nil, scope == .privateRunners else { return false }
+                return !hasPrivateVMRunner(for: repository)
             }
+        }
+    }
+
+    private func hasPrivateVMRunner(for repository: Int) -> Bool {
+        if dispatch.hasPrivateVMOffer(for: repository) { return true }
+        if let local = management?.settings?.vmControls, local.vmCount > 0,
+           local.pinnedRepositoryID == nil || local.pinnedRepositoryID == repository { return true }
+        guard let pairedMacs else { return false }
+        return pairedMacs.listedMacs.contains { mac in
+            guard let vm = pairedMacs.runnerStatus(of: mac).publicVM, vm.details?.vmCount != 0 else { return false }
+            if vm.repositoryID != PublicRunnerStatus.poolTarget { return vm.repositoryID == repository }
+            return vm.details?.repositories?.contains { $0.id == repository } ?? true
         }
     }
 
