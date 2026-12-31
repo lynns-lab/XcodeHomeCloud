@@ -14,7 +14,7 @@ struct Host: AsyncParsableCommand {
 
     // The app has these commands, with the requests that its window sends a coordinator. Their options and help are its own.
     struct VM: ParsableCommand {
-        static let configuration = CommandConfiguration(commandName: "vm", abstract: "Prepare and verify public runner VMs on Apple silicon with macOS 27 or later.")
+        static let configuration = CommandConfiguration(commandName: "vm", abstract: "Prepare and verify GitHub Actions VMs on Apple silicon with macOS 27 or later.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["vm"] + arguments) }
     }

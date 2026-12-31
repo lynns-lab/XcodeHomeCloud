@@ -14,11 +14,10 @@ struct CompilerJobID: Codable, Hashable, Sendable {
     let name: String
 
     func belongs(to pairing: UUID, scope: CompilerScope, runners: [RunnerSettingsRow]) -> Bool {
-        if scope.isPublic {
-            return PublicRunnerStatus.supportedVMCounts.contains {
-                name == PublicRunnerStatus.listenerName(pairing: pairing, slot: $0)
-            }
-        }
+        if PublicRunnerStatus.supportedVMCounts.contains(where: {
+            name == PublicRunnerStatus.listenerName(pairing: pairing, slot: $0)
+        }) { return true }
+        guard !scope.isPublic else { return false }
         return runners.contains { $0.jobName == name && $0.jobRepositoryID == scope.repository }
     }
 }
@@ -819,10 +818,10 @@ final class SharedCompilerCache {
     }
 
     // CI chooses its fallback before Xcode starts. The job still needs a fresh grant after pickup.
-    func hasPublicCache(for repository: Int) async -> Bool {
-        let probe = CompilerRequest.open(repository: repository, isPublic: true, job: nil)
+    func hasCache(for repository: Int, isPublic: Bool) async -> Bool {
+        let probe = CompilerRequest.open(repository: repository, isPublic: isPublic, job: nil)
         guard case .available(let scope, _) = try? await request(probe, coordinator: currentCoordinator) else { return false }
-        return scope.repository == repository && scope.isPublic
+        return scope.repository == repository && scope.isPublic == isPublic
     }
 
     func open(repository: Int, isPublic: Bool?, job: CompilerJobID?) async -> CompilerSession? {

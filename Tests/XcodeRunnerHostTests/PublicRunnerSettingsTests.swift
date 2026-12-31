@@ -258,7 +258,7 @@ extension HostPairingTests {
         do {
             _ = try await coordinator.updateStatus()
             Issue.record("An unattached image hid the worker's pending assignments")
-        } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "No public VM image is attached")) }
+        } catch { #expect(error.localizedDescription.contains(HostSettingsModel.publicVMUnavailableReason ?? "No VM image is attached")) }
         runner.vmSetup = nil
         dedicated.hosted = nil
         dedicated.isPaused = false
@@ -952,12 +952,12 @@ extension HostPairingTests {
         #expect(settings.publicVM == pane.publicVM)
         #expect(status.withNativeCapacity(from: priorCapacity) == status)
         let publicPane = try #require(model.panes?.repositories(.publicRunners))
-        #expect(publicPane.publicRepositoryErrors[repository.id] == "Approval missing")
+        #expect(publicPane.vmRepositoryErrors[repository.id] == "Approval missing")
         settings.show(publicVM: pane.publicVM, expiresAfter: .zero)
         try await waitUntil { settings.publicVM?.state == .offline }
         await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
-        #expect(publicPane.publicRepositoryErrors.isEmpty)
+        #expect(publicPane.vmRepositoryErrors.isEmpty)
         #expect(model.sidebarGroups.first?.title == "Workspace")
         #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == nil)
         #expect(model.runnerRows.last?.status == RunnerStatus(

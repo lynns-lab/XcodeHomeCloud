@@ -117,7 +117,9 @@ struct GitHubClientTests {
         let row = RunnerSettingsRow(directory: .temporaryDirectory, name: "bootstrap", state: .listening,
                                     configurationError: nil, jobName: "listener", jobRepositoryID: 4)
         let listener = CompilerJobID(run: 8, runner: 11, name: "listener")
-        #expect(!job.belongs(to: id, scope: native, runners: [row]))
+        #expect(job.belongs(to: id, scope: native, runners: [row]))
+        #expect(!job.belongs(to: UUID(), scope: native, runners: [row]))
+        #expect(!listener.belongs(to: id, scope: scope, runners: [row]))
         #expect(listener.belongs(to: id, scope: native, runners: [row]))
         #expect(!listener.belongs(to: id, scope: .init(repository: 5, owner: 2, isPublic: false), runners: [row]))
     }
@@ -1708,12 +1710,12 @@ struct GitHubClientTests {
 
     @Test(arguments: [true, false]) func nativeAdmissionRejectsPublicRepositories(issueToken: Bool) async throws {
         let transport = GitHubTestTransport([
-            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":false}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":false,"visibility":"public"}"#),
         ])
         let client = await transport.client
         await #expect(throws: ProvisioningError.self) {
             if issueToken { _ = try await client.authorizeJob(in: 1, accessToken: "user") }
-            else { _ = try await client.admittedRepository(1, publicVM: false, accessToken: "user") }
+            else { _ = try await client.admittedRepository(1, scope: .privateRunners, accessToken: "user") }
         }
     }
 
@@ -1727,14 +1729,14 @@ struct GitHubClientTests {
             .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/App","private":true,"visibility":"private"}"#),
         ])
         let client = await transport.client
-        let grant = try await client.authorizeJob(in: 1, publicVM: true, accessToken: "user")
+        let grant = try await client.authorizeJob(in: 1, scope: .publicRunners, accessToken: "user")
         #expect(grant.registrationToken == "registration")
         #expect(grant.ownerID == 42)
         await #expect(throws: ProvisioningError.self) {
-            _ = try await client.admittedRepository(1, publicVM: true, accessToken: "user")
+            _ = try await client.admittedRepository(1, scope: .publicRunners, accessToken: "user")
         }
         await #expect(throws: ProvisioningError.self) {
-            _ = try await client.authorizeJob(in: 1, publicVM: true, accessToken: "user")
+            _ = try await client.authorizeJob(in: 1, scope: .publicRunners, accessToken: "user")
         }
         #expect(await transport.requests.count == 6)
     }
@@ -2232,6 +2234,12 @@ struct GitHubClientTests {
         {"ownerID":42,"release":{"workflow":"release.yml","branch":"main","environment":"release-signing","signingTagPrefix":"v"}}
         """.utf8).write(to: file)
         let tagged = try #require(try VMNetworkPolicy.load(at: file))
+        let privatePolicy = try #require(try VMNetworkPolicy.load(at: file, isPrivate: true))
+        let delivered = try JSONDecoder().decode(VMNetworkPolicy.self, from: JSONEncoder().encode(privatePolicy))
+        let privateToken = try token(["repository_visibility": "private"])
+        #expect(try access(privateToken, using: delivered) == .publish)
+        #expect(throws: HostSettingsError.self) { try access(privateToken, using: tagged) }
+        #expect(throws: HostSettingsError.self) { try access(token([:]), using: delivered) }
         func tagToken(_ ref: String, event: String = "push", environment: String? = "release-signing") throws -> String {
             var fields = ["event_name": event, "ref": ref, "workflow_ref": "owner/repo/.github/workflows/release.yml@\(ref)"]
             fields["environment"] = environment
@@ -2370,7 +2378,7 @@ struct GitHubClientTests {
         ])
         let client = await transport.client
         await #expect(throws: ProvisioningError.self) {
-            _ = try await client.admittedRepository(1, publicVM: false, accessToken: "user")
+            _ = try await client.admittedRepository(1, scope: .privateRunners, accessToken: "user")
         }
     }
 

@@ -42,6 +42,7 @@ struct GitHubRunnerJob: Codable, Sendable {
     let runnerID: Int
     let jit: String
     let policy: VMNetworkPolicy?
+    var privateVM: Bool?
     var swiftBatchCount: Int?
     var swiftBuild: SwiftBuildRelease?
 
@@ -64,10 +65,10 @@ struct GitHubRunnerJob: Codable, Sendable {
 }
 
 struct PublicRunnerPlan: Codable, Sendable {
-    let repositories: [GitHubRepository]
-    let listening: Set<Int>
+    var repositories: [GitHubRepository]
+    var listening: Set<Int>
     let readySlots: Set<Int>
-    let errors: [Int: String]
+    var errors: [Int: String]
     let completed: Set<UUID>
     let withdrawn: Set<UUID>
     var isRestoringRepositories: Bool? = nil
@@ -99,6 +100,7 @@ final class GitHubJobDispatch {
     @MainActor @Observable final class Intake {
         let set: GitHubRunnerScaleSet
         let trace: GitHubJobTimeline.Context
+        let privateVM: Bool
         let authorize: @MainActor () async throws -> VMNetworkPolicy?
         var failure: (any Error)?
         fileprivate let routingLabels: Set<String>
@@ -130,9 +132,10 @@ final class GitHubJobDispatch {
         @ObservationIgnored fileprivate var waitingFor: [String: String]?
         var repository: Int { trace.repositoryID }
 
-        init(set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
+        init(set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context, privateVM: Bool = false,
              authorize: @escaping @MainActor () async throws -> VMNetworkPolicy?) {
             self.set = set
+            self.privateVM = privateVM
             routingLabels = Set(set.labels.map { $0.lowercased() })
             self.trace = trace
             self.authorize = authorize
@@ -267,6 +270,7 @@ final class GitHubJobDispatch {
         let repositories: Set<Int>?
         let service: UUID?
         let supportsSwiftBuild: Bool
+        let supportsPrivateVM: Bool
         let ready: AsyncStream<Void>.Continuation
     }
 
@@ -353,6 +357,7 @@ final class GitHubJobDispatch {
         let sets = members.compactMap { labels[$0]?[repository] }
         guard let workload, let first = sets.first else { return nil }
         var common = sets.dropFirst().reduce(first) { $0.intersection($1) }
+        common.remove(PublicRunnerStatus.label)
         common.insert(workload.rawValue)
         return common.sorted()
     }
@@ -535,7 +540,8 @@ final class GitHubJobDispatch {
     private func canUse(_ offer: Waiting, for id: Int) -> Bool {
         guard canRunBuildService(offer) else { return false }
         if let repositories = offer.repositories, !repositories.contains(id) { return false }
-        guard let workload, let intake = intakes[id] else { return true }
+        guard let intake = intakes[id] else { return true }
+        guard let workload else { return !intake.privateVM || offer.supportsPrivateVM }
         guard let reported = labels[offer.slot.mac]?[id] else { return false }
         return intake.routingLabels.allSatisfy { $0 == workload.rawValue || reported.contains($0) }
     }
@@ -769,7 +775,7 @@ final class GitHubJobDispatch {
         }
     }
 
-    func offer(_ slot: Slot, pinned: Int?, native: NativeOffer? = nil, supportsSwiftBuild: Bool = true,
+    func offer(_ slot: Slot, pinned: Int?, native: NativeOffer? = nil, supportsSwiftBuild: Bool = true, supportsPrivateVM: Bool = true,
                prepare: (@MainActor @Sendable (Int) async throws -> RunnerTarget)? = nil,
                withdraw: (@MainActor @Sendable () async throws -> Void)? = nil,
                deliver: @MainActor (GitHubRunnerJob) async throws -> Void) async throws -> GitHubRunnerJob {
@@ -782,7 +788,7 @@ final class GitHubJobDispatch {
         guestErrors[slot] = nil
         let (stream, ready) = AsyncStream<Void>.makeStream()
         waiting.append(.init(slot: slot, repositories: native?.repositories ?? pinned.map { [$0] },
-                             service: native?.service, supportsSwiftBuild: supportsSwiftBuild, ready: ready))
+                             service: native?.service, supportsSwiftBuild: supportsSwiftBuild, supportsPrivateVM: supportsPrivateVM, ready: ready))
         schedule()
         for await _ in stream { break }
         waiting.removeAll { $0.slot == slot }
@@ -810,7 +816,8 @@ final class GitHubJobDispatch {
                 try Task.checkCancellation()
                 let policy = native == nil ? try await intake.authorize() : nil
                 job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
-                                  runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
+                                      runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy,
+                                      privateVM: intake.privateVM ? true : nil,
                                       swiftBatchCount: defaults?.swiftBatchCount, swiftBuild: defaults?.swiftBuild)
             } catch {
                 if !Task.isCancelled, !(error is CancellationError) { intake.failure = error }
@@ -962,7 +969,7 @@ final class GitHubJobDispatch {
 extension GitHubJobDispatch {
     /// Read concurrently so a disconnected Mac stops contributing capacity even when GitHub is idle.
     func transfer(
-        _ slot: Slot, pinned: Int?, native: NativeOffer? = nil, supportsSwiftBuild: Bool = true,
+        _ slot: Slot, pinned: Int?, native: NativeOffer? = nil, supportsSwiftBuild: Bool = true, supportsPrivateVM: Bool = true,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest, paired: @escaping @MainActor @Sendable () -> Bool
     ) async throws {
@@ -992,7 +999,7 @@ extension GitHubJobDispatch {
                     guard paired() else { return }
                     try await HostLink.within(HostLink.requestTimeout) { try await reply(.runnerWithdrawn) }
                 }
-                _ = try await self.offer(slot, pinned: pinned, native: native, supportsSwiftBuild: supportsSwiftBuild,
+                _ = try await self.offer(slot, pinned: pinned, native: native, supportsSwiftBuild: supportsSwiftBuild, supportsPrivateVM: supportsPrivateVM,
                                          prepare: native == nil ? nil : prepare, withdraw: withdraw) { job in
                     // A stalled send must release the registration just like a missing receipt.
                     try await HostLink.within(PairedMacs.changeTimeout) { @MainActor in

@@ -118,9 +118,10 @@ struct RepositoryEnvironmentView: View {
                                 window.showRepositoryRuns(.init(login: environment.login, repository: repository))
                             }
                         }
-                        LabeledContent(repository.allowsNativeRunner ? "Native runners" : "Public VMs") {
+                        LabeledContent(repository.allowsNativeRunner ? "Native runners and VMs" : "VMs only") {
                             Button("View Runners") { window.pane = .settings(.runners) }
                         }
+                        LabeledContent("VM label", value: PublicRunnerStatus.label)
                     }
                     Section("Repository Settings") {
                         Button("Secrets & Variables", systemImage: "lock") { environment.section = .entries }

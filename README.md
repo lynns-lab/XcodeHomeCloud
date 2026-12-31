@@ -1,6 +1,6 @@
 # XcodeHomeCloud
 
-XcodeHomeCloud turns your Macs into a shared pool for Xcode builds, tests and TestFlight releases. Use the XcodeHomeRunner app or its bundled `xcode-runner` CLI to submit a checkout, including uncommitted edits. Run private GitHub Actions jobs on the Macs and public jobs in disposable macOS VMs.
+XcodeHomeCloud turns your Macs into a shared pool for Xcode builds, tests and TestFlight releases. Use the XcodeHomeRunner app or its bundled `xcode-runner` CLI to submit a checkout, including uncommitted edits. For private GitHub repositories, choose a Mac or a disposable macOS VM for each Actions job. Public repositories can use only VMs.
 
 - **Coordinator** signs in to GitHub, registers runners, accepts runs and assigns them to runners.
 - **Runner** runs jobs. The coordinator’s Mac can also be a runner.

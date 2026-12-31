@@ -319,11 +319,11 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     @MainActor func listen(
-        for dispatch: GitHubJobDispatch, trace context: GitHubJobTimeline.Context,
+        for dispatch: GitHubJobDispatch, trace context: GitHubJobTimeline.Context, privateVM: Bool = false,
         authorize: @escaping @MainActor () async throws -> VMNetworkPolicy?
     ) async throws {
         let trace = opened(context)
-        let intake = GitHubJobDispatch.Intake(set: self, trace: trace, authorize: authorize)
+        let intake = GitHubJobDispatch.Intake(set: self, trace: trace, privateVM: privateVM, authorize: authorize)
         defer { trace.record(.sessionStopped) }
         try await dispatch.retryRemovals(for: trace.repositoryID) { try await removeRunner($0) }
         dispatch.open(intake)

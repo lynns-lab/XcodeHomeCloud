@@ -358,7 +358,8 @@ final class OverviewModel: PaneSaving {
             if let registration, registration.isUnlinked && registration.registeredCount > 0 {
                 labels.append("Removing…")
             }
-            error = registration?.errorMessage ?? vmError
+            let problems = [registration?.errorMessage, vmError].compactMap { $0 }
+            error = problems.isEmpty ? nil : problems.joined(separator: "\n")
         }
     }
 
@@ -370,7 +371,7 @@ final class OverviewModel: PaneSaving {
             (owner.isEmpty || name.hasPrefix(owner + "/")) && (query.isEmpty || name.localizedStandardContains(query))
         }
         let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let vmErrors = publicRepositoryErrors
+        let vmErrors = vmRepositoryErrors
         let selected = selection
         var rows: [RepositoryRow] = []
         for repository in repositories where matches(repository.fullName) {
@@ -409,13 +410,13 @@ final class OverviewModel: PaneSaving {
         if let error = github.errorMessage, error != errors {
             messages.append(!errors.isEmpty && error.hasSuffix("\n" + errors) ? String(error.dropLast(errors.count + 1)) : error)
         }
-        if needsPublicVM { messages.append("No public VMs configured") }
+        if needsPublicVM { messages.append("No Actions VMs configured") }
         var seen = Set<String>()
         return messages.compactMap { $0 }.filter { seen.insert($0).inserted }
     }
 
-    var publicRepositoryErrors: [Int: String] {
-        guard scope == .publicRunners, let publicRunners else { return [:] }
+    var vmRepositoryErrors: [Int: String] {
+        guard scope == .publicRunners || scope == .privateRunners, let publicRunners else { return [:] }
         var errors: [Int: String] = [:]
         for runner in publicRunners where runner.state != .offline && runner.details?.vmCount != 0 {
             for repository in runner.details?.repositories ?? [] {

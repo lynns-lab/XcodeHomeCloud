@@ -674,7 +674,7 @@ struct DistributionTests {
         try await waitForObservation { host.activities.active == 2 }
         #expect(try settings.pauseForUpdate(UUID()) == .waiting)
         #expect(!settings.isPaused)
-        let quitting = "1 archive will stop. Quitting stops runner services and public VMs on this Mac."
+        let quitting = "1 archive will stop. Quitting stops runner services and VMs on this Mac."
         #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         #expect(settings.management.removalConsequence(of: client).hasPrefix("1 archive will stop. Laptop"))
         #expect(settings.management.removalConsequence(of: other).hasPrefix("Other can no longer connect"))
@@ -854,7 +854,7 @@ struct DistributionTests {
         #expect(collecting)
         try XcodeRunnerCLI.Host.Update.requireIndependentCaller(environment: context.environment, installation: runner.installation)
         #expect(guest == nil)
-        #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
+        #expect(confirmation == "1 archive will stop. Quitting stops runner services and VMs on this Mac.")
         try await waitForObservation { activities.active == 0 }
         #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
         #expect(try !runner.updateNeedsExecution())

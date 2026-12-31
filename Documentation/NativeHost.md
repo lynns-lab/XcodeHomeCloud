@@ -6,7 +6,7 @@
 
 Use a copy of XcodeHomeRunner.app signed with a certificate. You can [build it from source](Development.md). Open it on the Mac you want to add. In the welcome window, choose **Set Up a Coordinator** to manage a group or **Add This Mac as a Runner** to join one. Choose **Runner storage** and confirm setup. If you already paired this Mac, open **Settings…** (⌘,) to set it up as a runner. Leave **Internal Storage** selected to use your Library folder or choose a connected, writable APFS volume. Setup creates a private XcodeRunnerKit folder at the root of the selected volume. If necessary, macOS asks for administrator access to enable ownership across that volume and protect its top-level folders from replacement by other accounts.
 
-The selected location holds job files, Xcode builds, the compilation cache and new public VM images. You can specify a different image folder during VM setup. Existing installations keep their saved locations. Keep an external disk connected while the runner is in use.
+The selected location holds job files, Xcode builds, the compilation cache and new VM images. You can specify a different image folder during VM setup. Existing installations keep their saved locations. Keep an external disk connected while the runner is in use.
 
 If Xcode can’t read the external disk, XcodeHomeRunner creates an APFS disk image on that disk and checks that Xcode can read it. You don’t need to change Xcode’s permissions in System Settings. macOS may still ask you to let XcodeHomeRunner use the disk.
 
@@ -108,13 +108,13 @@ The table refreshes when you select a repository or return to the app. Choose **
 - **GitHub Actions** uses the GitHub CLI signed in on the Mac where you edit the value. Install `gh` in `/opt/homebrew/bin` or `/usr/local/bin` and run `gh auth login` with access to the repository. Choose **Repository** under **GitHub Actions** in the storage menu. To use an existing GitHub environment, open the menu again and choose its name. Public repositories use GitHub Actions only.
 - **XcodeHomeRunner** stores a private repository’s values in the coordinator’s Keychain. Admins can edit them. Private runs that opt into this repository’s environment receive them. The stores are independent. Enter a value in each store if both need it.
 
-For a trusted private checkout, select **Repository environment** in **New Run** or pass `--repository-environment OWNER/REPO` to a remote build, test or `workflow run`. Candidate native runners can use variables to evaluate workflow conditions and labels. The coordinator verifies the selected repository’s identity and private visibility with GitHub before providing secrets to the assigned runner. The option defaults to off. GitHub jobs, public VMs and archives never receive these values through this option.
+For a trusted private checkout, select **Repository environment** in **New Run** or pass `--repository-environment OWNER/REPO` to a remote build, test or `workflow run`. Candidate native runners can use variables to evaluate workflow conditions and labels. The coordinator verifies the selected repository’s identity and private visibility with GitHub before providing secrets to the assigned runner. The option defaults to off. GitHub Actions jobs and archives never receive these values through this option.
 
 Builds and tests get environment variables, including the corresponding `TEST_RUNNER_` entries for Xcode tests. Repository values take precedence over shared variables. Use distinct names for secrets and variables. Client workflows use `${{ secrets.NAME }}` and `${{ vars.NAME }}`.
 
 Trust the paired Mac, native runners and the entire checkout, including local edits and dependencies. The checkout can read the values. Matching the Git remote helps catch mistakes but cannot prove that the code is trustworthy. Logs mask literal secret lines. Transformed values can still appear in output. Runs with secrets omit result bundles and workflow artifacts because those files can contain credentials. Nested workflow builds use temporary output by default. A workflow that writes files elsewhere, including with an explicit `--output-directory`, is responsible for protecting and removing them.
 
-Each managed native runner starts with Developer access. An Admin can change its access under **Macs & Access**. This includes a native runner that also runs public VMs. VM isolation keeps the credential on the physical Mac, out of reach of guests and public jobs. The dedicated public VM service clears this credential before starting guests. If it cannot read or update the pairing, startup stops and reports the error.
+Each managed native runner starts with Developer access. An Admin can change its access under **Macs & Access**. This includes a native runner that also runs VMs. VM isolation keeps the credential on the physical Mac, out of reach of guests and VM jobs. The dedicated VM service clears this credential before starting guests. If it cannot read or update the pairing, startup stops and reports the error.
 
 ## Manage release keys
 
@@ -129,7 +129,7 @@ On the coordinator or a Mac with Admin access, open **Release Keys** and click *
 
 Keys added in Coordinator Keychain start without permissions. **Configured In** shows which settings reference the key. To use an Apple key, choose **Set Up in Repository** and select the repository. For a single operation, choose **Custom Permission…** (**Add Permission…** for a shared secret) and select the repository, operation and GitHub account. The coordinator resolves the account to its numeric ID. Each permission applies to one operation under the specified workflow, branch and environment. You can revoke it even if the repository leaves the selection.
 
-A shared secret uses the name you give it in each repository. Grant **GitHub Actions** for a push or manual dispatch on the selected branch. Give the job `id-token: write` and the selected GitHub Environment. Run `"$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" host shared-secret DEPLOY_TOKEN --output "$RUNNER_TEMP/token"` in the job. The command creates a new file accessible only to the current user. Remove the file when finished. Avoid printing or uploading it. In public VMs, use `/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner` from an updated VM template.
+A shared secret uses the name you give it in each repository. Grant **GitHub Actions** for a push or manual dispatch on the selected branch. Give the job `id-token: write` and the selected GitHub Environment. Run `"$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" host shared-secret DEPLOY_TOKEN --output "$RUNNER_TEMP/token"` in the job. The command creates a new file accessible only to the current user. Remove the file when finished. Avoid printing or uploading it. In VMs, use `/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner` from an updated VM template.
 
 Choose **Private XcodeHomeRunner Runs** only if you trust private jobs that use this repository’s environment to receive the secret without OIDC. The coordinator keeps shared secrets, TestFlight imports and Apple Distribution references local.
 
@@ -164,8 +164,8 @@ Restoring changes which coordinator owns the registry. The previous coordinator 
 2. Choose an exportable Developer ID Application identity and an App Store Connect team API key from the same team. You can add either key here. Install the matching [Apple intermediate certificate](https://www.apple.com/certificateauthority/) on the coordinator. If the team already uses a different identity, review **Automatic Signing** in **Release Keys → Apple Services** before changing it for the whole team.
 3. Choose the personal GitHub account that runs the release. Click **Review Permissions**, check the repository, account and keys, then click **Allow Distribution**. The coordinator registers any new keys and adds only the missing signing and notarization permissions. Allow export if macOS prompts. Repeat for other accounts.
 
-   To sign the coordinator's fixed test sample, grant **Test Signing** and install [test-signing.yml](Workflows/test-signing.yml). The GitHub App and connected account need [Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) to dispatch signing tests. For a public repository use `xcode-runnerkit-public` and the VM CLI path above. An Admin can explicitly allow local sample tests on a Developer ID identity.
-4. Give the coordinator’s GitHub App [Actions read access](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) on selected repositories and [Contents read access](https://docs.github.com/en/rest/commits/commits#compare-two-commits) for tag releases. Protect the default branch and the **release-signing** environment. Review who can change the workflow, inputs, dependencies and artifacts. Restrict deployment branches and tags, and require approval for releases. Grant `id-token: write` only to the signing job in `.github/workflows/release.yml`. Run it on a private native runner or a public XcodeHomeCloud VM. Use a manual dispatch on the default branch or push a tag at a commit in that branch’s history. **Check on GitHub** checks branch protection and whether GitHub has enabled the workflow. It does not run a job or verify the environment rules.
+   To sign the coordinator's fixed test sample, grant **Test Signing** and install [test-signing.yml](Workflows/test-signing.yml). The GitHub App and connected account need [Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) to dispatch signing tests. For a VM job use `xcode-runnerkit-public` and the VM CLI path above. An Admin can explicitly allow local sample tests on a Developer ID identity.
+4. Give the coordinator’s GitHub App [Actions read access](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) on selected repositories and [Contents read access](https://docs.github.com/en/rest/commits/commits#compare-two-commits) for tag releases. Protect the default branch and the **release-signing** environment. Review who can change the workflow, inputs, dependencies and artifacts. Restrict deployment branches and tags, and require approval for releases. Grant `id-token: write` only to the signing job in `.github/workflows/release.yml`. Run it on a private native runner or an XcodeHomeCloud VM. Use a manual dispatch on the default branch or push a tag at a commit in that branch’s history. **Check on GitHub** checks branch protection and whether GitHub has enabled the workflow. It does not run a job or verify the environment rules.
 5. Make [sign-release.swift](../Scripts/sign-release.swift) from a reviewed XcodeHomeCloud revision available to the job. Run it after building the product. Pass the team ID, product path, a new output path and any nested signing targets relative to the product.
 
 ```sh
@@ -180,7 +180,7 @@ The coordinator checks a single-use GitHub OIDC audience bound to the team and p
 
 The coordinator reuses the identity stored in iCloud Keychain. With local storage, it saves the prepared identity alongside the team’s notarization key in Coordinator Keychain. Each authorized job imports the selected identity into a temporary file-based keychain restricted to codesign. The coordinator deletes the keychain before notarization. If the current identity is missing, the job asks you to prepare it instead of exporting a private key during the run.
 
-These checks govern the signing service. Native jobs under the coordinator’s macOS account can use installed signing identities independently of the service. Run only trusted native jobs on that Mac and keep its public VM limit at zero.
+These checks govern the signing service. Native jobs under the coordinator’s macOS account can use installed signing identities independently of the service. Run only trusted native jobs on that Mac and keep its VM limit at zero.
 
 ### Upgrade an existing coordinator
 
@@ -192,7 +192,7 @@ The coordinator matches existing TestFlight registrations by issuer, key ID and 
 
 ## Archive a private iOS app for TestFlight
 
-Update XcodeHomeRunner on the paired Mac, coordinator and private runners. The GitHub App and connected user need **Contents** read and **Actions** write access on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. Public VM slots never take archive requests. Use compatible Xcode versions on the runner and the coordinator.
+Update XcodeHomeRunner on the paired Mac, coordinator and private runners. The GitHub App and connected user need **Contents** read and **Actions** write access on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. VM slots never take archive requests. Use compatible Xcode versions on the runner and the coordinator.
 
 ### Set up authorization
 
@@ -274,7 +274,9 @@ Jobs run serially on one Mac against the submitted checkout. For local workflow 
 
 ## Connect GitHub
 
-Only private repositories can run Actions jobs directly on a Mac. Disable fork PR workflows or require approval and review the code before approving a run. Restrict `pull_request_target` jobs to trusted code. Public repositories remain available in the Actions browser. They require an isolated VM for self-hosted execution.
+For a private repository, choose a native Mac or an isolated VM with each job’s `runs-on` label. Public repositories can use only VMs. Select each repository once under its GitHub visibility. If its visibility changes, deselect it and save, then select it again and save to approve the change.
+
+For private repositories, disable fork PR workflows or require approval. For public repositories, require approval for all external contributors. Review the workflow and code before approval. Restrict `pull_request_target` jobs to trusted code.
 
 Upgrade the coordinator and its managed runners together. The coordinator listens for GitHub jobs and hands them to Macs with a free slot. Stop any separately installed runner services before making a repository public.
 
@@ -288,9 +290,9 @@ The list also refreshes when you open it or choose **View → Refresh** (⌘R). 
 
 ### Run workflows during quiet hours
 
-An administrator can open **Runners → Idle Jobs** on the coordinator or an updated paired Mac. Select a repository, enter a workflow filename and Git ref, and add any inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. For private repositories, copy the job’s `runs-on` labels into **Runs-on labels**, separated by commas. In JSON, use a `runsOn` array such as `["xcode-runnerkit-simulator", "xcode-27.3"]`. Public jobs use the public VM queue. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
+An administrator can open **Runners → Idle Jobs** on the coordinator or an updated paired Mac. Select a repository, enter a workflow filename and Git ref, and add any inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. For private repositories, copy the job’s `runs-on` labels into **Runs-on labels**, separated by commas. In JSON, use a `runsOn` array such as `["xcode-runnerkit-simulator", "xcode-27.3"]`. Enter `xcode-runnerkit-public` for a private VM job. Public jobs use the VM queue automatically. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
 
-The default window runs from 02:00 until 08:00 Japan time. The coordinator waits for ten quiet minutes across the pool. It checks GitHub demand and reservations, client submissions, native slots and public VM jobs. It skips workflows without a matching runner offer. The coordinator holds new dispatches when a configured queue disconnects or a native runner cannot report capacity. Updated runners report the latest local slot admission. On older runners, a direct `--local` build can start and finish between capacity checks without being observed.
+The default window runs from 02:00 until 08:00 Japan time. The coordinator waits for ten quiet minutes across the pool. It checks GitHub demand and reservations, client submissions, native slots and VM jobs. It skips workflows without a matching runner offer. The coordinator holds new dispatches when a configured queue disconnects or a native runner cannot report capacity. Updated runners report the latest local slot admission. On older runners, a direct `--local` build can start and finish between capacity checks without being observed.
 
 The coordinator submits one workflow at a time and moves through the list repeatedly. An ordinary job restarts the quiet period. The current workflow can finish when ordinary work arrives, the window closes or you turn off idle jobs. After a restart, the coordinator checks the recorded run on GitHub before submitting more work.
 
@@ -314,15 +316,18 @@ If the dispatch response was lost, check GitHub Actions for a queued or running 
 
 ### Configure a workflow
 
-Under **Jobs** on each runner, set the limits for **Simulator jobs**, **macOS builds and tests**, and **Short checks**. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.
+For native jobs, set the limits for **Simulator jobs**, **macOS builds and tests**, and **Short checks** under **Activity & Jobs**. For VM jobs, [enable VM slots](#accept-vm-jobs) under **Actions VMs**. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.
 
 | Job | `runs-on` workload label |
 | --- | --- |
-| Simulator build or test | `xcode-runnerkit-simulator` (also `xcode-runnerkit`) |
-| Native macOS build or test | `xcode-runnerkit-macos` |
-| Short macOS check | `xcode-runnerkit-checks` |
+| Native Simulator build or test (private) | `xcode-runnerkit-simulator` (also `xcode-runnerkit`) |
+| Native macOS build or test (private) | `xcode-runnerkit-macos` |
+| Short native macOS check (private) | `xcode-runnerkit-checks` |
+| Disposable macOS VM (private or public) | `xcode-runnerkit-public` |
 
-For example, use `runs-on: [xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. The coordinator advertises only labels shared by the Macs configured for this repository and workload. A job requiring a runtime installed on only some of those Macs stays queued on GitHub. Labels update when the coordinator synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
+To run a private job in a VM, use `runs-on: xcode-runnerkit-public` on its own. The label selects the VM pool and leaves repository visibility unchanged. Other jobs in the same workflow can keep their native labels.
+
+For a native job, use a label list such as `runs-on: [xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. The coordinator advertises only labels shared by the Macs configured for this repository and workload. A job requiring a runtime installed on only some of those Macs stays queued on GitHub. Labels update when the coordinator synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
 
 ### Select repositories from the CLI
 
@@ -345,17 +350,17 @@ If a repository changes visibility, deselect it and save, then select it again i
 
 Grant the GitHub App **Contents: read** on the dependency repositories, sign in on the coordinator with an account that can read them, and use HTTPS package URLs. Jobs can fetch any repository both grants cover. Select **Only select repositories** in the GitHub App installation to limit access.
 
-## Verify an isolated public runner
+## Verify an isolated VM runner
 
 Use an Apple silicon Mac with macOS 27 or later and a signed installation of XcodeHomeRunner. Keep the VM limit at zero on Macs that hold signing keys or sensitive data. A dedicated Mac reduces the impact of a failure in XcodeHomeRunner or the virtualization software. Keep the image on a private local APFS volume. Anyone who can change the template can change every subsequent job.
 
-For each enabled VM slot, the service starts a sandboxed helper and gives it a bookmark to a disposable APFS copy of the template. The helper prepares one macOS guest with a trusted Xcode build. Each job gets a fresh system disk overlay, auxiliary storage, machine identity and compiler cache overlay. The service stops the VM and discards these writes after one job. The next job waits until the replacement guest has warmed up. Only setup can replace the template and its cache seed. Both must contain only public material. Successful pushes to protected default branches can contribute individual compiler results to the coordinator’s separate public store.
+For each enabled VM slot, the service starts a sandboxed helper and gives it a bookmark to a disposable APFS copy of the template. The helper prepares one macOS guest with a trusted Xcode build. Each job gets a fresh system disk overlay, auxiliary storage, machine identity and compiler cache overlay. The service stops the VM and discards these writes after one job. The next job waits until the replacement guest has warmed up. Only setup can replace the template and its cache seed. Both must contain only public material. The coordinator keeps shared compiler results separate by repository, owner and visibility.
 
 ### Prepare the guest
 
-In **Runners**, select the Mac and choose **Public VMs → Set Up…**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
+In **Runners**, select the Mac and choose **Actions VMs → Set Up…**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
 
-To run a different macOS version, enter the path to an Apple IPSW on the runner under **Restore image**. The guest needs macOS 26 or later, an image that supports the Mac, and a version of Xcode that runs on that guest. All public VM slots on one Mac use the same template.
+To run a different macOS version, enter the path to an Apple IPSW on the runner under **Restore image**. The guest needs macOS 26 or later, an image that supports the Mac, and a version of Xcode that runs on that guest. All VM slots on one Mac use the same template.
 
 For macOS 26, also check the macOS license box if you are authorized to accept the agreement. The runner uses Vision and a temporary VNC console to complete Setup Assistant in English, create the builder account and turn on Remote Login. The console stops accepting connections before the runner attaches the VM and closes before SSH setup starts. This depends on private Virtualization APIs and the guest’s setup screens. If the runner cannot recognize a required screen, setup stops and reports the step. macOS 27 and later use Apple’s guest provisioning API.
 
@@ -375,7 +380,7 @@ xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app --accept-guest-x
     --ios-runtime-build 21F79 --ios-runtime-build 22G86 --ios-runtime-build 23F77 --ios-runtime-build 24C64
 ```
 
-Setup copies the selected Xcode and streams the installed runtime images into the trusted guest once. Allow space for one copy of each in the template. The VMs share the template's blocks and write to separate overlays. Public jobs have no access to the physical Mac's developer directories or Simulator data. Later changes on the Mac require a new image.
+Setup copies the selected Xcode and streams the installed runtime images into the trusted guest once. Allow space for one copy of each in the template. The VMs share the template's blocks and write to separate overlays. VM jobs have no access to the physical Mac's developer directories or Simulator data. Later changes on the Mac require a new image.
 
 For example, to create a macOS 26.6 guest on a Mac running macOS 27.3, authorize both license agreements and supply the local IPSW.
 
@@ -387,7 +392,7 @@ xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app \
 
 To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`. Selecting the already attached folder keeps it in place and reports that verification was not repeated.
 
-Setup continues after you disconnect. Check the selected Mac’s pane or `vmSetup` in `host status` with the same destination options. XcodeHomeRunner verifies isolation and compiler cache reuse before enabling a new image. Initial setup keeps public jobs off. To replace an attached image, use the same setup commands while the service stays running. Setup borrows one public VM slot after its current guest and cleanup finish; other slots can continue serving jobs during verification. Once verification succeeds, all remaining public jobs and VM cleanup finish before the image changes. Native jobs keep running. The VM count, native limits and pause settings stay as configured, including changes made during setup. Failed or cancelled verification keeps the previous image. Shared Simulator slots must have a nonzero limit to run verification. If creation fails, check the reported folder before retrying with a new one. If only verification failed, retry with **Use Existing**. Keep XcodeHomeRunner running throughout setup.
+Setup continues after you disconnect. Check the selected Mac’s pane or `vmSetup` in `host status` with the same destination options. XcodeHomeRunner verifies isolation and compiler cache reuse before enabling a new image. Initial setup keeps VM jobs off. To replace an attached image, use the same setup commands while the service stays running. Setup borrows one VM slot after its current guest and cleanup finish; other slots can continue serving jobs during verification. Once verification succeeds, all remaining VM jobs and VM cleanup finish before the image changes. Native jobs keep running. The VM count, native limits and pause settings stay as configured, including changes made during setup. Failed or cancelled verification keeps the previous image. Shared Simulator slots must have a nonzero limit to run verification. If creation fails, check the reported folder before retrying with a new one. If only verification failed, retry with **Use Existing**. Keep XcodeHomeRunner running throughout setup.
 
 ### Prepare an image manually
 
@@ -420,17 +425,17 @@ To include iOS runtimes, pass `--ios-runtime-build` for each installed build to 
 
 With an updated guest agent, the service pauses each guest after preflight and resumes it before the check. Both guests check HTTPS access to GitHub and rejection of a loopback tunnel. Verification requires no pairing or GitHub registration. It can run while the native runner is paused.
 
-### Accept public jobs
+### Accept VM jobs
 
-1. Update the coordinator and paired Mac first. Pair additional runners before attaching their images. In **Repositories → Public**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
-2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, run `"$runner" host vm setup --existing --image "$image"` through the running service, with `--mac NAME` for a managed runner. Setup verifies the candidate, waits for public jobs and cleanup, then switches the image without stopping native jobs. The local-only `attach` command still requires a stopped service and resets public admission to Off.
-3. Under **Runners**, select the Mac and set **Public VMs → Concurrent VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a public-only Mac, leave slot sharing off and set the three native limits to zero. Keep the coordinator running. Selecting **Off** keeps the image and lets running jobs finish.
+1. Update the coordinator and VM hosts. Pair additional runners before attaching their images. [Connect GitHub](#connect-github) and save your selection under **Repositories → Private** or **Repositories → Public**. Previously selected private repositories can use VMs after the update. Use read-only tokens and avoid privileged triggers that check out untrusted code.
+2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, run `"$runner" host vm setup --existing --image "$image"` through the running service, with `--mac NAME` for a managed runner. Setup verifies the candidate, waits for VM jobs and cleanup, then switches the image without stopping native jobs. The local-only `attach` command still requires a stopped service and resets VM admission to Off.
+3. Under **Runners**, select the Mac and set **Actions VMs → Concurrent VMs** to 1 or 2. Choose **Save** to enable VM jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a VM-only Mac, leave slot sharing off and set the three native limits to zero. Keep the coordinator running. Selecting **Off** keeps the image and lets running jobs finish.
 
-Use `runs-on: xcode-runnerkit-public`. The coordinator checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The runner receives only the single-job configuration and retires its guest after one job.
+Use `runs-on: xcode-runnerkit-public`. The coordinator checks visibility and fork approval before registration and dispatch. Selected private and public repositories share the same VM slots. Each guest starts from the same trusted template, so keep private files and credentials out of the image. The runner receives only the single-job configuration and retires its guest after one job.
 
-### Share Simulator slots with public VMs
+### Share Simulator slots with VMs
 
-In **Runners**, select the Mac, turn on **Public VMs → Share Simulator slots with public VMs** and choose **Save**. With **Simulator jobs** set to 3 and **Concurrent VMs** set to 2, the Mac can run three Simulator jobs, two Simulator jobs and one VM job, or one Simulator job and two VM jobs. The macOS and short check limits stay independent.
+In **Runners**, select the Mac, turn on **Actions VMs → Share Simulator slots with VMs** and choose **Save**. With **Simulator jobs** set to 3 and **Concurrent VMs** set to 2, the Mac can run three Simulator jobs, two Simulator jobs and one VM job, or one Simulator job and two VM jobs. The macOS and short check limits stay independent.
 
 The service prepares VMs in spare slots. If a Simulator job or iOS archive needs a slot, the service stops an idle or starting VM before starting the native job. A VM that has claimed a job keeps its slot through cleanup. The service prepares a fresh VM when a slot opens.
 
@@ -479,7 +484,7 @@ Add any of these optional objects alongside `ownerID`. Each list accepts exact D
 - A denial overrides built-in destinations and additions. Blocking GitHub or Actions hosts can prevent the job from starting or finishing. Each addition allows HTTPS on port 443 to public IPv4 addresses. For signing, the same rules cover native Apple tools, including the built-in HTTP timestamp endpoint. A denied hostname blocks both ports. The guest supports up to 128 native signing routes including built-in services. Each hostname and port pair uses one listening socket.
 - For repositories without a `release` section, add `api.apple-cloudkit.com` to `jobs.allow` to run `xcrun stapler validate` in guests that support native routes. This permits all jobs in that repository, including pull requests, to connect to that host over HTTPS. With a `release` section, the guest receives its native routes after signing authorization.
 - The built-in signing hosts include `notary-artifacts-prod.s3.amazonaws.com` for the notarization log. Changes to hostname rules do not require new app builds or VM images once the template supports these routes.
-- Setting `pypi` to true adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All public jobs for this repository can use these hosts, including PRs. Pin package hashes.
+- Setting `pypi` to true adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All VM jobs for this repository can use these hosts, including PRs. Pin package hashes.
 - The `release` section identifies the workflow that can request additional network access. Give only the release jobs `id-token: write`. Run `xcode-runner host vm authorize-release --signing` as the first step in the protected environment. Run `xcode-runner host vm authorize-release` in the separate upload job without an environment.
 
 The VM runner checks GitHub’s signature, a one-use audience for this VM, both IDs and the configured workflow. By default, only `workflow_dispatch` on the configured branch can request release network access. An approved signing job can reach Apple’s timestamp, notarization and ticket services, including the S3 submission endpoint. The proxy checks the destination hostname and IP address. Other buckets on the same S3 infrastructure may be reachable through that connection. The guest forwards these connections over loopback so native tools can use them without a network adapter. The upload job gets `uploads.github.com` instead. The runner never stores release keys on the physical Mac.
@@ -490,7 +495,7 @@ Restrict the signing environment to the configured branch and any allowed tags a
 
 ### Compiler cache
 
-Ordinary pull request builds collect missing compiler results automatically on both native runners and public VMs. Give the coordinator’s GitHub App **Pull requests** read access and approve the permission for each installation. The coordinator checks the [pull request](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) and the successful workflow before publishing. Until then, the results stay isolated. See [shared compilation cache](CLI.md#shared-compilation-cache) for how jobs qualify.
+Ordinary pull request builds collect missing compiler results automatically on both native runners and VMs. Give the coordinator’s GitHub App **Pull requests** read access and approve the permission for each installation. The coordinator checks the [pull request](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) and the successful workflow before publishing. Until then, the results stay isolated. See [shared compilation cache](CLI.md#shared-compilation-cache) for how jobs qualify.
 
 By default, the coordinator follows each repository’s current default branch on GitHub. To change it, sign in with Admin access and select **Repositories → your repository → Cache**. Set **Merge into** to the branch name and choose **Save**. Choose **Use Repository Default** and save to clear the override. Public repositories require a protected branch.
 
@@ -501,7 +506,7 @@ xcode-runner host repositories cache-branch OWNER/REPO --visibility private --br
 xcode-runner host repositories cache-branch OWNER/REPO --visibility private --branch ""
 ```
 
-GitHub Actions jobs on native runners and public VMs enable compilation caching by default for `xcodebuild`, `xcrun xcodebuild` and `xcode-runner`. To disable it for a build, pass `COMPILATION_CACHE_ENABLE_CACHING=NO`. You can supply your own `XCODE_XCCONFIG_FILE` or cache path. When you pass `-xcconfig`, configure any remote plugin in that file because it can also change the cache directory. For public push and pull request jobs, the VM uses its seed and the [coordinator’s compiler cache](CLI.md#shared-compilation-cache) when available. The coordinator’s storage stays outside the guest. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
+GitHub Actions jobs on native runners and VMs enable compilation caching by default for `xcodebuild`, `xcrun xcodebuild` and `xcode-runner`. To disable it for a build, pass `COMPILATION_CACHE_ENABLE_CACHING=NO`. You can supply your own `XCODE_XCCONFIG_FILE` or cache path. When you pass `-xcconfig`, configure any remote plugin in that file because it can also change the cache directory. VM jobs use the template’s cache seed and the [coordinator’s compiler cache](CLI.md#shared-compilation-cache) when available. A dedicated VM host has no private cache access, so private jobs on that host use the seed and compile missing results in the guest. The coordinator’s storage stays outside the guest. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
 
 Update the app inside the VM template as well as the host. Use the tool names on the job’s `PATH` so the runner can collect Xcode’s counts even when you redirect output. For `-quiet` and `-json`, it reads the build log from your result bundle or creates a temporary bundle. An absolute path such as `/usr/bin/xcodebuild` bypasses the collector and uses Xcode’s cache location. If a job mixes both forms, **Measured builds only** covers the builds the runner captured. The coordinator reads the GitHub log for a job only when the runner supplied no counts.
 
@@ -515,15 +520,15 @@ The coordinator can still queue builds, tests and workflows from paired Macs. If
 
 If the coordinator restarts, the client retries the connection for up to a minute, even for commands started during the restart. It keeps the same submission ID and request time. When you use `--repository-environment`, the coordinator also confirms the repository ID. If the client loses its connection after sending the request and cannot confirm that ID, the client asks you to review the repository and start a new run. Once a runner accepts the checkout, the client no longer retries automatically.
 
-Under **Activity & Jobs**, pause Simulator jobs, macOS jobs or short checks separately with that queue’s **Take new…** switch. Its limit and running jobs stay unchanged. Pausing Simulator jobs leaves shared public VM capacity available. **Take new jobs** pauses the whole Mac on top of these switches; resuming the Mac preserves each queue’s saved pause. The switches require an updated host. `xcode-runner test --local` and other local build commands can still use the pool.
+Under **Activity & Jobs**, pause Simulator jobs, macOS jobs or short checks separately with that queue’s **Take new…** switch. Its limit and running jobs stay unchanged. Pausing Simulator jobs leaves shared VM capacity available. **Take new jobs** pauses the whole Mac on top of these switches; resuming the Mac preserves each queue’s saved pause. The switches require an updated host. `xcode-runner test --local` and other local build commands can still use the pool.
 
-The CLI offers the same controls: `xcode-runner host pause --mac "Runner" --scope simulator`, then `host resume --mac "Runner" --scope simulator`. Use `all` (the default), `public`, `simulator`, `macos` or `checks`. Resuming one queue does not clear a whole-Mac pause. In the settings CLI or MCP, use `{"scope":"paused","paused":true,"workload":"simulator"}`; omit `workload` to change the whole Mac. The settings catalog shows each queue’s saved `value` and effective `activeValue`.
+The CLI offers the same controls: `xcode-runner host pause --mac "Runner" --scope simulator`, then `host resume --mac "Runner" --scope simulator`. Use `all` (the default), `public` (all VM jobs, including private repositories), `simulator`, `macos` or `checks`. Resuming one queue does not clear a whole-Mac pause. In the settings CLI or MCP, use `{"scope":"paused","paused":true,"workload":"simulator"}`; omit `workload` to change the whole Mac. The settings catalog shows each queue’s saved `value` and effective `activeValue`.
 
 Use **Runners** to compare slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Macs stay in the table if the coordinator stops receiving updates.
 
-On the Mac’s pane, **Activity & Jobs** shows usage and waiting counts beside each limit. **Public VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
+On the Mac’s pane, **Activity & Jobs** shows usage and waiting counts beside each limit. **Actions VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
 
-New runners start with public VMs off. Set **Public VMs → Concurrent VMs** to **2** to run two public jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
+New runners start with VMs off. Set **Actions VMs → Concurrent VMs** to **2** to run two VM jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
 
 To move a VM template, enter an absolute path in **VM Image → New folder** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. For a dedicated VM service, edit **Active folder** in **VM Image** and choose **Save**. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **VM Image** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the service before running `seed` or `verify` on the active folder. The service holds the image lock even while paused or configured for zero guests. Restart the service after maintenance.
 
@@ -533,7 +538,7 @@ In **Build Settings**, choose **Build Settings** or **Environment Variables**. C
 
 Open **Administration → Swift Build** to choose the build service for new jobs. This pane saves separately from Build Settings. The release selection request changes the pairing protocol. [Update the coordinator, runners and clients together](HostOperations.md#update-and-verify-a-rollout) before choosing a release.
 
-1. Choose **GitHub Release** and enter a public repository as `owner/repository`. Use a publisher you trust because the package runs on your Macs and public VMs.
+1. Choose **GitHub Release** and enter a public repository as `owner/repository`. Use a publisher you trust because the package runs on your Macs and VMs.
 2. Choose **Latest at Save** or **Specific Tag**. Enter the asset name or click **Browse…** to select a file. Browsing pins the displayed tag in the form so you can review it before saving.
 3. Click **Save**. The coordinator verifies the GitHub SHA-256 checksum before applying the release. It keeps the pinned version until you save another choice. Choose **Runner Defaults** and save to restore each Mac’s own settings.
 
@@ -549,13 +554,13 @@ xcode-runner host configure --swift-build v1.0.0 \
 xcode-runner host configure --swift-build none
 ```
 
-The coordinator downloads the arm64 package and sends it to paired runners. A disconnected runner receives the selection when it reconnects. A dedicated public runner requests a missing package at job pickup. Each public VM unpacks its own verified copy into its disposable home directory. Update the app on the coordinator, runners and guest templates before selecting a release.
+The coordinator downloads the arm64 package and sends it to paired runners. A disconnected runner receives the selection when it reconnects. A dedicated VM runner requests a missing package at job pickup. Each VM unpacks its own verified copy into its disposable home directory. Update the app on the coordinator, runners and guest templates before selecting a release.
 
 The release applies to submitted builds and tests, local workflow runs, GitHub Actions and unsigned archive builds. It does not change the login session or Xcode installation. For a submitted build, pass `--environment SWBBUILDSERVICE_PATH=/path/on/the/runner`. In a workflow, set `SWBBUILDSERVICE_PATH` on the step. You can also use `--build-service-path` with a local `xcode-runner` command on the runner. Check `jobOptions.swiftBuild.version` and `swiftBuildInstalled` in `host status`. The coordinator also reports `jobOptions.swiftBuildSource` for newly saved releases. To check the version during a build, print `XCODE_RUNNER_SWIFT_BUILD` in a job.
 
 Under **Build Settings → Compilation Cache**, leave **Swift batch count** on **Automatic** to let each Mac group Swift files for compilation. To reuse more results across Macs with different core counts, select **Fixed**, choose a count, then click **Save**. This sets the Swift driver's `-driver-batch-count` option for batch builds without changing how many jobs a Mac can run in parallel. This is an internal driver option. Switch back to **Automatic** if a toolchain no longer supports it.
 
-The coordinator sends the count to runners for submitted builds, tests, workflows and GitHub Actions. Public VMs receive the count and the selected Swift Build package. They do not receive shared settings or environment rows. Update the coordinator, runners and guest images together. A job that supplies its own `XCODE_XCCONFIG_FILE` controls its own settings.
+The coordinator sends the count to runners for submitted builds, tests, workflows and GitHub Actions. VMs receive the count and the selected Swift Build package. They do not receive shared settings or environment rows. Update the coordinator, runners and guest images together. A job that supplies its own `XCODE_XCCONFIG_FILE` controls its own settings.
 
 `xcode-runner` commands started by the service use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 

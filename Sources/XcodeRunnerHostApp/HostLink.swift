@@ -118,12 +118,13 @@ enum HostLinkRequest: Codable, Sendable {
     case nativeReady(NativeOffer)
     case nativePrepared(RunnerTarget)
     case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
-    case publicVMReady(slot: Int, repositoryID: Int?, supportsSwiftBuild: Bool)
+    case publicVMReady(slot: Int, repositoryID: Int?, supportsSwiftBuild: Bool, supportsPrivateVM: Bool? = nil)
     case requestSwiftBuild(UUID)
     case runnerReceived(UUID)
     case publicVMFinished(slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
-    case publicRepositories
-    case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
+    case publicRepositories(repositoryID: Int?, supportsPrivateVM: Bool?)
+    case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample],
+                            supportsPrivateVM: Bool? = nil)
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)

@@ -155,7 +155,7 @@ For paired runs, archives and GitHub jobs, the coordinator tries the Mac with th
 In `submission.candidate` and `dispatch.candidate`, read the fields together.
 
 - `estimate` uses recent successful runs. Check `unit` for seconds or a relative time. A Mac without an estimate uses the best candidate estimate as its `fallback`. If no candidate has an estimate, the fallback is 1.
-- `activeOnMac` counts native and public VM reservations from GitHub, paired jobs transferring their checkout or running, and archives assigned to the Mac. Waiting requests, result downloads and uploads do not count.
+- `activeOnMac` counts native and VM reservations from GitHub, paired jobs transferring their checkout or running, and archives assigned to the Mac. Waiting requests, result downloads and uploads do not count.
 - `weightedEstimate` multiplies the estimate or fallback by `1 + activeOnMac`. With no estimates, this favors the Mac with fewer assignments. The `tieBreak` field identifies rotation or offer order when scores match.
 
 ### Trace an archive or TestFlight upload
@@ -181,7 +181,7 @@ xcode-runner build-for-testing --warm-cache --workspace App.xcworkspace --scheme
 
 The runner starts with fresh DerivedData and removes it when the build ends. It keeps the log and result bundle, prints the cache counts and shows the build log on failure. This mode captures plain text from Xcode even if you pass `-quiet` or `-json`. It fails if Xcode reports no cacheable tasks and never retries without caching. Omit `--warm-cache` when you need the products for `test-without-building`. To warm a local cache, supply `--local --compilation-cache PATH`.
 
-On native runners and public VMs, `--warm-cache` asks the coordinator whether the job can contribute results. With write access, it uses an empty temporary compiler cache. With read-only access or no connection, it keeps the usual local cache. Explicit cache or plugin settings and custom xcconfig files retain control of the cache directory. Xcode skips the shared service for local hits, so an empty cache lets the coordinator serve existing results and collect missing ones. The runner removes the temporary cache when the job ends. Normal builds keep using the persistent repository cache on a Mac or a fresh copy of the verified seed in a public VM. The coordinator still verifies the job and branch before publishing any results.
+On native runners and VMs, `--warm-cache` asks the coordinator whether the job can contribute results. With write access, it uses an empty temporary compiler cache. With read-only access or no connection, it keeps the usual local cache. Explicit cache or plugin settings and custom xcconfig files retain control of the cache directory. Xcode skips the shared service for local hits, so an empty cache lets the coordinator serve existing results and collect missing ones. The runner removes the temporary cache when the job ends. Normal builds keep using the persistent repository cache on a Mac or a fresh copy of the verified seed in a VM. The coordinator still verifies the job and branch before publishing any results.
 
 Cache preparation follows the [normal sharing rules](#shared-compilation-cache). The coordinator verifies a successful job before accepting any contributions.
 
@@ -232,7 +232,9 @@ Client runs and manual workflow dispatches can read shared results. The coordina
 - A successful `push` job on the selected branch can populate the cache directly. Tag and release dispatches cannot contribute.
 - Public repositories require a protected destination branch. The [branch setting](NativeHost.md#compiler-cache) follows GitHub’s current default unless an administrator selects another branch.
 
-Public VMs discard their writable disk overlays after every job. After the coordinator grants read access, a paired Mac can serve results it previously fetched from the coordinator for the same pairing, owner and repository. The guest never mounts the Mac’s cache. Writes from the guest stay out of this local copy. Pull request jobs can reuse these local copies while collecting newly compiled results for the coordinator. A trusted push that can contribute checks the coordinator for missing entries. The Mac also keeps the results that the coordinator returns during these jobs for the next guest. The Mac reclaims idle copies under the same storage limits as the shared cache.
+VMs discard their writable disk overlays after every job. For a private repository, the VM host needs an active client grant to use the coordinator’s private cache remotely. A dedicated VM service runs private jobs with the image’s cache seed.
+
+For public repositories, after the coordinator grants read access, a paired Mac can serve results it previously fetched from the coordinator for the same pairing, owner and repository. The guest never mounts the Mac’s cache. Writes from the guest stay out of this local copy. Pull request jobs can reuse these local copies while collecting newly compiled results for the coordinator. A trusted push that can contribute checks the coordinator for missing entries. The Mac also keeps the results that the coordinator returns during these jobs for the next guest. The Mac reclaims idle copies under the same storage limits as the shared cache.
 
 Each runner stages up to 2 GiB of results across jobs. After 128 MiB it uses temporary files, provided the temporary volume has at least 16 GB free. The files are unlinked immediately and released with the last reference to their contents. If staging fills up or temporary storage is unavailable, the build continues locally.
 

@@ -3,7 +3,7 @@ import Foundation
 
 struct VMCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "vm", abstract: "Prepare and verify isolated public runners.",
+        commandName: "vm", abstract: "Prepare and verify isolated GitHub Actions VMs.",
         subcommands: [Setup.self] + localCommands
     )
 
@@ -20,7 +20,7 @@ struct VMCommand: AsyncParsableCommand {
 
     struct Setup: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Set up or replace public VMs on a running runner. Follow progress with xcode-runner host status. Initial setup keeps public jobs off; replacement preserves admission settings."
+            abstract: "Set up or replace VMs on a running runner. Follow progress with xcode-runner host status. Initial setup keeps VM jobs off. Replacement preserves admission settings."
         )
         @OptionGroup var mac: MacOption
         @Option(help: "New image folder on the runner, or the trusted template folder with --existing.") var image: String?
@@ -123,7 +123,7 @@ extension VMCommand {
     }
 
     struct Attach: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Verify and attach a VM template to this Mac. New runners start with public jobs off.")
+        static let configuration = CommandConfiguration(abstract: "Verify and attach a VM template to this Mac. New runners start with VM jobs off.")
         @OptionGroup var options: Options
         @Option(help: "Keep a dedicated installation restricted to this repository ID.") var repositoryID: Int?
 
@@ -133,10 +133,10 @@ extension VMCommand {
     }
 
     struct Serve: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Accept public Actions jobs on a dedicated runner paired with the coordinator until interrupted.")
+        static let configuration = CommandConfiguration(abstract: "Accept GitHub Actions jobs in VMs on a dedicated runner paired with the coordinator until interrupted.")
         @OptionGroup var options: Options
-        @Option(help: "Pin this service to one selected public repository.") var repositoryID: Int?
-        @Flag(help: "Serve the public repositories selected on the paired coordinator.") var selectedRepositories = false
+        @Option(help: "Pin this service to one selected private or public repository.") var repositoryID: Int?
+        @Flag(help: "Serve the private and public repositories selected on the paired coordinator.") var selectedRepositories = false
 
         func validate() throws {
             guard (repositoryID != nil) != selectedRepositories else {
