@@ -118,6 +118,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let cpuCount: Int
         let memoryBytes: UInt64
         let volumeFreeBytes: Int64?
+        var volumeTotalBytes: Int64?
         var volumeUUID: String?
         let guest: Guest?
         var hostSample: RunnerMetricSample
@@ -161,6 +162,14 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     var readyCount: Int {
         guard state != .offline, details?.isPaused != true else { return 0 }
         return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
+    }
+
+    func occupiedCount(excluding guests: Set<Int> = []) -> Int {
+        let occupied: Set<RunnerServiceState> = [.startingJob, .running, .finishing]
+        if let slots = details?.slots, !slots.isEmpty {
+            return slots.count { occupied.contains($0.state) && !guests.contains($0.number) }
+        }
+        return occupied.contains(state) && guests.isEmpty ? 1 : 0
     }
 
     var availability: String? {

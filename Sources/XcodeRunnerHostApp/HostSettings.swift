@@ -381,6 +381,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let runnerSlots: RunnerSlots
     let resourceSample: RunnerMetricSample?
     let jobStorageFreeBytes: Int64?
+    let jobStorageTotalBytes: Int64?
     let jobStorageVolumeUUID: String?
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
@@ -447,6 +448,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         resourceSample = settings.resourceHistory.samples.last
         let storage = settings.jobStorage?.recent
         jobStorageFreeBytes = storage?.freeBytes
+        jobStorageTotalBytes = storage?.totalBytes
         jobStorageVolumeUUID = storage?.volumeUUID
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM

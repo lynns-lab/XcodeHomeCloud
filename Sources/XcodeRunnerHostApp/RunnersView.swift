@@ -6,20 +6,17 @@ import XcodeRunnerGitHub
 
 struct RunnersView: View {
     let model: ClientWindowModel
-    let coordinator: CoordinatorSource
+    let panes: WindowPanes
+    private var coordinator: CoordinatorSource { panes.coordinator }
     @State private var showingIdleJobs = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            let inventory = model.inventory(for: coordinator.pairingID)
+            let runners = model.runnerCards(for: coordinator)
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Runner capacity").font(.title.bold())
-                    if let inventory {
-                        let waiting = inventory.compactMap(\.slots.waiting).reduce(0, +)
-                        let count = inventory.count == 1 ? "1 Mac" : "\(inventory.count) Macs"
-                        Text(waiting > 0 ? "\(count) · \(waiting) waiting" : count).foregroundStyle(.secondary)
-                    }
+                    if let runners { RunnerSummary(runners: runners) }
                 }
                 Spacer()
                 if coordinator.canAdminister, coordinator.github?.accountLogin != nil {
@@ -27,13 +24,23 @@ struct RunnersView: View {
                 }
                 Button("Refresh", systemImage: "arrow.clockwise") { model.refresh() }.labelStyle(.iconOnly)
             }
-            if let inventory {
+            if let runners {
                 let query = model.runnerQuery
-                let visible = inventory.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
-                RunnerTable(model: model, coordinator: coordinator, inventory: visible)
-                    .overlay {
-                        if visible.isEmpty { ContentUnavailableView.search(text: query) }
+                let visible = runners.filter { query.isEmpty || $0.mac.name.localizedStandardContains(query) }
+                let access = coordinator.accessReport
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 400), spacing: 14, alignment: .top)], spacing: 14) {
+                        ForEach(visible) { runner in
+                            RunnerCard(runner: runner, pane: runner.mac.id.map(panes.runner) ?? panes.mac,
+                                       access: runner.access(in: access, managedBy: coordinator.managedBy)) {
+                                model.pane = .settings(runner.id)
+                            }
+                        }
                     }
+                    .scrollTargetLayout()
+                }
+                .onScrollTargetVisibilityChange(idType: HostPane.self, threshold: 0.01) { panes.visibleRunnerCards = $0 }
+                .overlay { if visible.isEmpty { ContentUnavailableView.search(text: query) } }
                 let warnings = model.runnerRows.filter { $0.status != nil }
                 if !warnings.isEmpty {
                     DisclosureGroup("Needs attention (\(warnings.count))") {
@@ -50,8 +57,12 @@ struct RunnersView: View {
                         .frame(maxHeight: 112)
                     }
                 }
-                Text("Slots include GitHub Actions jobs. Open a Mac to review its queues, Xcode and storage.")
-                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Label("CPU and memory over the last 2 minutes", systemImage: "clock")
+                    Spacer()
+                    Text("Slots include GitHub Actions jobs.")
+                }
+                .font(.callout).foregroundStyle(.secondary)
             } else if model.waitingForCoordinator {
                 ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
             } else if model.loadingInventory {
@@ -64,7 +75,8 @@ struct RunnersView: View {
                 }
             }
         }
-        .padding(20)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
         .sheet(isPresented: $showingIdleJobs) {
             IdleJobsView(coordinator: coordinator)
         }
@@ -84,79 +96,241 @@ extension RunnerSlots.Workload {
     }
 }
 
-private struct RunnerTable: View {
-    let model: ClientWindowModel
-    let coordinator: CoordinatorSource
-    let inventory: [RunnerMacStatus]
-    @State private var selection: RunnerMacStatus.ID?
+@MainActor
+struct RunnerCardData: Identifiable {
+    let mac: RunnerMacStatus
+    let activity: RunnerActivity
+    var hasSlotSample = false
+    nonisolated var id: HostPane { mac.id.map(HostPane.managedMac) ?? .mac }
+
+    func access(in report: AccessReport?, managedBy: String?) -> MacAccess? {
+        guard let id = mac.id else { return managedBy == nil ? .admin : nil }
+        guard !mac.isDedicatedVM else { return nil }
+        return report?.macs.first { $0.runnerID == id }?.access
+    }
+
+    // Slot probes can still answer while the independent settings request times out.
+    var isReporting: Bool {
+        if activity.isOnline { return true }
+        guard hasSlotSample, !mac.isDedicatedVM else { return false }
+        switch activity.connection {
+        case .online, .checking, .unreachable:
+            return mac.slots.active != nil || mac.slots.waiting != nil || mac.slots.workloads != nil
+        case .notFound, .incompatible, .rejected: return false
+        }
+    }
+
+    var running: Int? {
+        guard isReporting, mac.publicVM?.state != .offline else { return nil }
+        // Shared simulator reservations also cover VM image verification. Count only actual jobs here.
+        let jobs = mac.publicVM?.occupiedCount() ?? 0
+        return mac.isDedicatedVM ? jobs : mac.slots.active.map { $0 + jobs }
+    }
+
+    var waiting: Int? {
+        guard isReporting else { return nil }
+        return mac.isDedicatedVM ? 0 : mac.slots.waiting
+    }
+
+    var capacityDetail: String? {
+        guard mac.slots.workloads?.isEmpty != false, let detail = activity.runnerDetail,
+              detail != status else { return nil }
+        return detail
+    }
+
+    var status: String {
+        guard isReporting else { return activity.relayIsOnline ? activity.connection.title : "Offline" }
+        if let service = activity.serviceDetail { return service }
+        if mac.publicVM?.state == .offline { return "VM status unavailable" }
+        if let running, running > 0 { return "\(running) running" }
+        if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
+            return vm.readyCount > 0 ? "Idle" : vm.state.rawValue
+        }
+        return mac.slots.activity(includingSharedVMs: false)
+    }
+}
+
+private struct RunnerSummary: View {
+    let runners: [RunnerCardData]
 
     var body: some View {
-        Table(inventory, selection: $selection) {
-            TableColumn("Runner") { mac in
-                let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: coordinator.managedMacs) }
-                    ?? coordinator.activity(sample: mac)
-                HStack {
-                    Button {
-                        model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
-                    } label: {
-                        Label {
-                            Text(mac.name)
-                            if let detail = activity.runnerDetail { Text(detail) }
-                        } icon: {
-                            Image(systemName: mac.isDedicatedVM ? "square.3.layers.3d" : "desktopcomputer")
-                                .foregroundStyle(.tint)
-                        }
+        let online = runners.filter(\.isReporting)
+        let active = online.compactMap(\.running)
+        let queued = online.compactMap(\.waiting)
+        let running = active.reduce(0, +)
+        let vms = online.compactMap(\.mac.publicVM).filter { $0.state != .offline && $0.details?.vmCount != nil }
+        let total = vms.compactMap(\.details?.vmCount).reduce(0, +)
+        let ready = vms.map(\.readyCount).reduce(0, +)
+        let count = runners.count == 1 ? "1 Mac" : "\(runners.count) Macs"
+        let jobs = active.isEmpty ? "Running count unavailable" : running == 1 ? "1 job running" : "\(running) jobs running"
+        let waiting = queued.isEmpty ? "Queue unavailable" : "\(queued.reduce(0, +)) waiting"
+        let partial = (!active.isEmpty && active.count < online.count) || (!queued.isEmpty && queued.count < online.count)
+        HStack(spacing: 7) {
+            Circle().fill(online.count == runners.count ? Color.green : .secondary).frame(width: 7, height: 7)
+            let status = online.count == runners.count ? "\(count) online" : "\(online.count) of \(count) online"
+            let availability = total > 0 ? " · \(ready) of \(total) VMs ready" : ""
+            Text("\(status) · \(jobs) · \(waiting)\(partial ? " (partial counts)" : "")\(availability)")
+        }
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+    }
+}
+
+private struct RunnerCard: View {
+    let runner: RunnerCardData
+    let pane: MacPaneModel
+    let access: MacAccess?
+    let open: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let mac = runner.mac
+        let activity = runner.activity
+        let status = activity.sidebarStatus
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Label(mac.name, systemImage: mac.isDedicatedVM ? "square.3.layers.3d" : "desktopcomputer")
+                        .font(.title2.weight(.semibold))
+                    if let access {
+                        Text(access.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(access == .admin ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background((access == .admin ? Color.accentColor : .secondary).opacity(0.14),
+                                        in: RoundedRectangle(cornerRadius: 6))
                     }
-                    .buttonStyle(.plain)
-                    .help("Open \(mac.name)")
                     Spacer(minLength: 0)
-                    if let status = activity.sidebarStatus, let warning = status.warning,
-                       mac.id != nil || model.connectionFailure == nil {
-                        RunnerWarning(status: status, warning: warning)
+                    HStack(spacing: 6) {
+                        Circle().frame(width: 7, height: 7)
+                        Text(runner.status).font(.callout.weight(.medium))
+                    }
+                    .foregroundStyle((runner.running ?? 0) > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }
+                .padding(.trailing, status?.warning == nil ? 0 : 28)
+                if activity.isOnline {
+                    RunnerResourceGraphs(history: pane.resourceHistory, compact: true)
+                    if let error = pane.activityError { Text(error).font(.callout).foregroundStyle(.red) }
+                    if !mac.isDedicatedVM {
+                        RunnerStorageBar(title: "Job storage", free: activity.report?.jobStorageFreeBytes,
+                                         total: activity.report?.jobStorageTotalBytes)
+                    }
+                    if let disk = activity.separateVMStorage {
+                        RunnerStorageBar(title: "VM storage", free: disk.volumeFreeBytes, total: disk.volumeTotalBytes)
                     }
                 }
-            }
-            .width(min: 150, ideal: 195)
-            if inventory.contains(where: { $0.slots.workloads?.contains(where: { $0.sharedWorkloads != nil }) == true }) {
-                TableColumn("Shared native") { mac in
-                    if let work = mac.slots.workloads?.first(where: { $0.sharedWorkloads != nil }) {
-                        capacity(work)
-                    }
-                }
-                .width(min: 78)
-            }
-            TableColumn("Simulator") { capacity($0, .simulator) }.width(min: 63)
-            TableColumn("macOS") { capacity($0, .macOS) }.width(min: 48)
-            TableColumn("Short checks") { capacity($0, .checks) }.width(min: 78)
-            TableColumn("Actions VMs") { mac in
-                if let vm = mac.publicVM, let value = vm.availability {
-                    Text(value).monospacedDigit()
-                        .foregroundStyle(vm.details?.isPaused == true ? .secondary : .primary)
+                if runner.isReporting, mac.slots.workloads?.isEmpty == false || mac.publicVM != nil || runner.capacityDetail != nil {
+                    Divider()
+                    RunnerCapacity(runner: runner)
                 }
             }
-            .width(min: 78)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(colorScheme == .dark ? 0.065 : 1), in: RoundedRectangle(cornerRadius: 15))
+            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.separator, lineWidth: 0.5) }
+            .contentShape(Rectangle())
         }
-        .tableStyle(.inset(alternatesRowBackgrounds: false))
-        .environment(\.defaultMinListRowHeight, 46)
-        .contextMenu(forSelectionType: RunnerMacStatus.ID.self) { _ in } primaryAction: { ids in
-            if let id = ids.first { model.pane = .settings(id.map(HostPane.managedMac) ?? .mac) }
+        .buttonStyle(.plain)
+        .help("Open \(mac.name)")
+        .overlay(alignment: .topTrailing) {
+            if let status, let warning = status.warning {
+                RunnerWarning(status: status, warning: warning)
+                    .padding(16)
+            }
+        }
+    }
+}
+
+private struct RunnerStorageBar: View {
+    let title: String
+    let free: Int64?
+    let total: Int64?
+
+    private var usage: (used: Int64, total: Int64)? {
+        guard let total, total > 0, let free, (0...total).contains(free) else { return nil }
+        return (total - free, total)
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text(title).font(.body.weight(.semibold))
+                if let usage {
+                    Text("\(usage.used, format: .byteCount(style: .decimal, spellsOutZero: false)) of \(usage.total, format: .byteCount(style: .decimal)) used")
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let free {
+                    Text("\(free, format: .byteCount(style: .decimal, spellsOutZero: false)) free")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Unavailable")
+                }
+            }
+            .font(.callout)
+            if let usage {
+                ProgressView(value: Double(usage.used), total: Double(usage.total))
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+                    .tint(.accentColor)
+                    .accessibilityLabel("Space used")
+            }
+        }
+    }
+}
+
+private struct RunnerCapacity: View {
+    let runner: RunnerCardData
+
+    var body: some View {
+        let workloads = runner.mac.slots.workloads ?? []
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(workloads) { work in
+                    if work.id != workloads.first?.id { Divider() }
+                    capacity(work)
+                }
+                if let vm = runner.mac.publicVM {
+                    if !workloads.isEmpty { Divider() }
+                    availability(vm)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), alignment: .topLeading)]) {
+                ForEach(workloads) { work in capacity(work) }
+                if let vm = runner.mac.publicVM { availability(vm) }
+            }
+        }
+        .monospacedDigit()
+        if let detail = runner.capacityDetail {
+            Text(detail).foregroundStyle(.secondary)
         }
     }
 
-    @ViewBuilder private func capacity(_ mac: RunnerMacStatus, _ kind: RunnerWorkload) -> some View {
-        if let work = mac.slots.workloads?.first(where: { $0.sharedWorkloads == nil && $0.id == kind.rawValue }) {
-            capacity(work)
+    private func capacity(_ work: RunnerSlots.Workload) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(work.name).font(.callout).foregroundStyle(.secondary)
+            Group {
+                if let reason = work.reason {
+                    Label(work.capacity, systemImage: "exclamationmark.triangle").help(reason).accessibilityHint(reason)
+                } else {
+                    Text(work.capacity).help(work.capacity)
+                }
+            }
+            .fontWeight(.semibold)
+            .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func capacity(_ work: RunnerSlots.Workload) -> some View {
-        if let reason = work.reason {
-            Label(work.capacity, systemImage: "exclamationmark.triangle").monospacedDigit().help(reason)
-                .accessibilityHint(reason)
-        } else {
-            Text(work.capacity).monospacedDigit().help(work.capacity)
-                .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
+    private func availability(_ vm: PublicRunnerStatus) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Actions VMs").font(.callout).foregroundStyle(.secondary)
+            Text(vm.availability ?? vm.state.rawValue).fontWeight(.semibold)
+                .foregroundStyle(vm.details?.isPaused == true || vm.state == .offline ? .secondary : .primary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

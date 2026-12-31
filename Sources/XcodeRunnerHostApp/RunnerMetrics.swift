@@ -38,6 +38,7 @@ struct RunnerStorageSample: Sendable {
     let startedAt: ContinuousClock.Instant
     let freeBytes: Int64
     let volumeUUID: String?
+    var totalBytes: Int64?
 
     var recent: Self? {
         startedAt.duration(to: .now) < Self.interval * 2 ? self : nil
@@ -47,9 +48,10 @@ struct RunnerStorageSample: Sendable {
         let start = ContinuousClock.now
         var folder = folder
         folder.removeAllCachedResourceValues()
-        guard let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeUUIDStringKey]),
+        guard let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey, .volumeUUIDStringKey]),
               let bytes = values.volumeAvailableCapacity else { return nil }
-        return Self(startedAt: start, freeBytes: Int64(bytes), volumeUUID: values.volumeUUIDString)
+        return Self(startedAt: start, freeBytes: Int64(bytes), volumeUUID: values.volumeUUIDString,
+                    totalBytes: values.volumeTotalCapacity.map(Int64.init))
     }
 }
 

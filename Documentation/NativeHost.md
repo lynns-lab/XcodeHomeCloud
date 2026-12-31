@@ -36,7 +36,7 @@ Put XcodeHomeRunner.app in `/Applications` on the Mac you want to pair. Both Mac
 
 A **Developer** can submit builds and tests and review run history. New pairings default to Developer. An **Admin** can also manage keys, change runner and repository settings, and grant or revoke Admin access for other Macs. TestFlight requests still require the app’s **Allowed Macs** selection and the GitHub permissions on each key.
 
-On the coordinator or an Admin Mac, open **Macs & Access**. Choose an access level next to a Mac. Use the pairing ID to tell Macs with the same name apart. Check your own access in **Settings → This Mac**. Pairing again requires fresh approval.
+On the coordinator or any paired Mac, open **Macs & Access** to see each Mac’s access level. Use the pairing ID to tell Macs with the same name apart. An Admin can choose a new access level next to another Mac. Check your own access in **Settings → This Mac**. Pairing again requires fresh approval.
 
 When upgrading, review each paired Mac under **Macs & Access**. Previous key-only approvals do not grant Admin access. Approve the Macs that should also manage runners and other Macs. You can do this on the coordinator with `xcode-runner host pairing access --local --mac PAIRING_ID --set admin`.
 
@@ -512,7 +512,7 @@ Update the app inside the VM template as well as the host. Use the tool names on
 
 ## Manage a runner
 
-Open **Runners** and double-click a Mac. You can also select the row and press Return.
+Open **Runners** and click a Mac’s card to open its settings. Use **Back** and **Forward** in the toolbar to move between the dashboard and the Mac. The dashboard keeps your search.
 
 In **Activity & Jobs**, turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
@@ -524,7 +524,7 @@ Under **Activity & Jobs**, pause Simulator jobs, macOS jobs or short checks sepa
 
 The CLI offers the same controls: `xcode-runner host pause --mac "Runner" --scope simulator`, then `host resume --mac "Runner" --scope simulator`. Use `all` (the default), `public` (all VM jobs, including private repositories), `simulator`, `macos` or `checks`. Resuming one queue does not clear a whole-Mac pause. In the settings CLI or MCP, use `{"scope":"paused","paused":true,"workload":"simulator"}`; omit `workload` to change the whole Mac. The settings catalog shows each queue’s saved `value` and effective `activeValue`.
 
-Use **Runners** to compare slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Macs stay in the table if the coordinator stops receiving updates.
+Use **Runners** to compare CPU load and memory pressure over the last two minutes, storage usage, slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Cards stay on the dashboard if the coordinator stops receiving updates.
 
 On the Mac’s pane, **Activity & Jobs** shows usage and waiting counts beside each limit. **Actions VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
 

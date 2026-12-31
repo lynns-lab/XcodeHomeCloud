@@ -1674,6 +1674,12 @@ struct HostSettingsTests {
         for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
             host.hostState = state
             #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == state.rawValue)
+            let paused = RunnerSlots(state: .paused, active: 0, waiting: 0, workloads: [
+                .init(id: RunnerWorkload.simulator.rawValue, limit: 1, active: 0, waiting: 0)
+            ])
+            let mac = RunnerMacStatus(name: "Mini", slots: paused)
+            let activity = RunnerActivity(sample: mac, report: HostSettingsReport(host))
+            #expect(RunnerCardData(mac: mac, activity: activity).status == state.rawValue)
             #expect(window.runnerRows.last?.status == nil)
         }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
@@ -1716,6 +1722,16 @@ struct HostSettingsTests {
         #expect(RunnerActivity(sample: sample, report: nil).sidebarStatus == nil)
         let timeout = RunnerActivity(sample: sample, report: nil, connection: .unreachable("The request timed out."))
         #expect(timeout.sample?.slots == slots)
+        let card = RunnerCardData(mac: sample, activity: timeout, hasSlotSample: true)
+        #expect(card.isReporting && card.running == 2 && card.waiting == 1)
+        let relay = RunnerActivity(sample: sample, report: nil, relayIsOnline: false)
+        let polled = RunnerCardData(mac: sample, activity: relay, hasSlotSample: true)
+        #expect(polled.isReporting && polled.running == 2 && polled.waiting == 1)
+        let cached = RunnerCardData(mac: sample, activity: timeout)
+        #expect(!cached.isReporting && cached.running == nil && cached.waiting == nil)
+        let gone = RunnerActivity(sample: sample, report: nil, connection: .notFound)
+        let disconnected = RunnerCardData(mac: sample, activity: gone, hasSlotSample: true)
+        #expect(!disconnected.isReporting && disconnected.running == nil && disconnected.waiting == nil)
         #expect(timeout.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(timeout.sidebarStatus?.warning == "The request timed out.")
         let pane = ClientPane(panesID: UUID(), usesService: false, pane: .settings(.runners))
@@ -1741,6 +1757,8 @@ struct HostSettingsTests {
     @Test func unknownRunnerCapacityNeedsAttentionEvenWhileConnected() {
         let slots = RunnerSlots(state: .unknown, available: nil, reason: "The request timed out.")
         let activity = RunnerActivity(sample: RunnerMacStatus(name: "Coordinator", slots: slots), report: nil)
+        let card = RunnerCardData(mac: RunnerMacStatus(name: "Coordinator", slots: slots), activity: activity)
+        #expect(card.running == nil && card.waiting == nil)
         #expect(activity.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(activity.sidebarStatus?.warning == "Could not check runner capacity.")
 
@@ -1939,10 +1957,47 @@ struct HostSettingsTests {
         host.jobStorage = disk
         let report = HostSettingsReport(host)
         #expect(report.jobStorageFreeBytes == disk.freeBytes)
+        #expect(report.jobStorageTotalBytes == (try folder.resourceValues(forKeys: [.volumeTotalCapacityKey]).volumeTotalCapacity.map(Int64.init)))
         #expect(report.jobStorageVolumeUUID == (try folder.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString))
         host.jobStorage = .init(startedAt: .now - .seconds(30), freeBytes: 0, volumeUUID: UUID().uuidString)
         let stale = HostSettingsReport(host)
-        #expect(stale.jobStorageFreeBytes == nil && stale.jobStorageVolumeUUID == nil)
+        #expect(stale.jobStorageFreeBytes == nil && stale.jobStorageVolumeUUID == nil && stale.jobStorageTotalBytes == nil)
+    }
+
+    @Test func runnerCardsCountSharedVMJobsOnce() {
+        let workload = RunnerSlots.Workload(id: RunnerWorkload.simulator.rawValue, limit: 3, active: 1, waiting: 0, sharedVMJobs: 1)
+        let slots = RunnerSlots(state: .available, limit: 3, active: 1, waiting: 0, workloads: [workload])
+        let vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .running,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 42, volumeTotalBytes: 256,
+                           guest: nil, hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil),
+                           vmCount: 2, slots: [.init(number: 1, state: .running, guest: nil, error: nil),
+                                              .init(number: 2, state: .waitingForJob, guest: nil, error: nil)], hosted: true))
+        let mac = RunnerMacStatus(name: "Mini", slots: slots, publicVM: vm)
+        let card = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
+        #expect(card.running == 2)
+        #expect(card.status == "2 running")
+        #expect(card.activity.onlineVM?.readyCount == 1)
+        #expect(card.activity.separateVMStorage?.volumeTotalBytes == 256)
+        let disabled = RunnerSlots(state: .busy, limit: 0, active: 0, waiting: 0)
+        var hosted = vm
+        func vmOnly() -> RunnerCardData {
+            let mac = RunnerMacStatus(name: "Mini", slots: disabled, publicVM: hosted)
+            return RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
+        }
+        hosted.details?.slots?[0] = .init(number: 1, state: .finishing, guest: nil, error: nil)
+        #expect(vmOnly().running == 1)
+        hosted.details?.slots?.removeFirst()
+        hosted.state = .waitingForJob
+        #expect(vmOnly().status == "Idle")
+        hosted.state = .offline
+        #expect(vmOnly().running == nil && vmOnly().status == "VM status unavailable")
+        let offline = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil, relayIsOnline: false))
+        #expect(offline.running == nil && offline.status == "Offline")
+        #expect(offline.activity.separateVMStorage == nil)
+        let reserved = RunnerMacStatus(name: "Mini", slots: .init(state: .available, limit: 3, active: 0, waiting: 0,
+            workloads: [.init(id: workload.id, limit: 3, active: 0, waiting: 0, sharedVMJobs: 1)]))
+        let maintenance = RunnerCardData(mac: reserved, activity: RunnerActivity(sample: reserved, report: nil))
+        #expect(maintenance.running == 0 && maintenance.status == "Idle")
     }
 
     @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {

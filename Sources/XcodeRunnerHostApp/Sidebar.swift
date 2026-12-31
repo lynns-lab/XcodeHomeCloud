@@ -178,7 +178,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     @objc private func openSelectedGroup() {
-        // A runner and the runner table share a sidebar selection.
+        // A runner and the dashboard share a sidebar selection.
         guard model.showingRunner, let item = outline.item(atRow: outline.clickedRow) as? Node,
               item.pane?.pane == .settings(.runners) else { return }
         model.pane = .settings(.runners)

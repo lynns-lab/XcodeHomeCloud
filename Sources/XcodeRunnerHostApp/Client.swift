@@ -813,6 +813,23 @@ final class ClientWindowModel {
         return managed.runnerActivity(of: id, sample: sample ?? runner.map { managed.runnerStatus(of: $0) })
     }
 
+    func runnerCards(for coordinator: CoordinatorSource) -> [RunnerCardData]? {
+        guard let inventory = inventory(for: coordinator.pairingID) else { return nil }
+        // A failed or superseded poll leaves the last settings inventory visible.
+        let current: Bool
+        switch coordinator {
+        case .local: current = true
+        case .remote(let hosts, let host):
+            current = inventoryFailure == nil && coordinator.location != nil && inventorySession == hosts.macsManaged(by: host.id).session
+        }
+        let sampled = Set((current ? runnerSamples ?? [] : []).map(\.id))
+        return inventory.map { mac in
+            let activity = mac.id.map { runnerActivity($0, sample: mac, managed: coordinator.managedMacs) }
+                ?? coordinator.activity(sample: mac)
+            return RunnerCardData(mac: mac, activity: activity, hasSlotSample: sampled.contains(mac.id))
+        }
+    }
+
     private var repositoryFallback: ClientPage? {
         guard pane == .settings(.repositories(.other)), panes?.contains(pane) == false else { return nil }
         return .settings(.repositories(.privateRunners))
@@ -820,8 +837,8 @@ final class ClientWindowModel {
 
     var shownPane: ClientPage {
         if case .settings(.managedMac) = pane, panes?.contains(pane) == false { return .settings(.runners) }
-        if case .settings(let item) = pane, item.requiresAdmin, let coordinator,
-           coordinator.accessReport?.access == .developer || !coordinator.administrationPanes.contains(item) {
+        if case .settings(let item) = pane, item.isAdministrationPane, let coordinator,
+           !coordinator.administrationPanes.contains(item) {
             return .runs
         }
         return repositoryFallback ?? pane
@@ -881,8 +898,9 @@ final class ClientWindowModel {
         let scope = panes.repositoryScopes.contains(repositoryScope) ? repositoryScope : .privateRunners
         let repositories = row(.repositories(scope), title: "Repositories")
         var groups = [SidebarGroup(title: "Workspace", rows: [runs, runners, repositories])]
-        if coordinator.canAdminister {
-            groups.append(SidebarGroup(title: "Administration", rows: coordinator.administrationPanes.map { row($0) }))
+        let administration = coordinator.administrationPanes
+        if coordinator.accessReport != nil, !administration.isEmpty {
+            groups.append(SidebarGroup(title: "Administration", rows: administration.map { row($0) }))
         }
         return groups
     }
@@ -991,6 +1009,8 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     required init?(coder: NSCoder) { nil }
 
     private weak var runStack: NavigationStackController?
+    private weak var runnerStack: NavigationStackController?
+    private var runnerTransition: ClientPane?
     private var navigation: NavigationStackController?
     private var runObservation: WindowObservation?
     private weak var displayedJob: ClientJob? {
@@ -1000,9 +1020,12 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             displayedJob?.isDetailVisible = true
         }
     }
-    private var runs: RunBrowser? { navigation == nil ? nil : model.browser }
+    private var runs: RunBrowser? {
+        guard let navigation, navigation === runStack else { return nil }
+        return model.browser
+    }
     // A run is acknowledged only after the transition completes.
-    private weak var transitioning: NavigationStackController?
+    private weak var transitioningRunStack: NavigationStackController?
     private var resetOnArrival = false
     private var animate: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -1019,7 +1042,12 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         }
         let coordinator = panes.coordinator
         switch model.shownPane {
-        case .settings(.runners): return hosting(RunnersView(model: model, coordinator: coordinator))
+        case .settings(.runners), .settings(.mac), .settings(.managedMac):
+            let stack = NavigationStackController(rootViewController: hosting(RunnersView(model: model, panes: panes)))
+            stack.delegate = self
+            runnerStack = stack
+            runnerTransition = nil
+            return stack
         case .settings(.buildSettings): return EnvironmentsController(model: panes.environments)
         case .settings(.swiftBuild): return SwiftBuildController(model: panes.swiftBuild)
         case .settings(.releaseKeys): return hosting(ReleaseKeysView(model: panes.environments))
@@ -1033,9 +1061,32 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             return stack
         case .settings(.github): return OverviewViewController(model: panes.github, window: model)
         case .settings(.repositories(let scope)): return OverviewViewController(model: panes.repositories(scope), window: model)
-        case .settings(.mac): return MacViewController(model: panes.mac)
-        case .settings(.managedMac(let id)): return MacViewController(model: panes.runner(id))
         }
+    }
+
+    override func selectedPage(in controller: NSViewController) -> NSViewController {
+        guard let stack = runnerStack, controller === stack, let root = stack.viewControllers.first,
+              let panes = model.panes, let page = model.selectedPane else { return controller }
+        if let current = stack.topViewController as? MacViewController, current.page == page { return current }
+        let mac: MacPaneModel
+        switch page.pane {
+        case .settings(.mac): mac = panes.mac
+        case .settings(.managedMac(let id)): mac = panes.runner(id)
+        default:
+            if stack.canGoBack { stack.goBack(animated: animate) }
+            return root
+        }
+        if let next = stack.forwardViewControllers.first as? MacViewController, next.page == page {
+            stack.goForward(animated: animate)
+            return next
+        }
+        let detail = MacViewController(model: mac, page: page)
+        if stack.canGoBack {
+            stack.setViewControllers([root, detail], animated: false)
+        } else {
+            stack.pushViewController(detail, animated: animate)
+        }
+        return detail
     }
 
     private func hosting(_ view: some View) -> NSViewController {
@@ -1132,7 +1183,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     private func resetHistory() {
         guard let navigation = runStack, let root = navigation.viewControllers.first, navigation.canGoBack || navigation.canGoForward else { return }
-        if transitioning === navigation {
+        if transitioningRunStack === navigation {
             resetOnArrival = true
         } else {
             navigation.setViewControllers([root], animated: false)
@@ -1141,8 +1192,14 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     func navigationStackController(_ controller: NavigationStackController, willShow viewController: NSViewController,
                                    operation: NavigationStackOperation, animated: Bool) {
-        guard controller === runStack else { return }
-        transitioning = controller
+        if controller === runnerStack {
+            runnerTransition = model.selectedPane
+        } else if controller === runStack {
+            transitioningRunStack = controller
+        } else {
+            return
+        }
+        guard controller === navigation else { return }
         back.isEnabled = false
         forward.isEnabled = false
         displayedJob = nil
@@ -1150,7 +1207,23 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
 
     func navigationStackController(_ controller: NavigationStackController, didShow viewController: NSViewController,
                                    operation: NavigationStackOperation, animated: Bool) {
-        if transitioning === controller { transitioning = nil }
+        if transitioningRunStack === controller { transitioningRunStack = nil }
+        if controller === runnerStack {
+            let original = runnerTransition
+            runnerTransition = nil
+            guard controller === navigation else { return }
+            // A swipe may have been cancelled, or the runner may have disappeared mid-transition.
+            if original == model.selectedPane, let detail = viewController as? MacViewController,
+               model.containsPane(detail.page) {
+                model.select(detail.page)
+            } else if original == model.selectedPane, viewController === controller.viewControllers.first {
+                model.pane = .settings(.runners)
+            } else {
+                _ = selectedPage(in: controller)
+            }
+            if runObservation != nil { observeRunPage() }
+            return
+        }
         guard controller === runStack,
               let root = controller.viewControllers.first as? NSHostingController<RunsView>,
               root.rootView.browser === model.browser else { return }
@@ -1202,7 +1275,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     @objc private func becameActive(_ notification: Notification) { model.becameActive() }
 
     private var selectedRunID: HostRun.ID? {
-        guard transitioning == nil, model.shownPane == .runs,
+        guard transitioningRunStack == nil, model.shownPane == .runs,
               let page = navigation?.topViewController as? NSHostingController<RunsView>,
               page.rootView.browser === model.browser else { return nil }
         return page.rootView.selectedRunID
@@ -1468,17 +1541,26 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     }
 
     private func updateToolbar() {
-        if let navigation, transitioning === navigation { return }
+        if let navigation, transitioningRunStack === navigation || (runnerStack === navigation && runnerTransition != nil) {
+            back.isEnabled = false
+            forward.isEnabled = false
+            return
+        }
         let host = model.coordinator
-        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? host?.name ?? "" : ""
-        back.isEnabled = model.showingRunner || navigation?.canGoBack == true
+        let showingRunners = navigation != nil && navigation === runnerStack
+        if showingRunners, let navigation, let next = navigation.forwardViewControllers.first as? MacViewController,
+           !model.containsPane(next.page), let root = navigation.viewControllers.first {
+            navigation.setViewControllers([root], animated: false)
+        }
+        viewIfLoaded?.window?.subtitle = navigation != nil ? host?.name ?? "" : ""
+        back.isEnabled = navigation?.canGoBack == true
         forward.isEnabled = navigation?.canGoForward == true
-        back.isHidden = !back.isEnabled && !forward.isEnabled
-        forward.isHidden = model.showingRunner || back.isHidden
+        back.isHidden = !showingRunners && !back.isEnabled && !forward.isEnabled
+        forward.isHidden = back.isHidden
         // Navigational items precede the window title, which belongs to the list when both columns are visible.
         let fullWidth = navigation?.canGoBack == true
-        back.isNavigational = fullWidth
-        forward.isNavigational = fullWidth
+        back.isNavigational = showingRunners || fullWidth
+        forward.isNavigational = showingRunners || fullWidth
         updateColumns(showList: !fullWidth)
         openGitHub.isHidden = runURL == nil
         expandRun.isHidden = fullWidth || (selectedRunID == nil && selectedAction == nil)
@@ -1523,10 +1605,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         updateToolbar()
     }
 
-    @objc func goBack(_ sender: Any?) {
-        if model.showingRunner { model.pane = .settings(.runners) }
-        else { navigation?.goBack(animated: animate) }
-    }
+    @objc func goBack(_ sender: Any?) { navigation?.goBack(animated: animate) }
     @objc func goForward(_ sender: Any?) { navigation?.goForward(animated: animate) }
     @objc private func refreshPage(_ sender: Any?) {
         model.refresh()

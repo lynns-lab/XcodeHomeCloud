@@ -1168,9 +1168,9 @@ struct HostSettingsBridgeTests {
         let settings = host(HostInstallation(homeDirectory: root))
         settings.sampleResources()
         let volume = UUID().uuidString
-        settings.jobStorage = .init(startedAt: .now, freeBytes: 42, volumeUUID: volume)
+        settings.jobStorage = .init(startedAt: .now, freeBytes: 42, volumeUUID: volume, totalBytes: 256)
         settings.publicVM = .init(repositoryID: 0, repository: nil, state: .running,
-            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 12, volumeUUID: volume, guest: nil,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 12, volumeTotalBytes: 256, volumeUUID: volume, guest: nil,
                            hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
         let report = HostSettingsReport(settings)
         struct PreviousReport: Decodable {
@@ -1195,6 +1195,7 @@ struct HostSettingsBridgeTests {
         let status = try JSONEncoder().encode(HostControl.Status.Output(report))
         let fields = try #require(JSONSerialization.jsonObject(with: status) as? [String: Any])
         #expect(fields["jobStorageFreeBytes"] as? Int == 42)
+        #expect(fields["jobStorageTotalBytes"] as? Int == 256)
         #expect(fields["jobStorageVolumeUUID"] as? String == volume)
     }
 

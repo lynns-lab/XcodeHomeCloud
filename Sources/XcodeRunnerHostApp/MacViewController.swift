@@ -6,9 +6,11 @@ import XcodeRunnerKit
 @MainActor
 final class MacViewController: NSHostingController<MacPaneView>, SavingPaneViewController {
     let saving: any PaneSaving
+    let page: ClientPane
 
-    init(model: MacPaneModel) {
+    init(model: MacPaneModel, page: ClientPane) {
         saving = model
+        self.page = page
         super.init(rootView: MacPaneView(model: model))
         // The split view and the window decide the pane's size.
         sizingOptions = []

@@ -226,11 +226,17 @@ extension HostPairingTests {
         let second = CoordinatorSource.remote(other, developer)
         #expect(source.canAdminister && !second.canAdminister)
         let workspace = ClientWindowModel(pairing: other)
-        #expect(workspace.sidebarGroups.map(\.title) == ["Workspace"])
+        #expect(workspace.sidebarGroups.last?.rows.map(\.title) == ["Macs & Access"])
         workspace.start()
         defer { workspace.stop() }
         let overview = try #require(workspace.panes?.environments)
         #expect(second.accessReport?.access == .developer)
+        #expect(second.accessReport?.macs == initial.macs)
+        #expect(try await second.access(.list).macs == initial.macs)
+        workspace.pane = .settings(.access)
+        #expect(workspace.shownPane == .settings(.access))
+        overview.setAccess(.developer, for: admin.id)
+        #expect(!overview.changingAccess)
         #expect(!overview.keychain.canEdit)
         await #expect(throws: HostSettingsError.self) {
             try await other.clientReply(.settings(.saveRunnerLabels(["unauthorized"])), from: developer)
@@ -261,7 +267,7 @@ extension HostPairingTests {
         try await waitUntil { !overview.keychain.canEdit }
         #expect(overview.keychain.editor == nil && !overview.keychain.showingCloud)
         #expect(workspace.shownPane == .runs)
-        #expect(workspace.sidebarGroups.map(\.title) == ["Workspace"])
+        #expect(workspace.sidebarGroups.last?.rows.map(\.title) == ["Macs & Access"])
         #expect(second.accessReport?.access == .developer)
         await #expect(throws: (any Error).self) { try await second.releaseKeys(.list) }
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: admin.id) else {

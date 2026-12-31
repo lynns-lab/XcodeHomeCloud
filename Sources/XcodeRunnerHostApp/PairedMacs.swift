@@ -694,10 +694,14 @@ final class PairedMacs: MacList {
         return grant
     }
 
+    func runnerID(for client: UUID) -> UUID? {
+        macs.first { activeGrant(for: $0)?.id == client }?.id
+    }
+
     func identifySubmitters(in report: inout RunReport) {
         for index in report.runs.indices where report.runs[index].finishedAt == nil {
             let client = report.runs[index].id.client
-            report.runs[index].submittingRunnerID = macs.first { activeGrant(for: $0)?.id == client }?.id
+            report.runs[index].submittingRunnerID = runnerID(for: client)
         }
     }
 

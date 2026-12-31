@@ -32,7 +32,7 @@ enum HostPane: Hashable {
         }
     }
 
-    var requiresAdmin: Bool {
+    var isAdministrationPane: Bool {
         switch self {
         case .github, .access, .releaseKeys, .buildSettings, .swiftBuild: true
         default: false
@@ -69,6 +69,7 @@ extension CoordinatorSource {
     }
 
     var administrationPanes: [HostPane] {
+        if accessReport?.access == .developer { return managedBy == nil ? [.access] : [] }
         guard managedBy != nil else { return [.buildSettings, .swiftBuild, .releaseKeys, .access, .github] }
         // A managed Mac keeps its local client list and can disconnect an earlier GitHub account.
         return localSettings == nil ? [.github] : [.access, .github]

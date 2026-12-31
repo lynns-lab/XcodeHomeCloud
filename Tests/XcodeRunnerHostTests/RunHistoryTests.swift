@@ -77,6 +77,21 @@ extension HostPairingTests {
         #expect(!addRunner.isHidden && !addRunner.isEnabled)
         #expect(content.splitViewItems.count == 2)
         #expect(!content.validateMenuItem(ClientSplitViewController.newRunCommand()))
+        let back = ClientSplitViewController.backCommand()
+        let forward = ClientSplitViewController.forwardCommand()
+        #expect(content.navigationItems.allSatisfy { $0.isNavigational && !$0.isHidden && !$0.isEnabled })
+        model.runnerQuery = "Coord"
+        model.pane = .settings(.mac)
+        try await waitUntil { content.title == "Coordinator" && content.validateMenuItem(back) }
+        #expect(!content.validateMenuItem(forward) && addRunner.isHidden)
+        content.goBack(nil)
+        try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
+        #expect(!content.validateMenuItem(back) && model.runnerQuery == "Coord")
+        content.goForward(nil)
+        try await waitUntil { content.title == "Coordinator" && content.validateMenuItem(back) }
+        #expect(model.shownPane == .settings(.mac))
+        content.goBack(nil)
+        try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
         content.showRuns()
         try await waitUntil { content.title == "Runs" }
         #expect(addRunner.isHidden)
@@ -120,6 +135,41 @@ extension HostPairingTests {
         #expect(content.listSearch?.stringValue.isEmpty == true)
         #expect(!content.validateMenuItem(ClientSplitViewController.backCommand()))
         #expect(!content.validateMenuItem(ClientSplitViewController.forwardCommand()))
+    }
+
+    @Test func removingARunnerClearsItsForwardHistory() async throws {
+        _ = NSApplication.shared
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let coordinator = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let client = try pairedClient(host: coordinator)
+        defer { await client.shutDown(); await closeAuditLogs(host) }
+        let model = ClientWindowModel(pairing: client, pane: .runners)
+        let id = UUID()
+        var report = host.managedMacsRelay.report(for: coordinator.id, on: host)
+        report.macs = [.init(id: id, name: "Mini", status: .notFound, settings: nil, readAt: nil)]
+        report.runnerMacs.append(.init(id: id, name: "Mini", slots: .init(state: .unavailable)))
+        model.showRunners(report, on: coordinator.id)
+        let content = ClientSplitViewController(model: model)
+        let window = NSWindow(contentViewController: content)
+        defer { window.contentViewController = nil }
+        let panes = try #require(model.panes)
+        window.setContentSize(NSSize(width: 1176, height: 736))
+        content.view.layoutSubtreeIfNeeded()
+        try await waitUntil { Set(panes.visibleRunnerCards) == [.mac, .managedMac(id)] }
+        model.runnerQuery = "Mini"
+        try await waitUntil { panes.visibleRunnerCards == [.managedMac(id)] }
+        let back = ClientSplitViewController.backCommand()
+        let forward = ClientSplitViewController.forwardCommand()
+        model.pane = .settings(.managedMac(id))
+        try await waitUntil { content.title == "Mini" && content.validateMenuItem(back) }
+        content.goBack(nil)
+        try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
+        model.showRunners(host.managedMacsRelay.report(for: coordinator.id, on: host), on: coordinator.id)
+        try await waitUntil { !content.validateMenuItem(forward) }
+        content.goForward(nil)
+        #expect(model.shownPane == .settings(.runners))
     }
 
     @Test func submittedRunStaysSelectedWhenItFinishesOutsideTheFilter() throws {

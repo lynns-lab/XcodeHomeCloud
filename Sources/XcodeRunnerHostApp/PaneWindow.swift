@@ -81,11 +81,12 @@ final class WindowPanes {
     let mac: MacPaneModel
     let coordinator: CoordinatorSource
     var localRunner: UUID?
+    var visibleRunnerCards: [HostPane] = []
     private let localPane: MacPaneModel?
     private let selectPage: @MainActor (ClientPage) -> Void
     @ObservationIgnored private var repositories: [RepositoryScope: OverviewModel] = [:]
     @ObservationIgnored private var runners: [UUID: MacPaneModel] = [:]
-    @ObservationIgnored private var activity: MacPaneModel?
+    @ObservationIgnored private var activity: [MacPaneModel] = []
     @ObservationIgnored private var repositoryLogin: String?
     @ObservationIgnored private var repositoryScope: RepositoryScope?
     private var needsRepositoryRefresh = false
@@ -239,21 +240,26 @@ final class WindowPanes {
             selectedRunner = nil
         }
         runners = runners.filter { ids.contains($0.key) }
-        let selected: MacPaneModel? = switch pane {
-        case .mac: mac
-        case .managedMac(let id) where ids.contains(id): runner(id)
-        default: nil
-        }
+        let visible = pane == .runners ? visibleRunnerCards : [pane].compactMap { $0 }
+        watchActivity(visible.compactMap { item in
+            switch item {
+            case .mac: mac
+            case .managedMac(let id) where ids.contains(id): runner(id)
+            default: nil
+            }
+        })
         updateRepositories(pane)
         if case .repositories(let scope) = pane {
             updateRepositoryDetail(scope)
         } else {
             environments.updateEnvironment(repositoryVisible: false, releaseKeysVisible: pane == .releaseKeys)
         }
-        guard selected !== activity else { return }
-        activity?.stopActivity()
+    }
+
+    private func watchActivity(_ selected: [MacPaneModel]) {
+        for model in activity where !selected.contains(where: { $0 === model }) { model.stopActivity() }
+        for model in selected where !activity.contains(where: { $0 === model }) { model.startActivity() }
         activity = selected
-        selected?.startActivity()
     }
 
     func stop() {
@@ -263,8 +269,7 @@ final class WindowPanes {
         reads.removeAll()
         updateRepositories(nil)
         environments.updateEnvironment(repositoryVisible: false)
-        activity?.stopActivity()
-        activity = nil
+        watchActivity([])
     }
 }
 
@@ -422,8 +427,9 @@ final class PaneContainerViewController: NSViewController {
     }
 
     /// Shows a pane in place of the one shown before, with the progress of its saves under the toolbar.
-    func show(_ pane: NSViewController) {
-        status.rootView = SaveProgress(saving: (pane as? any SavingPaneViewController)?.saving)
+    func show(_ pane: NSViewController, saving: (any PaneSaving)?) {
+        status.rootView = SaveProgress(saving: saving)
+        guard children.first !== pane else { return }
         for child in children {
             child.view.removeFromSuperview()
             child.removeFromParent()
@@ -508,6 +514,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
 
     func didSelect(_ controller: NSViewController) {}
 
+    func selectedPage(in controller: NSViewController) -> NSViewController { controller }
+
     private func update() {
         let pane = model.selectedPane
         for id in controllers.keys where !model.containsPane(id) { controllers[id] = nil }
@@ -515,11 +523,12 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             let wasWelcome = shownPane == .some(nil)
             shownPane = pane
             if pane == nil || wasWelcome { splitViewItems[0].isCollapsed = pane == nil }
-            let pair = pane.flatMap { controllers[$0] } ?? (detail: makePaneViewController(), list: makeListItem())
-            if let pane { controllers[pane] = pair }
+            let key = model.selectedSidebarPane
+            let pair = key.flatMap { controllers[$0] } ?? (detail: makePaneViewController(), list: makeListItem())
+            if let key { controllers[key] = pair }
             listItem = pair.list
-            detail.show(pair.detail)
-            saving = (pair.detail as? any SavingPaneViewController)?.saving
+            saving = (selectedPage(in: pair.detail) as? any SavingPaneViewController)?.saving
+            detail.show(pair.detail, saving: saving)
             saveObservation = nil
             didSelect(pair.detail)
         }

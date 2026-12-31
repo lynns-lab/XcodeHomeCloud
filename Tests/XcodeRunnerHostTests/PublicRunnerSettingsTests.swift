@@ -1027,7 +1027,7 @@ extension HostPairingTests {
         try await runner.saveJobOptions(.init([.environment: ownDefaults.environment]))
         let managed = try await pair(host.managedMacs, with: runner.management)
         try await waitForObservation { runner.management.managementPort != nil }
-        runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
+        runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil, totalBytes: 512_000_000_000)
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
 
         // The paired Mac pairs with the coordinator only, and lists its managed runner.
@@ -1049,6 +1049,15 @@ extension HostPairingTests {
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
         #expect(window.runnerRows.last?.status?.warning?.contains("Job storage is low on space") == true)
+        let tabs = try #require(window.panes)
+        let card = try #require(window.runnerCards(for: tabs.coordinator)?.first { $0.id == .managedMac(managed.id) })
+        #expect(card.access(in: tabs.coordinator.accessReport, managedBy: nil) == .developer)
+        #expect(card.activity.report?.jobStorageTotalBytes == 512_000_000_000)
+        tabs.visibleRunnerCards = [card.id]
+        tabs.select(.runners)
+        try await waitUntil { tabs.runner(managed.id).resourceHistory.samples == runner.resourceHistory.samples }
+        tabs.visibleRunnerCards = []
+        tabs.select(.runners)
         runner.jobStorage = nil
         #expect(runner.management.clients.isEmpty)
 

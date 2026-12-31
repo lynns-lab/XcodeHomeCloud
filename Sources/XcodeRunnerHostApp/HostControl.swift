@@ -264,7 +264,7 @@ struct HostControl: AsyncParsableCommand {
         }
 
         struct Access: AsyncParsableCommand {
-            static let configuration = CommandConfiguration(abstract: "Show this Mac’s access or change another paired Mac’s access.")
+            static let configuration = CommandConfiguration(abstract: "List paired Macs and their access levels. Admins can change another Mac’s access.")
             @Option(help: "Pairing ID from the access list.") var mac: String?
             @Option(help: "Access for the selected Mac.") var set: MacAccess?
             @Flag(help: "Manage access on this Mac’s own coordinator service.") var local = false
@@ -726,7 +726,7 @@ struct HostControl: AsyncParsableCommand {
 
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
-                case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, jobStorageFreeBytes, jobStorageVolumeUUID
+                case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, jobStorageFreeBytes, jobStorageTotalBytes, jobStorageVolumeUUID
                 case additionalPoolStatus, hostState, isPaused, savedPaused, pausedWorkloads, pausePublicationWarning
                 case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, nativeListenerErrors, poolStatus, hasLoadedPoolStatus
                 case poolError, defaultPoolError, simulatorPoolError, configurationCleanupError
@@ -766,6 +766,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.runnerSlots, forKey: .runnerSlots)
                 try container.encodeIfPresent(report.resourceSample, forKey: .resourceSample)
                 try container.encodeIfPresent(report.jobStorageFreeBytes, forKey: .jobStorageFreeBytes)
+                try container.encodeIfPresent(report.jobStorageTotalBytes, forKey: .jobStorageTotalBytes)
                 try container.encodeIfPresent(report.jobStorageVolumeUUID, forKey: .jobStorageVolumeUUID)
                 try container.encode(report.additionalPoolStatus, forKey: .additionalPoolStatus)
                 try container.encode(report.hostState, forKey: .hostState)
