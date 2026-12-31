@@ -13,6 +13,7 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
+@testable import XcodeRunnerCLI
 
 extension HostPairingTests {
     @Test func archivePreparationRequiresARepositoryAndEndsWhenTheSheetCloses() async throws {
@@ -399,6 +400,46 @@ extension HostPairingTests {
         named.repositoryEnvironment = .init(commandLine: repo.fullName)
         guard case .dispatchInProgress = try await admission(named, on: shown, at: endpoint) else {
             throw HostLinkError.unexpectedReply
+        }
+    }
+
+    @Test func developmentSigningIsBoundToTheSelectedMacAndLiveTest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories",
+                  body: #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":true,"visibility":"private"}]}"#)
+        ])
+        let client = await transport.client
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let (host, _, shown, _, _) = try await hostAndCheckout(at: root, githubRepository: repository, github: { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                               client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+        })
+        defer { await host.management.shutDown(); await closeAuditLogs(host) }
+        await host.github.restore()
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        var operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+                                        command: .xcode(.init(.test)), githubRepository: repository.fullName)
+        let id = try #require(host.registerDevelopmentTests(operation, from: shown.id, on: nil))
+        operation.command = .xcode(.init(.test, arguments: ["--package=Modules"]))
+        #expect(host.registerDevelopmentTests(operation, from: shown.id, on: nil) == nil)
+        await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .paired(id), on: UUID()) }
+        await #expect(throws: HostLinkError.self) { try await host.developmentSigning(for: .actions(repository: 101, runner: 1), on: nil) }
+
+        let service = try NativeSigningSocket()
+        async let _: Void = service.serveDevelopment(.paired(id), on: host, coordinator: nil, runner: "Mac")
+        let result = try await KeyClient.withDevelopmentSigning(at: service.path) { @Sendable in "ordinary test" }
+        #expect(result == "ordinary test")
+        host.developmentTests[id] = nil
+        await #expect(throws: (any Error).self) {
+            try await KeyClient.withDevelopmentSigning(at: service.path) { @Sendable in Issue.record("Ran after the assignment ended.") }
         }
     }
 

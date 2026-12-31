@@ -596,6 +596,11 @@ final class RemoteOperations {
         hostEnvironment = HostExecutionContext.operation(lease: folders.record.appending(path: "lease")).adding(to: hostEnvironment)
         let environment = hostEnvironment
         let runner = runnerName
+        let coordinator = host?.management.coordinator
+        let localSigning = coordinator == nil ? host?.registerDevelopmentTests(operation, from: client, on: nil) : nil
+        defer { if let localSigning { host?.developmentTests[localSigning] = nil } }
+        let signingID = coordinator == nil ? localSigning : (coordinator?.id == client ? operation.developmentSigningID : nil)
+        let signingHost = host
         let contact = ClientContact(timeout: keepaliveTimeout, clock: clock)
         let receive: @Sendable () async throws -> HostLinkRequest = {
             return try await contact.receive(next, reply: reply)
@@ -673,6 +678,10 @@ final class RemoteOperations {
                     }
                     defer { withExtendedLifetime(service) {} }
                     jobEnvironment[CompilerService.variable] = service?.socket.path
+                    let signing = try signingID.map { _ in try NativeSigningSocket() }
+                    jobEnvironment[DevelopmentSigningStatus.variable] = signing?.path
+                    async let _: Void = signing?.serveDevelopment(signingID.map(DevelopmentSigningJob.paired),
+                                                                 on: signingHost, coordinator: coordinator, runner: runner) ?? ()
                     try await Self.requireStorage(storage)
                     try Task.checkCancellation()
                     try await Self.execute(
@@ -1731,11 +1740,12 @@ extension HostSettingsModel {
             }
             // Wait for the account that supplies workflow IDs and repository environments.
             // Local storage and discovery are evaluated per candidate below.
+            let appTest = if case .xcode(let build) = operation.command { build.buildsMacAppTests } else { false }
             let needsRepositories = includingManagedMacs && (operation.repositoryEnvironment != nil
-                || (operation.workflow != nil && operation.githubRepository != nil))
+                || ((appTest || operation.workflow != nil) && operation.githubRepository != nil))
             if operation.submissionHold != nil, needsRepositories {
                 github.retryRepositoryRestoreIfNeeded()
-                if github.isRestoringRepositories, operation.repositoryEnvironment != nil || operation.waitForRepositoryContext == true {
+                if github.isRestoringRepositories, appTest || operation.repositoryEnvironment != nil || operation.waitForRepositoryContext == true {
                     return try await send(deferred, nil)
                 }
             }
@@ -1919,6 +1929,9 @@ extension HostSettingsModel {
                     operations.activeForwardings += 1
                     defer { operations.activeForwardings -= 1 }
                     expectsRetry = true
+                    let signingID = registerDevelopmentTests(operation, from: client, on: mac.id)
+                    routed.developmentSigningID = signingID
+                    defer { if let signingID { developmentTests[signingID] = nil } }
                     try await RemoteOperations.forward(
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in
@@ -2248,8 +2261,13 @@ extension XcodeInvocation {
         return RunnerWorkload(destination: destination, additionalArguments: additionalArguments)
     }
 
-    fileprivate var testsOnMacOS: Bool {
-        guard action == .test || action == .testWithoutBuilding else { return false }
+    fileprivate var testsOnMacOS: Bool { (action == .test || action == .testWithoutBuilding) && includesMacOS }
+
+    var buildsMacAppTests: Bool {
+        (action == .test || action == .buildForTesting) && includesMacOS && !projectArgument.hasPrefix("--package=")
+    }
+
+    private var includesMacOS: Bool {
         // A mixed run uses a Simulator slot but still launches xctest on the Mac.
         return destination.map(RunnerWorkload.isMacDestination) == true
             || RunnerWorkload.forwardedDestinations(in: additionalArguments).contains(where: RunnerWorkload.isMacDestination)

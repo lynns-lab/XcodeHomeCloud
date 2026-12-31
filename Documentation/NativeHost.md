@@ -123,11 +123,12 @@ On the coordinator or a Mac with Admin access, open **Release Keys** and click *
 - **Coordinator Keychain** lists Developer ID Application identities already on the coordinator. Use the fingerprint to distinguish certificates with the same name.
 - **Developer ID on This Mac** lets an Admin Mac send a selected identity to the coordinator over its paired connection. You do not need to export a file. macOS may ask you to allow access to the private key.
 - **Developer ID Application (.p12)** installs a signing identity on the coordinator. Select the file and enter its password.
+- **Apple Development on This Mac** and **Apple Development (.p12)** pair a development identity with [macOS test profiles](#sign-macos-app-tests).
 - **Apple Distribution (.p12)** installs a TestFlight signing identity on the coordinator.
 - **App Store Connect (.p8)** registers one team API key for notarization, TestFlight, or both. Select the private key file and enter the issuer ID and key ID.
 - **Shared Secret** stores a token or UTF-8 file locally on the coordinator. Jobs receive the value. Use the dedicated Apple key types for signing and distribution.
 
-Keys added in Coordinator Keychain start without permissions. **Configured In** shows which settings reference the key. To use an Apple key, choose **Set Up in Repository** and select the repository. For a single operation, choose **Custom Permission…** (**Add Permission…** for a shared secret) and select the repository, operation and GitHub account. The coordinator resolves the account to its numeric ID. Each permission applies to one operation under the specified workflow, branch and environment. You can revoke it even if the repository leaves the selection.
+Keys added in Coordinator Keychain start without permissions. **Configured In** shows which settings reference the key. To set up releases or TestFlight, choose **Set Up in Repository** and select the repository. For a single operation, choose **Custom Permission…** (**Add Permission…** for development signing or a shared secret) and select the repository, operation and GitHub account. The coordinator resolves the account to its numeric ID. Each permission applies to one operation under the specified workflow, branch and environment. You can revoke it even if the repository leaves the selection.
 
 A shared secret uses the name you give it in each repository. Grant **GitHub Actions** for a push or manual dispatch on the selected branch. Give the job `id-token: write` and the selected GitHub Environment. Run `"$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" host shared-secret DEPLOY_TOKEN --output "$RUNNER_TEMP/token"` in the job. The command creates a new file accessible only to the current user. Remove the file when finished. Avoid printing or uploading it. In VMs, use `/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner` from an updated VM template.
 
@@ -136,6 +137,20 @@ Choose **Private XcodeHomeRunner Runs** only if you trust private jobs that use 
 Use **Edit Key…** to replace a key for all its repositories. After replacing an App Store Connect key or distribution certificate, open each app under **TestFlight → Edit Signing…**, review the updated IDs and save. For a new certificate, select matching provisioning profiles for every bundle. **Remove Key…** clears its permissions and deletes the stored key material. Signing identities stay installed because other apps may use them. Keep the original .p8 safe until you verify recovery.
 
 The coordinator returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
+
+### Sign macOS app tests
+
+An Admin can grant a private repository access to an Apple Development identity. Only grant access if you trust the paired Macs, the native runners and all code they run, including uncommitted edits. A paired Mac can submit arbitrary code with a matching Git remote. The grant covers paired runs and native GitHub Actions jobs without GitHub OIDC. Other processes running under the same macOS account may be able to use the identity during a test.
+
+1. [Register each runner Mac](https://developer.apple.com/help/account/devices/register-a-single-device/) using its provisioning UDID from System Information. [Create Mac App Development profiles](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile/) covering the test host, its extensions, the development certificate and the runner Macs.
+2. In **Release Keys → Add Key…**, select **Apple Development on This Mac** and choose the certificate, or select **Apple Development (.p12)** and enter the file password. Select the matching `.provisionprofile` files together. Save and allow Keychain access if macOS asks.
+3. Select the new identity, choose **Add Permission…**, select the private repository and confirm **Sign macOS App Tests**. Check that the checkout’s GitHub remote uses the current owner and repository name.
+
+Run `xcode-runner test` or `build-for-testing` with a macOS destination and a project or workspace. In GitHub Actions, use a native `xcode-runnerkit-macos` job. Xcode selects the profiles for each target. Package tests and Simulator builds do not request this identity.
+
+The coordinator stores the identity and profiles in its local Keychain. It verifies the repository and assignment before sending them over the selected runner’s paired connection. The runner adds the identity to a temporary keychain for Xcode, then removes the keychain and its copies of the profiles when the command exits. The CLI receives only a status. Revoking the permission stops new signing requests.
+
+When adding a Mac or renewing a profile, open **Edit Key…** and replace all the profiles together. Keep the certificate field empty to reuse the saved identity. If Xcode reports a missing profile, check the bundle ID in the error, including any extensions, and confirm that the profile includes this runner and the selected certificate.
 
 ### Recover release keys with iCloud Keychain
 

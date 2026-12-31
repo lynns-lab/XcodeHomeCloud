@@ -7,6 +7,7 @@ import Foundation
 import Network
 import SecretsManagerKit
 import Security
+import Subprocess
 import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
@@ -1751,6 +1752,61 @@ struct DistributionTests {
         _ = try await keys.access(target, upload: false, repository: repo, actor: 42)
     }
 
+    @Test func developmentSigningFollowsPrivateRepositoryGrantsWithoutSharingKeyMaterial() async throws {
+        let repository = GitHubRepository(id: 1, fullName: "org/app", isPrivate: true, visibility: "private")
+        let moved = GitHubRepository(id: 1, fullName: "other/app", isPrivate: true, visibility: "private")
+        let publicRepo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: false, visibility: "public")
+        let store = MemorySecretStore()
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: store, cloud: MemoryReleaseCloud())
+        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"one","name":"Test","teamID":"TEAM"}"#.utf8))
+        let identity = DevelopmentIdentity(certificate: certificate, profiles: [.init(id: UUID(), bundle: "*", expires: .distantFuture)])
+        let key = ReleaseKey(id: UUID(), revision: UUID(), name: "App Tests", kind: .development(identity), localOnly: true)
+        let material = DevelopmentSigning(identity: identity, archive: .init(data: Data([1, 2, 3]), password: "test-value"),
+                                          profiles: [Data("profile data".utf8)])
+        let stored = try PropertyListEncoder().encode(material)
+        try await keys.saveLocal([.init(key: key, privateKey: stored)])
+        #expect(try await keys.developmentSigning(for: repository) == nil)
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.answer(.grant(key.id, key.revision, KeyGrant(.development, repository: publicRepo), login: "")) { [publicRepo] }
+        }
+        let grant = KeyGrant(.development, repository: repository)
+        let report = try await keys.answer(.grant(key.id, key.revision, grant, login: "")) { [repository] }
+        let granted = try #require(report.keys.first)
+        #expect(try await keys.developmentSigning(for: repository) == material)
+        #expect(try await keys.developmentSigning(for: moved) == nil)
+        #expect(try await keys.developmentSigning(for: publicRepo) == nil)
+        #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repository).secrets.isEmpty)
+        #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains(stored.base64EncodedString()))
+        _ = try await keys.answer(.revoke(granted.id, granted.revision, grant.id)) { [repository] }
+        #expect(try await keys.developmentSigning(for: repository) == nil)
+    }
+
+    @Test func macDevelopmentProfilesMatchTheSigningCertificateAndSurviveOverlappingTests() async throws {
+        let certificate = Data([1, 2, 3])
+        let profile = DevelopmentSigning.Profile(uuid: UUID(), teams: ["TEAM"], expires: .distantFuture,
+            entitlements: .init(application: "TEAM.*"), certificates: [certificate], devices: ["runner"])
+        #expect(try profile.summary(for: certificate, team: "TEAM").bundle == "*")
+        #expect(profile.includes("RUNNER", at: .now))
+        #expect(!profile.includes("other", at: .now))
+        #expect(!profile.includes("runner", at: profile.expires))
+        #expect(throws: HostSettingsError.self) { try profile.summary(for: Data([4]), team: "TEAM") }
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let data = Data("fixture".utf8)
+        try await DevelopmentSigning.withProfiles([data], in: folder) {
+            let original = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            try #require(original.count == 1)
+            await #expect(throws: CancellationError.self) {
+                try await DevelopmentSigning.withProfiles([data], in: folder) {
+                    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+                    throw CancellationError()
+                }
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == original)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
     @Test func sharedSecretReportsAreWriteOnlyAndPrivateRunsRequireExplicitAccess() async throws {
         let repo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: true, visibility: "private")
         let publicRepo = GitHubRepository(id: 2, fullName: "org/tool", isPrivate: false, visibility: "public")
@@ -2085,7 +2141,12 @@ struct DistributionTests {
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
         await #expect(throws: CancellationError.self) {
-            try await transfer.withSigningKeychain(in: work) { _ in throw CancellationError() }
+            try await transfer.withSigningKeychain(in: work, forXcode: true) { temporary in
+                let listing = try await Subprocess.run(.path("/usr/bin/security"), arguments: ["list-keychains", "-d", "user"],
+                                                       output: .string(limit: 65536))
+                #expect(listing.standardOutput.contains(temporary.lastPathComponent))
+                throw CancellationError()
+            }
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
     }

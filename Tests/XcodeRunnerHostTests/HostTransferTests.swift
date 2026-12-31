@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Subprocess
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 @testable import XcodeRunnerKit
 @testable import XcodeRunnerCLI
@@ -9,6 +10,21 @@ import XcodeRunnerHostSupport
 @Suite(.timeLimit(.minutes(1)))
 struct HostTransferTests {
     enum Route: String, CaseIterable { case local, remote, stalled, unacknowledged }
+
+    @Test func onlyMacAppTestBuildsRequestDevelopmentSigning() throws {
+        let environment = [DevelopmentSigningStatus.variable: "socket"]
+        func signing(_ options: [String], _ action: XcodeBuildAction = .test, settings: [String: String] = [:]) throws -> String? {
+            let parsed = try BuildOptions.parse(["--scheme", "App"] + options)
+            return parsed.developmentSigningSocket(for: action, settings: settings, environment: environment)
+        }
+        let workspace = ["--workspace", "App.xcworkspace"]
+        #expect(try signing(workspace) == "socket")
+        #expect(try signing(["--project", "App.xcodeproj"], .buildForTesting) == "socket")
+        #expect(try signing(workspace, .build) == nil)
+        #expect(try signing(workspace, settings: ["CODE_SIGNING_ALLOWED": "NO"]) == nil)
+        #expect(try signing(workspace + ["--destination", "platform=iOS Simulator"]) == nil)
+        #expect(try signing(["--package", "."]) == nil)
+    }
 
     @Test(arguments: [SIGINT, SIGTERM, SIGHUP])
     func preparationCancellationStopsTheWholeProcessGroup(_ number: Int32) async throws {

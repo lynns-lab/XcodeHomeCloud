@@ -1453,10 +1453,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 let signing = try? NativeSigningSocket()
                 async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
+                let development = folder.workload == .macOS ? try NativeSigningSocket() : nil
+                async let _: Void = development?.serveDevelopment(.actions(repository: job.repositoryID, runner: job.runnerID),
+                    on: self.settings, coordinator: slot.coordinator, runner: self.settings.management.name) ?? ()
                 let launched: Result<Void, any Error>
                 do {
                     try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
-                                         slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
+                                         slot: descriptor, cache: service, signing: signing?.path, development: development?.path, pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID, swiftBatchCount: job.swiftBatchCount, swiftBuild: job.swiftBuild,
                                          audit: audit, launched: { record(.runnerLaunched) })
                     launched = .success(())
@@ -1574,7 +1577,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
-                           slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
+                           slot: Int32, cache: CompilerService?, signing: String?, development: String?, pinnedDeveloperDirectory: String?,
                            measurements: GitHubBuildCache?, repository: Int, swiftBatchCount: Int?, swiftBuild: SwiftBuildRelease?, audit: RunnerAudit,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
@@ -1644,6 +1647,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             jobEnvironment["DEVELOPER_DIR"] = jobXcode ?? (try? installation.developerDirectory()?.path(percentEncoded: false))
         }
         jobEnvironment["XCODE_HOME_SIGNING_SOCKET"] = signing
+        jobEnvironment[DevelopmentSigningStatus.variable] = development
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }
         let helper = Subprocess.Configuration(

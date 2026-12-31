@@ -101,7 +101,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_SWIFT_BATCH_CONFIG' in os.environ:
             # act inherits host variables only when the workflow or job has not supplied its own value.
             env['XCODE_XCCONFIG_FILE'] = os.environ['XCODE_RUNNER_SWIFT_BATCH_CONFIG']
-        for key in ('XCODE_RUNNER_CLIENT_CACHE_NAMESPACE', 'XCODE_RUNNER_CACHE_SOCKET'):
+        for key in ('XCODE_RUNNER_CLIENT_CACHE_NAMESPACE', 'XCODE_RUNNER_CACHE_SOCKET', 'XCODE_RUNNER_DEVELOPMENT_SIGNING_SOCKET'):
             if not plan and key in os.environ:
                 args.extend(['--env', key + '=' + os.environ[key]])
         # act searches for its user settings in HOME and its project settings in its launch directory.

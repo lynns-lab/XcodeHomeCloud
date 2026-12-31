@@ -219,6 +219,9 @@ extension ReleaseKey {
                       "users": Set(permissions.compactMap { $0.user.map { String($0.id) } }).sorted().joined(separator: ",")]
         fields["teamID"] = signing?.teamID
         switch kind {
+        case .development(let identity):
+            fields["type"] = "development"
+            fields["fingerprint"] = identity.certificate.id
         case .developerID(let identity):
             fields["type"] = "developerID"
             fields["fingerprint"] = identity.id

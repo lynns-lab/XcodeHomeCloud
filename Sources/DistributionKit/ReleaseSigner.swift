@@ -2,13 +2,34 @@ import CryptoKit
 import Foundation
 import Security
 import Subprocess
+import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 extension ReleaseIdentity {
+    // Xcode discovers identities through the user search list. SecKeychainDelete
+    // also updates that list, so serialize it with additions from overlapping jobs.
+    private static let searchList = Mutex<Void>(())
+
+    private static func includeInSearchList(_ keychain: SecKeychain) throws {
+        try searchList.withLock { _ in
+            var result: CFArray?
+            let read = SecKeychainCopyDomainSearchList(.user, &result)
+            guard read == errSecSuccess, var list = result as? [SecKeychain] else {
+                throw HostSettingsError("Could not read the Keychain search list (OSStatus \(read)).")
+            }
+            guard !list.contains(keychain) else { return }
+            list.append(keychain)
+            let status = SecKeychainSetDomainSearchList(.user, list as CFArray)
+            guard status == errSecSuccess else {
+                throw HostSettingsError("Could not make the development identity available to Xcode (OSStatus \(status)).")
+            }
+        }
+    }
+
     // codesign --keychain requires a file-based keychain. macOS exposes its per-tool
     // access list through the legacy Security APIs, not the data protection keychain.
-    @concurrent func withSigningKeychain(in directory: URL, perform: @Sendable (URL) async throws -> Void) async throws {
+    @concurrent func withSigningKeychain(in directory: URL, forXcode: Bool = false, perform: @Sendable (URL) async throws -> Void) async throws {
         func check(_ status: OSStatus, _ operation: String) throws {
             guard status == errSecSuccess else {
                 throw HostSettingsError("Could not \(operation) the temporary signing keychain (OSStatus \(status)).")
@@ -26,19 +47,20 @@ extension ReleaseIdentity {
             try check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &tool), "configure")
             guard let tool else { throw HostSettingsError("Could not identify codesign.") }
             var access: SecAccess?
-            try check(SecAccessCreate("XcodeHomeCloud release" as CFString, [tool] as CFArray, &access), "configure")
+            try check(SecAccessCreate("XcodeHomeCloud signing" as CFString, [tool] as CFArray, &access), "configure")
             guard let access else { throw HostSettingsError("Could not restrict access to codesign.") }
             let options: [CFString: Any] = [kSecImportExportKeychain: keychain, kSecImportExportAccess: access,
                                             kSecImportExportPassphrase: password]
             var items: CFArray?
             try check(SecPKCS12Import(data as CFData, options as CFDictionary, &items), "populate")
             try Task.checkCancellation()
+            if forXcode { try Self.includeInSearchList(keychain) }
             try await perform(path)
         } catch { failure = error }
         // Security calls remain synchronous even after cancellation. Delete before
         // submission and let the workspace owner clean up any remaining files.
         let lock = SecKeychainLock(keychain)
-        do { try check(SecKeychainDelete(keychain), "delete") }
+        do { try check(Self.searchList.withLock { _ in SecKeychainDelete(keychain) }, "delete") }
         catch {
             let original = failure.map { "\($0.localizedDescription) " } ?? ""
             let extra = lock == errSecSuccess ? "" : " Lock failed (OSStatus \(lock))."

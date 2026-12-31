@@ -1,6 +1,7 @@
 import ArgumentParser
 import Darwin
 import Foundation
+import XcodeRunnerHostProtocol
 
 extension Host {
     struct AuthorizeKey: AsyncParsableCommand {
@@ -35,7 +36,50 @@ extension Host {
     }
 }
 
-private enum KeyClient {
+enum KeyClient {
+    // FileHandle.read(upToCount:) can wait for the whole buffer on a socket.
+    // The runner keeps the connection open while it waits for our next frame.
+    private static func receive<T: Decodable>(_ type: T.Type, from socket: FileHandle) throws -> T {
+        var reply = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while reply.last != 10 {
+            let count = recv(socket.fileDescriptor, &buffer, buffer.count, 0)
+            if count == -1 && errno == EINTR { continue }
+            guard count > 0, reply.count < 32 * 1024 * 1024 else {
+                throw ValidationError("Lost connection to Coordinator Keychain.")
+            }
+            reply.append(contentsOf: buffer.prefix(count))
+        }
+        return try JSONDecoder().decode(type, from: reply)
+    }
+
+    static func withDevelopmentSigning<T>(at path: String?, perform: () async throws -> T) async throws -> T {
+        guard let path else { return try await perform() }
+        let socket = try connectToRunner(path)
+        defer { try? socket.close() }
+        let fd = socket.fileDescriptor
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        func status() throws -> DevelopmentSigningStatus {
+            let status = try receive(DevelopmentSigningStatus.self, from: socket)
+            if case .failure(let message) = status { throw ValidationError(message) }
+            return status
+        }
+        guard case .ready = try status() else { throw ValidationError("The development identity is unavailable.") }
+        let result: Result<T, any Error>
+        do { result = .success(try await perform()) }
+        catch { result = .failure(error) }
+        do {
+            try socket.write(contentsOf: Data("true\n".utf8))
+            guard case .finished = try status() else { throw ValidationError("Development signing cleanup was not confirmed.") }
+        } catch {
+            if case .success = result { throw error }
+            try FileHandle.standardError.write(contentsOf: Data("Development signing cleanup: \(error.localizedDescription)\n".utf8))
+        }
+        return try result.get()
+    }
+
     struct Frame: Codable {
         var authorization: UUID?
         var secret: String?
@@ -64,14 +108,7 @@ private enum KeyClient {
             var data = try JSONEncoder().encode(frame)
             data.append(10)
             try socket.write(contentsOf: data)
-            var reply = Data()
-            while reply.last != 10 {
-                guard let bytes = try socket.read(upToCount: 65536), !bytes.isEmpty, reply.count < 32 * 1024 * 1024 else {
-                    throw ValidationError("Lost connection to Coordinator Keychain.")
-                }
-                reply.append(bytes)
-            }
-            let result = try JSONDecoder().decode(Frame.self, from: reply)
+            let result = try receive(Frame.self, from: socket)
             if result.error != nil { throw ValidationError("Coordinator Keychain declined or stopped the operation. Check Runs.") }
             if result.done == true { return result }
             guard let audience = result.challenge else { frame = Frame(); continue }

@@ -743,6 +743,7 @@ final class HostSettingsModel {
     @ObservationIgnored var nativeFinishingJobs: [UUID: GitHubFinishReport] = [:]
     var nativeFinishReports: Int { nativeFinishingJobs.count }
     @ObservationIgnored var signingRequests = 0
+    @ObservationIgnored var developmentTests: [UUID: DevelopmentSigningJob.Checkout] = [:]
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
                                                           localStore: KeychainSecretStore.localKeys(hostRoot: installation.hostRoot))
     @ObservationIgnored let keyJobs = KeyJobs()

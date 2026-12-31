@@ -110,6 +110,7 @@ struct ClientGrant: Codable, Equatable, Sendable {
 
 /// A request from a coordinator or a paired Mac to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
+    case developmentSigning(DevelopmentSigningJob)
     case signingJob(repository: Int, runner: Int, publicVM: Bool, request: SigningFrame)
     case signingFrame(SigningFrame)
     case compilerCache(CompilerRequest)
@@ -327,6 +328,8 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     var repositoryEnvironment: RepositoryEnvironmentSelection? = nil
     /// Set only by the coordinator when forwarding to a runner.
     var cacheRepositoryID: Int? = nil
+    /// Only the coordinator can bind a forwarded checkout to the selected runner.
+    var developmentSigningID: UUID? = nil
 }
 
 struct XcodeInvocation: Codable, Equatable, Sendable {
@@ -422,6 +425,7 @@ enum KeyRequest: Codable, Sendable {
 enum HostLinkReply: Codable, Sendable {
     case access(AccessReport)
     case pendingKeyRequest(UUID)
+    case developmentSigning(DevelopmentSigning?)
     case signingFrame(SigningFrame)
     case compilerCache(CompilerReply)
     case nativePlan(NativePlan)
@@ -463,7 +467,7 @@ enum HostLinkReply: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .swiftBuild, .signingFrame, .compilerCache(.data(.some)), .packageData, .operation(.results),
+        case .swiftBuild, .signingFrame, .developmentSigning, .compilerCache(.data(.some)), .packageData, .operation(.results),
              .operation(.output(_, nil)), .archiveEvent(.bytes): true
         default: false
         }
@@ -618,7 +622,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 78
+    static let version = 79
 
     private struct Greeting: Codable, Sendable {
         let version: Int

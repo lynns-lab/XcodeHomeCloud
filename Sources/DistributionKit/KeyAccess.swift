@@ -12,13 +12,14 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
         case upload = "Upload to TestFlight"
         case export = "Sign for TestFlight"
         case test = "Test Signing"
+        case development = "Sign macOS App Tests"
         case secret = "GitHub Actions"
         case privateRun = "Private XcodeHomeRunner Runs"
 
         package var requiresDefaultBranch: Bool {
             switch self {
             case .read, .upload, .export, .test: true
-            case .sign, .notarize, .privateRun, .secret: false
+            case .sign, .notarize, .privateRun, .secret, .development: false
             }
         }
 
@@ -28,7 +29,7 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
             case .upload, .export: "testflight-upload"
             case .test: "test-signing"
             case .sign, .notarize, .secret: "release"
-            case .privateRun: ""
+            case .privateRun, .development: ""
             }
         }
     }
@@ -69,6 +70,9 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
             guard team != nil, workflow == "release.yml", environment == "release-signing",
                   branch == "Default branch or release tag" else { throw HostSettingsError("Choose a release team.") }
         case (.developerID, .test): break
+        case (.development, .development):
+            guard repository.allowsNativeRunner else { throw HostSettingsError("Select a private repository for app tests.") }
+            return
         case (.shared, .privateRun), (.shared, .secret):
             guard let alias, try RepositoryEnvironmentRequest.executionName(alias) == alias,
                   operation != .privateRun || repository.allowsNativeRunner else {

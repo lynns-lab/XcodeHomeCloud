@@ -25,7 +25,9 @@ struct KeyPermissions: View {
 
     var body: some View {
         Section("Permissions") {
-            if key.permissions.isEmpty { Text("No workflows have access.").foregroundStyle(.secondary) }
+            if key.permissions.isEmpty {
+                Text(key.isDevelopment ? "No repositories have access." : "No workflows have access.").foregroundStyle(.secondary)
+            }
             ForEach(key.permissions) { grant in
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
@@ -45,7 +47,7 @@ struct KeyPermissions: View {
                     }
                 }
             }
-            if key.kind != .shared {
+            if key.kind != .shared && !key.isDevelopment {
                 Menu("Set Up in Repository") {
                     ForEach(model.environmentRepositories) { repo in
                         Button(repo.fullName) {
@@ -56,7 +58,7 @@ struct KeyPermissions: View {
                     }
                 }.disabled(model.environmentRepositories.isEmpty)
             }
-            Button(key.kind == .shared ? "Add Permission…" : "Custom Permission…") { adding = true }
+            Button(key.kind == .shared || key.isDevelopment ? "Add Permission…" : "Custom Permission…") { adding = true }
                 .disabled(model.environmentRepositories.isEmpty)
                 .sheet(isPresented: $adding) { GrantEditor(model: model, key: key) }
             if case .developerID = key.kind {
@@ -87,9 +89,9 @@ struct KeyPermissions: View {
                     Button(api.name) { model.openKey(api.id) }.buttonStyle(.link)
                 }
             }
-            if key.kind == .shared {
+            if key.kind == .shared || key.isDevelopment {
                 ForEach(key.permissions) { grant in
-                    LabeledContent(grant.repository.fullName, value: grant.alias ?? "")
+                    LabeledContent(grant.repository.fullName, value: grant.alias ?? grant.operation.rawValue)
                 }
             } else if configurations.isEmpty && automatic.isEmpty {
                 Text("No signing or distribution settings reference this key.").foregroundStyle(.secondary)
@@ -132,6 +134,7 @@ private struct GrantEditor: View {
         switch key.kind {
         case .shared: repo?.allowsNativeRunner == true ? [.secret, .privateRun] : [.secret]
         case .distribution: [.export]
+        case .development: [.development]
         case .developerID: [.sign, .test]
         case .notarization: [.read, .upload, .notarize]
         }
@@ -141,12 +144,14 @@ private struct GrantEditor: View {
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text(key.kind == .shared ? "Add Permission" : "Custom Permission").font(.title2.bold())
+            Text(key.kind == .shared || key.isDevelopment ? "Add Permission" : "Custom Permission").font(.title2.bold())
             Text(key.name).foregroundStyle(.secondary)
             Form {
                 Picker("Repository", selection: $repositoryID) {
                     Text("Choose…").tag(Int?.none)
-                    ForEach(model.environmentRepositories) { Text($0.fullName).tag(Optional($0.id)) }
+                    ForEach(model.environmentRepositories.filter { !key.isDevelopment || $0.allowsNativeRunner }) {
+                        Text($0.fullName).tag(Optional($0.id))
+                    }
                 }
                 if repo != nil {
                     Picker("Operation", selection: $operation) {
@@ -161,7 +166,9 @@ private struct GrantEditor: View {
                     } else { Text("Set up TestFlight for this private repository first.") }
                 }
                 if key.kind == .shared { TextField("Secret name in job", text: $alias) }
-                if operation == .privateRun {
+                if operation == .development {
+                    Label("Trust this repository’s native jobs and paired Macs. Test builds may use the signing key without GitHub OIDC. Other processes under the same macOS account may use it while a test runs.", systemImage: "exclamationmark.triangle")
+                } else if operation == .privateRun {
                     Label("Private runs receive this value without GitHub OIDC.", systemImage: "exclamationmark.triangle")
                 } else if operation != nil {
                     TextField("GitHub username", text: $login)
@@ -191,10 +198,10 @@ private struct GrantEditor: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Allow") {
-                    if operation == .privateRun { confirmation = true } else { save() }
+                    if operation == .privateRun || operation == .development { confirmation = true } else { save() }
                 }.keyboardShortcut(.defaultAction)
                     .disabled(repo == nil || operation == nil || (testFlight && target == nil) || (operation?.requiresDefaultBranch == true && branch.isEmpty))
-                    .confirmationDialog("Share this secret with private runs without GitHub OIDC?", isPresented: $confirmation) {
+                    .confirmationDialog(key.isDevelopment ? "Allow development signing for this repository’s macOS tests?" : "Share this secret with private runs without GitHub OIDC?", isPresented: $confirmation) {
                         Button("Allow Without OIDC") { save() }
                     }
             }

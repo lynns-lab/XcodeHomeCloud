@@ -329,3 +329,42 @@ final class NativeSigningSocket: Sendable {
         }
     }
 }
+
+extension NativeSigningSocket {
+    /// Only the runner handles the identity. Workflow steps can request a
+    /// signing lifetime, never the archive, password or Keychain handle.
+    @MainActor func serveDevelopment(_ job: DevelopmentSigningJob?, on host: HostSettingsModel?,
+                                     coordinator: HostPairing?, runner: String) async {
+        guard let job, let host else { return }
+        await withTaskGroup(of: Void.self) { group in
+            defer { group.cancelAll() }
+            while !Task.isCancelled {
+                let fd = accept(socket.fileDescriptor, nil, nil)
+                if fd < 0 {
+                    guard errno == EAGAIN || errno == EINTR else { return }
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                group.addTask {
+                    defer { close(fd) }
+                    guard let wire = try? VMWire(fd) else { return }
+                    do {
+                        let signing = try await job.load(on: host, coordinator: coordinator)
+                        @Sendable func run() async throws {
+                            try await wire.send(DevelopmentSigningStatus.ready)
+                            _ = try await wire.receive(Bool.self, timeout: nil)
+                        }
+                        if let signing {
+                            try await signing.withIdentity(on: runner, in: self.directory, perform: run)
+                        } else {
+                            try await run()
+                        }
+                        try await wire.send(DevelopmentSigningStatus.finished)
+                    } catch {
+                        try? await wire.send(DevelopmentSigningStatus.failure(error.localizedDescription))
+                    }
+                }
+            }
+        }
+    }
+}

@@ -32,6 +32,8 @@ runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
 
 Choose one source with `-workspace App.xcworkspace`, `-project App.xcodeproj` or `--package .`. The action can come first or last and defaults to `build`. Pass `-configuration Debug`, `-testPlan Smoke`, `-only-testing:AppTests`, `-skip-testing:AppTests/SlowTests` and build settings such as `CODE_SIGNING_ALLOWED=NO` directly. Put other Xcode options after `--`. Existing commands such as `xcode-runner test --package . --scheme App -- -only-testing:AppTests` still work.
 
+For macOS app tests, an Admin can [set up development signing](NativeHost.md#sign-macos-app-tests) once for a private repository. The same permission applies to paired tests and native macOS jobs.
+
 The coordinator waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
 
 The paired Mac receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the paired Mac window leaves the CLI running.

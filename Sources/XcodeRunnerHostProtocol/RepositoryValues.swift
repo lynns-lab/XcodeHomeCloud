@@ -21,3 +21,11 @@ package struct RepositoryValues: Codable, Sendable {
         }
     }
 }
+
+/// The hosted CLI holds the connection until xcodebuild exits. The runner
+/// acknowledges cleanup before the CLI reports the result. No key crosses it.
+package enum DevelopmentSigningStatus: Codable, Sendable {
+    package static let variable = "XCODE_RUNNER_DEVELOPMENT_SIGNING_SOCKET"
+
+    case ready, finished, failure(String)
+}

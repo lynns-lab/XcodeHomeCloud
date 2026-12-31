@@ -12,13 +12,31 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
     package private(set) var expiration: Date?
     private(set) var selector: String?
 
-    init?(_ certificates: [SecCertificate]) {
-        // TN3127 identifies Developer ID Application by both the leaf and issuer extensions.
+    enum Purpose {
+        case release, development
+
+        var leaf: String {
+            switch self {
+            case .release: "1.2.840.113635.100.6.1.13"
+            case .development: "1.2.840.113635.100.6.1.12"
+            }
+        }
+
+        var issuer: String {
+            switch self {
+            case .release: "1.2.840.113635.100.6.2.6"
+            case .development: "1.2.840.113635.100.6.2.1"
+            }
+        }
+    }
+
+    init?(_ certificates: [SecCertificate], purpose: Purpose = .release) {
+        // TN3127 identifies a signing identity by both the leaf and issuer extensions.
         func hasExtension(_ oid: String, on certificate: SecCertificate) -> Bool {
             let values = SecCertificateCopyValues(certificate, [oid] as CFArray, nil) as? [String: Any]
             return values?[oid] != nil
         }
-        guard let certificate = certificates.first, hasExtension("1.2.840.113635.100.6.1.13", on: certificate),
+        guard let certificate = certificates.first, hasExtension(purpose.leaf, on: certificate),
               let summary = SecCertificateCopySubjectSummary(certificate) as String? else { return nil }
         var anchors: CFArray?
         var trust: SecTrust?
@@ -30,7 +48,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
         guard SecTrustSetAnchorCertificates(trust, apple as CFArray) == errSecSuccess,
               SecTrustEvaluateWithError(trust, nil),
               let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], chain.count > 1,
-              hasExtension("1.2.840.113635.100.6.2.6", on: chain[1]) else { return nil }
+              hasExtension(purpose.issuer, on: chain[1]) else { return nil }
         name = summary
         let der = SecCertificateCopyData(certificate) as Data
         id = SHA256.hash(data: der).map { String(format: "%02X", $0) }.joined()
@@ -70,7 +88,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
         try identityPairs().map(\.0).sorted { $0.id < $1.id }
     }
 
-    private static func identityPairs() throws -> [(Self, SecIdentity)] {
+    static func identityPairs(for purpose: Purpose = .release) throws -> [(Self, SecIdentity)] {
         let query: [CFString: Any] = [
             kSecClass: kSecClassIdentity, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true
         ]
@@ -87,7 +105,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
             guard status == errSecSuccess, let certificate else {
                 throw HostSettingsError("Could not read a signing certificate (OSStatus \(status)).")
             }
-            if let identity = Self([certificate]), !available.contains(where: { $0.0 == identity }) {
+            if let identity = Self([certificate], purpose: purpose), !available.contains(where: { $0.0 == identity }) {
                 available.append((identity, item))
             }
         }
@@ -97,7 +115,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
 
 /// A PKCS#12 transfer, held in memory or inside an app-scoped Keychain item.
 /// No user password or filesystem copy is required.
-struct ReleaseIdentity: Codable, Sendable {
+struct ReleaseIdentity: Codable, Equatable, Sendable {
     let data: Data
     let password: String
     var expiration: Date? = nil
@@ -113,7 +131,7 @@ struct ReleaseIdentity: Codable, Sendable {
             SecItemExport(identity, .formatPKCS12, [], &parameters, &result)
         }
         guard status == errSecSuccess, let result else {
-            throw HostSettingsError("Could not export the Developer ID private key (OSStatus \(status)). Check Keychain access and whether the key is exportable.")
+            throw HostSettingsError("Could not export the signing private key (OSStatus \(status)). Check Keychain access and whether the key is exportable.")
         }
         return Self(data: result as Data, password: password, expiration: expiration)
     }
@@ -173,6 +191,7 @@ package struct AutomaticSigning: Codable, Equatable, Sendable {
 package struct ReleaseKey: Codable, Identifiable, Equatable, Sendable {
     package enum Kind: Codable, Equatable, Sendable {
         case developerID(DeveloperIdentity)
+        case development(DevelopmentIdentity)
         case distribution(fingerprint: String)
         case shared
         case notarization(keyID: String, issuerID: UUID)
@@ -200,6 +219,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
         case shared(String)
         case distribution(Data, password: String)
         case certificate(Data, password: String)
+        case development(certificate: Data?, password: String, profiles: [Data])
         case notarization(keyID: String, issuerID: UUID, pem: Data)
     }
 
@@ -440,7 +460,12 @@ package actor ReleaseKeychain {
             if case .developerID(let item) = entries[i].key.kind, grant.operation == .sign { grant.team = item.teamID }
             if grant.operation == .notarize { grant.team = entries[i].key.signing?.teamID }
             try grant.validate(for: entries[i].key)
-            if grant.operation != .privateRun {
+            if grant.operation == .development {
+                guard !entries.contains(where: { entry in
+                    entry.key.permissions.contains { $0.operation == .development && $0.repository.id == grant.repository.id }
+                }) else { throw HostSettingsError("Revoke the existing development signing permission for this repository first.") }
+            }
+            if grant.operation != .privateRun && grant.operation != .development {
                 let user = try await resolve(login)
                 guard user.type == "User" else { throw HostSettingsError("Choose a personal GitHub account.") }
                 grant.user = user
@@ -460,14 +485,18 @@ package actor ReleaseKeychain {
             entries[i].key.grants?.removeAll { $0.id == grant }
             entries[i].key.revision = UUID()
         case .add(let name, let material):
-            let entry = try makeEntry(name, material: material, excluding: nil, entries: entries, install: &install)
+            let development = try await prepareDevelopment(material, previous: nil)
+            let entry = try makeEntry(name, material: material, excluding: nil, entries: entries,
+                                      install: &install, development: development)
             entries.append(entry)
             if case .developerID(let identity) = entry.key.kind { certificate = identity }
             saved = entry.key.id
         case .edit(let id, let revision, let name, let replacement):
             let i = try index(id, revision)
             if let replacement {
-                var updated = try makeEntry(name, material: replacement, excluding: entries[i].key, entries: entries, install: &install)
+                let development = try await prepareDevelopment(replacement, previous: entries[i])
+                var updated = try makeEntry(name, material: replacement, excluding: entries[i].key, entries: entries,
+                                            install: &install, development: development)
                 updated.localIdentity = entries[i].localIdentity
                 entries[i] = updated
                 if case .developerID(let identity) = updated.key.kind {
@@ -698,8 +727,13 @@ package actor ReleaseKeychain {
         return name
     }
 
+    private func prepareDevelopment(_ material: ReleaseKeyRequest.Material, previous: Entry?) async throws -> DevelopmentSigning? {
+        guard case .development(let certificate, let password, let profiles) = material else { return nil }
+        return try await DevelopmentSigning.prepare(certificate: certificate, password: password, profiles: profiles, previous: previous)
+    }
+
     private func makeEntry(_ rawName: String, material: ReleaseKeyRequest.Material, excluding old: ReleaseKey?,
-                           entries: [Entry], install: inout ReleaseKeyRequest.Material?) throws -> Entry {
+                           entries: [Entry], install: inout ReleaseKeyRequest.Material?, development: DevelopmentSigning? = nil) throws -> Entry {
         let name = try checkedName(rawName, excluding: old?.id, entries: entries)
         let kind: ReleaseKey.Kind
         var secret: Data?
@@ -708,6 +742,10 @@ package actor ReleaseKeychain {
             guard !value.isEmpty, !value.utf8.contains(0) else { throw HostSettingsError("Enter a nonempty secret.") }
             kind = .shared
             secret = Data(value.utf8)
+        case .development:
+            guard let development else { throw HostSettingsError("Register Apple Development identities in Release Keys.") }
+            kind = .development(development.identity)
+            secret = try PropertyListEncoder().encode(development)
         case .distribution(let data, let password):
             kind = .distribution(fingerprint: try SigningUpdate.fingerprint(of: data, password: password, install: false))
             install = material
@@ -734,6 +772,10 @@ package actor ReleaseKeychain {
         }
         if let old {
             switch (old.kind, kind) {
+            case (.development(let before), .development(let after)):
+                guard before.certificate.teamID == after.certificate.teamID || old.permissions.isEmpty else {
+                    throw HostSettingsError("Revoke the development signing permissions before switching teams.")
+                }
             case (.developerID, .developerID), (.notarization, .notarization), (.shared, .shared), (.distribution, .distribution): break
             default: throw HostSettingsError("Replace a key with another key of the same type.")
             }
@@ -747,7 +789,7 @@ package actor ReleaseKeychain {
         key.localTest = old?.localTest
         key.localOnly = old?.localOnly
         switch kind {
-        case .shared, .distribution: key.localOnly = true
+        case .shared, .distribution, .development: key.localOnly = true
         default: break
         }
         return Entry(key: key, privateKey: secret)
