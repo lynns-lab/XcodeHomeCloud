@@ -32,7 +32,7 @@ struct RunnersView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 400), spacing: 14, alignment: .top)], spacing: 14) {
                         ForEach(visible) { runner in
                             RunnerCard(runner: runner, pane: runner.mac.id.map(panes.runner) ?? panes.mac,
-                                       access: runner.access(in: access, managedBy: coordinator.managedBy)) {
+                                       access: runner.access(in: access, coordinator: coordinator)) {
                                 model.pane = .settings(runner.id)
                             }
                         }
@@ -103,8 +103,11 @@ struct RunnerCardData: Identifiable {
     var hasSlotSample = false
     nonisolated var id: HostPane { mac.id.map(HostPane.managedMac) ?? .mac }
 
-    func access(in report: AccessReport?, managedBy: String?) -> MacAccess? {
-        guard let id = mac.id else { return managedBy == nil ? .admin : nil }
+    func access(in report: AccessReport?, coordinator: CoordinatorSource) -> MacAccess? {
+        guard let id = mac.id else {
+            if case .remote = coordinator, coordinator.github == nil { return nil }
+            return coordinator.managedBy == nil ? .admin : nil
+        }
         guard !mac.isDedicatedVM else { return nil }
         return report?.macs.first { $0.runnerID == id }?.access
     }

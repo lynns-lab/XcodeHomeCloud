@@ -224,7 +224,7 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
         if id != nil && sample.slots.status == .unknown && sample.publicVM == nil {
             latest?.state = .offline
         }
-        if let current = publicVM?.details?.hostSample.clock, publicVM?.state != .offline,
+        if let current = publicVM?.details?.hostSample.clock,
            let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock,
            current.session == next.session, current.elapsed < next.elapsed {
             latest = fresh

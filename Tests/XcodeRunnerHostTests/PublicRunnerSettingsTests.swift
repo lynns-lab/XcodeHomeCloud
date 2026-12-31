@@ -946,6 +946,18 @@ extension HostPairingTests {
         #expect(status.slots.available == 0 && status.slots.workloads == nil)
         #expect(HostControl.Runners.summary(status).contains(repository.fullName))
 
+        let failedSettings = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { _, reply, _ in
+            try await reply(.refused("Settings unavailable"))
+        }
+        defer { failedSettings.task.cancel() }
+        await client.checkStatus(of: shown.id, at: failedSettings.endpoint)
+        #expect(!managed.relayIsOnline)
+        model.showRunners(inventory, on: shown.id)
+        let source = try #require(model.coordinator)
+        let vmCard = try #require(model.runnerCards(for: source)?.last)
+        #expect(vmCard.mac.isDedicatedVM && vmCard.isReporting && vmCard.running == 1)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
+
         let settings = try #require(host.managedMacs.settings(of: mac.id))
         // A native save and slot read that finished late cannot undo the switch.
         settings.show(native)
@@ -1038,6 +1050,9 @@ extension HostPairingTests {
         // The runner list can arrive before the paired Mac has read the coordinator's settings.
         let window = ClientWindowModel(pairing: client, pane: .runners)
         window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
+        let source = try #require(window.coordinator)
+        let coordinatorCard = try #require(window.runnerCards(for: source)?.first)
+        #expect(coordinatorCard.access(in: source.accessReport, coordinator: source) == nil)
         let macs = client.macsManaged(by: shown.id)
         let sample = try #require(window.inventory(for: shown.id)?.last)
         #expect(sample.slots.workloads == runner.runnerSlots.workloads)
@@ -1051,7 +1066,8 @@ extension HostPairingTests {
         #expect(window.runnerRows.last?.status?.warning?.contains("Job storage is low on space") == true)
         let tabs = try #require(window.panes)
         let card = try #require(window.runnerCards(for: tabs.coordinator)?.first { $0.id == .managedMac(managed.id) })
-        #expect(card.access(in: tabs.coordinator.accessReport, managedBy: nil) == .developer)
+        #expect(coordinatorCard.access(in: source.accessReport, coordinator: source) == .admin)
+        #expect(card.access(in: source.accessReport, coordinator: source) == .developer)
         #expect(card.activity.report?.jobStorageTotalBytes == 512_000_000_000)
         tabs.visibleRunnerCards = [card.id]
         tabs.select(.runners)

@@ -784,7 +784,7 @@ final class ClientWindowModel {
         inventoryFailure = nil
         pairing.macsManaged(by: host).show(report)
         inventorySession = report.session
-        runnerSamples = report.runnerMacs.filter { !$0.isDedicatedVM }
+        runnerSamples = report.runnerMacs
     }
 
     func inventory(for host: UUID?) -> [RunnerMacStatus]? {
@@ -824,8 +824,10 @@ final class ClientWindowModel {
         }
         let sampled = Set((current ? runnerSamples ?? [] : []).map(\.id))
         return inventory.map { mac in
-            let activity = mac.id.map { runnerActivity($0, sample: mac, managed: coordinator.managedMacs) }
+            var activity = mac.id.map { runnerActivity($0, sample: mac, managed: coordinator.managedMacs) }
                 ?? coordinator.activity(sample: mac)
+            // The coordinator relays dedicated VM heartbeats in the inventory even if its settings request failed.
+            if mac.isDedicatedVM, sampled.contains(mac.id) { activity.relayIsOnline = true }
             return RunnerCardData(mac: mac, activity: activity, hasSlotSample: sampled.contains(mac.id))
         }
     }
