@@ -180,17 +180,20 @@ struct RunnerActivity {
         return report.storageError ?? report.stateTitle
     }
 
+    // A saved pause can mask a service that is still starting.
+    var serviceDetail: String? {
+        guard let slots, sample?.isDedicatedVM != true else { return nil }
+        if let report, report.hostState != .running, slots.status == .unavailable || slots.status == .paused {
+            return serviceWarning == nil ? report.stateTitle : nil
+        }
+        if slots.status == .paused { return "Paused" }
+        if slots.status == .nativePaused { return "Native queues paused" }
+        return nil
+    }
+
     var runnerDetail: String? {
         guard let slots, sample?.isDedicatedVM != true else { return nil }
-        var parts: [String] = []
-        // A saved pause can mask a service that is still starting.
-        if let report, report.hostState != .running, slots.status == .unavailable || slots.status == .paused {
-            if serviceWarning == nil { parts.append(report.stateTitle) }
-        } else if slots.status == .paused {
-            parts.append("Paused")
-        } else if slots.status == .nativePaused {
-            parts.append("Native queues paused")
-        }
+        var parts = [serviceDetail].compactMap { $0 }
         if slots.workloads == nil || slots.workloads?.contains(where: { $0.sharedWorkloads != nil }) == true,
            let active = slots.occupiedSlots, let limit = slots.limit, let waiting = slots.waiting {
             parts.append("\(active) of \(limit) in use")
@@ -199,9 +202,21 @@ struct RunnerActivity {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    var isOnline: Bool { connection == .online && relayIsOnline }
+
+    var onlineVM: PublicRunnerStatus? {
+        guard isOnline, vm?.state != .offline else { return nil }
+        return vm
+    }
+
+    var separateVMStorage: PublicRunnerStatus.Details? {
+        guard let details = onlineVM?.details,
+              details.volumeUUID == nil || details.volumeUUID != report?.jobStorageVolumeUUID else { return nil }
+        return details
+    }
+
     private var resourceWarnings: [String] {
-        guard connection == .online, relayIsOnline else { return [] }
-        let onlineVM = vm.flatMap { $0.state == .offline ? nil : $0 }
+        guard isOnline else { return [] }
         let metrics = report == nil ? onlineVM?.details?.hostSample : report?.resourceSample
         var warnings: [String] = []
         if metrics?.memory?.pressure == 4 {
@@ -215,9 +230,7 @@ struct RunnerActivity {
             warnings.append("\(name) is low on space (\(free) free). Remove unused files.")
         }
         checkStorage("Job storage", freeBytes: report?.jobStorageFreeBytes)
-        if let details = onlineVM?.details, details.volumeUUID == nil || details.volumeUUID != report?.jobStorageVolumeUUID {
-            checkStorage("VM storage", freeBytes: details.volumeFreeBytes)
-        }
+        checkStorage("VM storage", freeBytes: separateVMStorage?.volumeFreeBytes)
         if onlineVM?.waitsForMemory == true {
             warnings.append("A VM is waiting for memory. It will retry automatically.")
         }

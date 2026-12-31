@@ -29,6 +29,8 @@ struct AccessReport: Codable, Equatable, Sendable {
         let id: UUID
         let name: String
         let access: MacAccess
+        /// A managed runner's client grant and management pairing have different IDs.
+        var runnerID: UUID?
     }
     let access: MacAccess
     let macs: [Mac]

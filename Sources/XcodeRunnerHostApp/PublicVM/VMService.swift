@@ -640,7 +640,7 @@ extension VMImage {
             } : nil
             let details = PublicRunnerStatus.Details(
                 cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
-                volumeUUID: disk?.volumeUUID,
+                volumeTotalBytes: disk?.totalBytes, volumeUUID: disk?.volumeUUID,
                 guest: reports.compactMap(\.guest).first, hostSample: sample,
                 isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
                 vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true, supportsPrivateVM: true

@@ -385,15 +385,20 @@ struct AccessView: View {
                 Section("Access") {
                     LabeledContent("This Mac", value: report.access.title)
                     ForEach(report.macs.filter { $0.id != model.coordinator.submitterID }) { mac in
-                        Picker(selection: Binding(get: { mac.access }, set: { value in
-                            model.setAccess(value, for: mac.id)
-                        })) {
-                            ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
-                        } label: {
+                        let label = Group {
                             Text(mac.name)
                             Text(String(mac.id.uuidString.prefix(8)))
                         }
-                        .disabled(model.changingAccess || model.connection != nil)
+                        if report.access == .admin {
+                            Picker(selection: Binding(get: { mac.access }, set: { value in
+                                model.setAccess(value, for: mac.id)
+                            })) {
+                                ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
+                            } label: { label }
+                            .disabled(model.changingAccess || model.connection != nil)
+                        } else {
+                            LabeledContent { Text(mac.access.title) } label: { label }
+                        }
                     }
                 }
                 Section("Access Levels") {

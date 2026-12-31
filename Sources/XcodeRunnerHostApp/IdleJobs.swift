@@ -111,11 +111,7 @@ extension RunnerMacStatus {
             }
         }
         guard let publicVM else { return false }
-        let occupied: Set<RunnerServiceState> = [.startingJob, .running, .finishing]
-        if let slots = publicVM.details?.slots, !slots.isEmpty {
-            return slots.contains { occupied.contains($0.state) && !guests.contains($0.number) }
-        }
-        return occupied.contains(publicVM.state) && guests.isEmpty
+        return publicVM.occupiedCount(excluding: guests) > 0
     }
 }
 

@@ -32,7 +32,7 @@ enum HostPane: Hashable {
         }
     }
 
-    var requiresAdmin: Bool {
+    var isAdministrationPane: Bool {
         switch self {
         case .github, .access, .releaseKeys, .buildSettings, .swiftBuild: true
         default: false
@@ -69,6 +69,7 @@ extension CoordinatorSource {
     }
 
     var administrationPanes: [HostPane] {
+        if accessReport?.access == .developer { return managedBy == nil ? [.access] : [] }
         guard managedBy != nil else { return [.buildSettings, .swiftBuild, .releaseKeys, .access, .github] }
         // A managed Mac keeps its local client list and can disconnect an earlier GitHub account.
         return localSettings == nil ? [.github] : [.access, .github]
@@ -229,13 +230,15 @@ extension CoordinatorSource {
         case .local(let settings):
             let own = RunnerMacStatus(name: settings.management.name, slots: settings.runnerSlots, publicVM: settings.publicVM)
             let managed = settings.managedMacs
-            return [own] + managed.listedMacs.map { managed.runnerStatus(of: $0).withNativeCapacity(from: samples ?? []) }
+            return [own] + managed.listedMacs.map {
+                managed.runnerStatus(of: $0).withNativeCapacity(from: samples ?? [], managedBy: managed)
+            }
         case .remote(let hosts, let host):
             let managed = hosts.macsManaged(by: host.id)
             if failed { return managed.runnerMacs }
             guard let samples else { return nil }
             guard session == managed.session else { return managed.runnerMacs }
-            return managed.runnerMacs?.map { $0.withNativeCapacity(from: samples) }
+            return managed.runnerMacs?.map { $0.withNativeCapacity(from: samples, managedBy: managed) }
         }
     }
 

@@ -118,6 +118,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let cpuCount: Int
         let memoryBytes: UInt64
         let volumeFreeBytes: Int64?
+        var volumeTotalBytes: Int64?
         var volumeUUID: String?
         let guest: Guest?
         var hostSample: RunnerMetricSample
@@ -163,6 +164,14 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
     }
 
+    func occupiedCount(excluding guests: Set<Int> = []) -> Int {
+        let occupied: Set<RunnerServiceState> = [.startingJob, .running, .finishing]
+        if let slots = details?.slots, !slots.isEmpty {
+            return slots.count { occupied.contains($0.state) && !guests.contains($0.number) }
+        }
+        return occupied.contains(state) && guests.isEmpty ? 1 : 0
+    }
+
     var availability: String? {
         guard state != .offline else { return nil }
         guard let count = details?.vmCount else { return state.rawValue }
@@ -204,13 +213,18 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     var isDedicatedVM: Bool { publicVM != nil && publicVM?.details?.hosted != true }
 
     /// An older poll cannot replace a new session or a newer update from the same runner.
-    func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
+    @MainActor
+    func withNativeCapacity(from poll: [RunnerMacStatus], managedBy macs: (any MacList)? = nil) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
         var latest = publicVM
+        // Only a current settings report can confirm that the Mac has no hosted VM.
+        if latest == nil, let id, let macs, macs.status(of: id) != .online || macs.settings(of: id)?.report == nil {
+            latest = sample.publicVM
+        }
         if id != nil && sample.slots.status == .unknown && sample.publicVM == nil {
             latest?.state = .offline
         }
-        if let current = publicVM?.details?.hostSample.clock, publicVM?.state != .offline,
+        if let current = publicVM?.details?.hostSample.clock,
            let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock,
            current.session == next.session, current.elapsed < next.elapsed {
             latest = fresh
@@ -367,7 +381,7 @@ final class ManagedMacsRelay {
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
                 let slots = [own] + (await peers)
                 var inventory = report(for: client, on: host)
-                inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots) }
+                inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots, managedBy: macs) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refreshReport(refreshing) }

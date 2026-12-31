@@ -141,9 +141,10 @@ final class HostManagement {
     }
 
     func accessReport(admin: Bool) -> AccessReport {
-        let macs = admin ? pairedMacsForAccess.map {
-            AccessReport.Mac(id: $0.id, name: $0.name, access: isAdmin($0) ? .admin : .developer)
-        } : []
+        let macs = pairedMacsForAccess.map {
+            AccessReport.Mac(id: $0.id, name: $0.name, access: isAdmin($0) ? .admin : .developer,
+                             runnerID: settings?.managedMacs.runnerID(for: $0.id))
+        }
         return AccessReport(access: admin ? .admin : .developer, macs: macs)
     }
 

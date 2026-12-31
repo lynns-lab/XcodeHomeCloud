@@ -756,6 +756,18 @@ extension HostPairingTests {
         #expect(live.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
+        // A VM may start after the last native settings read.
+        var timeout = host.managedMacsRelay.report(for: shown.id, on: host)
+        timeout.macs = [.init(id: mac.id, name: mac.name, status: .unreachable("Settings timed out"),
+                              settings: native, readAt: .now)]
+        managed.show(timeout)
+        let probe = RunnerMacStatus(id: mac.id, name: mac.name, slots: native.runnerSlots, publicVM: host.publicVM)
+        let pending = managed.runnerStatus(of: mac.listed).withNativeCapacity(from: [probe], managedBy: managed)
+        #expect(pending.publicVM?.readyCount == 1)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
+        let refreshed = managed.runnerStatus(of: mac.listed).withNativeCapacity(from: [probe], managedBy: managed)
+        #expect(refreshed.publicVM == nil)
+
         // The VM service uses only the outbound pairing. It never advertises a native runner.
         let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) {
             request, reply, next in
@@ -946,6 +958,18 @@ extension HostPairingTests {
         #expect(status.slots.available == 0 && status.slots.workloads == nil)
         #expect(HostControl.Runners.summary(status).contains(repository.fullName))
 
+        let failedSettings = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { _, reply, _ in
+            try await reply(.refused("Settings unavailable"))
+        }
+        defer { failedSettings.task.cancel() }
+        await client.checkStatus(of: shown.id, at: failedSettings.endpoint)
+        #expect(!managed.relayIsOnline)
+        model.showRunners(inventory, on: shown.id)
+        let source = try #require(model.coordinator)
+        let vmCard = try #require(model.runnerCards(for: source)?.last)
+        #expect(vmCard.mac.isDedicatedVM && vmCard.isReporting && vmCard.running == 1)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
+
         let settings = try #require(host.managedMacs.settings(of: mac.id))
         // A native save and slot read that finished late cannot undo the switch.
         settings.show(native)
@@ -1027,7 +1051,7 @@ extension HostPairingTests {
         try await runner.saveJobOptions(.init([.environment: ownDefaults.environment]))
         let managed = try await pair(host.managedMacs, with: runner.management)
         try await waitForObservation { runner.management.managementPort != nil }
-        runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
+        runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil, totalBytes: 512_000_000_000)
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
 
         // The paired Mac pairs with the coordinator only, and lists its managed runner.
@@ -1038,6 +1062,9 @@ extension HostPairingTests {
         // The runner list can arrive before the paired Mac has read the coordinator's settings.
         let window = ClientWindowModel(pairing: client, pane: .runners)
         window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
+        let source = try #require(window.coordinator)
+        let coordinatorCard = try #require(window.runnerCards(for: source)?.first)
+        #expect(coordinatorCard.access(in: source.accessReport, coordinator: source) == nil)
         let macs = client.macsManaged(by: shown.id)
         let sample = try #require(window.inventory(for: shown.id)?.last)
         #expect(sample.slots.workloads == runner.runnerSlots.workloads)
@@ -1049,6 +1076,16 @@ extension HostPairingTests {
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
         #expect(window.runnerRows.last?.status?.warning?.contains("Job storage is low on space") == true)
+        let tabs = try #require(window.panes)
+        let card = try #require(window.runnerCards(for: tabs.coordinator)?.first { $0.id == .managedMac(managed.id) })
+        #expect(coordinatorCard.access(in: source.accessReport, coordinator: source) == .admin)
+        #expect(card.access(in: source.accessReport, coordinator: source) == .developer)
+        #expect(card.activity.report?.jobStorageTotalBytes == 512_000_000_000)
+        tabs.visibleRunnerCards = [card.id]
+        tabs.select(.runners)
+        try await waitUntil { tabs.runner(managed.id).resourceHistory.samples == runner.resourceHistory.samples }
+        tabs.visibleRunnerCards = []
+        tabs.select(.runners)
         runner.jobStorage = nil
         #expect(runner.management.clients.isEmpty)
 
