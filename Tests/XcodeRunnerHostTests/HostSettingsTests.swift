@@ -2010,6 +2010,15 @@ struct HostSettingsTests {
         let partial = RunnerCardData(mac: vmSample, activity: timeout, hasSlotSample: true)
         #expect(partial.isReporting && partial.running == nil && partial.waiting == nil)
         #expect(partial.status == "1 running in VMs")
+        #expect([maintenance, partial].compactMap(\.confirmedRunning).reduce(0, +) == 1)
+        let paused = RunnerMacStatus(name: "Mini", slots: .init(state: .nativePaused, limit: 3, active: 0, waiting: 0,
+            workloads: reserved.slots.workloads), publicVM: vm)
+        let draining = RunnerCardData(mac: paused, activity: RunnerActivity(sample: paused, report: nil))
+        #expect(draining.status == "1 running" && draining.capacityDetail == "Native queues paused")
+        var missingVM = mac
+        missingVM.publicVM?.state = .offline
+        let native = RunnerCardData(mac: missingVM, activity: RunnerActivity(sample: missingVM, report: nil))
+        #expect(native.confirmedRunning == 1 && native.running == nil)
     }
 
     @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {

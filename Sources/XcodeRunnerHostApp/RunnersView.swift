@@ -124,11 +124,25 @@ struct RunnerCardData: Identifiable {
         }
     }
 
-    var running: Int? {
-        guard isReporting, mac.publicVM?.state != .offline else { return nil }
+    private var nativeJobs: Int? { mac.isDedicatedVM ? 0 : mac.slots.active }
+
+    private var vmJobs: Int? {
         // Shared simulator reservations also cover VM image verification. Count only actual jobs here.
-        let jobs = mac.publicVM?.occupiedCount() ?? 0
-        return mac.isDedicatedVM ? jobs : mac.slots.active.map { $0 + jobs }
+        guard mac.publicVM?.state != .offline else { return nil }
+        return mac.publicVM?.occupiedCount() ?? 0
+    }
+
+    var running: Int? {
+        guard isReporting, let nativeJobs, let vmJobs else { return nil }
+        return nativeJobs + vmJobs
+    }
+
+    // A partial count can confirm activity, but cannot establish that the Mac is idle.
+    var confirmedRunning: Int? {
+        guard isReporting else { return nil }
+        if let running { return running }
+        guard let known = nativeJobs ?? vmJobs, known > 0 else { return nil }
+        return known
     }
 
     var waiting: Int? {
@@ -137,17 +151,19 @@ struct RunnerCardData: Identifiable {
     }
 
     var capacityDetail: String? {
-        guard mac.slots.workloads?.isEmpty != false, let detail = activity.runnerDetail,
-              detail != status else { return nil }
-        return detail
+        let detail = mac.slots.workloads?.isEmpty == false ? activity.serviceDetail : activity.runnerDetail
+        return detail == status ? nil : detail
     }
 
     var status: String {
         guard isReporting else { return activity.relayIsOnline ? activity.connection.title : "Offline" }
+        if let jobs = confirmedRunning, jobs > 0 {
+            if nativeJobs == nil { return "\(jobs) running in VMs" }
+            if vmJobs == nil { return jobs == 1 ? "1 native job running" : "\(jobs) native jobs running" }
+            return "\(jobs) running"
+        }
         if let service = activity.serviceDetail { return service }
         if mac.publicVM?.state == .offline { return "VM status unavailable" }
-        if let running, running > 0 { return "\(running) running" }
-        if let jobs = mac.publicVM?.occupiedCount(), jobs > 0 { return "\(jobs) running in VMs" }
         if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
             return vm.readyCount > 0 ? "Idle" : vm.state.rawValue
         }
@@ -160,7 +176,7 @@ private struct RunnerSummary: View {
 
     var body: some View {
         let online = runners.filter(\.isReporting)
-        let active = online.compactMap(\.running)
+        let active = online.compactMap(\.confirmedRunning)
         let queued = online.compactMap(\.waiting)
         let running = active.reduce(0, +)
         let vms = online.compactMap(\.mac.publicVM).filter { $0.state != .offline && $0.details?.vmCount != nil }
@@ -169,7 +185,7 @@ private struct RunnerSummary: View {
         let count = runners.count == 1 ? "1 Mac" : "\(runners.count) Macs"
         let jobs = active.isEmpty ? "Running count unavailable" : running == 1 ? "1 job running" : "\(running) jobs running"
         let waiting = queued.isEmpty ? "Queue unavailable" : "\(queued.reduce(0, +)) waiting"
-        let partial = (!active.isEmpty && active.count < online.count) || (!queued.isEmpty && queued.count < online.count)
+        let partial = (!active.isEmpty && online.contains { $0.running == nil }) || (!queued.isEmpty && queued.count < online.count)
         HStack(spacing: 7) {
             Circle().fill(online.count == runners.count ? Color.green : .secondary).frame(width: 7, height: 7)
             let status = online.count == runners.count ? "\(count) online" : "\(online.count) of \(count) online"
@@ -210,7 +226,7 @@ private struct RunnerCard: View {
                         Circle().frame(width: 7, height: 7)
                         Text(runner.status).font(.callout.weight(.medium))
                     }
-                    .foregroundStyle((runner.running ?? 0) > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    .foregroundStyle((runner.confirmedRunning ?? 0) > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
                 .padding(.trailing, status?.warning == nil ? 0 : 28)
