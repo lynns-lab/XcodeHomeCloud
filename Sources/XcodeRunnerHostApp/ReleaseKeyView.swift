@@ -224,9 +224,6 @@ struct ReleaseKeyView: View {
                 case .notarization(let id, let issuer):
                     LabeledContent("Key ID", value: id)
                     LabeledContent("Issuer ID", value: issuer.uuidString).textSelection(.enabled)
-                    ForEach(model.keychain.keys.filter { $0.provisioning?.api.id == key.id }) { managed in
-                        LabeledContent("Development signing", value: managed.name)
-                    }
                 }
                 if case .developerID = key.kind, key.localTest == true {
                     Label("GitHub OIDC Required for Releases", systemImage: "lock.fill")

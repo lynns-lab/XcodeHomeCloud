@@ -2021,28 +2021,37 @@ struct DistributionTests {
         #expect(try await keys.developmentSigning(for: repo, grant: offer) == material)
     }
 
-    enum SavedCertificate: CaseIterable { case active, revoked, revokedDuringProfileOutage, unknownTeam }
+    enum SavedCertificate: CaseIterable { case active, deviceDisabledDuringImport, revoked, revokedDuringProfileOutage, unknownTeam }
 
     @Test(arguments: SavedCertificate.allCases)
     func switchingToAutomaticSigningKeepsOnlyActiveSigningAssets(state: SavedCertificate) async throws {
         let attempts = Mutex<[String]>([])
+        let issuing = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        defer { finish.continuation.finish() }
         let (keys, api) = try await developmentRegistry(local: MemorySecretStore()) { request in
             let url = try #require(request.url)
             let body: String
             var status = 200
             switch (request.httpMethod, url.lastPathComponent) {
             case ("GET", "devices"):
-                body = #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
+                let disabled = state == .deviceDisabledDuringImport && attempts.withLock { !$0.isEmpty }
+                body = disabled ? #"{"data":[]}"# : #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
             case ("GET", "bundleIds"):
                 let prefix = state == .unknownTeam ? "OTHER" : "TEAM"
                 body = #"{"data":[{"id":"app","attributes":{"identifier":"app.test","seedId":"\#(prefix)"}}]}"#
             case ("GET", "certificates"):
-                body = state == .active ? #"{"data":[{"id":"current","attributes":{"certificateContent":"AQID"}}]}"# : #"{"data":[]}"#
+                body = state == .active || state == .deviceDisabledDuringImport
+                    ? #"{"data":[{"id":"current","attributes":{"certificateContent":"AQID"}}]}"# : #"{"data":[]}"#
             case ("GET", "profiles"):
                 if state == .revokedDuringProfileOutage { throw URLError(.notConnectedToInternet) }
                 body = #"{"data":[]}"#
             case ("POST", let resource):
                 attempts.withLock { $0.append(resource) }
+                if state == .deviceDisabledDuringImport {
+                    issuing.continuation.yield(())
+                    for await _ in finish.stream {}
+                }
                 status = 409
                 body = "{}"
             default: throw URLError(.badURL)
@@ -2086,12 +2095,20 @@ struct DistributionTests {
         let grant = try #require(try await keys.developmentGrant(for: repo.id, named: repo.fullName))
         let policy = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.test"],
                                              macs: [.init(id: "runner", name: "Office", udid: "included")])
-        let result = try await keys.answer(.edit(id: key.id, revision: key.revision, name: key.name,
-                                                 replacement: .automaticDevelopment(policy))) { [repo] }
+        let edit = ReleaseKeyRequest.edit(id: key.id, revision: key.revision, name: key.name, replacement: .automaticDevelopment(policy))
+        let changing = Task { try await keys.answer(edit) { [repo] } }
+        if state == .deviceDisabledDuringImport {
+            var requests = issuing.stream.makeAsyncIterator()
+            _ = await requests.next(isolation: MainActor.shared)
+            _ = try await keys.answer(.developmentMacs(api)) { [repo] }
+            finish.continuation.finish()
+        }
+        let result = try await changing.value
         let saved = try #require(result.keys.first { $0.id == key.id })
         #expect(saved.provisioning == nil)
         let expected = switch state {
         case .active, .revoked: "HTTP 409"
+        case .deviceDisabledDuringImport: "changed during renewal"
         case .revokedDuringProfileOutage: "Could not reach"
         case .unknownTeam: "Apple Developer team"
         }
@@ -2107,7 +2124,8 @@ struct DistributionTests {
                 #expect(usable == material)
             }
         } else {
-            #expect(attempts.withLock { $0 } == (state == .revoked ? ["certificates"] : []))
+            let attempted = state == .deviceDisabledDuringImport ? ["profiles"] : (state == .revoked ? ["certificates"] : [])
+            #expect(attempts.withLock { $0 } == attempted)
             await #expect(throws: HostSettingsError.self) {
                 try await keys.developmentSigning(for: repo, grant: grant)
             }
@@ -2289,6 +2307,7 @@ struct DistributionTests {
             return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)))
         }, token: { "test" })
         let resources = try await policy.resolve(using: client, enabled: client.devices(), observe: { _ in },
+                                                 verifyImport: { _ in Issue.record("No imported profiles") },
                                                  invalidateImport: { _ in Issue.record("No imported identity") })
         let host = try #require(resources.apps["app.a"])
         #expect(resources.apps["app.test.extension"]?.id == "bundle")

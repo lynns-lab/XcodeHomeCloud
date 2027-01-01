@@ -335,7 +335,7 @@ package actor ReleaseKeychain {
     let localStore: (any SecretStore)?
     let cloud: any SynchronizedSecrets
     let provisioningTransport: ProvisioningClient.Transport
-    var renewals: [UUID: (policy: DevelopmentProvisioning, task: Task<Void, any Error>)] = [:]
+    var renewals: [UUID: DevelopmentRenewal] = [:]
     var generation = UUID()
     var environmentRevision = UUID()
     var activating = false

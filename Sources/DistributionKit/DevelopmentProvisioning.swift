@@ -343,6 +343,7 @@ extension DevelopmentProvisioning {
     func resolve(using client: ProvisioningClient, enabled: [Device],
                  registered: DevelopmentProvisioning? = nil, current: DevelopmentSigning? = nil,
                  observe: @Sendable (Inventory) async throws -> Void,
+                 verifyImport: @Sendable ([UUID: Set<Data>]) async throws -> Void,
                  invalidateImport: @Sendable (Inactive) async throws -> Void) async throws -> Resources {
         let devices = selectedDevices(in: enabled)
         guard devices.count == macs.count, !devices.isEmpty else { throw HostSettingsError(Self.missingMac) }
@@ -360,15 +361,14 @@ extension DevelopmentProvisioning {
         if let current, !sameIssuer && recognized {
             // Apple omits Xcode-managed profiles from the profiles endpoint,
             // but disabling any device also invalidates those profiles.
-            let hardware = Set(enabled.map { $0.attributes.udid.uppercased() })
-            var inactive = Set<UUID>()
+            var membership: [UUID: Set<Data>] = [:]
             for file in current.profiles {
                 let info = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: file)
                 guard let id = UUID(uuidString: info.uuid) else { throw HostSettingsError("Invalid saved profile UUID.") }
-                if let devices = info.devices, !hardware.isSuperset(of: devices.map({ $0.uppercased() })) { inactive.insert(id) }
+                membership[id] = Set((info.devices ?? []).map(Mac.fingerprint))
                 if info.xcodeManaged != true { imported.insert(id) }
             }
-            if !inactive.isEmpty { try await invalidateImport(.profiles(inactive)) }
+            try await verifyImport(membership)
         }
         let ids = try await client.appIDs()
         if !sameIssuer && !recognized && observed == nil {
@@ -454,6 +454,33 @@ extension ReleaseKey {
 }
 
 extension ReleaseKeychain {
+    // Until a switch from manual signing commits, an independent device read
+    // can invalidate a profile in the import we would retain on failure.
+    struct DevelopmentRenewal {
+        let policy: DevelopmentProvisioning
+        let task: Task<Void, any Error>
+        var imported: [UUID: Set<Data>] = [:]
+        var enabled: Set<Data>?
+
+        mutating func check(_ devices: [DevelopmentProvisioning.Device]) -> Set<UUID> {
+            let listed = Set(devices.map { DevelopmentProvisioning.Mac.fingerprint($0.attributes.udid) })
+            let valid = enabled?.intersection(listed) ?? listed
+            enabled = valid
+            return Set(imported.compactMap { id, hardware in hardware.isSubset(of: valid) ? nil : id })
+        }
+    }
+
+    private func verifyImport(_ membership: [UUID: Set<Data>], enabled: [DevelopmentProvisioning.Device],
+                              key: UUID, enrollment: UUID) throws {
+        guard var renewal = renewals[key], renewal.policy.enrollment == enrollment else {
+            throw HostSettingsError("Automatic provisioning changed. Refresh Release Keys.")
+        }
+        renewal.imported = membership
+        let inactive = renewal.check(enabled)
+        renewals[key] = renewal
+        if !inactive.isEmpty { try updateEnrollment(enrollment) { $0.key.invalidate(.profiles(inactive)) } }
+    }
+
     func provisioningClient(_ api: DevelopmentProvisioning.APIKey, enrollment: UUID? = nil) -> ProvisioningClient {
         ProvisioningClient(transport: provisioningTransport) {
             try await self.provisioningToken(api, enrollment: enrollment)
@@ -497,16 +524,20 @@ extension ReleaseKeychain {
         var changed = false
         for i in entries.indices {
             var key = entries[i].key
-            let renewing = renewals[key.id]
-            if let renewing, renewing.policy.enrollment != source, renewing.policy.api.issuer == issuer,
-               case .devices(let enabled) = inventory,
-               renewing.policy.selectedDevices(in: enabled).count != renewing.policy.macs.count {
-                renewing.task.cancel()
+            if var renewing = renewals[key.id], renewing.policy.enrollment != source, renewing.policy.api.issuer == issuer,
+               case .devices(let enabled) = inventory, entries[i].requestedProvisioning?.enrollment == renewing.policy.enrollment {
+                if entries[i].pendingProvisioning != nil {
+                    let inactive = renewing.check(enabled)
+                    renewals[key.id] = renewing
+                    if !inactive.isEmpty { key.invalidate(.profiles(inactive)) }
+                }
+                if renewing.policy.selectedDevices(in: enabled).count != renewing.policy.macs.count { renewing.task.cancel() }
             }
-            guard let policy = key.provisioning, policy.api.issuer == issuer,
-                  case .development(let identity?) = key.kind,
-                  let inactive = inventory.invalidation(for: policy, identity: identity) else { continue }
-            key.invalidate(inactive)
+            if let policy = key.provisioning, policy.api.issuer == issuer,
+               case .development(let identity?) = key.kind,
+               let inactive = inventory.invalidation(for: policy, identity: identity) {
+                key.invalidate(inactive)
+            }
             if key.inactiveDevelopment != entries[i].key.inactiveDevelopment {
                 switch inventory {
                 case .devices: key.provisioningIssue = DevelopmentProvisioning.missingMac
@@ -540,6 +571,8 @@ extension ReleaseKeychain {
                 let resources = try await policy.resolve(using: client, enabled: enabled, registered: entry.key.provisioning,
                                                          current: current) { inventory in
                     try await self.observe(inventory, issuer: policy.api.issuer, source: id)
+                } verifyImport: { membership in
+                    try await self.verifyImport(membership, enabled: enabled, key: entry.key.id, enrollment: id)
                 } invalidateImport: { inactive in
                     try await self.updateEnrollment(id) { $0.key.invalidate(inactive) }
                 }
@@ -575,7 +608,7 @@ extension ReleaseKeychain {
                 value.pendingProvisioning = nil
             }
         }
-        renewals[entry.key.id] = (policy, task)
+        renewals[entry.key.id] = .init(policy: policy, task: task)
         defer { renewals[entry.key.id] = nil }
         try await task.value
     }

@@ -739,13 +739,13 @@ package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
 
     func selection(_ selector: String, team requested: String?, bundle: String?) -> (required: Bool, pinned: Bool) {
         if let requested, !requested.isEmpty, let team, Self.digest(requested) != team { return (false, false) }
+        if let managedBundles, let bundle, !bundle.isEmpty, !managedBundles.contains(Self.digest(bundle)) { return (false, false) }
         switch selector.lowercased() {
         case "apple development", "mac developer", "iphone developer": return (true, false)
         default:
             let matches = selectors.contains(Self.digest(selector))
-            let managed = bundle.map { managedBundles?.contains(Self.digest($0)) == true } == true
             let fingerprint = selector.count == 40 && selector.allSatisfy(\.isHexDigit)
-            return (matches, managed && (matches || fingerprint || selector.lowercased().hasPrefix("apple development:")))
+            return (matches, managedBundles != nil && (matches || fingerprint || selector.lowercased().hasPrefix("apple development:")))
         }
     }
 }

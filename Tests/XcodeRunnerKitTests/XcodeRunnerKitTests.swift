@@ -199,7 +199,7 @@ struct XcodeRunnerKitTests {
 
     enum SigningConfiguration: CaseIterable {
         case project, argument, environment, managedEnvironment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID
-        case pinned, rotated
+        case pinned, rotated, otherApp
     }
 
     @Test(arguments: SigningConfiguration.allCases)
@@ -252,6 +252,8 @@ struct XcodeRunnerKitTests {
             request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES""#
         case .otherTeam:
             request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"OTHER""#
+        case .otherApp:
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM","PRODUCT_BUNDLE_IDENTIFIER":"app.unrelated""#
         case .argument:
             request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
             request.arguments = ["-xcconfig", "Development.xcconfig"]
