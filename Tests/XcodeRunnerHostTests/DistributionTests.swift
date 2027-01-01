@@ -1803,8 +1803,11 @@ struct DistributionTests {
             let original = try FileManager.default.contentsOfDirectory(atPath: folder.path)
             try #require(original.count == 1)
             await #expect(throws: CancellationError.self) {
-                try await files.withProfiles([data]) {
-                    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+                try await files.withProfiles([data, Data("extension".utf8)]) {
+                    let paths = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                    let shared = try paths.filter { try Data(contentsOf: $0) == data }
+                    #expect(shared.map(\.lastPathComponent) == original)
+                    #expect(paths.count == 2)
                     throw CancellationError()
                 }
             }
@@ -1868,7 +1871,7 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = HostPairingTests().managedMac(at: root)
         defer { await closeAuditLogs(host) }
-        let files = DevelopmentSigning.Files(host.installation)
+        let files = host.developmentSigningFiles
         let data = Data("fixture".utf8)
         do {
             try await files.withProfiles([data]) {
@@ -1901,7 +1904,7 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = HostPairingTests().managedMac(at: root)
         defer { await closeAuditLogs(host) }
-        let files = DevelopmentSigning.Files(host.installation)
+        let files = host.developmentSigningFiles
         let name = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
         try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
         let marker = files.directory.appending(component: name)

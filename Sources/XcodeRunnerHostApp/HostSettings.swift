@@ -699,6 +699,7 @@ final class HostSettingsDraft {
 @MainActor @Observable
 final class HostSettingsModel {
     let installation: HostInstallation
+    let developmentSigningFiles: DevelopmentSigning.Files
     let pool: HostExecutionPool
     let github: GitHubHostSettings
     /// This Mac's pairings with its coordinator and the paired Macs that show it.
@@ -1062,6 +1063,7 @@ final class HostSettingsModel {
             KeychainSecretStore.repository(id, hostRoot: installation.hostRoot)
         }
         self.installation = installation
+        developmentSigningFiles = DevelopmentSigning.Files(installation)
         pause = Pause(installation)
         self.pausedWorkloads = installation.pausedWorkloads()
         // Reading status leaves an unconfigured pool unchanged.
@@ -1110,10 +1112,9 @@ final class HostSettingsModel {
 
     func retrySigningCleanup() async {
         guard !signingCleanup.isEmpty else { return }
-        let files = DevelopmentSigning.Files(installation)
         for (id, previous) in signingCleanup {
             do {
-                try await files.retry(previous)
+                try await developmentSigningFiles.retry(previous)
                 signingCleanup[id] = nil
             } catch let remaining as DevelopmentSigning.CleanupFailure {
                 signingCleanup[id] = remaining
@@ -1126,11 +1127,10 @@ final class HostSettingsModel {
     // Every native job uses the runner account's Keychain search list and
     // profiles. Recover them before publishing storage to any local queue.
     func recoverDevelopmentSigningFiles() async throws {
-        let files = DevelopmentSigning.Files(installation)
         while true {
             try Task.checkCancellation()
             do {
-                try await files.recover()
+                try await developmentSigningFiles.recover()
                 try Task.checkCancellation()
                 storageError = nil
                 hostState = .preparingStorage
