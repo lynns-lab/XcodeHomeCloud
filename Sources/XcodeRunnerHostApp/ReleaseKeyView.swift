@@ -230,6 +230,7 @@ struct ReleaseKeyView: View {
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
                 }
                 if key.localOnly == true { Text("Stored only on this coordinator.").foregroundStyle(.secondary) }
+                if let issue = key.provisioningIssue { ErrorText(issue) }
                 Button("Edit Key…") { model.keychain.editor = ReleaseKeyEditorDraft(key: key) }
             } header: {
                 Label(key.typeName, systemImage: key.symbol)
@@ -244,7 +245,6 @@ struct ReleaseKeyView: View {
                     LabeledContent("Team ID", value: policy.team)
                     LabeledContent("Bundle IDs", value: policy.bundles.joined(separator: "\n"))
                     LabeledContent("Macs", value: policy.macs.map(\.name).joined(separator: ", "))
-                    if let issue = key.provisioningIssue { ErrorText(issue) }
                     Text("The coordinator checks for renewal when a test requests signing, starting 30 days before expiration.")
                     Button("Check Now") {
                         model.keychain.change(.edit(id: key.id, revision: key.revision, name: key.name,
@@ -675,6 +675,11 @@ private struct DevelopmentProvisioningFields: View {
             ErrorText(issue)
         } else if let registered {
             if registered.isEmpty { Text("Register your runner Macs in Apple Developer first.") }
+            ForEach(draft.macs.filter { chosen in !registered.contains { $0.id == chosen.id } }) { mac in
+                LabeledContent("\(mac.name) (Unavailable)") {
+                    Button("Remove") { draft.macs.removeAll { $0.id == mac.id } }
+                }
+            }
             ForEach(registered) { mac in
                 Toggle(mac.name, isOn: Binding(
                     get: { draft.macs.contains { $0.id == mac.id } },

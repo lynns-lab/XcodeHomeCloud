@@ -112,6 +112,7 @@ struct ClientGrant: Codable, Equatable, Sendable {
 
 /// A request from a coordinator or a paired Mac to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
+    case provisioningDevice
     case developmentSigning(DevelopmentSigningJob)
     case signingJob(repository: Int, runner: Int, publicVM: Bool, request: SigningFrame)
     case signingFrame(SigningFrame)
@@ -425,6 +426,7 @@ enum KeyRequest: Codable, Sendable {
 }
 
 enum HostLinkReply: Codable, Sendable {
+    case provisioningDevice(Data)
     case access(AccessReport)
     case pendingKeyRequest(UUID)
     case developmentSigning(DevelopmentSigning)

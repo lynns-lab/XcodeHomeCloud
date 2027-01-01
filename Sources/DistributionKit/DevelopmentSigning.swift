@@ -269,6 +269,10 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         }
     }
 
+    package static func provisioningDevice() async throws -> Data {
+        try await DevelopmentProvisioning.Mac.fingerprint(provisioningID())
+    }
+
     @concurrent private static func provisioningID() async throws -> String {
         struct Hardware: Decodable {
             struct Mac: Decodable { let provisioning_UDID: String }
@@ -307,9 +311,9 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
 /// while a job is queued, but only within the same admin-approved enrollment.
 package struct DevelopmentSigningGrant: Codable, Equatable, Sendable {
     let permission: UUID
-    let certificate: String
+    let certificate: String?
     package let identity: DevelopmentSigningIdentity
-    var enrollment: UUID?
+    package var enrollment: UUID?
 
     func matches(_ current: Self) -> Bool {
         guard let enrollment else { return self == current }
@@ -327,7 +331,7 @@ extension ReleaseKeychain {
             guard certificate != nil || entry.key.provisioning != nil else { continue }
             let selection = DevelopmentSigningIdentity(name: certificate?.name ?? "Apple Development", selector: certificate?.selector,
                                                        team: certificate?.teamID ?? entry.key.provisioning?.team)
-            return (entry, grant.repository, .init(permission: grant.id, certificate: certificate?.id ?? "", identity: selection,
+            return (entry, grant.repository, .init(permission: grant.id, certificate: certificate?.id, identity: selection,
                                                    enrollment: entry.key.provisioning?.enrollment))
         }
         return nil
@@ -344,18 +348,23 @@ extension ReleaseKeychain {
         return key.repository
     }
 
-    package func developmentSigning(for repository: GitHubRepository, grant: DevelopmentSigningGrant) async throws -> DevelopmentSigning? {
+    package func developmentSigning(for repository: GitHubRepository, grant: DevelopmentSigningGrant,
+                                    device: Data? = nil) async throws -> DevelopmentSigning? {
         guard let key = try developmentKey(for: repository.id),
               grant.matches(key.grant), key.repository == repository else { return nil }
-        if key.entry.key.needsDevelopmentRenewal(at: .now) {
+        if let policy = key.entry.key.provisioning, !policy.macs.contains(where: { $0.hardware == device }) {
+            throw HostSettingsError("This runner is not one of the registered Macs selected for automatic signing in Release Keys.")
+        }
+        if key.entry.pendingProvisioning != nil || key.entry.key.needsDevelopmentRenewal(at: .now) {
             try await renewDevelopment(key.entry)
         }
         // Only issue a key while the admin can still revoke access.
         _ = try registry()
         guard let live = try developmentKey(for: repository.id),
               grant.matches(live.grant), live.repository == repository else { return nil }
-        if let message = live.entry.key.provisioningIssue,
-           !live.entry.key.hasUsableDevelopmentSigning(at: .now) {
+        if live.entry.key.developmentInvalidated == true ||
+            (live.entry.key.provisioningIssue != nil && !live.entry.key.hasUsableDevelopmentSigning(at: .now)) {
+            let message = live.entry.key.provisioningIssue ?? "Apple no longer lists the saved certificate or profile as active."
             throw HostSettingsError("Automatic development signing failed. \(message) Check Release Keys on the coordinator.")
         }
         return try DevelopmentSigning.stored(in: live.entry)

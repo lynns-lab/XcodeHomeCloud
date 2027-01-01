@@ -24,11 +24,21 @@ package struct DevelopmentProvisioning: Codable, Equatable, Sendable {
     package struct Mac: Codable, Equatable, Identifiable, Sendable {
         package let id: String
         package let name: String
+        let hardware: Data
+
+        init(id: String, name: String, udid: String) {
+            self.id = id
+            self.name = name
+            hardware = Self.fingerprint(udid)
+        }
+
+        static func fingerprint(_ udid: String) -> Data {
+            Data(SHA256.hash(data: Data(udid.uppercased().utf8)))
+        }
     }
 
     // A grant can follow rotation within this enrollment, but not a subsequent edit.
     var enrollment = UUID()
-    var prepared = false
     package let api: APIKey
     package let team: String
     package let bundles: [String]
@@ -83,13 +93,14 @@ struct ProvisioningClient: Sendable {
     }
     struct AppID: Decodable, Sendable {
         let identifier: String
-        let seedId: String?
     }
     struct Issued: Decodable, Sendable {
         let certificateContent: Data
+        var fingerprint: String { DeveloperIdentity.fingerprint(of: certificateContent) }
     }
     struct Profile: Decodable, Sendable {
         let profileContent: Data
+        let uuid: UUID?
     }
 
     private static let base = URL(string: "https://api.appstoreconnect.apple.com/v1/")!
@@ -146,7 +157,7 @@ struct ProvisioningClient: Sendable {
     }
 
     func appIDs() async throws -> [Resource<AppID>] {
-        try await list("bundleIds", fields: "identifier,seedId")
+        try await list("bundleIds", fields: "identifier")
     }
 
     func certificates() async throws -> [Resource<Issued>] {
@@ -154,7 +165,7 @@ struct ProvisioningClient: Sendable {
     }
 
     func profiles() async throws -> [Resource<Profile>] {
-        try await list("profiles", fields: "profileContent", filters: ["profileType": "MAC_APP_DEVELOPMENT", "profileState": "ACTIVE"])
+        try await list("profiles", fields: "profileContent,uuid", filters: ["profileType": "MAC_APP_DEVELOPMENT", "profileState": "ACTIVE"])
     }
 
     func issueCertificate(csr: String) async throws -> Resource<Issued> {
@@ -187,9 +198,10 @@ extension DevelopmentProvisioning {
 
     func application(for bundle: String, from ids: [AppID]) throws -> AppID {
         // Prefer an explicit App ID so that its capabilities are preserved.
+        if let explicit = ids.first(where: { $0.attributes.identifier == bundle }) { return explicit }
         let matches = ids.filter { app in
             let identifier = app.attributes.identifier
-            return identifier == bundle || (identifier.hasSuffix("*") && bundle.hasPrefix(identifier.dropLast()))
+            return identifier.hasSuffix("*") && bundle.hasPrefix(identifier.dropLast())
         }
         guard let best = matches.max(by: { $0.attributes.identifier.count < $1.attributes.identifier.count }) else {
             throw HostSettingsError("Register an App ID for \(bundle) in Certificates, Identifiers & Profiles.")
@@ -240,10 +252,7 @@ extension DevelopmentProvisioning {
                              current: DevelopmentSigning?, pending: Data?, through horizon: Date,
                              stage: @Sendable (Data) async throws -> Void) async throws -> (CertificateRecord, ReleaseIdentity) {
         if let current, let expiry = current.identity.certificate.expiration, expiry > horizon,
-           let saved = certificates.first(where: { item in
-               let digest = SHA256.hash(data: item.attributes.certificateContent)
-               return digest.map { String(format: "%02X", $0) }.joined() == current.identity.certificate.id
-           }) {
+           let saved = certificates.first(where: { $0.attributes.fingerprint == current.identity.certificate.id }) {
             return (saved, current.archive)
         }
         let request = try SigningRequest(resuming: pending)
@@ -268,19 +277,44 @@ extension DevelopmentProvisioning {
         let apps: [String: AppID]
         let profiles: [ProvisioningClient.Resource<ProvisioningClient.Profile>]
         let certificates: [CertificateRecord]
+
+        func invalidates(_ signing: DevelopmentSigning) async throws -> Bool {
+            guard certificates.contains(where: { $0.attributes.fingerprint == signing.identity.certificate.id }) else { return true }
+            // Apple omits Xcode-managed profiles from the provisioning API.
+            let active = Set(profiles.compactMap(\.attributes.uuid))
+            for file in signing.profiles {
+                let info = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: file)
+                guard info.xcodeManaged != true, let uuid = UUID(uuidString: info.uuid) else { continue }
+                if !active.contains(uuid) && !profiles.contains(where: { $0.attributes.profileContent == file }) { return true }
+            }
+            return false
+        }
+    }
+
+    struct InactiveMac: LocalizedError {
+        var errorDescription: String? {
+            "A selected Mac is no longer registered or enabled. Check Devices in Apple Developer and update Release Keys."
+        }
     }
 
     /// Resolve the admin's choices before replacing working settings. No
     /// certificate or profile is issued until the local registration is saved.
     func resolve(using client: ProvisioningClient) async throws -> Resources {
-        let devices = try await client.devices().filter { device in macs.contains { $0.id == device.id } }
-        guard Set(devices.map(\.id)) == Set(macs.map(\.id)) else {
-            throw HostSettingsError("A selected Mac is no longer registered or enabled. Check Devices in Apple Developer and update Release Keys.")
+        let devices = try await client.devices().filter { device in
+            macs.contains { $0.id == device.id && $0.hardware == Mac.fingerprint(device.attributes.udid) }
         }
+        guard devices.count == macs.count, !devices.isEmpty else { throw InactiveMac() }
         let ids = try await client.appIDs()
         var apps: [String: AppID] = [:]
         for bundle in bundles { apps[bundle] = try application(for: bundle, from: ids) }
-        return try await Resources(devices: devices, apps: apps, profiles: client.profiles(), certificates: client.certificates())
+        let certificates = try await client.certificates()
+        // An App ID's older seed prefix can differ from its team ID. Check the
+        // team on an existing certificate before treating an absence as revocation.
+        if let observed = certificates.lazy.compactMap({ DeveloperIdentity.teamID(in: $0.attributes.certificateContent) }).first,
+           observed != team {
+            throw HostSettingsError("Choose an App Store Connect API key for the specified Apple Developer team.")
+        }
+        return try await Resources(devices: devices, apps: apps, profiles: client.profiles(), certificates: certificates)
     }
 
     @concurrent func prepare(using client: ProvisioningClient, resources: Resources, current: DevelopmentSigning?, pending: Data?,
@@ -331,9 +365,9 @@ extension DevelopmentProvisioning {
 
 extension ReleaseKey {
     func hasUsableDevelopmentSigning(at date: Date) -> Bool {
-        guard provisioning?.prepared == true, case .development(let identity?) = kind,
+        guard developmentInvalidated != true, case .development(let identity?) = kind,
               let expiry = identity.certificate.expiration, expiry > date else { return false }
-        return !identity.profiles.isEmpty && identity.profiles.allSatisfy { $0.expires > date }
+        return identity.profiles.allSatisfy { $0.expires > date }
     }
 
     func needsDevelopmentRenewal(at date: Date) -> Bool {
@@ -350,7 +384,7 @@ extension ReleaseKeychain {
 
     private func provisioningToken(_ api: DevelopmentProvisioning.APIKey, enrollment: UUID?) throws -> String {
         let local = try localKeys()
-        if let enrollment, !local.contains(where: { $0.key.provisioning?.enrollment == enrollment }) {
+        if let enrollment, !local.contains(where: { $0.requestedProvisioning?.enrollment == enrollment }) {
             throw HostSettingsError("Automatic provisioning changed. Refresh Release Keys.")
         }
         let entries = try registry().entries + local
@@ -365,7 +399,7 @@ extension ReleaseKeychain {
     // change, a key replacement, or removal by another administrator.
     private func updateEnrollment(_ id: UUID, _ update: (inout Entry) throws -> Void) throws {
         var entries = try localKeys()
-        guard let index = entries.firstIndex(where: { $0.key.provisioning?.enrollment == id }) else {
+        guard let index = entries.firstIndex(where: { $0.requestedProvisioning?.enrollment == id }) else {
             throw HostSettingsError("Automatic provisioning changed. Refresh Release Keys.")
         }
         try update(&entries[index])
@@ -377,38 +411,51 @@ extension ReleaseKeychain {
     }
 
     func renewDevelopment(_ entry: Entry, resolved: DevelopmentProvisioning.Resources? = nil) async throws {
-        guard let policy = entry.key.provisioning else { return }
+        guard let policy = entry.requestedProvisioning else { return }
         let id = policy.enrollment
-        if let current = renewals[id] { return try await current.value }
+        if let current = renewals[entry.key.id] { return try await current.value }
         let task = Task {
             let client = provisioningClient(policy.api, enrollment: id)
             let signing: DevelopmentSigning
             do {
                 let current = entry.privateKey == nil ? nil : try DevelopmentSigning.stored(in: entry)
                 let resources = if let resolved { resolved } else { try await policy.resolve(using: client) }
+                if let current, try await resources.invalidates(current) {
+                    try updateEnrollment(id) { $0.key.developmentInvalidated = true }
+                }
                 signing = try await policy.prepare(using: client, resources: resources, current: current, pending: entry.pendingDevelopmentKey) { data in
                     try await self.stageDevelopmentKey(data, enrollment: id)
                 }
                 _ = try provisioningToken(policy.api, enrollment: id)
             } catch {
-                let message = (error as? HostSettingsError)?.localizedDescription
-                    ?? "Could not prepare the development identity (\((error as NSError).domain) \((error as NSError).code))."
+                let message = error is HostSettingsError || error is DevelopmentProvisioning.InactiveMac ? error.localizedDescription
+                    : "Could not prepare the development identity (\((error as NSError).domain) \((error as NSError).code))."
                 try updateEnrollment(id) { value in
-                    value.key.provisioningIssue = message
+                    if error is DevelopmentProvisioning.InactiveMac, value.pendingProvisioning == nil {
+                        value.key.developmentInvalidated = true
+                    }
+                    if value.key.developmentInvalidated == true {
+                        value.key.provisioningIssue = "The saved signing assets are no longer active. \(message)"
+                    } else {
+                        value.key.provisioningIssue = value.pendingProvisioning == nil ? message : "Kept the previous settings. \(message)"
+                    }
+                    value.pendingProvisioning = nil
                 }
                 return
             }
             try updateEnrollment(id) { value in
                 value.key.kind = .development(signing.identity)
                 value.key.revision = UUID()
-                value.key.provisioning?.prepared = true
+                value.key.provisioning = policy
+                value.key.developmentInvalidated = nil
                 value.key.provisioningIssue = nil
                 value.privateKey = try PropertyListEncoder().encode(signing)
                 value.pendingDevelopmentKey = nil
+                value.pendingProvisioning = nil
             }
         }
-        renewals[id] = task
-        defer { renewals[id] = nil }
+        renewals[entry.key.id] = task
+        defer { renewals[entry.key.id] = nil }
         try await task.value
     }
 }

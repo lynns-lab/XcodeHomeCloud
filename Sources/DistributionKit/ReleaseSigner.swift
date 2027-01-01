@@ -88,7 +88,7 @@ extension ReleaseIdentity {
         }
     }
 
-    static func withTemporaryKeychain<Value: Sendable>(
+    private static func withTemporaryKeychain<Value: Sendable>(
         in directory: URL, forXcode: Bool, perform: @Sendable (URL, SecKeychain) async throws -> Value
     ) async throws -> Value {
         try Task.checkCancellation()

@@ -154,7 +154,9 @@ An Admin can grant a private repository access to an Apple Development identity.
 
 The coordinator checks the registered devices, App IDs and signing assets with Apple. It reuses the saved identity and matching Mac development profiles when possible. If it needs a new certificate, it creates the private key locally and sends Apple a certificate signing request. The API key stays out of the checkout, runner connection and build environment. The coordinator never revokes certificates or registers devices.
 
-When a test requests signing within 30 days of certificate or profile expiration, the coordinator attempts renewal. Concurrent requests share the same operation. Use **Check Now** to check immediately. If renewal fails, **Release Keys** shows the problem. Tests can keep using a valid set until it expires. If the API key changes, select its replacement in **Edit Key…**.
+When a test requests signing within 30 days of certificate or profile expiration, the coordinator attempts renewal. Concurrent requests share the same operation. Use **Check Now** to check immediately. The coordinator verifies the requesting Mac against your selection before sending the signing identity.
+
+If renewal fails, **Release Keys** shows the problem. Tests can keep using a valid set during an outage until it expires. The coordinator stops sending credentials when Apple reports a missing certificate, an inactive profile or a disabled Mac. [Disabling a Mac](https://developer.apple.com/help/account/devices/disable-or-enable-a-device/) invalidates profiles that include it. In **Edit Key…**, remove Macs you no longer use or choose a replacement API key if the old one changed.
 
 Profiles issued through the [App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/profiles) use manual signing in Xcode. The runner sets the signing style and profile for the configured macOS bundle IDs and team only for that build. Leave the project's signing settings in place.
 
