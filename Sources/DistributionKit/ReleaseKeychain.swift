@@ -335,7 +335,7 @@ package actor ReleaseKeychain {
     let localStore: (any SecretStore)?
     let cloud: any SynchronizedSecrets
     let provisioningTransport: ProvisioningClient.Transport
-    var renewals: [UUID: Task<Void, any Error>] = [:]
+    var renewals: [UUID: (policy: DevelopmentProvisioning, task: Task<Void, any Error>)] = [:]
     var generation = UUID()
     var environmentRevision = UUID()
     var activating = false
@@ -405,7 +405,7 @@ package actor ReleaseKeychain {
             _ = try await authorize()
             let devices = try await provisioningClient(api).devices()
             _ = try await authorize()
-            try checkEnabledMacs(devices, issuer: api.issuer)
+            try observe(.devices(devices), issuer: api.issuer)
             return ReleaseKeyReport(developmentMacs: devices.map { .init(id: $0.id, name: $0.attributes.name, udid: $0.attributes.udid) })
         case .list, .workflowBranch, .identities, .checkWorkflows, .connectedAccount:
             _ = try await authorize()
@@ -601,6 +601,9 @@ package actor ReleaseKeychain {
         func validate(_ repositories: [GitHubRepository]) throws {
             try Task.checkCancellation()
             guard generation == base else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
+            if let renewal, renewals[renewal.key.id] != nil {
+                throw HostSettingsError("This identity is being renewed. Wait for renewal to finish, then refresh Release Keys.")
+            }
             if case .allowDistribution(let access) = request, !repositories.contains(access.repository) {
                 throw HostSettingsError("The repository changed or is no longer selected. Refresh and try again.")
             }
@@ -822,9 +825,6 @@ package actor ReleaseKeychain {
                 entry = Entry(key: ReleaseKey(id: UUID(), revision: UUID(), name: name, kind: .development(nil)))
             }
             policy.enrollment = UUID()
-            guard renewals[entry.key.id] == nil else {
-                throw HostSettingsError("This identity is being renewed. Wait for renewal to finish, then refresh Release Keys.")
-            }
             if let registered = old?.provisioning {
                 if registered.api == policy.api, registered.team == policy.team, registered.bundles == policy.bundles,
                    Set(registered.macs.map(\.hardware)) == Set(policy.macs.map(\.hardware)) {

@@ -1803,6 +1803,7 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let requests = Mutex<[String]>([])
         let certificate = Mutex<Data?>(nil)
+        let prefix = Mutex("TEAM")
         let (keys, api) = try await developmentRegistry(local: local) { request in
             let url = try #require(request.url)
             #expect(url.host == "api.appstoreconnect.apple.com")
@@ -1812,7 +1813,7 @@ struct DistributionTests {
             case ("GET", "devices"):
                 body = #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"private-udid"}}]}"#
             case ("GET", "bundleIds"):
-                body = #"{"data":[{"id":"all","attributes":{"identifier":"*","seedId":"TEAM"}}]}"#
+                body = #"{"data":[{"id":"all","attributes":{"identifier":"*","seedId":"\#(prefix.withLock { $0 })"}}]}"#
             case ("GET", "certificates"):
                 if let issued = certificate.withLock({ $0 }) {
                     body = #"{"data":[{"id":"issued","attributes":{"certificateContent":"\#(issued.base64EncodedString())"}}]}"#
@@ -1867,6 +1868,7 @@ struct DistributionTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: DevelopmentIdentity.registrationFolder(in: root).path).isEmpty)
         var edit = ReleaseKeyEditorDraft(key: key)
         edit.team = "CORRECTED"
+        prefix.withLock { $0 = "CORRECTED" }
         let retry = try await keys.answer(edit.request()) { [] }
         let updated = try #require(retry.keys.first { $0.id == key.id })
         #expect(updated.provisioning?.team == "CORRECTED")
@@ -1891,7 +1893,12 @@ struct DistributionTests {
         changed.provisioningAPI = try #require(added.keys.compactMap(DevelopmentProvisioning.APIKey.init).first { $0.issuer == otherIssuer })
         changed.team = "OTHER"
         certificate.withLock { $0 = nil }
-        _ = try await keys.answer(changed.request()) { [] }
+        let unverified = try await keys.answer(changed.request()) { [] }
+        let checking = try #require(unverified.keys.first { $0.id == key.id })
+        #expect(checking.provisioningIssue?.contains("Apple Developer team") == true)
+        #expect(requests.withLock { $0.count } == 2)
+        prefix.withLock { $0 = "OTHER" }
+        _ = try await keys.answer(ReleaseKeyEditorDraft(key: checking).request()) { [] }
         let switched = try #require(try await keys.localKeys().first?.pendingDevelopmentKey)
         #expect(switched.issuer == otherIssuer)
         #expect(switched.data != fresh.data)
@@ -2106,6 +2113,60 @@ struct DistributionTests {
         #expect(try await keys.developmentGrant(for: repo.id, named: repo.fullName) == nil)
     }
 
+    @Test func deviceListChangesInvalidateAnInFlightRenewalAndStaleEdit() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let finishEdit = AsyncStream<Void>.makeStream()
+        let finishRenewal = AsyncStream<Void>.makeStream()
+        defer { finishEdit.continuation.finish(); finishRenewal.continuation.finish() }
+        let calls = Mutex(0)
+        let (keys, api) = try await developmentRegistry(local: MemorySecretStore()) { request in
+            let url = try #require(request.url)
+            let enabled = #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
+            let body: String
+            switch url.lastPathComponent {
+            case "devices":
+                let count = calls.withLock { $0 += 1; return $0 }
+                if count == 1 {
+                    started.continuation.yield(())
+                    for await _ in finishEdit.stream {}
+                }
+                body = count <= 2 ? enabled : #"{"data":[]}"#
+            case "certificates":
+                started.continuation.yield(())
+                for await _ in finishRenewal.stream {}
+                #expect(Task.isCancelled)
+                throw CancellationError()
+            default: throw URLError(.badURL)
+            }
+            return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+        let repo = GitHubRepository(id: 1, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let (registered, material) = try await keys.addDevelopmentFixture()
+        var key = registered
+        let mac = DevelopmentProvisioning.Mac(id: "runner", name: "Office", udid: "included")
+        let current = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.test"], macs: [mac])
+        key.provisioning = current
+        key.grants = [KeyGrant(.development, repository: repo)]
+        try await keys.saveLocal([.init(key: key, privateKey: try PropertyListEncoder().encode(material))])
+        let grant = try #require(try await keys.developmentGrant(for: repo.id, named: repo.fullName))
+        let change = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.test", "app.extension"], macs: [mac])
+        let request = ReleaseKeyRequest.edit(id: key.id, revision: key.revision, name: key.name, replacement: .automaticDevelopment(change))
+        var requests = started.stream.makeAsyncIterator()
+        let edit = Task { try await keys.answer(request) { [repo] } }
+        _ = await requests.next(isolation: MainActor.shared)
+        let test = Task { try await keys.developmentSigning(for: repo, grant: grant, device: mac.hardware) }
+        _ = await requests.next(isolation: MainActor.shared)
+        finishEdit.continuation.finish()
+        await #expect(throws: HostSettingsError.self) { try await edit.value }
+        _ = try await keys.answer(.developmentMacs(api)) { [repo] }
+        finishRenewal.continuation.finish()
+        await #expect(throws: HostSettingsError.self) { try await test.value }
+        let saved = try #require(try await keys.localKeys().first)
+        #expect(saved.key.provisioning == current)
+        #expect(saved.pendingProvisioning == nil)
+        #expect(saved.key.inactiveDevelopment == .profiles(Set(material.identity.profiles.map(\.id))))
+    }
+
     @Test func provisioningUsesRegisteredAppIDsAndOnlyTheChosenMacs() async throws {
         let api = try #require(DevelopmentProvisioning.APIKey(
             ReleaseKey(id: UUID(), revision: UUID(), name: "Apple", kind: .notarization(keyID: "SERVICE", issuerID: UUID()))))
@@ -2123,7 +2184,7 @@ struct DistributionTests {
                     body = #"{"data":[{"id":"other","attributes":{"name":"Laptop","udid":"unrelated"}}],"links":{"next":"https://api.appstoreconnect.apple.com/v1/devices?cursor=next"}}"#
                 }
             case ("GET", "bundleIds"):
-                body = #"{"data":[{"id":"wild","attributes":{"identifier":"app.*"}},{"id":"explicit","attributes":{"identifier":"app.a"}},{"id":"bundle","attributes":{"identifier":"app.test.*"}}]}"#
+                body = #"{"data":[{"id":"wild","attributes":{"identifier":"app.*","seedId":"TEAM"}},{"id":"explicit","attributes":{"identifier":"app.a"}},{"id":"bundle","attributes":{"identifier":"app.test.*"}}]}"#
             case ("GET", "certificates"), ("GET", "profiles"): body = #"{"data":[]}"#
             case ("POST", "profiles"):
                 let raw = try #require(request.httpBody)
@@ -2140,7 +2201,8 @@ struct DistributionTests {
             }
             return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)))
         }, token: { "test" })
-        let resources = try await policy.resolve(using: client, enabled: client.devices())
+        let resources = try await policy.resolve(using: client, enabled: client.devices(), observe: { _ in },
+                                                 invalidateImport: { _ in Issue.record("No imported identity") })
         let host = try #require(resources.apps["app.a"])
         #expect(resources.apps["app.test.extension"]?.id == "bundle")
         let bytes = try await client.issueProfile(appID: host.id, certificate: "cert", devices: resources.devices.map(\.id))

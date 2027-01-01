@@ -167,6 +167,7 @@ public struct XcodeRunner: Sendable {
         var log: FileHandle?
         var packageWorkspace: PackageWorkspace?
         var finishSigning: (@Sendable () async throws -> Void)?
+        var temporaryConfiguration: URL?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -253,8 +254,29 @@ public struct XcodeRunner: Sendable {
                 return assignment[1].trimmingCharacters(in: .whitespaces)
             }.first
             let configurationVariable = "XCODE_XCCONFIG_FILE"
-            let configurationOverride = environment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
-            let hasConfigurationOverride = arguments.contains("-xcconfig") || (configurationOverride?.isEmpty == false)
+            var buildEnvironment = environment.merging(request.secretEnvironment) { _, secret in secret }
+            let configurationOverride = buildEnvironment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
+            let hasConfigurationOverride = arguments.contains { $0 == "-xcconfig" || $0.hasPrefix("-xcconfig=") } || configurationOverride?.isEmpty == false
+            // Both -xcconfig and XCODE_XCCONFIG_FILE take precedence over command-line settings.
+            // Keep the original file and signing settings in effect across cache retries.
+            var overrides: [String] = []
+            func applyOverrides(_ settings: [String]) throws -> Bool {
+                var configuration = ""
+                if let configurationOverride, !configurationOverride.isEmpty {
+                    let workingDirectory = URL(filePath: commandSource.workingDirectory.path(percentEncoded: false), directoryHint: .isDirectory)
+                    let expanded = (configurationOverride as NSString).expandingTildeInPath
+                    let original = URL(filePath: expanded, relativeTo: workingDirectory).path(percentEncoded: false)
+                    guard !original.contains(where: { $0 == "\"" || $0.isNewline }) else { return false }
+                    configuration = "#include? \"\(original)\"\n"
+                }
+                overrides += settings
+                configuration += overrides.joined(separator: "\n") + "\n"
+                let file = directory.appending(path: "XcodeRunnerOverrides.xcconfig")
+                try configuration.write(to: file, atomically: true, encoding: .utf8)
+                temporaryConfiguration = file
+                buildEnvironment[configurationVariable] = file.path(percentEncoded: false)
+                return true
+            }
             // A target can enable Swift caching even when the global default is NO.
             let canReplayCachedDiagnostics = hasConfigurationOverride || swiftCacheOverride != "NO"
 
@@ -280,7 +302,6 @@ public struct XcodeRunner: Sendable {
             if let prepareDevelopmentSigning {
                 // Xcode resolves project, target and xcconfig settings for one
                 // destination at a time. Keep the settings dump out of job logs.
-                let values = environment.merging(request.secretEnvironment) { _, secret in secret }
                 let settingsArguments = projectArguments + buildArguments
                 let destinations = RunnerWorkload.forwardedDestinations(in: settingsArguments)
                 // Test repetition flags print progress before Xcode's JSON.
@@ -299,7 +320,7 @@ public struct XcodeRunner: Sendable {
                     let result = try await Subprocess.run(
                         .path(.init(executableURL.path(percentEncoded: false))),
                         arguments: .init(query),
-                        environment: .inherit.updating(Dictionary(uniqueKeysWithValues: values.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
+                        environment: .inherit.updating(Dictionary(uniqueKeysWithValues: buildEnvironment.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
                         workingDirectory: .init(commandSource.workingDirectory.path(percentEncoded: false)),
                         platformOptions: options, input: .none, output: .bytes(limit: .max), error: .discarded
                     )
@@ -315,7 +336,16 @@ public struct XcodeRunner: Sendable {
                         let signing = try await prepareDevelopmentSigning()
                         finishSigning = signing.finish
                         if let profiles = signing.profiles {
-                            arguments += assignments(profiles.buildSettings)
+                            arguments += assignments(profiles.targetSettings)
+                            let selection = assignments(DevelopmentProfileSelection.settings)
+                            if hasConfigurationOverride {
+                                guard try applyOverrides(selection) else {
+                                    try writeOutput(Data("XcodeRunner: Cannot apply development profiles because the XCODE_XCCONFIG_FILE path cannot be included.\n".utf8))
+                                    throw CocoaError(.fileReadInvalidFileName)
+                                }
+                            } else {
+                                arguments += selection
+                            }
                         }
                         break
                     }
@@ -326,7 +356,6 @@ public struct XcodeRunner: Sendable {
             var downloadedMetalToolchain = false
             while true {
                 try Task.checkCancellation()
-                let buildEnvironment = environment.merging(request.secretEnvironment) { _, secret in secret }
                 let execution = try await Subprocess.run(
                     .path(.init(executableURL.path(percentEncoded: false))),
                     arguments: .init(arguments),
@@ -366,26 +395,9 @@ public struct XcodeRunner: Sendable {
                 let diagnostics = execution.closureResult
                 if observeCacheWarmup == nil && canReplayCachedDiagnostics && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
                     let uncachedSettings = assignments(CompilationCache.disabledSettings)
-                    if hasConfigurationOverride {
-                        // Both -xcconfig and XCODE_XCCONFIG_FILE take precedence over command-line settings.
-                        let override = directory.appending(path: "CompilationCacheRetry.xcconfig")
-                        var configuration = ""
-                        if let configurationOverride, !configurationOverride.isEmpty {
-                            let workingDirectory = URL(
-                                filePath: commandSource.workingDirectory.path(percentEncoded: false), directoryHint: .isDirectory
-                            )
-                            let expanded = (configurationOverride as NSString).expandingTildeInPath
-                            let original = URL(filePath: expanded, relativeTo: workingDirectory).path(percentEncoded: false)
-                            // An xcconfig include cannot quote these characters inside a path.
-                            guard !original.contains(where: { $0 == "\"" || $0.isNewline }) else {
-                                try writeOutput(Data("\nXcodeRunner: Cannot retry with compilation caching disabled because the XCODE_XCCONFIG_FILE path cannot be included.\n".utf8))
-                                break
-                            }
-                            configuration = "#include? \"\(original)\"\n"
-                        }
-                        configuration += uncachedSettings.joined(separator: "\n") + "\n"
-                        try configuration.write(to: override, atomically: true, encoding: .utf8)
-                        environment[configurationVariable] = override.path(percentEncoded: false)
+                    if hasConfigurationOverride, try !applyOverrides(uncachedSettings) {
+                        try writeOutput(Data("\nXcodeRunner: Cannot retry with compilation caching disabled because the XCODE_XCCONFIG_FILE path cannot be included.\n".utf8))
+                        break
                     }
                     try preserveResultBundle(as: "Results-before-cache-retry.xcresult")
                     try writeOutput(Data("\nXcodeRunner: Retrying with compilation caching disabled after the Swift cached diagnostics crash.\n".utf8))
@@ -406,6 +418,10 @@ public struct XcodeRunner: Sendable {
         }
 
         do { try await finishSigning?() } catch { cleanupErrors.append(error) }
+        if let temporaryConfiguration {
+            do { try FileManager.default.removeItem(at: temporaryConfiguration) }
+            catch { cleanupErrors.append(error) }
+        }
         if status == .exited(0) {
             do { try await packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
         }
@@ -682,12 +698,16 @@ package struct DevelopmentProfileSelection: Codable, Equatable, Sendable {
         self.specifiers = specifiers
     }
 
-    var buildSettings: [String: String] {
+    static var settings: [String: String] {
         let target = "$(PLATFORM_NAME)_$(DEVELOPMENT_TEAM)_$(PRODUCT_BUNDLE_IDENTIFIER)"
-        var settings = [
+        return [
             "CODE_SIGN_STYLE": "$(XCH_SIGN_STYLE_\(target):default=$(inherited))",
             "PROVISIONING_PROFILE_SPECIFIER": "$(XCH_PROFILE_\(target):default=$(inherited))",
         ]
+    }
+
+    var targetSettings: [String: String] {
+        var settings: [String: String] = [:]
         for (bundle, specifier) in specifiers {
             let key = "macosx_\(team)_\(bundle)"
             settings["XCH_SIGN_STYLE_\(key)"] = "Manual"

@@ -294,22 +294,42 @@ extension DevelopmentProvisioning {
         case profiles(Set<UUID>)
     }
 
+    enum Inventory: Sendable {
+        case devices([Device])
+        case certificates(Set<String>)
+        case profiles(Set<UUID>)
+
+        func invalidation(for policy: DevelopmentProvisioning, identity: DevelopmentIdentity) -> Inactive? {
+            switch self {
+            case .devices(let enabled):
+                guard policy.selectedDevices(in: enabled).count != policy.macs.count else { return nil }
+                return .profiles(Set(identity.profiles.map(\.id)))
+            case .certificates(let active):
+                return active.contains(identity.certificate.id) ? nil : .certificate
+            case .profiles(let active):
+                let absent = Set(identity.profiles.map(\.id)).subtracting(active)
+                return absent.isEmpty ? nil : .profiles(absent)
+            }
+        }
+    }
+
     struct Resources: Sendable {
         let devices: [Device]
         let apps: [String: AppID]
         let profiles: [ProvisioningClient.Resource<ProvisioningClient.Profile>]
         let certificates: [CertificateRecord]
 
-        func inactiveProfiles(in signing: DevelopmentSigning) async throws -> Set<UUID> {
-            // Apple omits Xcode-managed profiles from the provisioning API.
-            let active = Set(profiles.compactMap(\.attributes.uuid))
-            var inactive = Set<UUID>()
-            for file in signing.profiles {
-                let info = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: file)
-                guard info.xcodeManaged != true, let uuid = UUID(uuidString: info.uuid) else { continue }
-                if !active.contains(uuid) && !profiles.contains(where: { $0.attributes.profileContent == file }) { inactive.insert(uuid) }
+        func activeProfileIDs() async throws -> Set<UUID> {
+            var ids = Set<UUID>()
+            for record in profiles {
+                if let uuid = record.attributes.uuid { ids.insert(uuid) }
+                else {
+                    let profile = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: record.attributes.profileContent)
+                    guard let uuid = UUID(uuidString: profile.uuid) else { throw HostSettingsError("Apple returned an invalid profile UUID.") }
+                    ids.insert(uuid)
+                }
             }
-            return inactive
+            return ids
         }
     }
 
@@ -317,31 +337,40 @@ extension DevelopmentProvisioning {
     // outage later in the sequence must not re-enable a rejected credential.
     func resolve(using client: ProvisioningClient, enabled: [Device],
                  registered: DevelopmentProvisioning? = nil, current: DevelopmentSigning? = nil,
-                 invalidate: @Sendable (Inactive) async throws -> Void = { _ in }) async throws -> Resources {
+                 observe: @Sendable (Inventory) async throws -> Void,
+                 invalidateImport: @Sendable (Inactive) async throws -> Void) async throws -> Resources {
         let devices = selectedDevices(in: enabled)
         guard devices.count == macs.count, !devices.isEmpty else { throw HostSettingsError(Self.missingMac) }
         let certificates = try await client.certificates()
+        let active = Set(certificates.map(\.attributes.fingerprint))
+        try await observe(.certificates(active))
         let observed = certificates.lazy.compactMap { DeveloperIdentity.teamID(in: $0.attributes.certificateContent) }.first
         let wrongTeam = HostSettingsError("Choose an App Store Connect API key for the specified Apple Developer team.")
         if let observed, observed != team { throw wrongTeam }
-        let missing = current.map { signing in
-            !certificates.contains { $0.attributes.fingerprint == signing.identity.certificate.id }
-        } ?? false
-        let knownTeam = registered?.api.issuer == api.issuer || observed == team
-        if missing && knownTeam { try await invalidate(.certificate) }
+        let sameIssuer = registered?.api.issuer == api.issuer && current != nil
+        let recognized = current.map { active.contains($0.identity.certificate.id) } == true
+        let missingImport = current != nil && !sameIssuer && !recognized
+        if missingImport && observed == team { try await invalidateImport(.certificate) }
         let ids = try await client.appIDs()
-        if missing && !knownTeam {
+        if !sameIssuer && !recognized && observed == nil {
             // Legacy App ID prefixes can differ from the team. A matching
             // prefix can confirm a new issuer, a mismatch cannot prove revocation.
             guard ids.contains(where: { $0.attributes.seedId == team }) else { throw wrongTeam }
-            try await invalidate(.certificate)
+            if missingImport { try await invalidateImport(.certificate) }
         }
         var apps: [String: AppID] = [:]
         for bundle in bundles { apps[bundle] = try application(for: bundle, from: ids) }
         let resources = try await Resources(devices: devices, apps: apps, profiles: client.profiles(), certificates: certificates)
-        if let current, !missing {
-            let inactive = try await resources.inactiveProfiles(in: current)
-            if !inactive.isEmpty { try await invalidate(.profiles(inactive)) }
+        let profileIDs = try await resources.activeProfileIDs()
+        try await observe(.profiles(profileIDs))
+        if let current, !sameIssuer && recognized {
+            // Apple omits Xcode-managed profiles from the provisioning API.
+            var inactive = Set<UUID>()
+            for file in current.profiles {
+                let info = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: file)
+                if info.xcodeManaged != true, let id = UUID(uuidString: info.uuid), !profileIDs.contains(id) { inactive.insert(id) }
+            }
+            if !inactive.isEmpty { try await invalidateImport(.profiles(inactive)) }
         }
         return resources
     }
@@ -443,19 +472,30 @@ extension ReleaseKeychain {
         try saveLocal(entries)
     }
 
-    // Disabling a device invalidates every profile containing it, even when
-    // the administrator only opened the device picker and canceled the edit.
-    func checkEnabledMacs(_ enabled: [DevelopmentProvisioning.Device], issuer: UUID) throws {
+    // Each Apple list covers the whole issuer. Invalidate affected identities
+    // together, including those outside the editor's current selection.
+    func observe(_ inventory: DevelopmentProvisioning.Inventory, issuer: UUID, source: UUID? = nil) throws {
         var entries = try localKeys()
         var changed = false
         for i in entries.indices {
             var key = entries[i].key
+            let renewing = renewals[key.id]
+            if let renewing, renewing.policy.enrollment != source, renewing.policy.api.issuer == issuer,
+               case .devices(let enabled) = inventory,
+               renewing.policy.selectedDevices(in: enabled).count != renewing.policy.macs.count {
+                renewing.task.cancel()
+            }
             guard let policy = key.provisioning, policy.api.issuer == issuer,
                   case .development(let identity?) = key.kind,
-                  policy.selectedDevices(in: enabled).count != policy.macs.count else { continue }
-            key.invalidate(.profiles(Set(identity.profiles.map(\.id))))
-            key.provisioningIssue = DevelopmentProvisioning.missingMac
-            if entries[i].key != key {
+                  let inactive = inventory.invalidation(for: policy, identity: identity) else { continue }
+            key.invalidate(inactive)
+            if key.inactiveDevelopment != entries[i].key.inactiveDevelopment {
+                switch inventory {
+                case .devices: key.provisioningIssue = DevelopmentProvisioning.missingMac
+                case .certificates, .profiles:
+                    if let renewing, renewing.policy.enrollment != source { renewing.task.cancel() }
+                    key.provisioningIssue = "Apple no longer lists the saved certificate or profile as active."
+                }
                 entries[i].key = key
                 changed = true
             }
@@ -466,25 +506,31 @@ extension ReleaseKeychain {
     func renewDevelopment(_ entry: Entry, devices: [DevelopmentProvisioning.Device]? = nil) async throws {
         guard let policy = entry.requestedProvisioning else { return }
         let id = policy.enrollment
-        if let current = renewals[entry.key.id] { return try await current.value }
+        if let current = renewals[entry.key.id] {
+            guard current.policy.enrollment == id else { throw HostSettingsError("Automatic provisioning changed. Refresh Release Keys.") }
+            return try await current.task.value
+        }
         let task = Task {
             let client = provisioningClient(policy.api, enrollment: id)
             let signing: DevelopmentSigning
             do {
                 let enabled = if let devices { devices } else { try await client.devices() }
-                try checkEnabledMacs(enabled, issuer: policy.api.issuer)
+                try observe(.devices(enabled), issuer: policy.api.issuer, source: id)
                 let current = entry.privateKey == nil ? nil : try DevelopmentSigning.stored(in: entry)
                 let resources = try await policy.resolve(using: client, enabled: enabled, registered: entry.key.provisioning,
-                                                         current: current) { inactive in
+                                                         current: current) { inventory in
+                    try await self.observe(inventory, issuer: policy.api.issuer, source: id)
+                } invalidateImport: { inactive in
                     try await self.updateEnrollment(id) { $0.key.invalidate(inactive) }
                 }
                 let pending = entry.pendingDevelopmentKey.flatMap { $0.issuer == policy.api.issuer ? $0.data : nil }
                 signing = try await policy.prepare(using: client, resources: resources, current: current, pending: pending) { data in
                     try await self.updateEnrollment(id) { $0.pendingDevelopmentKey = .init(issuer: policy.api.issuer, data: data) }
                 }
+                try Task.checkCancellation()
                 _ = try provisioningToken(policy.api, enrollment: id)
             } catch {
-                let message = (error as? HostSettingsError)?.localizedDescription
+                let message = Task.isCancelled ? "Apple signing information changed during renewal. Check again." : (error as? HostSettingsError)?.localizedDescription
                     ?? "Could not prepare the development identity (\((error as NSError).domain) \((error as NSError).code))."
                 try updateEnrollment(id) { value in
                     if value.key.inactiveDevelopment != nil {
@@ -507,7 +553,7 @@ extension ReleaseKeychain {
                 value.pendingProvisioning = nil
             }
         }
-        renewals[entry.key.id] = task
+        renewals[entry.key.id] = (policy, task)
         defer { renewals[entry.key.id] = nil }
         try await task.value
     }

@@ -197,7 +197,7 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
-    enum SigningConfiguration: CaseIterable { case project, argument, environment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID }
+    enum SigningConfiguration: CaseIterable { case project, argument, environment, managedEnvironment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID }
 
     @Test(arguments: SigningConfiguration.allCases)
     func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
@@ -221,11 +221,16 @@ struct XcodeRunnerKitTests {
         esac
         case " $* " in *" -test-iterations 3 -retry-tests-on-failure "*) ;; *) exit 2 ;; esac
         printf '%s\n' "$@"
+        case "$XCODE_XCCONFIG_FILE" in
+            */XcodeRunnerOverrides.xcconfig)
+                echo "effective configuration"
+                cat "$XCODE_XCCONFIG_FILE" ;;
+        esac
         if [ -f signing ]; then echo signed; else echo unsigned; fi
         """#, at: root)
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
                                         outputDirectory: root)
-        let enabled = configuration == .argument || configuration == .mixed || configuration == .byName
+        let enabled = configuration == .argument || configuration == .mixed || configuration == .managedEnvironment || configuration == .byName
         request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: nil, team: "TEAM")
         request.environment["RESOLVED"] = enabled || configuration == .simulatorID
             ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
@@ -246,6 +251,9 @@ struct XcodeRunnerKitTests {
         case .environment:
             request.buildSettings["CODE_SIGNING_ALLOWED"] = "YES"
             request.environment["XCODE_XCCONFIG_FILE"] = "Unsigned.xcconfig"
+        case .managedEnvironment:
+            request.environment["XCODE_XCCONFIG_FILE"] = "Local settings.xcconfig"
+            try "CODE_SIGN_STYLE=Automatic\n".write(to: root.appending(path: "Local settings.xcconfig"), atomically: true, encoding: .utf8)
         case .mixed:
             request.buildSettings["CODE_SIGNING_ALLOWED"] = "NO"
             request.destination = .specifier("platform=iOS Simulator")
@@ -258,7 +266,7 @@ struct XcodeRunnerKitTests {
         let selection = DevelopmentProfileSelection(team: "TEAM", specifiers: ["app.test": profile, "app.test.login-extension": profile])
         runner.prepareDevelopmentSigning = {
             try Data().write(to: marker)
-            return DevelopmentSigningSession(profiles: configuration == .mixed ? selection : nil) {
+            return DevelopmentSigningSession(profiles: enabled && configuration != .argument ? selection : nil) {
                 try FileManager.default.removeItem(at: marker)
             }
         }
@@ -266,7 +274,12 @@ struct XcodeRunnerKitTests {
         let log = try String(contentsOf: result.logURL, encoding: .utf8)
         #expect(log.split(separator: "\n").last == (enabled ? "signed" : "unsigned"))
         #expect(!log.contains("PRIVATE_VALUE"))
-        if configuration == .mixed {
+        if enabled && configuration != .argument {
+            if configuration == .mixed || configuration == .managedEnvironment {
+                #expect(log.contains("effective configuration\n"))
+                #expect(!FileManager.default.fileExists(atPath: result.jobDirectory.appending(path: "XcodeRunnerOverrides.xcconfig").path))
+            }
+            if configuration == .managedEnvironment { #expect(log.contains("/Local settings.xcconfig\"")) }
             #expect(log.contains("XCH_PROFILE_macosx_TEAM_app.test.login-extension=\(profile)"))
             #expect(log.contains("XCH_SIGN_STYLE_macosx_TEAM_app.test=Manual"))
             #expect(log.contains("PROVISIONING_PROFILE_SPECIFIER=$(XCH_PROFILE_$(PLATFORM_NAME)_$(DEVELOPMENT_TEAM)_$(PRODUCT_BUNDLE_IDENTIFIER):default=$(inherited))"))
