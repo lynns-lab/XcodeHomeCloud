@@ -158,7 +158,7 @@ When a test requests signing within 30 days of certificate or profile expiration
 
 If renewal fails, **Release Keys** shows the problem. Tests can keep using a valid set during an outage until it expires. The coordinator stops sending credentials when Apple reports a missing certificate, an inactive profile or a disabled Mac. [Disabling a Mac](https://developer.apple.com/help/account/devices/disable-or-enable-a-device/) invalidates profiles that include it. In **Edit Key…**, remove Macs you no longer use or choose a replacement API key if the old one changed.
 
-Profiles issued through the [App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/profiles) use manual signing in Xcode. The runner sets the signing style and profile for the configured macOS bundle IDs and team only for that build. Leave the project's signing settings in place.
+Profiles issued through the [App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/profiles) use manual signing in Xcode. The runner sets the signing style and profile for the configured macOS bundle IDs and team only for that build. In Xcode, use **Apple Development** for **Code Signing Identity**. A certificate name or SHA-1 fingerprint can stop matching after renewal. XcodeHomeRunner preserves explicit identity selections.
 
 #### Supply your own identity and profiles
 

@@ -375,7 +375,7 @@ package actor ReleaseKeychain {
                         },
                         environment: RepositoryEnvironment? = nil,
                         installed: @Sendable (String) -> Void = { _ in },
-                        committed: @Sendable ([ReleaseKey], [ReleaseKey]) -> Void = { _, _ in },
+                        committed: @Sendable ([ReleaseKey], [ReleaseKey], UUID?) -> Void = { _, _, _ in },
                         authorize: @MainActor @Sendable () throws -> [GitHubRepository]) async throws -> ReleaseKeyReport {
         try Task.checkCancellation()
         if case .identities = request {
@@ -705,7 +705,7 @@ package actor ReleaseKeychain {
             _ = try await authorize()
             entries = try registry().entries + localKeys()
         }
-        committed(previous.map(\.key), entries.map(\.key))
+        committed(previous.map(\.key), entries.map(\.key), saved)
         return ReleaseKeyReport(keys: entries.map(\.key), saved: saved, sync: sync)
     }
 

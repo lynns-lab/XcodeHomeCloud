@@ -328,11 +328,14 @@ public struct XcodeRunner: Sendable {
                     // A failed settings query cannot authorize a key. Let the build
                     // run so that it can report its original diagnostics.
                     guard result.terminationStatus.isSuccess,
-                          let needsIdentity = request.requiresDevelopmentSigning(in: Data(result.standardOutput)) else {
+                          let requirements = request.developmentSigningRequirements(in: Data(result.standardOutput)) else {
                         try writeOutput(Data("XcodeRunner: Could not resolve signing settings. Continuing without the development identity.\n".utf8))
                         continue
                     }
-                    if needsIdentity {
+                    if requirements.pinned {
+                        try writeOutput(Data("XcodeRunner: A Mac test target selects a specific certificate. Set CODE_SIGN_IDENTITY to Apple Development to follow automatic renewal.\n".utf8))
+                    }
+                    if requirements.required {
                         let signing = try await prepareDevelopmentSigning()
                         finishSigning = signing.finish
                         if let profiles = signing.profiles {
@@ -722,33 +725,40 @@ package struct DevelopmentProfileSelection: Codable, Equatable, Sendable {
 package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
     private let selectors: Set<Data>
     private let team: Data?
+    private let managedBundles: Set<Data>?
 
-    package init(name: String, selector: String?, team: String?) {
+    package init(name: String, selector: String?, team: String?, managedBundles: [String]? = nil) {
         selectors = Set([name, selector].compactMap { $0 }.map(Self.digest))
         self.team = team.map(Self.digest)
+        self.managedBundles = managedBundles.map { Set($0.map(Self.digest)) }
     }
 
     private static func digest(_ selector: String) -> Data {
         Data(SHA256.hash(data: Data(selector.lowercased().utf8)))
     }
 
-    func matches(_ selector: String, team requested: String?) -> Bool {
-        if let requested, !requested.isEmpty, let team, Self.digest(requested) != team { return false }
+    func selection(_ selector: String, team requested: String?, bundle: String?) -> (required: Bool, pinned: Bool) {
+        if let requested, !requested.isEmpty, let team, Self.digest(requested) != team { return (false, false) }
         switch selector.lowercased() {
-        case "apple development", "mac developer", "iphone developer": return true
-        default: return selectors.contains(Self.digest(selector))
+        case "apple development", "mac developer", "iphone developer": return (true, false)
+        default:
+            let matches = selectors.contains(Self.digest(selector))
+            let managed = bundle.map { managedBundles?.contains(Self.digest($0)) == true } == true
+            let fingerprint = selector.count == 40 && selector.allSatisfy(\.isHexDigit)
+            return (matches, managed && (matches || fingerprint || selector.lowercased().hasPrefix("apple development:")))
         }
     }
 }
 
 extension XcodeBuildRequest {
-    func requiresDevelopmentSigning(in data: Data) -> Bool? {
+    func developmentSigningRequirements(in data: Data) -> (required: Bool, pinned: Bool)? {
         struct Target: Decodable {
             struct Settings: Decodable {
                 let PLATFORM_NAME: String?
                 let CODE_SIGNING_ALLOWED: String?
                 let CODE_SIGN_IDENTITY: String?
                 let DEVELOPMENT_TEAM: String?
+                let PRODUCT_BUNDLE_IDENTIFIER: String?
             }
             let buildSettings: Settings
         }
@@ -757,13 +767,17 @@ extension XcodeBuildRequest {
               let settings = try? JSONDecoder().decode([Target].self, from: data[start...]) else { return nil }
         // An explicitly cleared setting is absent in Xcode's JSON. Only
         // an enabled Mac target with a signing identity needs this key.
-        return settings.contains { target in
+        var result = (required: false, pinned: false)
+        for target in settings {
             let values = target.buildSettings
             guard values.PLATFORM_NAME == "macosx",
-                  let allowed = values.CODE_SIGNING_ALLOWED,
-                  let identity = values.CODE_SIGN_IDENTITY else { return false }
-            return (allowed as NSString).boolValue &&
-                developmentIdentity?.matches(identity.trimmingCharacters(in: .whitespaces), team: values.DEVELOPMENT_TEAM) == true
+                  let allowed = values.CODE_SIGNING_ALLOWED, (allowed as NSString).boolValue,
+                  let identity = values.CODE_SIGN_IDENTITY, let developmentIdentity else { continue }
+            let selection = developmentIdentity.selection(identity.trimmingCharacters(in: .whitespaces),
+                                                          team: values.DEVELOPMENT_TEAM, bundle: values.PRODUCT_BUNDLE_IDENTIFIER)
+            result.required = result.required || selection.required
+            result.pinned = result.pinned || selection.pinned
         }
+        return result
     }
 }

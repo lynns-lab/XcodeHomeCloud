@@ -356,6 +356,20 @@ extension DevelopmentProvisioning {
         let recognized = current.map { active.contains($0.identity.certificate.id) } == true
         let missingImport = current != nil && !sameIssuer && !recognized
         if missingImport && observed == team { try await invalidateImport(.certificate) }
+        var imported = Set<UUID>()
+        if let current, !sameIssuer && recognized {
+            // Apple omits Xcode-managed profiles from the profiles endpoint,
+            // but disabling any device also invalidates those profiles.
+            let hardware = Set(enabled.map { $0.attributes.udid.uppercased() })
+            var inactive = Set<UUID>()
+            for file in current.profiles {
+                let info = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: file)
+                guard let id = UUID(uuidString: info.uuid) else { throw HostSettingsError("Invalid saved profile UUID.") }
+                if let devices = info.devices, !hardware.isSuperset(of: devices.map({ $0.uppercased() })) { inactive.insert(id) }
+                if info.xcodeManaged != true { imported.insert(id) }
+            }
+            if !inactive.isEmpty { try await invalidateImport(.profiles(inactive)) }
+        }
         let ids = try await client.appIDs()
         if !sameIssuer && !recognized && observed == nil {
             // Legacy App ID prefixes can differ from the team. A matching
@@ -368,15 +382,8 @@ extension DevelopmentProvisioning {
         let resources = try await Resources(devices: devices, apps: apps, profiles: client.profiles(), certificates: certificates)
         let profileIDs = try await resources.activeProfileIDs()
         try await observe(.profiles(profileIDs))
-        if let current, !sameIssuer && recognized {
-            // Apple omits Xcode-managed profiles from the provisioning API.
-            var inactive = Set<UUID>()
-            for file in current.profiles {
-                let info = try await SigningUpdate.decodeProfile(DevelopmentSigning.Profile.self, data: file)
-                if info.xcodeManaged != true, let id = UUID(uuidString: info.uuid), !profileIDs.contains(id) { inactive.insert(id) }
-            }
-            if !inactive.isEmpty { try await invalidateImport(.profiles(inactive)) }
-        }
+        let inactive = imported.subtracting(profileIDs)
+        if !inactive.isEmpty { try await invalidateImport(.profiles(inactive)) }
         return resources
     }
 

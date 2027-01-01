@@ -1842,8 +1842,10 @@ struct DistributionTests {
         draft.bundles = "app.test\napp.test.extension"
         draft.provisioningAPI = api
         draft.macs = macs
-        let first = try await keys.answer(draft.request()) { [] }
+        let auditID = Mutex<UUID?>(nil)
+        let first = try await keys.answer(draft.request(), committed: { _, _, id in auditID.withLock { $0 = id } }) { [] }
         let key = try #require(first.keys.first { $0.name == "Tests" })
+        #expect(auditID.withLock { $0 } == key.id)
         #expect(key.provisioningIssue?.contains("certificates") == true)
         #expect(key.permissions.isEmpty)
         let entry = try #require(try await keys.localKeys().first)
@@ -2057,6 +2059,7 @@ struct DistributionTests {
         let identity = DevelopmentIdentity(certificate: certificate, profiles: [
             .init(id: UUID(), bundle: "*", expires: .distantFuture),
             .init(id: UUID(), bundle: "*", expires: .distantPast),
+            .init(id: UUID(), bundle: "*", expires: .distantFuture),
         ])
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -2068,7 +2071,7 @@ struct DistributionTests {
             let values: [String: Any] = [
                 "UUID": profile.id.uuidString, "ExpirationDate": profile.expires, "TeamIdentifier": ["TEAM"],
                 "Entitlements": ["com.apple.application-identifier": "TEAM.*"], "DeveloperCertificates": [Data([1, 2, 3])],
-                "ProvisionedDevices": [index == 0 ? "included" : "another"], "IsXcodeManaged": index == 0,
+                "ProvisionedDevices": index == 2 ? ["included", "disabled"] : ["included"], "IsXcodeManaged": index != 1,
             ]
             let data = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
             try data.write(to: root.appending(path: "profile.plist"))

@@ -352,7 +352,8 @@ extension ReleaseKeychain {
             let certificate = identity?.certificate
             guard certificate != nil || entry.key.provisioning != nil else { continue }
             let selection = DevelopmentSigningIdentity(name: certificate?.name ?? "Apple Development", selector: certificate?.selector,
-                                                       team: certificate?.teamID ?? entry.key.provisioning?.team)
+                                                       team: certificate?.teamID ?? entry.key.provisioning?.team,
+                                                       managedBundles: entry.key.provisioning?.bundles)
             return (entry, grant.repository, .init(permission: grant.id, certificate: certificate?.id, identity: selection,
                                                    enrollment: entry.key.provisioning?.enrollment))
         }

@@ -197,7 +197,10 @@ struct XcodeRunnerKitTests {
             == ["SWIFT_ENABLE_PREFIX_MAPPING=YES", "SWIFT_ENABLE_PREFIX_MAPPING=from job arguments", "SWIFT_ENABLE_PREFIX_MAPPING=from explicit settings"])
     }
 
-    enum SigningConfiguration: CaseIterable { case project, argument, environment, managedEnvironment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID }
+    enum SigningConfiguration: CaseIterable {
+        case project, argument, environment, managedEnvironment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID
+        case pinned, rotated
+    }
 
     @Test(arguments: SigningConfiguration.allCases)
     func developmentSigningUsesXcodesResolvedOverrides(_ configuration: SigningConfiguration) async throws {
@@ -230,13 +233,17 @@ struct XcodeRunnerKitTests {
         """#, at: root)
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
                                         outputDirectory: root)
-        let enabled = configuration == .argument || configuration == .mixed || configuration == .managedEnvironment || configuration == .byName
-        request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: nil, team: "TEAM")
+        let enabled = [.argument, .mixed, .managedEnvironment, .byName, .pinned].contains(configuration)
+        request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: String(repeating: "A", count: 40),
+                                                                team: "TEAM", managedBundles: ["app.test"])
         request.environment["RESOLVED"] = enabled || configuration == .simulatorID
             ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
             : #""CODE_SIGNING_ALLOWED":"NO","CODE_SIGN_IDENTITY":"Apple Development""#
         switch configuration {
         case .project: break
+        case .pinned, .rotated:
+            let selector = String(repeating: configuration == .pinned ? "A" : "B", count: 40)
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"\#(selector)","DEVELOPMENT_TEAM":"TEAM","PRODUCT_BUNDLE_IDENTIFIER":"app.test""#
         case .byName: request.destination = .specifier("name=My Mac")
         case .simulatorID: request.destination = .specifier("id=fixture")
         case .unavailable: request.environment["RESOLVED"] = "unavailable"
@@ -274,6 +281,7 @@ struct XcodeRunnerKitTests {
         let log = try String(contentsOf: result.logURL, encoding: .utf8)
         #expect(log.split(separator: "\n").last == (enabled ? "signed" : "unsigned"))
         #expect(!log.contains("PRIVATE_VALUE"))
+        #expect(log.contains("Set CODE_SIGN_IDENTITY to Apple Development") == (configuration == .pinned || configuration == .rotated))
         if enabled && configuration != .argument {
             if configuration == .mixed || configuration == .managedEnvironment {
                 #expect(log.contains("effective configuration\n"))
