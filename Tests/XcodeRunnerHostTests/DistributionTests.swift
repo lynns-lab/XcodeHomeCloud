@@ -1944,6 +1944,15 @@ struct DistributionTests {
         #expect(!key.hasUsableDevelopmentSigning(at: nextMonth))
         let stored = DevelopmentSigning(identity: identity, archive: imported.archive, profiles: imported.profiles)
         try await keys.saveLocal([.init(key: key, privateKey: try PropertyListEncoder().encode(stored))])
+        for source in [ReleaseKeyEditorDraft.Source.developmentHere, .development] {
+            var edit = ReleaseKeyEditorDraft(key: key)
+            edit.source = source
+            guard case .edit(_, _, _, .development(nil, let profiles)) = try edit.request() else {
+                Issue.record("Turning off renewal should reuse the saved signing identity.")
+                continue
+            }
+            #expect(profiles.isEmpty)
+        }
         let grant = try #require(try await keys.developmentGrant(for: repo.id, named: repo.fullName))
         await #expect(throws: HostSettingsError.self) {
             try await keys.developmentSigning(for: repo, grant: grant, device: DevelopmentProvisioning.Mac.fingerprint("other"))
@@ -2022,7 +2031,7 @@ struct DistributionTests {
     }
 
     enum SavedCertificate: CaseIterable {
-        case active, deviceDisabledBeforeImport, deviceDisabledDuringImport, revoked, revokedDuringProfileOutage, unknownTeam
+        case active, deviceAlreadyDisabled, deviceDisabledBeforeImport, deviceDisabledDuringImport, revoked, revokedDuringProfileOutage, unknownTeam
     }
 
     @Test(arguments: SavedCertificate.allCases)
@@ -2037,7 +2046,8 @@ struct DistributionTests {
             var status = 200
             switch (request.httpMethod, url.lastPathComponent) {
             case ("GET", "devices"):
-                let disabled = (state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport) && attempts.withLock { !$0.isEmpty }
+                let disabled = state == .deviceAlreadyDisabled ||
+                    ((state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport) && attempts.withLock { !$0.isEmpty })
                 body = disabled ? #"{"data":[]}"# : #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
             case ("GET", "bundleIds"):
                 let prefix = state == .unknownTeam ? "OTHER" : "TEAM"
@@ -2049,7 +2059,7 @@ struct DistributionTests {
                     for await _ in finish.stream {}
                     #expect(!Task.isCancelled)
                 }
-                body = state == .active || state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport
+                body = state == .active || state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport || state == .deviceAlreadyDisabled
                     ? #"{"data":[{"id":"current","attributes":{"certificateContent":"AQID"}}]}"# : #"{"data":[]}"#
             case ("GET", "profiles"):
                 if state == .revokedDuringProfileOutage { throw URLError(.notConnectedToInternet) }
@@ -2116,7 +2126,7 @@ struct DistributionTests {
         #expect(saved.provisioning == nil)
         let expected = switch state {
         case .active, .revoked: "HTTP 409"
-        case .deviceDisabledBeforeImport: "no longer registered"
+        case .deviceAlreadyDisabled, .deviceDisabledBeforeImport: "no longer registered"
         case .deviceDisabledDuringImport: "changed during renewal"
         case .revokedDuringProfileOutage: "Could not reach"
         case .unknownTeam: "Apple Developer team"

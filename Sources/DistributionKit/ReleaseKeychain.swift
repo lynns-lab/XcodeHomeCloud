@@ -386,11 +386,14 @@ package actor ReleaseKeychain {
         // A device list can invalidate other profiles. Apply it independently
         // of the edit, before taking the snapshot used to save the settings.
         let proposed: DevelopmentProvisioning?
+        var verifyingImport = false
         switch request {
         case .add(_, .automaticDevelopment(let policy)):
             proposed = policy
         case .edit(let id, _, _, .automaticDevelopment(let policy)):
-            let active = try localKeys().first { $0.key.id == id }?.key.provisioning
+            let existing = try localKeys().first { $0.key.id == id }
+            let active = existing?.key.provisioning
+            verifyingImport = active == nil && existing?.privateKey != nil
             proposed = active?.matches(policy) == true ? nil : policy
         default: proposed = nil
         }
@@ -399,7 +402,9 @@ package actor ReleaseKeychain {
             try proposed.validate()
             _ = try await authorize()
             let enabled = try await enabledDevices(for: proposed.api)
-            guard proposed.selectedDevices(in: enabled).count == proposed.macs.count else {
+            // An unbound import needs the certificate lookup before a device
+            // omission can be attributed to its team.
+            guard verifyingImport || proposed.selectedDevices(in: enabled).count == proposed.macs.count else {
                 throw HostSettingsError(DevelopmentProvisioning.missingMac)
             }
             devices = enabled

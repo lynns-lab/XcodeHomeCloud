@@ -345,8 +345,6 @@ extension DevelopmentProvisioning {
                  observe: @Sendable (Inventory) async throws -> Void,
                  verifyImport: @Sendable ([UUID: Set<Data>]) async throws -> Void,
                  invalidateImport: @Sendable (Inactive) async throws -> Void) async throws -> Resources {
-        let devices = selectedDevices(in: enabled)
-        guard devices.count == macs.count, !devices.isEmpty else { throw HostSettingsError(Self.missingMac) }
         let certificates = try await client.certificates()
         let active = Set(certificates.map(\.attributes.fingerprint))
         try await observe(.certificates(active))
@@ -377,6 +375,8 @@ extension DevelopmentProvisioning {
             guard ids.contains(where: { $0.attributes.seedId == team }) else { throw wrongTeam }
             if missingImport { try await invalidateImport(.certificate) }
         }
+        let devices = selectedDevices(in: enabled)
+        guard devices.count == macs.count, !devices.isEmpty else { throw HostSettingsError(Self.missingMac) }
         var apps: [String: AppID] = [:]
         for bundle in bundles { apps[bundle] = try application(for: bundle, from: ids) }
         let resources = try await Resources(devices: devices, apps: apps, profiles: client.profiles(), certificates: certificates)

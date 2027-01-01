@@ -367,6 +367,11 @@ struct ReleaseKeyEditorDraft: Identifiable {
         return nil
     }
 
+    var hasDevelopmentIdentity: Bool {
+        if case .development(.some) = key?.kind { return true }
+        return false
+    }
+
     mutating func selectAPIKey(_ data: Data, filename: String) {
         // Key IDs are assigned by App Store Connect and aren't encoded in the private key.
         if apiKey != nil || key != nil { keyID = "" }
@@ -386,7 +391,7 @@ struct ReleaseKeyEditorDraft: Identifiable {
             material = .automaticDevelopment(policy)
         case .development, .developmentHere:
             if let local { material = local }
-            else if source == .developmentHere, key == nil {
+            else if !hasDevelopmentIdentity {
                 throw HostSettingsError("Choose an Apple Development identity.")
             } else if certificate == nil && profiles.isEmpty && key != nil && key?.provisioning == nil {
                 material = nil
@@ -478,7 +483,7 @@ struct ReleaseKeyEditor: View {
                         }
                         else {
                             Picker("Identity", selection: $draft.identity) {
-                                Text("Select…").tag("")
+                                Text(draft.source == .developmentHere && draft.hasDevelopmentIdentity ? "Keep current identity" : "Select…").tag("")
                                 if let id = draft.currentIdentity, !identities.contains(where: { $0.id == id }) {
                                     Text("Current identity (unavailable) · \(id.suffix(12))").tag(id)
                                 }
@@ -512,7 +517,7 @@ struct ReleaseKeyEditor: View {
                             .disabled(draft.key != nil && draft.apiKey == nil)
                     }
                     if draft.source.isDevelopment {
-                        if draft.key?.provisioning != nil {
+                        if draft.key?.provisioning != nil && draft.hasDevelopmentIdentity {
                             Text("Saving turns off automatic renewal. Leave the files unchanged to keep the current signing identity and profiles.")
                         }
                         LabeledContent("Mac development profiles") {
@@ -609,7 +614,7 @@ struct ReleaseKeyEditor: View {
                 exporting = true
                 defer { exporting = false }
                 let local: ReleaseKeyRequest.Material?
-                if draft.source == .developmentHere {
+                if draft.source == .developmentHere, !draft.identity.isEmpty {
                     local = try await DevelopmentIdentity.registration(draft.identity, profiles: draft.profiles)
                 } else if draft.source == .development, let certificate = draft.certificate {
                     local = try await DevelopmentIdentity.registration(certificate, password: draft.password, profiles: draft.profiles)
