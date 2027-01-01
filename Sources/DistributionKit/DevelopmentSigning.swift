@@ -40,10 +40,16 @@ package struct DevelopmentIdentity: Codable, Equatable, Sendable {
     @concurrent static func withRegistration(in temporaryDirectory: URL, perform: @Sendable (URL) async throws -> ReleaseIdentity) async throws -> ReleaseIdentity {
         let folder = registrationFolder(in: temporaryDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard let lock = try cleanRegistrations(in: folder) else {
-            throw HostSettingsError("Another Apple Development identity is being imported. Try again when it finishes.")
+        // Different teams may finish issuance together. Wait for the process
+        // holding the file lock without blocking Swift's cooperative executor.
+        let acquired: Int32? = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try cleanRegistrations(in: folder, wait: true) })
+            }
         }
+        guard let lock = acquired else { throw CocoaError(.fileNoSuchFile) }
         defer { close(lock) }
+        try Task.checkCancellation()
         return try await perform(folder)
     }
 
@@ -57,14 +63,15 @@ package struct DevelopmentIdentity: Codable, Equatable, Sendable {
         if let lock = try cleanRegistrations(in: registrationFolder(in: temporaryDirectory)) { close(lock) }
     }
 
-    private static func cleanRegistrations(in folder: URL) throws -> Int32? {
+    private static func cleanRegistrations(in folder: URL, wait: Bool = false) throws -> Int32? {
         let fd = open(folder.path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY)
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        while flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
             let code = errno
+            if code == EINTR { continue }
             close(fd)
-            if code == EWOULDBLOCK { return nil }
+            if !wait && code == EWOULDBLOCK { return nil }
             throw POSIXError(.init(rawValue: code) ?? .EIO)
         }
         do {
@@ -136,6 +143,21 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
             throw HostSettingsError("Reimport the Apple Development identity and profiles in Release Keys.")
         }
         return value
+    }
+
+    // Manual imports can contain independent sets of files for different Macs.
+    // Registration produces one summary per file in input order.
+    func excludingInactiveProfiles(_ inactive: Set<UUID>) -> Self? {
+        let kept = zip(identity.profiles, profiles).filter { !inactive.contains($0.0.id) && $0.0.expires > .now }
+        guard !kept.isEmpty else { return nil }
+        let ids = Set(kept.map(\.0.id))
+        let remaining = selection.map { selection in
+            DevelopmentProfileSelection(team: selection.team, specifiers: selection.specifiers.filter {
+                UUID(uuidString: $0.value).map(ids.contains) == true
+            })
+        }
+        return Self(identity: .init(certificate: identity.certificate, profiles: kept.map(\.0)), archive: archive,
+                    profiles: kept.map(\.1), selection: remaining)
     }
 
     @concurrent static func prepare(archive: ReleaseIdentity?, profiles: [Data],
@@ -364,6 +386,10 @@ extension ReleaseKeychain {
         _ = try registry()
         guard let live = try developmentKey(for: repository.id),
               grant.matches(live.grant), live.repository == repository else { return nil }
+        if live.entry.key.provisioning == nil, case .profiles(let ids) = live.entry.key.inactiveDevelopment,
+           let active = try DevelopmentSigning.stored(in: live.entry).excludingInactiveProfiles(ids) {
+            return active
+        }
         if live.entry.key.inactiveDevelopment != nil ||
             (live.entry.key.provisioning != nil && !live.entry.key.hasUsableDevelopmentSigning(at: .now)) {
             let message = live.entry.key.provisioningIssue ?? "Apple no longer lists the saved certificate or profile as active."

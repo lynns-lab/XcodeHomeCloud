@@ -546,7 +546,9 @@ extension ReleaseKeychain {
                 let message = Task.isCancelled ? "Apple signing information changed during renewal. Check again." : (error as? HostSettingsError)?.localizedDescription
                     ?? "Could not prepare the development identity (\((error as NSError).domain) \((error as NSError).code))."
                 try updateEnrollment(id) { value in
-                    if value.key.inactiveDevelopment != nil {
+                    if value.key.provisioning == nil, case .profiles = value.key.inactiveDevelopment {
+                        value.key.provisioningIssue = "Inactive manual profiles will be excluded. \(message)"
+                    } else if value.key.inactiveDevelopment != nil {
                         value.key.provisioningIssue = "The saved signing assets are no longer active. \(message)"
                     } else {
                         value.key.provisioningIssue = value.pendingProvisioning == nil ? message : "Kept the previous settings. \(message)"

@@ -1861,7 +1861,10 @@ struct DistributionTests {
         certificate.withLock { $0 = leaf }
         let restored = try DevelopmentProvisioning.SigningRequest(resuming: secret)
         #expect(restored.matches(leaf))
-        let archive = try await ReleaseIdentity.development(certificate: leaf, privateKey: secret, in: root)
+        async let firstImport = ReleaseIdentity.development(certificate: leaf, privateKey: secret, in: root)
+        async let secondImport = ReleaseIdentity.development(certificate: leaf, privateKey: secret, in: root)
+        let (archive, concurrent) = try await (firstImport, secondImport)
+        #expect(!concurrent.data.isEmpty)
         var items: CFArray?
         let options: [CFString: Any] = [kSecImportExportPassphrase: archive.password, kSecImportToMemoryOnly: true]
         #expect(SecPKCS12Import(archive.data as CFData, options as CFDictionary, &items) == errSecSuccess)
@@ -2051,12 +2054,29 @@ struct DistributionTests {
         let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(
             #"{"id":"\#(fingerprint)","name":"Development","teamID":"TEAM","expiration":\#(Date.distantFuture.timeIntervalSinceReferenceDate)}"#.utf8))
         // A static import can hold separate profiles for multiple Macs.
-        // Their validity is checked by the selected runner, even after a failed edit.
         let identity = DevelopmentIdentity(certificate: certificate, profiles: [
             .init(id: UUID(), bundle: "*", expires: .distantFuture),
             .init(id: UUID(), bundle: "*", expires: .distantPast),
         ])
-        let material = DevelopmentSigning(identity: identity, archive: imported.archive, profiles: [])
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await runFixtureTool("/usr/bin/openssl", ["req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                                                     "-subj", "/CN=Fixture", "-keyout", "profile.key", "-out", "profile.crt"], in: root)
+        var files: [Data] = []
+        for (index, profile) in identity.profiles.enumerated() {
+            let values: [String: Any] = [
+                "UUID": profile.id.uuidString, "ExpirationDate": profile.expires, "TeamIdentifier": ["TEAM"],
+                "Entitlements": ["com.apple.application-identifier": "TEAM.*"], "DeveloperCertificates": [Data([1, 2, 3])],
+                "ProvisionedDevices": [index == 0 ? "included" : "another"], "IsXcodeManaged": index == 0,
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+            try data.write(to: root.appending(path: "profile.plist"))
+            try await runFixtureTool("/usr/bin/openssl", ["smime", "-sign", "-in", "profile.plist", "-signer", "profile.crt",
+                                                         "-inkey", "profile.key", "-outform", "DER", "-out", "signed.cms", "-nodetach", "-binary"], in: root)
+            files.append(try Data(contentsOf: root.appending(path: "signed.cms")))
+        }
+        let material = DevelopmentSigning(identity: identity, archive: imported.archive, profiles: files)
         key.kind = .development(identity)
         key.grants = [KeyGrant(.development, repository: repo)]
         try await keys.saveLocal([.init(key: key, privateKey: try PropertyListEncoder().encode(material))])
@@ -2076,7 +2096,13 @@ struct DistributionTests {
         #expect(saved.permissions == key.permissions)
         if state == .active || state == .unknownTeam {
             #expect(attempts.withLock { $0 } == (state == .active ? ["profiles"] : []))
-            #expect(try await keys.developmentSigning(for: repo, grant: grant) == material)
+            let usable = try #require(try await keys.developmentSigning(for: repo, grant: grant))
+            if state == .active {
+                #expect(usable.profiles == [files[0]])
+                #expect(usable.identity.profiles == [identity.profiles[0]])
+            } else {
+                #expect(usable == material)
+            }
         } else {
             #expect(attempts.withLock { $0 } == (state == .revoked ? ["certificates"] : []))
             await #expect(throws: HostSettingsError.self) {
