@@ -111,14 +111,19 @@ extension HostSettingsModel {
             github.retryRepositoryRestoreIfNeeded()
             await github.restore()
         }
-        try await github.verifyPrivateRepository(repo)
         let device: Data?
         if current.grant.enrollment != nil {
             event.reason = "runnerDevice"
             if let mac { device = try await managedMacs.provisioningDevice(on: mac) }
             else { device = try await DevelopmentSigning.provisioningDevice() }
         } else { device = nil }
-        guard let signing = try await releaseKeys.developmentSigning(for: repo, grant: current.grant, device: device) else { throw revoked() }
+        event.reason = "repositoryVerification"
+        try await github.verifyPrivateRepository(repo)
+        event.reason = "developmentSigning"
+        let signing = try await releaseKeys.developmentSigning(for: repo, grant: current.grant, device: device) { [github] in
+            try await github.verifyPrivateRepository(repo)
+        }
+        guard let signing else { throw revoked() }
         event.reason = "assignmentChanged"
         guard github.selectedPrivateRepository(repo.id) == repo, try assignment() == current else { throw HostLinkError.rejected }
         event.reason = nil

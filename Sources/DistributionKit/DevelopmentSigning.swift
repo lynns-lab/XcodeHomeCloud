@@ -349,7 +349,8 @@ extension ReleaseKeychain {
     }
 
     package func developmentSigning(for repository: GitHubRepository, grant: DevelopmentSigningGrant,
-                                    device: Data? = nil) async throws -> DevelopmentSigning? {
+                                    device: Data? = nil,
+                                    afterRenewal: @MainActor @Sendable () async throws -> Void = {}) async throws -> DevelopmentSigning? {
         guard let key = try developmentKey(for: repository.id),
               grant.matches(key.grant), key.repository == repository else { return nil }
         if let policy = key.entry.key.provisioning, !policy.macs.contains(where: { $0.hardware == device }) {
@@ -357,12 +358,13 @@ extension ReleaseKeychain {
         }
         if key.entry.pendingProvisioning != nil || key.entry.key.needsDevelopmentRenewal(at: .now) {
             try await renewDevelopment(key.entry)
+            try await afterRenewal()
         }
         // Only issue a key while the admin can still revoke access.
         _ = try registry()
         guard let live = try developmentKey(for: repository.id),
               grant.matches(live.grant), live.repository == repository else { return nil }
-        if live.entry.key.developmentInvalidated == true ||
+        if live.entry.key.inactiveDevelopment != nil ||
             (live.entry.key.provisioningIssue != nil && !live.entry.key.hasUsableDevelopmentSigning(at: .now)) {
             let message = live.entry.key.provisioningIssue ?? "Apple no longer lists the saved certificate or profile as active."
             throw HostSettingsError("Automatic development signing failed. \(message) Check Release Keys on the coordinator.")

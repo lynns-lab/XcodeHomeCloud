@@ -216,7 +216,7 @@ package struct ReleaseKey: Codable, Identifiable, Equatable, Sendable {
     package var signing: AutomaticSigning?
     package var provisioning: DevelopmentProvisioning?
     package var provisioningIssue: String?
-    var developmentInvalidated: Bool?
+    var inactiveDevelopment: DevelopmentProvisioning.Inactive?
     package var grants: [KeyGrant]?
     package var localTest: Bool?
     package var localOnly: Bool?
@@ -610,11 +610,11 @@ package actor ReleaseKeychain {
                 throw HostSettingsError("The repository changed or is no longer selected on the coordinator. Refresh and try again.")
             }
         }
-        var resolved: DevelopmentProvisioning.Resources?
+        var devices: [DevelopmentProvisioning.Device]?
         if let renewal, let policy = renewal.requestedProvisioning,
            !previous.contains(where: { $0.key.provisioning?.enrollment == policy.enrollment }) {
             try validate(await authorize())
-            resolved = try await policy.resolve(using: provisioningClient(policy.api))
+            devices = try await provisioningClient(policy.api).devices()
         }
         // Keychain reads and certificate validation may have blocked behind other requests.
         try validate(await authorize())
@@ -683,7 +683,7 @@ package actor ReleaseKeychain {
             throw HostSettingsError("The identity is installed, but registration failed. \(retry) \(error.localizedDescription)")
         }
         if let renewal {
-            try await renewDevelopment(renewal, resolved: resolved)
+            try await renewDevelopment(renewal, devices: devices)
             _ = try await authorize()
             entries = try registry().entries + localKeys()
         }
@@ -778,10 +778,22 @@ package actor ReleaseKeychain {
 
     private func prepareDevelopment(_ material: ReleaseKeyRequest.Material, previous: Entry?) async throws -> DevelopmentSigning? {
         guard case .development(let archive, let profiles) = material else { return nil }
-        if previous?.key.developmentInvalidated == true, archive == nil && profiles.isEmpty {
-            throw HostSettingsError("Replace the inactive signing assets before turning off automatic renewal.")
+        let signing = try await DevelopmentSigning.prepare(archive: archive, profiles: profiles, previous: previous)
+        if let old = previous?.key, let inactive = old.inactiveDevelopment, case .development(let identity?) = old.kind {
+            let invalidProfiles: Set<UUID>
+            switch inactive {
+            case .certificate:
+                guard signing.identity.certificate != identity.certificate else {
+                    throw HostSettingsError("Replace the inactive development certificate.")
+                }
+                invalidProfiles = Set(identity.profiles.map(\.id))
+            case .profiles(let ids): invalidProfiles = ids
+            }
+            guard invalidProfiles.isDisjoint(with: signing.identity.profiles.map(\.id)) else {
+                throw HostSettingsError("Replace the inactive development profiles.")
+            }
         }
-        return try await DevelopmentSigning.prepare(archive: archive, profiles: profiles, previous: previous)
+        return signing
     }
 
     private func makeEntry(_ rawName: String, material: ReleaseKeyRequest.Material, excluding old: ReleaseKey?,
