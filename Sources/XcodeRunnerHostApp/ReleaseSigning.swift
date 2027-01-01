@@ -354,7 +354,7 @@ extension NativeSigningSocket {
                         let signing = try await job.load(on: host, coordinator: coordinator)
                         guard wire.isWaiting else { return }
                         try await signing.withIdentity(on: runner, files: files) {
-                            try await wire.send(DevelopmentSigningStatus.ready)
+                            try await wire.send(DevelopmentSigningStatus.ready(signing.selection))
                             _ = try await wire.receive(Bool.self, timeout: nil)
                         }
                         try await wire.send(DevelopmentSigningStatus.finished)

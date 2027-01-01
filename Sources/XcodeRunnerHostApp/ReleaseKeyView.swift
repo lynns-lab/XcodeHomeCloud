@@ -201,7 +201,9 @@ struct ReleaseKeyView: View {
                     Text("Workflows receive the value under the name in Permissions. Replace the value in Edit Key.")
                 case .distribution(let fingerprint):
                     LabeledContent("Certificate SHA-1", value: fingerprint).textSelection(.enabled)
-                case .development(let identity):
+                case .development(nil):
+                    Text("No certificate has been issued yet.")
+                case .development(let identity?):
                     LabeledContent("Certificate", value: identity.certificate.name)
                     LabeledContent("SHA-256", value: identity.certificate.id).textSelection(.enabled)
                     if let date = identity.certificate.expiration {
@@ -218,6 +220,9 @@ struct ReleaseKeyView: View {
                 case .notarization(let id, let issuer):
                     LabeledContent("Key ID", value: id)
                     LabeledContent("Issuer ID", value: issuer.uuidString).textSelection(.enabled)
+                    ForEach(model.keychain.keys.filter { $0.provisioning?.api.id == key.id }) { managed in
+                        LabeledContent("Development signing", value: managed.name)
+                    }
                 }
                 if case .developerID = key.kind, key.localTest == true {
                     Label("GitHub OIDC Required for Releases", systemImage: "lock.fill")
@@ -228,6 +233,24 @@ struct ReleaseKeyView: View {
                 Button("Edit Key…") { model.keychain.editor = ReleaseKeyEditorDraft(key: key) }
             } header: {
                 Label(key.typeName, systemImage: key.symbol)
+            }
+            if let policy = key.provisioning {
+                Section("Automatic Development Signing") {
+                    if let api = model.keychain.keys.first(where: { DevelopmentProvisioning.APIKey($0) == policy.api }) {
+                        LabeledContent("Team API key", value: api.name)
+                    } else {
+                        ErrorText("Select a current team API key in Edit Key to resume renewal.")
+                    }
+                    LabeledContent("Team ID", value: policy.team)
+                    LabeledContent("Bundle IDs", value: policy.bundles.joined(separator: "\n"))
+                    LabeledContent("Macs", value: policy.macs.map(\.name).joined(separator: ", "))
+                    if let issue = key.provisioningIssue { ErrorText(issue) }
+                    Text("The coordinator checks for renewal when a test requests signing, starting 30 days before expiration.")
+                    Button("Check Now") {
+                        model.keychain.change(.edit(id: key.id, revision: key.revision, name: key.name,
+                                                   replacement: .automaticDevelopment(policy)), using: model)
+                    }
+                }
             }
             if case .notarization = key.kind {
                 SigningAccess(model: model, key: key)
@@ -289,11 +312,15 @@ private struct SigningAccess: View {
 
 struct ReleaseKeyEditorDraft: Identifiable {
     enum Source {
-        case installed, thisMac, certificate, notarization, distribution, shared, development, developmentHere
+        case installed, thisMac, certificate, notarization, distribution, shared, development, developmentHere, automaticDevelopment
 
         var isDevelopment: Bool { self == .development || self == .developmentHere }
     }
     var profiles: [Data] = []
+    var provisioningAPI: DevelopmentProvisioning.APIKey?
+    var team = ""
+    var bundles = ""
+    var macs: [DevelopmentProvisioning.Mac] = []
     var secret = ""
     let id = UUID()
     let key: ReleaseKey?
@@ -313,7 +340,17 @@ struct ReleaseKeyEditorDraft: Identifiable {
         name = key?.name ?? ""
         switch key?.kind {
         case .distribution: source = .distribution
-        case .development: source = .development
+        case .development(let identity):
+            source = .development
+            team = identity?.certificate.teamID ?? ""
+            bundles = identity?.profiles.map(\.bundle).filter { !$0.contains("*") }.joined(separator: "\n") ?? ""
+            if let policy = key?.provisioning {
+                source = .automaticDevelopment
+                provisioningAPI = policy.api
+                team = policy.team
+                bundles = policy.bundles.joined(separator: "\n")
+                macs = policy.macs
+            }
         case .shared: source = .shared
         case .developerID(let existing): identity = existing.id
         case .notarization(let id, let issuerID):
@@ -340,11 +377,17 @@ struct ReleaseKeyEditorDraft: Identifiable {
         let material: ReleaseKeyRequest.Material?
         switch source {
         case .shared: material = secret.isEmpty && key != nil ? nil : .shared(secret)
+        case .automaticDevelopment:
+            guard let provisioningAPI else { throw HostSettingsError("Choose an App Store Connect team API key.") }
+            let targets = bundles.split { $0 == "," || $0.isWhitespace }.map(String.init)
+            let policy = DevelopmentProvisioning(api: provisioningAPI, team: team, bundles: targets, macs: macs)
+            try policy.validate()
+            material = .automaticDevelopment(policy)
         case .development, .developmentHere:
             if let local { material = local }
             else if source == .developmentHere, key == nil {
                 throw HostSettingsError("Choose an Apple Development identity.")
-            } else if certificate == nil && profiles.isEmpty && key != nil {
+            } else if certificate == nil && profiles.isEmpty && key != nil && key?.provisioning == nil {
                 material = nil
             } else {
                 material = .development(archive: nil, profiles: profiles)
@@ -398,6 +441,7 @@ struct ReleaseKeyEditor: View {
                         if case .shared = draft.key?.kind {
                             Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
                         } else if draft.key?.isDevelopment == true {
+                            Text("Apple Development (Automatic)").tag(ReleaseKeyEditorDraft.Source.automaticDevelopment)
                             Text("Apple Development on This Mac").tag(ReleaseKeyEditorDraft.Source.developmentHere)
                             Text("Apple Development (.p12)").tag(ReleaseKeyEditorDraft.Source.development)
                         } else if case .distribution = draft.key?.kind {
@@ -411,6 +455,7 @@ struct ReleaseKeyEditor: View {
                             }
                             Text("Developer ID Application (.p12)").tag(ReleaseKeyEditorDraft.Source.certificate)
                             if draft.key == nil && stage == nil {
+                                Text("Apple Development (Automatic)").tag(ReleaseKeyEditorDraft.Source.automaticDevelopment)
                                 Text("Apple Development on This Mac").tag(ReleaseKeyEditorDraft.Source.developmentHere)
                                 Text("Apple Development (.p12)").tag(ReleaseKeyEditorDraft.Source.development)
                                 Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
@@ -422,6 +467,8 @@ struct ReleaseKeyEditor: View {
                 }
                 Section {
                     switch draft.source {
+                    case .automaticDevelopment:
+                        DevelopmentProvisioningFields(model: model, draft: $draft)
                     case .installed, .thisMac, .developmentHere:
                         if loading { ProgressView().controlSize(.small) }
                         else if identities.isEmpty && draft.currentIdentity == nil {
@@ -464,6 +511,9 @@ struct ReleaseKeyEditor: View {
                             .disabled(draft.key != nil && draft.apiKey == nil)
                     }
                     if draft.source.isDevelopment {
+                        if draft.key?.provisioning != nil {
+                            Text("Saving turns off automatic renewal. Leave the files unchanged to keep the current signing identity and profiles.")
+                        }
                         LabeledContent("Mac development profiles") {
                             Button(draft.profiles.isEmpty ? (draft.key == nil ? "Choose…" : "Replace All…") : "\(draft.profiles.count) selected") {
                                 choose("provisionprofile")
@@ -472,7 +522,7 @@ struct ReleaseKeyEditor: View {
                         Text("Include the test host, its extensions and all runner Macs. The coordinator sends the identity and profiles to authorized native runners for testing.")
                     }
                 } footer: {
-                    if draft.source == .shared || draft.source == .distribution || draft.source.isDevelopment || draft.key?.localOnly == true {
+                    if draft.source == .shared || draft.source == .distribution || draft.source.isDevelopment || draft.source == .automaticDevelopment || draft.key?.localOnly == true {
                         Text("Stored only on this coordinator.")
                     } else if model.keychain.sync != nil {
                         Text("The coordinator saves release keys and permissions in iCloud Keychain.")
@@ -494,7 +544,7 @@ struct ReleaseKeyEditor: View {
                     .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding().frame(width: 490, height: 420)
+        .padding().frame(width: 490, height: draft.source == .automaticDevelopment ? 610 : 420)
         .disabled(model.keychain.saving || exporting).interactiveDismissDisabled(model.keychain.saving || exporting)
         .onChange(of: draft.source) {
             draft.certificate = nil
@@ -584,6 +634,60 @@ struct ReleaseKeyEditor: View {
                 dismiss()
             } catch { issue = error.localizedDescription }
         }
+    }
+}
+
+private struct DevelopmentProvisioningFields: View {
+    let model: OverviewModel
+    @Binding var draft: ReleaseKeyEditorDraft
+    @State private var registered: [DevelopmentProvisioning.Mac]?
+    @State private var issue: String?
+
+    var body: some View {
+        Picker("Team API key", selection: $draft.provisioningAPI) {
+            Text("Select…").tag(DevelopmentProvisioning.APIKey?.none)
+            ForEach(model.keychain.keys) { key in
+                if let api = DevelopmentProvisioning.APIKey(key) {
+                    Text(key.name).tag(Optional(api))
+                }
+            }
+        }
+        .onChange(of: draft.provisioningAPI) { draft.macs = [] }
+        .task(id: draft.provisioningAPI) {
+            issue = nil
+            registered = nil
+            guard let api = draft.provisioningAPI else { return }
+            do {
+                let report = try await model.coordinator.releaseKeys(.developmentMacs(api))
+                guard !Task.isCancelled else { return }
+                registered = report.developmentMacs ?? []
+            } catch {
+                if !Task.isCancelled { issue = error.localizedDescription }
+            }
+        }
+        if !model.keychain.keys.contains(where: { DevelopmentProvisioning.APIKey($0) != nil }) {
+            Text("Add an App Store Connect team API key with access to Certificates, Identifiers & Profiles first.")
+        }
+        TextField("Team ID", text: $draft.team)
+        TextField("Bundle IDs", text: $draft.bundles, prompt: Text("Test host and extensions, one per line"), axis: .vertical)
+            .lineLimit(2...5)
+        if let issue {
+            ErrorText(issue)
+        } else if let registered {
+            if registered.isEmpty { Text("Register your runner Macs in Apple Developer first.") }
+            ForEach(registered) { mac in
+                Toggle(mac.name, isOn: Binding(
+                    get: { draft.macs.contains { $0.id == mac.id } },
+                    set: { selected in
+                        draft.macs.removeAll { $0.id == mac.id }
+                        if selected { draft.macs.append(mac) }
+                    }
+                ))
+            }
+        } else if draft.provisioningAPI != nil {
+            ProgressView("Loading registered Macs…").controlSize(.small)
+        }
+        Text("Save allows the coordinator to request and renew an Apple Development certificate and profiles for these targets. Only the test signing identity and profiles go to runners. The API key stays on the coordinator.")
     }
 }
 

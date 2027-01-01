@@ -35,6 +35,11 @@ struct StoreCredentials: Codable {
     }
 
     func token(now: Date = Date()) throws -> String {
+        let signer = try P256.Signing.PrivateKey(pemRepresentation: String(decoding: pem, as: UTF8.self))
+        return try Self.token(key: key, issuer: issuer, signer: signer, now: now)
+    }
+
+    static func token(key: String, issuer: UUID, signer: P256.Signing.PrivateKey, now: Date = Date()) throws -> String {
         func encode(_ bytes: Data) -> String {
             bytes.base64EncodedString().replacingOccurrences(of: "=", with: "")
                 .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
@@ -45,7 +50,6 @@ struct StoreCredentials: Codable {
             "iss": issuer.uuidString.lowercased(), "iat": issued, "exp": issued + 300, "aud": "appstoreconnect-v1"
         ])
         let message = encode(header) + "." + encode(payload)
-        let signer = try P256.Signing.PrivateKey(pemRepresentation: String(decoding: pem, as: UTF8.self))
         return try message + "." + encode(signer.signature(for: Data(message.utf8)).rawRepresentation)
     }
 }

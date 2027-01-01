@@ -2,6 +2,7 @@ import ArgumentParser
 import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
+import XcodeRunnerKit
 
 extension Host {
     struct AuthorizeKey: AsyncParsableCommand {
@@ -62,7 +63,7 @@ enum KeyClient {
         return try JSONDecoder().decode(type, from: reply)
     }
 
-    static func prepareDevelopmentSigning(at path: String, timeout: Duration = .seconds(300)) async throws -> @Sendable () async throws -> Void {
+    static func prepareDevelopmentSigning(at path: String, timeout: Duration = .seconds(300)) async throws -> DevelopmentSigningSession {
         let socket = try connectToRunner(path)
         let fd = socket.fileDescriptor
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else {
@@ -73,8 +74,8 @@ enum KeyClient {
             if case .failure(let message) = status { throw HostSettingsError(message) }
             return status
         }
-        guard case .ready = try await status() else { throw HostSettingsError("The development identity is unavailable.") }
-        return {
+        guard case .ready(let profiles) = try await status() else { throw HostSettingsError("The development identity is unavailable.") }
+        return DevelopmentSigningSession(profiles: profiles) {
             defer { try? socket.close() }
             if Task.isCancelled { return }
             try socket.write(contentsOf: Data("true\n".utf8))

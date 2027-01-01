@@ -220,6 +220,7 @@ struct XcodeRunnerKitTests {
                 exit 0 ;;
         esac
         case " $* " in *" -test-iterations 3 -retry-tests-on-failure "*) ;; *) exit 2 ;; esac
+        printf '%s\n' "$@"
         if [ -f signing ]; then echo signed; else echo unsigned; fi
         """#, at: root)
         var request = XcodeBuildRequest(source: .workspace(root.appending(path: "App.xcworkspace")), scheme: "App",
@@ -253,14 +254,25 @@ struct XcodeRunnerKitTests {
         var runner = XcodeRunner(executableURL: executable)
         request.arguments += ["-test-iterations", "3", "-retry-tests-on-failure"]
         let marker = root.appending(path: "signing")
+        let profile = UUID().uuidString.lowercased()
+        let selection = DevelopmentProfileSelection(team: "TEAM", specifiers: ["app.test": profile, "app.test.login-extension": profile])
         runner.prepareDevelopmentSigning = {
             try Data().write(to: marker)
-            return { try FileManager.default.removeItem(at: marker) }
+            return DevelopmentSigningSession(profiles: configuration == .mixed ? selection : nil) {
+                try FileManager.default.removeItem(at: marker)
+            }
         }
         let result = try await runner.run(.test, request: request)
         let log = try String(contentsOf: result.logURL, encoding: .utf8)
         #expect(log.split(separator: "\n").last == (enabled ? "signed" : "unsigned"))
         #expect(!log.contains("PRIVATE_VALUE"))
+        if configuration == .mixed {
+            #expect(log.contains("XCH_PROFILE_macosx_TEAM_app.test.login-extension=\(profile)"))
+            #expect(log.contains("XCH_SIGN_STYLE_macosx_TEAM_app.test=Manual"))
+            #expect(log.contains("PROVISIONING_PROFILE_SPECIFIER=$(XCH_PROFILE_$(PLATFORM_NAME)_$(DEVELOPMENT_TEAM)_$(PRODUCT_BUNDLE_IDENTIFIER):default=$(inherited))"))
+        } else {
+            #expect(!log.contains("XCH_PROFILE"))
+        }
         #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 

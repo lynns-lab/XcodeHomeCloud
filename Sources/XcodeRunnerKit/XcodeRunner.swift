@@ -15,7 +15,7 @@ public struct XcodeRunner: Sendable {
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
-    package var prepareDevelopmentSigning: (@Sendable () async throws -> @Sendable () async throws -> Void)?
+    package var prepareDevelopmentSigning: (@Sendable () async throws -> DevelopmentSigningSession)?
     package var removesImplicitDerivedData = false
     /// Collect cache summaries before masking. Do not persist or display these bytes.
     package var observeCacheWarmup: (@Sendable (Data) -> Void)?
@@ -312,7 +312,11 @@ public struct XcodeRunner: Sendable {
                         continue
                     }
                     if needsIdentity {
-                        finishSigning = try await prepareDevelopmentSigning()
+                        let signing = try await prepareDevelopmentSigning()
+                        finishSigning = signing.finish
+                        if let profiles = signing.profiles {
+                            arguments += assignments(profiles.buildSettings)
+                        }
                         break
                     }
                 }
@@ -654,6 +658,42 @@ private func removeBuildDirectory(_ url: URL) throws {
         }
         try unlockDirectories(url)
         try files.removeItem(at: url)
+    }
+}
+
+package struct DevelopmentSigningSession: Sendable {
+    let profiles: DevelopmentProfileSelection?
+    package let finish: @Sendable () async throws -> Void
+
+    package init(profiles: DevelopmentProfileSelection?, finish: @escaping @Sendable () async throws -> Void) {
+        self.profiles = profiles
+        self.finish = finish
+    }
+}
+
+/// App Store Connect issues manual profiles. Let Xcode expand these settings for
+/// each target, including embedded extensions missing from -showBuildSettings.
+package struct DevelopmentProfileSelection: Codable, Equatable, Sendable {
+    package let team: String
+    package let specifiers: [String: String]
+
+    package init(team: String, specifiers: [String: String]) {
+        self.team = team
+        self.specifiers = specifiers
+    }
+
+    var buildSettings: [String: String] {
+        let target = "$(PLATFORM_NAME)_$(DEVELOPMENT_TEAM)_$(PRODUCT_BUNDLE_IDENTIFIER)"
+        var settings = [
+            "CODE_SIGN_STYLE": "$(XCH_SIGN_STYLE_\(target):default=$(inherited))",
+            "PROVISIONING_PROFILE_SPECIFIER": "$(XCH_PROFILE_\(target):default=$(inherited))",
+        ]
+        for (bundle, specifier) in specifiers {
+            let key = "macosx_\(team)_\(bundle)"
+            settings["XCH_SIGN_STYLE_\(key)"] = "Manual"
+            settings["XCH_PROFILE_\(key)"] = specifier
+        }
+        return settings
     }
 }
 

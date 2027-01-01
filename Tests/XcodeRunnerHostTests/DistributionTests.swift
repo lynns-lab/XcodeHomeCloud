@@ -1785,9 +1785,256 @@ struct DistributionTests {
         #expect(try await keys.developmentSigning(for: repository, grant: offered) == nil)
     }
 
+    private func developmentRegistry(local: MemorySecretStore, transport: @escaping ProvisioningClient.Transport) async throws
+        -> (ReleaseKeychain, DevelopmentProvisioning.APIKey) {
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: local, cloud: MemoryReleaseCloud(),
+                                   identities: { [] }, transfer: { _ in throw CancellationError() }, install: { _, _ in },
+                                   provisioningTransport: transport)
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "SERVICE", issuerID: UUID(),
+                                                               pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let report = try await keys.answer(.add(name: "Apple Services", material: material)) { [] }
+        return try (keys, #require(report.keys.compactMap(DevelopmentProvisioning.APIKey.init).first))
+    }
+
+    @Test func developmentEnrollmentResumesItsSigningRequestAfterALostResponse() async throws {
+        let local = MemorySecretStore()
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let requests = Mutex<[String]>([])
+        let certificate = Mutex<Data?>(nil)
+        let (keys, api) = try await developmentRegistry(local: local) { request in
+            let url = try #require(request.url)
+            #expect(url.host == "api.appstoreconnect.apple.com")
+            #expect(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer ") == true)
+            let body: String
+            switch (request.httpMethod, url.lastPathComponent) {
+            case ("GET", "devices"):
+                body = #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"private-udid"}}]}"#
+            case ("GET", "bundleIds"):
+                body = #"{"data":[{"id":"all","attributes":{"identifier":"*","seedId":"TEAM"}}]}"#
+            case ("GET", "certificates"):
+                if let issued = certificate.withLock({ $0 }) {
+                    body = #"{"data":[{"id":"issued","attributes":{"certificateContent":"\#(issued.base64EncodedString())"}}]}"#
+                } else { body = #"{"data":[]}"# }
+            case ("GET", "profiles"): body = #"{"data":[]}"#
+            case ("POST", "certificates"):
+                let data = try #require(request.httpBody)
+                let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])
+                let attributes = try #require(json["data"]?["attributes"] as? [String: String])
+                #expect(attributes["certificateType"] == "DEVELOPMENT")
+                let csr = try #require(attributes["csrContent"])
+                requests.withLock { $0.append(csr) }
+                throw URLError(.networkConnectionLost)
+            default: throw URLError(.badURL)
+            }
+            return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+        let devices = try await keys.answer(.developmentMacs(api)) { [] }
+        let macs = try #require(devices.developmentMacs)
+        #expect(macs.map(\.name) == ["Office"])
+        #expect(!String(decoding: try JSONEncoder().encode(devices), as: UTF8.self).contains("private-udid"))
+        var draft = ReleaseKeyEditorDraft()
+        draft.name = "Tests"
+        draft.source = .automaticDevelopment
+        draft.team = "TEAM"
+        draft.bundles = "app.test\napp.test.extension"
+        draft.provisioningAPI = api
+        draft.macs = macs
+        let first = try await keys.answer(draft.request()) { [] }
+        let key = try #require(first.keys.first { $0.name == "Tests" })
+        #expect(key.provisioningIssue?.contains("certificates") == true)
+        #expect(key.permissions.isEmpty)
+        let entry = try #require(try await keys.localKeys().first)
+        let secret = try #require(entry.pendingDevelopmentKey)
+        #expect(!String(decoding: try JSONEncoder().encode(first), as: UTF8.self).contains(secret.base64EncodedString()))
+        let csr = try #require(requests.withLock { $0.first })
+        try csr.write(to: root.appending(path: "request.pem"), atomically: true, encoding: .utf8)
+        try await runFixtureTool("/usr/bin/openssl", ["req", "-in", "request.pem", "-verify", "-noout"], in: root)
+        try await runFixtureTool("/usr/bin/openssl", ["genrsa", "-out", "issuer.pem", "2048"], in: root)
+        try await runFixtureTool("/usr/bin/openssl", ["req", "-new", "-x509", "-key", "issuer.pem", "-subj", "/CN=Fixture",
+                                                     "-days", "1", "-out", "issuer.crt"], in: root)
+        try await runFixtureTool("/usr/bin/openssl", ["x509", "-req", "-in", "request.pem", "-CA", "issuer.crt", "-CAkey", "issuer.pem",
+                                                     "-set_serial", "1", "-outform", "DER", "-out", "issued.cer"], in: root)
+        let leaf = try Data(contentsOf: root.appending(path: "issued.cer"))
+        certificate.withLock { $0 = leaf }
+        let restored = try DevelopmentProvisioning.SigningRequest(resuming: secret)
+        #expect(restored.matches(leaf))
+        let archive = try await ReleaseIdentity.development(certificate: leaf, privateKey: secret, in: root)
+        var items: CFArray?
+        let options: [CFString: Any] = [kSecImportExportPassphrase: archive.password, kSecImportToMemoryOnly: true]
+        #expect(SecPKCS12Import(archive.data as CFData, options as CFDictionary, &items) == errSecSuccess)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: DevelopmentIdentity.registrationFolder(in: root).path).isEmpty)
+        let edit = ReleaseKeyEditorDraft(key: key)
+        let retry = try await keys.answer(edit.request()) { [] }
+        let updated = try #require(retry.keys.first { $0.id == key.id })
+        // Reuse the matching private key, but never stage the fixture's untrusted certificate for a runner.
+        #expect(requests.withLock { $0.count } == 1)
+        #expect(updated.provisioningIssue?.contains("does not match") == true)
+        #expect(try await keys.localKeys().first?.privateKey == nil)
+    }
+
+    @Test func automaticDevelopmentChecksTheWholeProfileSetAndKeepsAValidIdentityOnOutage() async throws {
+        let local = MemorySecretStore()
+        let calls = Mutex(0)
+        let (keys, api) = try await developmentRegistry(local: local) { request in
+            calls.withLock { $0 += 1 }
+            let url = try #require(request.url)
+            return (Data("private Apple response".utf8), try #require(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)))
+        }
+        let repo = GitHubRepository(id: 1, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let (registered, imported) = try await keys.addDevelopmentFixture()
+        let now = Date()
+        let nextMonth = now.addingTimeInterval(DevelopmentProvisioning.renewalInterval)
+        let expiry = nextMonth.addingTimeInterval(3600)
+        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(
+            #"{"id":"one","name":"Development","teamID":"TEAM","expiration":\#(expiry.timeIntervalSinceReferenceDate)}"#.utf8))
+        var key = registered
+        key.provisioning = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.one", "app.two"],
+                                                   macs: [.init(id: "runner", name: "Office")])
+        key.provisioning?.prepared = true
+        key.grants = [KeyGrant(.development, repository: repo)]
+        let host = DevelopmentIdentity.Profile(id: UUID(), bundle: "app.one", expires: .distantFuture)
+        let initial = DevelopmentIdentity(certificate: certificate, profiles: [host])
+        key.kind = .development(initial)
+        #expect(!key.needsDevelopmentRenewal(at: now))
+        #expect(key.needsDevelopmentRenewal(at: now.addingTimeInterval(3600)))
+        let extensionProfile = DevelopmentIdentity.Profile(id: UUID(), bundle: "app.two", expires: nextMonth)
+        let identity = DevelopmentIdentity(certificate: certificate, profiles: [host, extensionProfile])
+        key.kind = .development(identity)
+        #expect(key.needsDevelopmentRenewal(at: now))
+        #expect(!key.hasUsableDevelopmentSigning(at: nextMonth))
+        let stored = DevelopmentSigning(identity: identity, archive: imported.archive, profiles: imported.profiles)
+        try await keys.saveLocal([.init(key: key, privateKey: try PropertyListEncoder().encode(stored))])
+        let grant = try #require(try await keys.developmentGrant(for: repo.id, named: repo.fullName))
+        #expect(try await keys.developmentSigning(for: repo, grant: grant) == stored)
+        #expect(calls.withLock { $0 } == 1)
+        let record = try #require(try await keys.localKeys().first)
+        #expect(record.key.provisioningIssue?.contains("HTTP 403") == true)
+        #expect(record.key.provisioningIssue?.contains("private Apple response") == false)
+        var expired = record
+        let past = DevelopmentIdentity(certificate: certificate, profiles: [.init(id: UUID(), bundle: "*", expires: .distantPast)])
+        expired.key.kind = .development(past)
+        expired.privateKey = try PropertyListEncoder().encode(
+            DevelopmentSigning(identity: past, archive: imported.archive, profiles: imported.profiles)
+        )
+        try await keys.saveLocal([expired])
+        do {
+            _ = try await keys.developmentSigning(for: repo, grant: grant)
+            Issue.record("Issued an expired profile after renewal failed.")
+        } catch {
+            #expect(error.localizedDescription.contains("HTTP 403"))
+        }
+        let approval = try #require(key.permissions.first)
+        let live = try #require(try await keys.localKeys().first?.key)
+        _ = try await keys.answer(.revoke(live.id, live.revision, approval.id)) { [repo] }
+        #expect(try await keys.developmentSigning(for: repo, grant: grant) == nil)
+        #expect(calls.withLock { $0 } == 2)
+    }
+
+    @Test func anUnusableTeamKeyLeavesTheImportedIdentityAndItsGrantsIntact() async throws {
+        let local = MemorySecretStore()
+        let (keys, api) = try await developmentRegistry(local: local) { request in
+            let url = try #require(request.url)
+            #expect(request.httpMethod == "GET")
+            return (Data(), try #require(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)))
+        }
+        let repo = GitHubRepository(id: 1, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let (key, material) = try await keys.addDevelopmentFixture()
+        let report = try await keys.answer(.grant(key.id, key.revision, KeyGrant(.development, repository: repo), login: "")) { [repo] }
+        let saved = try #require(report.keys.first { $0.id == key.id })
+        let offer = try #require(try await keys.developmentGrant(for: repo.id, named: repo.fullName))
+        var editor = ReleaseKeyEditorDraft(key: saved)
+        editor.source = .automaticDevelopment
+        editor.provisioningAPI = api
+        editor.bundles = "app.test"
+        editor.macs = [.init(id: "runner", name: "Office")]
+        let request = try editor.request()
+        let before = local.read()
+        await #expect(throws: HostSettingsError.self) { try await keys.answer(request) { [repo] } }
+        #expect(local.read() == before)
+        #expect(try await keys.developmentSigning(for: repo, grant: offer) == material)
+    }
+
+    @Test func concurrentRenewalDoesNotRestoreARevokedPermission() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let joined = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        defer { finish.continuation.finish() }
+        let calls = Mutex(0)
+        let (keys, api) = try await developmentRegistry(local: MemorySecretStore()) { request in
+            calls.withLock { $0 += 1 }
+            started.continuation.yield(())
+            for await _ in finish.stream {}
+            throw URLError(.notConnectedToInternet)
+        }
+        let repo = GitHubRepository(id: 1, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let permission = KeyGrant(.development, repository: repo)
+        let (registered, imported) = try await keys.addDevelopmentFixture()
+        var key = registered
+        key.provisioning = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.test"],
+                                                   macs: [.init(id: "runner", name: "Office")])
+        key.grants = [permission]
+        try await keys.saveLocal([.init(key: key, privateKey: try PropertyListEncoder().encode(imported))])
+        let offer = try #require(try await keys.developmentGrant(for: repo.id, named: repo.fullName))
+        let first = Task { try await keys.developmentSigning(for: repo, grant: offer) }
+        var requests = started.stream.makeAsyncIterator()
+        _ = await requests.next(isolation: MainActor.shared)
+        let second = Task { try await keys.joinRenewal(for: repo, grant: offer, started: joined.continuation) }
+        var secondRequest = joined.stream.makeAsyncIterator()
+        _ = await secondRequest.next(isolation: MainActor.shared)
+        _ = try await keys.answer(.revoke(key.id, key.revision, permission.id)) { [repo] }
+        finish.continuation.finish()
+        #expect(try await first.value == nil)
+        #expect(try await second.value == nil)
+        #expect(calls.withLock { $0 } == 1)
+        #expect(try await keys.developmentGrant(for: repo.id, named: repo.fullName) == nil)
+    }
+
+    @Test func provisioningUsesRegisteredAppIDsAndOnlyTheChosenMacs() async throws {
+        let api = try #require(DevelopmentProvisioning.APIKey(
+            ReleaseKey(id: UUID(), revision: UUID(), name: "Apple", kind: .notarization(keyID: "SERVICE", issuerID: UUID()))))
+        let policy = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.test", "app.test.extension"],
+                                             macs: [.init(id: "runner", name: "Office")])
+        let client = ProvisioningClient(transport: { request in
+            let url = try #require(request.url)
+            let body: String
+            var status = 200
+            switch (request.httpMethod, url.lastPathComponent) {
+            case ("GET", "devices"):
+                if url.query == "cursor=next" {
+                    body = #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
+                } else {
+                    body = #"{"data":[{"id":"other","attributes":{"name":"Laptop","udid":"unrelated"}}],"links":{"next":"https://api.appstoreconnect.apple.com/v1/devices?cursor=next"}}"#
+                }
+            case ("GET", "bundleIds"):
+                body = #"{"data":[{"id":"wild","attributes":{"identifier":"*"}},{"id":"explicit","attributes":{"identifier":"app.test"}},{"id":"bundle","attributes":{"identifier":"app.test.*"}}]}"#
+            case ("GET", "certificates"), ("GET", "profiles"): body = #"{"data":[]}"#
+            case ("POST", "profiles"):
+                let raw = try #require(request.httpBody)
+                let json = try #require(try JSONSerialization.jsonObject(with: raw) as? [String: [String: Any]])
+                let attributes = try #require(json["data"]?["attributes"] as? [String: String])
+                #expect(attributes["profileType"] == "MAC_APP_DEVELOPMENT")
+                let links = try #require(json["data"]?["relationships"] as? [String: [String: Any]])
+                #expect(links["bundleId"]?["data"] as? [String: String] == ["type": "bundleIds", "id": "explicit"])
+                #expect(links["devices"]?["data"] as? [[String: String]] == [["type": "devices", "id": "runner"]])
+                #expect(links["certificates"]?["data"] as? [[String: String]] == [["type": "certificates", "id": "cert"]])
+                status = 201
+                body = #"{"data":{"id":"created","attributes":{"profileContent":"AQID"}}}"#
+            default: throw URLError(.badURL)
+            }
+            return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)))
+        }, token: { "test" })
+        let resources = try await policy.resolve(using: client)
+        let host = try #require(resources.apps["app.test"])
+        #expect(resources.apps["app.test.extension"]?.id == "bundle")
+        let bytes = try await client.issueProfile(appID: host.id, certificate: "cert", devices: resources.devices.map(\.id))
+        #expect(bytes == Data([1, 2, 3]))
+    }
+
     @Test func macDevelopmentProfilesMatchTheSigningCertificateAndSurviveOverlappingTests() async throws {
         let certificate = Data([1, 2, 3])
-        let profile = DevelopmentSigning.Profile(uuid: UUID(), teams: ["TEAM"], expires: .distantFuture,
+        let profile = DevelopmentSigning.Profile(uuid: UUID().uuidString, teams: ["TEAM"], expires: .distantFuture,
             entitlements: .init(application: "TEAM.*"), certificates: [certificate], devices: ["runner"])
         #expect(try profile.summary(for: certificate, team: "TEAM").bundle == "*")
         #expect(profile.includes("RUNNER", at: .now))
@@ -2825,6 +3072,12 @@ struct DistributionTests {
 }
 
 extension ReleaseKeychain {
+    func joinRenewal(for repo: GitHubRepository, grant: DevelopmentSigningGrant,
+                     started: AsyncStream<Void>.Continuation) async throws -> DevelopmentSigning? {
+        started.yield(())
+        return try await developmentSigning(for: repo, grant: grant)
+    }
+
     func addDevelopmentFixture() throws -> (ReleaseKey, DevelopmentSigning) {
         let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"one","name":"Test","teamID":"TEAM"}"#.utf8))
         let identity = DevelopmentIdentity(certificate: certificate, profiles: [.init(id: UUID(), bundle: "*", expires: .distantFuture)])

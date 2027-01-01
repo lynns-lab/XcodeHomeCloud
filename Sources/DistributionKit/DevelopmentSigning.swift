@@ -31,14 +31,20 @@ package struct DevelopmentIdentity: Codable, Equatable, Sendable {
 
     @concurrent package static func registration(_ certificate: Data, password: String, profiles: [Data],
                                                 temporaryDirectory: URL = .temporaryDirectory) async throws -> ReleaseKeyRequest.Material {
+        let archive = try await withRegistration(in: temporaryDirectory) { folder in
+            try await ReleaseIdentity.transfer(certificate, password: password, in: folder)
+        }
+        return .development(archive: archive, profiles: profiles)
+    }
+
+    @concurrent static func withRegistration(in temporaryDirectory: URL, perform: @Sendable (URL) async throws -> ReleaseIdentity) async throws -> ReleaseIdentity {
         let folder = registrationFolder(in: temporaryDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let lock = try cleanRegistrations(in: folder) else {
             throw HostSettingsError("Another Apple Development identity is being imported. Try again when it finishes.")
         }
         defer { close(lock) }
-        let archive = try await ReleaseIdentity.transfer(certificate, password: password, in: folder)
-        return .development(archive: archive, profiles: profiles)
+        return try await perform(folder)
     }
 
     static func registrationFolder(in directory: URL) -> URL {
@@ -84,22 +90,27 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
     let identity: DevelopmentIdentity
     let archive: ReleaseIdentity
     let profiles: [Data]
+    package var selection: DevelopmentProfileSelection?
 
     struct Profile: Decodable {
         struct Entitlements: Decodable {
             let application: String
             enum CodingKeys: String, CodingKey { case application = "com.apple.application-identifier" }
         }
-        let uuid: UUID
+        // Xcode compares PROVISIONING_PROFILE_SPECIFIER against the original
+        // spelling, including the case of the UUID in the signed profile.
+        let uuid: String
         let teams: [String]
         let expires: Date
         let entitlements: Entitlements
         let certificates: [Data]
         let devices: [String]?
+        var xcodeManaged: Bool?
 
         enum CodingKeys: String, CodingKey {
             case uuid = "UUID", teams = "TeamIdentifier", expires = "ExpirationDate", entitlements = "Entitlements"
             case certificates = "DeveloperCertificates", devices = "ProvisionedDevices"
+            case xcodeManaged = "IsXcodeManaged"
         }
 
         func includes(_ device: String, at date: Date) -> Bool {
@@ -108,7 +119,7 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
 
         func summary(for certificate: Data, team: String) throws -> DevelopmentIdentity.Profile {
             let bundle = entitlements.application.split(separator: ".", maxSplits: 1)
-            guard bundle.count == 2, devices?.isEmpty == false else {
+            guard let uuid = UUID(uuidString: uuid), bundle.count == 2, devices?.isEmpty == false else {
                 throw HostSettingsError("Select a Mac App Development profile with registered devices.")
             }
             guard teams.contains(team), certificates.contains(certificate) else {
@@ -148,7 +159,8 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
             }
             summaries.append(info)
         }
-        return Self(identity: .init(certificate: identity, profiles: summaries), archive: archive, profiles: files)
+        return Self(identity: .init(certificate: identity, profiles: summaries), archive: archive, profiles: files,
+                    selection: profiles.isEmpty ? current?.selection : nil)
     }
 
     @concurrent package func withIdentity(on runner: String, files: Files,
@@ -291,12 +303,18 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
     }
 }
 
-/// Pins the permission and certificate offered at dispatch. A profile renewal
-/// under the same certificate can take effect without restarting the job.
+/// Pin imported identities to their certificate. A managed identity may rotate
+/// while a job is queued, but only within the same admin-approved enrollment.
 package struct DevelopmentSigningGrant: Codable, Equatable, Sendable {
     let permission: UUID
     let certificate: String
     package let identity: DevelopmentSigningIdentity
+    var enrollment: UUID?
+
+    func matches(_ current: Self) -> Bool {
+        guard let enrollment else { return self == current }
+        return permission == current.permission && enrollment == current.enrollment
+    }
 }
 
 extension ReleaseKeychain {
@@ -305,9 +323,12 @@ extension ReleaseKeychain {
             guard case .development(let identity) = entry.key.kind,
                   let grant = entry.key.permissions.first(where: { $0.operation == .development && $0.repository.id == id }),
                   grant.repository.allowsNativeRunner else { continue }
-            let certificate = identity.certificate
-            let selection = DevelopmentSigningIdentity(name: certificate.name, selector: certificate.selector, team: certificate.teamID)
-            return (entry, grant.repository, .init(permission: grant.id, certificate: certificate.id, identity: selection))
+            let certificate = identity?.certificate
+            guard certificate != nil || entry.key.provisioning != nil else { continue }
+            let selection = DevelopmentSigningIdentity(name: certificate?.name ?? "Apple Development", selector: certificate?.selector,
+                                                       team: certificate?.teamID ?? entry.key.provisioning?.team)
+            return (entry, grant.repository, .init(permission: grant.id, certificate: certificate?.id ?? "", identity: selection,
+                                                   enrollment: entry.key.provisioning?.enrollment))
         }
         return nil
     }
@@ -319,15 +340,24 @@ extension ReleaseKeychain {
     }
 
     package func developmentRepository(_ id: Int, grant: DevelopmentSigningGrant) throws -> GitHubRepository? {
-        guard let key = try developmentKey(for: id), key.grant == grant else { return nil }
+        guard let key = try developmentKey(for: id), grant.matches(key.grant) else { return nil }
         return key.repository
     }
 
-    package func developmentSigning(for repository: GitHubRepository, grant: DevelopmentSigningGrant) throws -> DevelopmentSigning? {
+    package func developmentSigning(for repository: GitHubRepository, grant: DevelopmentSigningGrant) async throws -> DevelopmentSigning? {
         guard let key = try developmentKey(for: repository.id),
-              key.grant == grant, key.repository == repository else { return nil }
+              grant.matches(key.grant), key.repository == repository else { return nil }
+        if key.entry.key.needsDevelopmentRenewal(at: .now) {
+            try await renewDevelopment(key.entry)
+        }
         // Only issue a key while the admin can still revoke access.
         _ = try registry()
-        return try DevelopmentSigning.stored(in: key.entry)
+        guard let live = try developmentKey(for: repository.id),
+              grant.matches(live.grant), live.repository == repository else { return nil }
+        if let message = live.entry.key.provisioningIssue,
+           !live.entry.key.hasUsableDevelopmentSigning(at: .now) {
+            throw HostSettingsError("Automatic development signing failed. \(message) Check Release Keys on the coordinator.")
+        }
+        return try DevelopmentSigning.stored(in: live.entry)
     }
 }

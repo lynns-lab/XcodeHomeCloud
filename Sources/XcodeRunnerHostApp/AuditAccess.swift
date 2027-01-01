@@ -160,7 +160,7 @@ extension PairedMacs {
 extension ReleaseKeyRequest {
     func auditFields() -> (event: String, key: UUID?, repository: Int?, fields: [String: String])? {
         switch self {
-        case .list, .workflowBranch, .identities, .lookupAccount, .connectedAccount, .checkWorkflows: nil
+        case .list, .workflowBranch, .identities, .developmentMacs, .lookupAccount, .connectedAccount, .checkWorkflows: nil
         case .allowDistribution(let access):
             ("keys.allowDistribution", nil, access.repository.id, ["userID": String(access.account.id)])
         case .pin(let key, _, let identity): ("keys.selectIdentity", key, nil, ["identity": identity.uuidString])
@@ -225,7 +225,8 @@ extension ReleaseKey {
         switch kind {
         case .development(let identity):
             fields["type"] = "development"
-            fields["fingerprint"] = identity.certificate.id
+            fields["fingerprint"] = identity?.certificate.id
+            fields["provisioningKey"] = provisioning?.api.id.uuidString
         case .developerID(let identity):
             fields["type"] = "developerID"
             fields["fingerprint"] = identity.id

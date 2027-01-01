@@ -123,9 +123,9 @@ On the coordinator or a Mac with Admin access, open **Release Keys** and click *
 - **Coordinator Keychain** lists Developer ID Application identities already on the coordinator. Use the fingerprint to distinguish certificates with the same name.
 - **Developer ID on This Mac** lets an Admin Mac send a selected identity to the coordinator over its paired connection. You do not need to export a file. macOS may ask you to allow access to the private key.
 - **Developer ID Application (.p12)** installs a signing identity on the coordinator. Select the file and enter its password.
-- **Apple Development on This Mac** and **Apple Development (.p12)** pair a development identity with [macOS test profiles](#sign-macos-app-tests).
+- **Apple Development (Automatic)** lets the coordinator obtain and renew a signing identity and profiles for [macOS app tests](#sign-macos-app-tests). **Apple Development on This Mac** and **Apple Development (.p12)** let you supply them yourself.
 - **Apple Distribution (.p12)** installs a TestFlight signing identity on the coordinator.
-- **App Store Connect (.p8)** registers one team API key for notarization, TestFlight, or both. Select the private key file and enter the issuer ID and key ID.
+- **App Store Connect (.p8)** registers a team API key for notarization, TestFlight or development provisioning. Select the private key file and enter the issuer ID and key ID. Choose each use separately.
 - **Shared Secret** stores a token or UTF-8 file locally on the coordinator. Jobs receive the value. Use the dedicated Apple key types for signing and distribution.
 
 Keys added in Coordinator Keychain start without permissions. **Configured In** shows which settings reference the key. To set up releases or TestFlight, choose **Set Up in Repository** and select the repository. For individual permissions, choose **Custom Permission…** or **Add Permission…** and select the repository and operation. You can revoke a permission even if the repository leaves the selection.
@@ -144,20 +144,40 @@ The coordinator returns only key details and permissions. Registration leaves Gi
 
 An Admin can grant a private repository access to an Apple Development identity. Only grant access if you trust the paired Macs, the native runners and all code they run, including uncommitted edits. A paired Mac can submit arbitrary code with a matching Git remote. The grant covers paired runs and native GitHub Actions jobs without GitHub OIDC. Other processes running under the same macOS account may be able to use the identity during a test.
 
-1. [Register each runner Mac](https://developer.apple.com/help/account/devices/register-a-single-device/) using its provisioning UDID from System Information.
-2. Choose Mac App Development profiles for the test host and its extensions. Include the development certificate and each runner Mac.
+[Register each runner Mac](https://developer.apple.com/help/account/devices/register-a-single-device/) using its provisioning UDID from System Information. Choose how to manage the certificate and profiles in **Release Keys**.
+
+#### Let the coordinator manage development signing
+
+1. Select an existing Apple Development identity and choose **Edit Key…**, or choose **Add Key…**. Select **Apple Development (Automatic)**.
+2. Select a registered [App Store Connect team API key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api) with access to certificates, devices, App IDs and profiles. If you need to add the key, choose **Add Key… → App Store Connect (.p8)** first. Individual API keys can't use provisioning endpoints.
+3. Enter the Apple Developer team ID and the exact bundle IDs of the test host and its extensions, one per line. Each must match a registered App ID. The coordinator prefers an explicit ID over a wildcard. Select the Macs that will run the tests and click **Save**.
+
+The coordinator checks the registered devices, App IDs and signing assets with Apple. It reuses the saved identity and matching Mac development profiles when possible. If it needs a new certificate, it creates the private key locally and sends Apple a certificate signing request. The API key stays out of the checkout, runner connection and build environment. The coordinator never revokes certificates or registers devices.
+
+When a test requests signing within 30 days of certificate or profile expiration, the coordinator attempts renewal. Concurrent requests share the same operation. Use **Check Now** to check immediately. If renewal fails, **Release Keys** shows the problem. Tests can keep using a valid set until it expires. If the API key changes, select its replacement in **Edit Key…**.
+
+Profiles issued through the [App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/profiles) use manual signing in Xcode. The runner sets the signing style and profile for the configured macOS bundle IDs and team only for that build. Leave the project's signing settings in place.
+
+#### Supply your own identity and profiles
+
+1. Choose Mac App Development profiles for the test host and its extensions. Include the development certificate and each runner Mac.
    - **Automatic signing:** Build the test configuration in Xcode on your development Mac. In Xcode 27.3, the Xcode-managed profiles are in `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. If Xcode reuses a profile that omits a new Mac, [move the matching profile out of the cache and build again](https://developer.apple.com/help/account/provisioning-profiles/edit-download-or-delete-profiles/).
    - **Manual signing:** [Create and download the profiles](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile/) specified by the targets’ signing settings.
-3. In **Release Keys → Add Key…**, select **Apple Development on This Mac** and choose the certificate, or select **Apple Development (.p12)** and enter the file password. Select the matching `.provisionprofile` files together. Save and allow Keychain access if macOS asks.
-4. Select the new identity, choose **Add Permission…**, select the private repository and confirm **Sign macOS App Tests**. Check that the checkout’s GitHub remote uses the current owner and repository name.
+2. In **Release Keys → Add Key…**, select **Apple Development on This Mac** and choose the certificate, or select **Apple Development (.p12)** and enter the file password. Select the matching `.provisionprofile` files together. Save and allow Keychain access if macOS asks.
+
+When adding a Mac or renewing a profile, open **Edit Key…** and replace all the profiles together. Keep the certificate field empty to reuse the saved identity.
+
+#### Grant test access
+
+Select the identity, choose **Add Permission…**, select the private repository and confirm **Sign macOS App Tests**. Editing an identity preserves its grants. Check that the checkout’s GitHub remote uses the current owner and repository name.
 
 Run `xcode-runner test` or `build-for-testing` with a macOS destination and a project or workspace. In GitHub Actions, use a native `xcode-runnerkit-macos` job. Xcode selects the profiles for each target. Package tests, Simulator-only builds and explicitly unsigned or ad hoc builds skip this identity.
 
-The coordinator stores the identity and profiles in its local Keychain. It checks for a grant at dispatch and verifies the repository, grant and assignment when a build requests signing. The runner receives the identity over its paired connection and adds it to a temporary keychain. The CLI receives only a status. Revoking the permission stops new signing requests.
+The coordinator stores the identity and profiles in its local Keychain. It checks for a grant at dispatch and verifies the repository, grant and assignment when a build requests signing. The runner receives the identity over its paired connection and adds it to a temporary keychain. The CLI receives the signing status and, for automatic provisioning, the team, bundle IDs and profile UUIDs. Revoking the permission stops new signing requests.
 
 Each command has its own temporary keychain, which the runner removes when the command exits. Concurrent builds on one Mac share a single copy of each identical profile. The runner removes it when the last build using it finishes. After an interruption, the service cleans up leftover signing files on startup. To check whether the coordinator authorized a request, look for `signing.development` in `xcode-runner host audit trace --submission ID` for a paired run or `xcode-runner host audit trace --dispatch ID` for a GitHub job.
 
-When adding a Mac or renewing a profile, open **Edit Key…** and replace all the profiles together. Keep the certificate field empty to reuse the saved identity. If Xcode reports a missing profile, check the bundle ID in the error, including any extensions, and confirm that the profile includes this runner and the selected certificate.
+If Xcode reports a missing profile, check the bundle ID in the error, including any extensions, and confirm that the profile includes this runner and the selected certificate.
 
 ### Recover release keys with iCloud Keychain
 

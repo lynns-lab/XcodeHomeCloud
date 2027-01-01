@@ -27,7 +27,7 @@ package struct RepositoryValues: Codable, Sendable {
 package enum DevelopmentSigningStatus: Codable, Sendable {
     package static let variable = "XCODE_RUNNER_DEVELOPMENT_SIGNING"
 
-    case ready, finished, failure(String)
+    case ready(DevelopmentProfileSelection?), finished, failure(String)
 }
 
 package struct DevelopmentSigningConnection: Codable, Sendable {
