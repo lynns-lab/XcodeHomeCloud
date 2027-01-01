@@ -1961,9 +1961,11 @@ struct DistributionTests {
         #expect(try await keys.localKeys().first?.key.inactiveDevelopment == .profiles([host.id, extensionProfile.id]))
         try await keys.saveLocal([record])
         let policy = DevelopmentProvisioning(api: api, team: current.team, bundles: current.bundles + ["app.new"], macs: current.macs)
-        let result = try await keys.answer(.edit(id: key.id, revision: record.key.revision, name: key.name,
-                                                 replacement: .automaticDevelopment(policy))) { [repo] }
-        let disabled = try #require(result.keys.first { $0.id == key.id })
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.answer(.edit(id: key.id, revision: record.key.revision, name: key.name,
+                                        replacement: .automaticDevelopment(policy))) { [repo] }
+        }
+        let disabled = try #require(try await keys.localKeys().first?.key)
         #expect(disabled.provisioningIssue?.contains("no longer registered") == true)
         #expect(disabled.provisioning == current)
         #expect(disabled.inactiveDevelopment == .profiles([host.id, extensionProfile.id]))
@@ -2048,7 +2050,12 @@ struct DistributionTests {
         let fingerprint = DeveloperIdentity.fingerprint(of: Data([1, 2, 3]))
         let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(
             #"{"id":"\#(fingerprint)","name":"Development","teamID":"TEAM","expiration":\#(Date.distantFuture.timeIntervalSinceReferenceDate)}"#.utf8))
-        let identity = DevelopmentIdentity(certificate: certificate, profiles: [])
+        // A static import can hold separate profiles for multiple Macs.
+        // Their validity is checked by the selected runner, even after a failed edit.
+        let identity = DevelopmentIdentity(certificate: certificate, profiles: [
+            .init(id: UUID(), bundle: "*", expires: .distantFuture),
+            .init(id: UUID(), bundle: "*", expires: .distantPast),
+        ])
         let material = DevelopmentSigning(identity: identity, archive: imported.archive, profiles: [])
         key.kind = .development(identity)
         key.grants = [KeyGrant(.development, repository: repo)]
@@ -2113,7 +2120,8 @@ struct DistributionTests {
         #expect(try await keys.developmentGrant(for: repo.id, named: repo.fullName) == nil)
     }
 
-    @Test func deviceListChangesInvalidateAnInFlightRenewalAndStaleEdit() async throws {
+    @Test(arguments: [true, false])
+    func deviceListChangesInvalidateAnInFlightRenewalAndStaleEdit(disabledDuringEdit: Bool) async throws {
         let started = AsyncStream<Void>.makeStream()
         let finishEdit = AsyncStream<Void>.makeStream()
         let finishRenewal = AsyncStream<Void>.makeStream()
@@ -2130,7 +2138,7 @@ struct DistributionTests {
                     started.continuation.yield(())
                     for await _ in finishEdit.stream {}
                 }
-                body = count <= 2 ? enabled : #"{"data":[]}"#
+                body = count == 2 || (count == 1 && !disabledDuringEdit) ? enabled : #"{"data":[]}"#
             case "certificates":
                 started.continuation.yield(())
                 for await _ in finishRenewal.stream {}
@@ -2158,13 +2166,63 @@ struct DistributionTests {
         _ = await requests.next(isolation: MainActor.shared)
         finishEdit.continuation.finish()
         await #expect(throws: HostSettingsError.self) { try await edit.value }
-        _ = try await keys.answer(.developmentMacs(api)) { [repo] }
+        if !disabledDuringEdit { _ = try await keys.answer(.developmentMacs(api)) { [repo] } }
         finishRenewal.continuation.finish()
         await #expect(throws: HostSettingsError.self) { try await test.value }
         let saved = try #require(try await keys.localKeys().first)
         #expect(saved.key.provisioning == current)
         #expect(saved.pendingProvisioning == nil)
         #expect(saved.key.inactiveDevelopment == .profiles(Set(material.identity.profiles.map(\.id))))
+    }
+
+    @Test func differentEnrollmentsForOneIssuerApplyInventoryInOrder() async throws {
+        let ready = AsyncStream<Void>.makeStream()
+        let joined = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        let requests = Mutex<[String]>([])
+        let (keys, api) = try await developmentRegistry(local: MemorySecretStore()) { request in
+            let url = try #require(request.url)
+            let index = requests.withLock { $0.append(url.lastPathComponent); return $0.count }
+            let body: String
+            switch url.lastPathComponent {
+            case "devices": body = #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
+            case "certificates": body = #"{"data":[]}"#
+            case "bundleIds":
+                if index == 3 {
+                    ready.continuation.yield(())
+                    for await _ in release.stream {}
+                }
+                throw URLError(.notConnectedToInternet)
+            default: throw URLError(.badURL)
+            }
+            return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+        let (template, material) = try await keys.addDevelopmentFixture()
+        let app = GitHubRepository(id: 1, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let other = GitHubRepository(id: 2, fullName: "owner/other", isPrivate: true, visibility: "private")
+        let mac = DevelopmentProvisioning.Mac(id: "runner", name: "Office", udid: "included")
+        let entries = try [app, other].map { repo in
+            var key = ReleaseKey(id: UUID(), revision: UUID(), name: repo.fullName, kind: template.kind, localOnly: true)
+            key.provisioning = DevelopmentProvisioning(api: api, team: "TEAM", bundles: ["app.\(repo.id)"], macs: [mac])
+            key.grants = [KeyGrant(.development, repository: repo)]
+            return try ReleaseKeychain.Entry(key: key, privateKey: PropertyListEncoder().encode(material))
+        }
+        try await keys.saveLocal(entries)
+        let first = try #require(try await keys.developmentGrant(for: app.id, named: app.fullName))
+        let second = try #require(try await keys.developmentGrant(for: other.id, named: other.fullName))
+        let one = Task { try await keys.developmentSigning(for: app, grant: first, device: mac.hardware) }
+        var started = ready.stream.makeAsyncIterator()
+        _ = await started.next(isolation: MainActor.shared)
+        #expect(try await keys.localKeys().map(\.key.inactiveDevelopment) == [.certificate, .certificate])
+        let two = Task { try await keys.joinRenewal(for: other, grant: second, started: joined.continuation) }
+        var waiting = joined.stream.makeAsyncIterator()
+        _ = await waiting.next(isolation: MainActor.shared)
+        #expect(requests.withLock { $0 } == ["devices", "certificates", "bundleIds"])
+        release.continuation.finish()
+        await #expect(throws: HostSettingsError.self) { try await one.value }
+        await #expect(throws: HostSettingsError.self) { try await two.value }
+        #expect(requests.withLock { $0 } == ["devices", "certificates", "bundleIds", "devices", "certificates", "bundleIds"])
     }
 
     @Test func provisioningUsesRegisteredAppIDsAndOnlyTheChosenMacs() async throws {

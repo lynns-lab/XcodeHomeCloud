@@ -383,6 +383,27 @@ package actor ReleaseKeychain {
             _ = try await authorize()
             return ReleaseKeyReport(identities: installed)
         }
+        // A device list can invalidate other profiles. Apply it independently
+        // of the edit, before taking the snapshot used to save the settings.
+        let proposed: DevelopmentProvisioning?
+        switch request {
+        case .add(_, .automaticDevelopment(let policy)):
+            proposed = policy
+        case .edit(let id, _, _, .automaticDevelopment(let policy)):
+            let active = try localKeys().first { $0.key.id == id }?.key.provisioning
+            proposed = active?.matches(policy) == true ? nil : policy
+        default: proposed = nil
+        }
+        var devices: [DevelopmentProvisioning.Device]?
+        if let proposed {
+            try proposed.validate()
+            _ = try await authorize()
+            let enabled = try await enabledDevices(for: proposed.api)
+            guard proposed.selectedDevices(in: enabled).count == proposed.macs.count else {
+                throw HostSettingsError(DevelopmentProvisioning.missingMac)
+            }
+            devices = enabled
+        }
         let base = generation
         let current = try registry()
         let previous = current.entries + (try localKeys())
@@ -403,9 +424,8 @@ package actor ReleaseKeychain {
         switch request {
         case .developmentMacs(let api):
             _ = try await authorize()
-            let devices = try await provisioningClient(api).devices()
+            let devices = try await enabledDevices(for: api)
             _ = try await authorize()
-            try observe(.devices(devices), issuer: api.issuer)
             return ReleaseKeyReport(developmentMacs: devices.map { .init(id: $0.id, name: $0.attributes.name, udid: $0.attributes.udid) })
         case .list, .workflowBranch, .identities, .checkWorkflows, .connectedAccount:
             _ = try await authorize()
@@ -614,12 +634,6 @@ package actor ReleaseKeychain {
                 throw HostSettingsError("The repository changed or is no longer selected on the coordinator. Refresh and try again.")
             }
         }
-        var devices: [DevelopmentProvisioning.Device]?
-        if let renewal, let policy = renewal.requestedProvisioning,
-           !previous.contains(where: { $0.key.provisioning?.enrollment == policy.enrollment }) {
-            try validate(await authorize())
-            devices = try await provisioningClient(policy.api).devices()
-        }
         // Keychain reads and certificate validation may have blocked behind other requests.
         try validate(await authorize())
         if case .grant(_, _, let grant, _) = request, grant.operation == .privateRun, let name = grant.alias {
@@ -824,13 +838,8 @@ package actor ReleaseKeychain {
             } else {
                 entry = Entry(key: ReleaseKey(id: UUID(), revision: UUID(), name: name, kind: .development(nil)))
             }
-            policy.enrollment = UUID()
-            if let registered = old?.provisioning {
-                if registered.api == policy.api, registered.team == policy.team, registered.bundles == policy.bundles,
-                   Set(registered.macs.map(\.hardware)) == Set(policy.macs.map(\.hardware)) {
-                    policy.enrollment = registered.enrollment
-                }
-            }
+            if let registered = old?.provisioning, registered.matches(policy) { policy.enrollment = registered.enrollment }
+            else { policy.enrollment = UUID() }
             entry.key.localOnly = true
             if entry.privateKey != nil, entry.key.provisioning?.enrollment != policy.enrollment {
                 entry.pendingProvisioning = policy

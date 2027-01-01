@@ -697,7 +697,7 @@ private struct DevelopmentProvisioningFields: View {
             ProgressView("Loading registered Macs…").controlSize(.small)
         }
         Text("Select all Macs that can run these tests. This selection controls signing access and leaves job scheduling unchanged.")
-        Text("Save allows the coordinator to request and renew an Apple Development certificate and profiles for these targets. Only the test signing identity and profiles go to runners. The API key stays on the coordinator.")
+        Text("Save allows the coordinator to renew the development certificate and profiles. Signing jobs receive only the test identity and profiles. The API key keeps its existing Keychain sync settings.")
     }
 }
 

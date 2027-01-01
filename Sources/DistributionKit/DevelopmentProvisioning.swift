@@ -51,6 +51,11 @@ package struct DevelopmentProvisioning: Codable, Equatable, Sendable {
         self.macs = macs
     }
 
+    func matches(_ other: Self) -> Bool {
+        api == other.api && team == other.team && Set(bundles) == Set(other.bundles)
+            && Set(macs.map(\.hardware)) == Set(other.macs.map(\.hardware))
+    }
+
     package func validate() throws {
         guard !team.isEmpty, team.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) }) else {
             throw HostSettingsError("Enter the Apple Developer team ID.")
@@ -472,9 +477,15 @@ extension ReleaseKeychain {
         try saveLocal(entries)
     }
 
+    func enabledDevices(for api: DevelopmentProvisioning.APIKey, enrollment: UUID? = nil) async throws -> [DevelopmentProvisioning.Device] {
+        let enabled = try await provisioningClient(api, enrollment: enrollment).devices()
+        try observe(.devices(enabled), issuer: api.issuer, source: enrollment)
+        return enabled
+    }
+
     // Each Apple list covers the whole issuer. Invalidate affected identities
     // together, including those outside the editor's current selection.
-    func observe(_ inventory: DevelopmentProvisioning.Inventory, issuer: UUID, source: UUID? = nil) throws {
+    private func observe(_ inventory: DevelopmentProvisioning.Inventory, issuer: UUID, source: UUID?) throws {
         var entries = try localKeys()
         var changed = false
         for i in entries.indices {
@@ -493,7 +504,6 @@ extension ReleaseKeychain {
                 switch inventory {
                 case .devices: key.provisioningIssue = DevelopmentProvisioning.missingMac
                 case .certificates, .profiles:
-                    if let renewing, renewing.policy.enrollment != source { renewing.task.cancel() }
                     key.provisioningIssue = "Apple no longer lists the saved certificate or profile as active."
                 }
                 entries[i].key = key
@@ -510,12 +520,15 @@ extension ReleaseKeychain {
             guard current.policy.enrollment == id else { throw HostSettingsError("Automatic provisioning changed. Refresh Release Keys.") }
             return try await current.task.value
         }
+        // A team's certificate and profile lists must cover any issuance by
+        // earlier requests. Other teams and read-only device checks can proceed.
+        let earlier = renewals.values.filter { $0.policy.api.issuer == policy.api.issuer }.map(\.task)
         let task = Task {
+            for other in earlier { _ = await other.result }
             let client = provisioningClient(policy.api, enrollment: id)
             let signing: DevelopmentSigning
             do {
-                let enabled = if let devices { devices } else { try await client.devices() }
-                try observe(.devices(enabled), issuer: policy.api.issuer, source: id)
+                let enabled = if let devices, earlier.isEmpty { devices } else { try await enabledDevices(for: policy.api, enrollment: id) }
                 let current = entry.privateKey == nil ? nil : try DevelopmentSigning.stored(in: entry)
                 let resources = try await policy.resolve(using: client, enabled: enabled, registered: entry.key.provisioning,
                                                          current: current) { inventory in

@@ -365,7 +365,7 @@ extension ReleaseKeychain {
         guard let live = try developmentKey(for: repository.id),
               grant.matches(live.grant), live.repository == repository else { return nil }
         if live.entry.key.inactiveDevelopment != nil ||
-            (live.entry.key.provisioningIssue != nil && !live.entry.key.hasUsableDevelopmentSigning(at: .now)) {
+            (live.entry.key.provisioning != nil && !live.entry.key.hasUsableDevelopmentSigning(at: .now)) {
             let message = live.entry.key.provisioningIssue ?? "Apple no longer lists the saved certificate or profile as active."
             throw HostSettingsError("Automatic development signing failed. \(message) Check Release Keys on the coordinator.")
         }
