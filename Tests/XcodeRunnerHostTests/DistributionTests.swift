@@ -2021,7 +2021,9 @@ struct DistributionTests {
         #expect(try await keys.developmentSigning(for: repo, grant: offer) == material)
     }
 
-    enum SavedCertificate: CaseIterable { case active, deviceDisabledDuringImport, revoked, revokedDuringProfileOutage, unknownTeam }
+    enum SavedCertificate: CaseIterable {
+        case active, deviceDisabledBeforeImport, deviceDisabledDuringImport, revoked, revokedDuringProfileOutage, unknownTeam
+    }
 
     @Test(arguments: SavedCertificate.allCases)
     func switchingToAutomaticSigningKeepsOnlyActiveSigningAssets(state: SavedCertificate) async throws {
@@ -2035,13 +2037,19 @@ struct DistributionTests {
             var status = 200
             switch (request.httpMethod, url.lastPathComponent) {
             case ("GET", "devices"):
-                let disabled = state == .deviceDisabledDuringImport && attempts.withLock { !$0.isEmpty }
+                let disabled = (state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport) && attempts.withLock { !$0.isEmpty }
                 body = disabled ? #"{"data":[]}"# : #"{"data":[{"id":"runner","attributes":{"name":"Office","udid":"included"}}]}"#
             case ("GET", "bundleIds"):
                 let prefix = state == .unknownTeam ? "OTHER" : "TEAM"
                 body = #"{"data":[{"id":"app","attributes":{"identifier":"app.test","seedId":"\#(prefix)"}}]}"#
             case ("GET", "certificates"):
-                body = state == .active || state == .deviceDisabledDuringImport
+                if state == .deviceDisabledBeforeImport {
+                    attempts.withLock { $0.append("lookup") }
+                    issuing.continuation.yield(())
+                    for await _ in finish.stream {}
+                    #expect(!Task.isCancelled)
+                }
+                body = state == .active || state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport
                     ? #"{"data":[{"id":"current","attributes":{"certificateContent":"AQID"}}]}"# : #"{"data":[]}"#
             case ("GET", "profiles"):
                 if state == .revokedDuringProfileOutage { throw URLError(.notConnectedToInternet) }
@@ -2097,7 +2105,7 @@ struct DistributionTests {
                                              macs: [.init(id: "runner", name: "Office", udid: "included")])
         let edit = ReleaseKeyRequest.edit(id: key.id, revision: key.revision, name: key.name, replacement: .automaticDevelopment(policy))
         let changing = Task { try await keys.answer(edit) { [repo] } }
-        if state == .deviceDisabledDuringImport {
+        if state == .deviceDisabledDuringImport || state == .deviceDisabledBeforeImport {
             var requests = issuing.stream.makeAsyncIterator()
             _ = await requests.next(isolation: MainActor.shared)
             _ = try await keys.answer(.developmentMacs(api)) { [repo] }
@@ -2108,6 +2116,7 @@ struct DistributionTests {
         #expect(saved.provisioning == nil)
         let expected = switch state {
         case .active, .revoked: "HTTP 409"
+        case .deviceDisabledBeforeImport: "no longer registered"
         case .deviceDisabledDuringImport: "changed during renewal"
         case .revokedDuringProfileOutage: "Could not reach"
         case .unknownTeam: "Apple Developer team"
@@ -2124,7 +2133,12 @@ struct DistributionTests {
                 #expect(usable == material)
             }
         } else {
-            let attempted = state == .deviceDisabledDuringImport ? ["profiles"] : (state == .revoked ? ["certificates"] : [])
+            let attempted: [String] = switch state {
+            case .deviceDisabledBeforeImport: ["lookup"]
+            case .deviceDisabledDuringImport: ["profiles"]
+            case .revoked: ["certificates"]
+            default: []
+            }
             #expect(attempts.withLock { $0 } == attempted)
             await #expect(throws: HostSettingsError.self) {
                 try await keys.developmentSigning(for: repo, grant: grant)

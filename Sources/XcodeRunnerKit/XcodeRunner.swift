@@ -725,27 +725,34 @@ package struct DevelopmentProfileSelection: Codable, Equatable, Sendable {
 package struct DevelopmentSigningIdentity: Codable, Equatable, Sendable {
     private let selectors: Set<Data>
     private let team: Data?
-    private let managedBundles: Set<Data>?
+    private let managedTargets: Set<Data>?
 
     package init(name: String, selector: String?, team: String?, managedBundles: [String]? = nil) {
         selectors = Set([name, selector].compactMap { $0 }.map(Self.digest))
         self.team = team.map(Self.digest)
-        self.managedBundles = managedBundles.map { Set($0.map(Self.digest)) }
+        managedTargets = managedBundles.map { bundles in
+            Set(bundles.compactMap { bundle in team.map { Self.target($0, bundle) } })
+        }
     }
 
     private static func digest(_ selector: String) -> Data {
         Data(SHA256.hash(data: Data(selector.lowercased().utf8)))
     }
 
+    private static func target(_ team: String, _ bundle: String) -> Data {
+        Data(SHA256.hash(data: Data("\(team)_\(bundle)".utf8)))
+    }
+
     func selection(_ selector: String, team requested: String?, bundle: String?) -> (required: Bool, pinned: Bool) {
-        if let requested, !requested.isEmpty, let team, Self.digest(requested) != team { return (false, false) }
-        if let managedBundles, let bundle, !bundle.isEmpty, !managedBundles.contains(Self.digest(bundle)) { return (false, false) }
+        if let managedTargets {
+            guard let requested, let bundle, managedTargets.contains(Self.target(requested, bundle)) else { return (false, false) }
+        } else if let requested, !requested.isEmpty, let team, Self.digest(requested) != team { return (false, false) }
         switch selector.lowercased() {
         case "apple development", "mac developer", "iphone developer": return (true, false)
         default:
             let matches = selectors.contains(Self.digest(selector))
             let fingerprint = selector.count == 40 && selector.allSatisfy(\.isHexDigit)
-            return (matches, managedBundles != nil && (matches || fingerprint || selector.lowercased().hasPrefix("apple development:")))
+            return (matches, managedTargets != nil && (matches || fingerprint || selector.lowercased().hasPrefix("apple development:")))
         }
     }
 }

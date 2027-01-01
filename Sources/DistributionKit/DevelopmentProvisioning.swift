@@ -459,13 +459,18 @@ extension ReleaseKeychain {
     struct DevelopmentRenewal {
         let policy: DevelopmentProvisioning
         let task: Task<Void, any Error>
-        var imported: [UUID: Set<Data>] = [:]
+        var imported: [UUID: Set<Data>]?
         var enabled: Set<Data>?
+        var includesSelectedMacs: Bool {
+            guard let enabled else { return true }
+            return policy.macs.allSatisfy { enabled.contains($0.hardware) }
+        }
 
         mutating func check(_ devices: [DevelopmentProvisioning.Device]) -> Set<UUID> {
             let listed = Set(devices.map { DevelopmentProvisioning.Mac.fingerprint($0.attributes.udid) })
             let valid = enabled?.intersection(listed) ?? listed
             enabled = valid
+            guard let imported else { return [] }
             return Set(imported.compactMap { id, hardware in hardware.isSubset(of: valid) ? nil : id })
         }
     }
@@ -479,6 +484,7 @@ extension ReleaseKeychain {
         let inactive = renewal.check(enabled)
         renewals[key] = renewal
         if !inactive.isEmpty { try updateEnrollment(enrollment) { $0.key.invalidate(.profiles(inactive)) } }
+        guard renewal.includesSelectedMacs else { throw HostSettingsError(DevelopmentProvisioning.missingMac) }
     }
 
     func provisioningClient(_ api: DevelopmentProvisioning.APIKey, enrollment: UUID? = nil) -> ProvisioningClient {
@@ -531,7 +537,12 @@ extension ReleaseKeychain {
                     renewals[key.id] = renewing
                     if !inactive.isEmpty { key.invalidate(.profiles(inactive)) }
                 }
-                if renewing.policy.selectedDevices(in: enabled).count != renewing.policy.macs.count { renewing.task.cancel() }
+                // Let an import finish decoding its signed files. Only then do
+                // we know which manual profiles must be excluded on fallback.
+                let inspectingImport = entries[i].pendingProvisioning != nil && key.provisioning == nil && renewing.imported == nil
+                if !inspectingImport, renewing.policy.selectedDevices(in: enabled).count != renewing.policy.macs.count {
+                    renewing.task.cancel()
+                }
             }
             if let policy = key.provisioning, policy.api.issuer == issuer,
                case .development(let identity?) = key.kind,
@@ -576,6 +587,7 @@ extension ReleaseKeychain {
                 } invalidateImport: { inactive in
                     try await self.updateEnrollment(id) { $0.key.invalidate(inactive) }
                 }
+                if renewals[entry.key.id]?.includesSelectedMacs == false { throw HostSettingsError(DevelopmentProvisioning.missingMac) }
                 let pending = entry.pendingDevelopmentKey.flatMap { $0.issuer == policy.api.issuer ? $0.data : nil }
                 signing = try await policy.prepare(using: client, resources: resources, current: current, pending: pending) { data in
                     try await self.updateEnrollment(id) { $0.pendingDevelopmentKey = .init(issuer: policy.api.issuer, data: data) }

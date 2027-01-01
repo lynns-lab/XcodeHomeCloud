@@ -199,7 +199,7 @@ struct XcodeRunnerKitTests {
 
     enum SigningConfiguration: CaseIterable {
         case project, argument, environment, managedEnvironment, mixed, noIdentity, otherTeam, unavailable, byName, simulatorID
-        case pinned, rotated, otherApp
+        case pinned, rotated, otherApp, missingBundle, missingTeam
     }
 
     @Test(arguments: SigningConfiguration.allCases)
@@ -237,7 +237,7 @@ struct XcodeRunnerKitTests {
         request.developmentIdentity = DevelopmentSigningIdentity(name: "Apple Development: Fixture", selector: String(repeating: "A", count: 40),
                                                                 team: "TEAM", managedBundles: ["app.test"])
         request.environment["RESOLVED"] = enabled || configuration == .simulatorID
-            ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
+            ? #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM","PRODUCT_BUNDLE_IDENTIFIER":"app.test""#
             : #""CODE_SIGNING_ALLOWED":"NO","CODE_SIGN_IDENTITY":"Apple Development""#
         switch configuration {
         case .project: break
@@ -251,7 +251,11 @@ struct XcodeRunnerKitTests {
             request.arguments = ["CODE_SIGN_IDENTITY="]
             request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES""#
         case .otherTeam:
-            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"OTHER""#
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"OTHER","PRODUCT_BUNDLE_IDENTIFIER":"app.test""#
+        case .missingBundle:
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM""#
+        case .missingTeam:
+            request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"","PRODUCT_BUNDLE_IDENTIFIER":"app.test""#
         case .otherApp:
             request.environment["RESOLVED"] = #""CODE_SIGNING_ALLOWED":"YES","CODE_SIGN_IDENTITY":"Apple Development","DEVELOPMENT_TEAM":"TEAM","PRODUCT_BUNDLE_IDENTIFIER":"app.unrelated""#
         case .argument:
