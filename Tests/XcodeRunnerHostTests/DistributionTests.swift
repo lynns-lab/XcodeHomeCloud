@@ -1799,16 +1799,28 @@ struct DistributionTests {
         let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
         let folder = files.profiles
         let data = Data("fixture".utf8)
-        try await files.withProfiles([data]) {
-            let original = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-            try #require(original.count == 1)
-            await #expect(throws: CancellationError.self) {
-                try await files.withProfiles([data]) {
-                    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
-                    throw CancellationError()
-                }
+        let ready = AsyncStream<URL>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        let first = Task {
+            defer { ready.continuation.finish() }
+            try await files.withProfiles([data]) {
+                let paths = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                ready.continuation.yield(try #require(paths.first))
+                var permit = finish.stream.makeAsyncIterator()
+                _ = await permit.next()
             }
-            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == original)
+        }
+        defer { first.cancel() }
+        var paths = ready.stream.makeAsyncIterator()
+        let original = try #require(await paths.next(isolation: MainActor.shared))
+        await #expect(throws: CancellationError.self) {
+            try await files.withProfiles([data, Data("extension".utf8)]) {
+                #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+                finish.continuation.finish()
+                try await first.value
+                #expect(try Data(contentsOf: original) == data)
+                throw CancellationError()
+            }
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
         #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
@@ -1868,7 +1880,7 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = HostPairingTests().managedMac(at: root)
         defer { await closeAuditLogs(host) }
-        let files = DevelopmentSigning.Files(host.installation)
+        let files = host.developmentSigningFiles
         let data = Data("fixture".utf8)
         do {
             try await files.withProfiles([data]) {
@@ -1901,7 +1913,7 @@ struct DistributionTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = HostPairingTests().managedMac(at: root)
         defer { await closeAuditLogs(host) }
-        let files = DevelopmentSigning.Files(host.installation)
+        let files = host.developmentSigningFiles
         let name = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
         try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
         let marker = files.directory.appending(component: name)

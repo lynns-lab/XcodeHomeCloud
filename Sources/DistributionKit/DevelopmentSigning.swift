@@ -151,13 +151,12 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         return Self(identity: .init(certificate: identity, profiles: summaries), archive: archive, profiles: files)
     }
 
-    @concurrent package func withIdentity(on runner: String, installation: HostInstallation,
+    @concurrent package func withIdentity(on runner: String, files: Files,
                                           perform: @Sendable () async throws -> Void) async throws {
         guard let expires = identity.certificate.expiration, expires > .now else {
             throw HostSettingsError("The Apple Development certificate expired. Replace it in Release Keys.")
         }
         let selected = try await profiles(on: runner)
-        let files = Files(installation)
         try await files.withProfiles(selected) {
             try await archive.withSigningKeychain(in: files.directory, forXcode: true) { _ in
                 try await perform()
@@ -171,9 +170,13 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         package var errorDescription: String? { message }
     }
 
-    package struct Files: Sendable {
-        let directory: URL
-        let profiles: URL
+    package actor Files {
+        nonisolated let directory: URL
+        nonisolated let profiles: URL
+
+        // Xcode indexes the embedded UUID and can choose a different job's copy.
+        // Give identical profiles one path for the lifetime of all their users.
+        private var installed: [Data: (marker: URL, users: Set<UUID>)] = [:]
 
         package init(_ installation: HostInstallation) {
             directory = installation.hostRoot.appending(path: "DevelopmentSigning")
@@ -184,25 +187,33 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
             let files = FileManager.default
             try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             if !selected.isEmpty { try files.createDirectory(at: profiles, withIntermediateDirectories: true) }
-            var markers: [URL] = []
+            let request = UUID()
             var failure: (any Error)?
             do {
                 for profile in selected {
-                    // Xcode indexes the embedded UUID. Each build owns its own file.
+                    if installed[profile] != nil {
+                        installed[profile]?.users.insert(request)
+                        continue
+                    }
                     // Record ownership before writing outside the host directory.
                     let name = "XcodeHomeCloud-\(UUID().uuidString).provisionprofile"
                     let marker = directory.appending(component: name)
                     try Data().write(to: marker, options: .withoutOverwriting)
-                    markers.append(marker)
+                    installed[profile] = (marker, [request])
                     try profile.write(to: profiles.appending(component: name), options: .withoutOverwriting)
                 }
                 try await perform()
             } catch { failure = error }
+            let markers = selected.compactMap { profile -> URL? in
+                guard installed[profile]?.users.remove(request) != nil,
+                      installed[profile]?.users.isEmpty == true else { return nil }
+                return installed.removeValue(forKey: profile)?.marker
+            }
             try remove(markers, after: failure)
         }
 
         /// The service holds its exclusive installation lock and has not yet started accepting jobs.
-        @concurrent package func recover() async throws {
+        package func recover() throws {
             let leftovers: [URL]
             do { leftovers = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
@@ -210,7 +221,7 @@ package struct DevelopmentSigning: Codable, Equatable, Sendable {
         }
 
         // The runner may be signing other jobs. Only retry this request's files.
-        @concurrent package func retry(_ failure: CleanupFailure) async throws {
+        package func retry(_ failure: CleanupFailure) throws {
             try remove(failure.items, after: nil)
         }
 

@@ -336,7 +336,7 @@ extension NativeSigningSocket {
     @MainActor func serveDevelopment(_ assignment: @escaping @MainActor @Sendable () -> DevelopmentSigningJob?,
                                      on host: HostSettingsModel?, coordinator: HostPairing?, runner: String) async {
         guard let host else { return }
-        let installation = host.installation
+        let files = host.developmentSigningFiles
         await withTaskGroup(of: Void.self) { group in
             defer { group.cancelAll() }
             while !Task.isCancelled {
@@ -353,7 +353,7 @@ extension NativeSigningSocket {
                         guard let job = await assignment() else { throw HostLinkError.rejected }
                         let signing = try await job.load(on: host, coordinator: coordinator)
                         guard wire.isWaiting else { return }
-                        try await signing.withIdentity(on: runner, installation: installation) {
+                        try await signing.withIdentity(on: runner, files: files) {
                             try await wire.send(DevelopmentSigningStatus.ready)
                             _ = try await wire.receive(Bool.self, timeout: nil)
                         }
