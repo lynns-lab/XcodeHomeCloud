@@ -345,15 +345,21 @@ extension DevelopmentProvisioning {
                  observe: @Sendable (Inventory) async throws -> Void,
                  verifyImport: @Sendable ([UUID: Set<Data>]) async throws -> Void,
                  invalidateImport: @Sendable (Inactive) async throws -> Void) async throws -> Resources {
+        let sameIssuer = registered?.api.issuer == api.issuer && current != nil
+        let devices = selectedDevices(in: enabled)
+        let available = devices.count == macs.count && !devices.isEmpty
+        // Only an unbound import needs an Apple lookup to identify the team
+        // before we can exclude the affected files.
+        let verifyingImport = current != nil && !sameIssuer
+        guard available || verifyingImport else { throw HostSettingsError(Self.missingMac) }
         let certificates = try await client.certificates()
         let active = Set(certificates.map(\.attributes.fingerprint))
         try await observe(.certificates(active))
         let observed = certificates.lazy.compactMap { DeveloperIdentity.teamID(in: $0.attributes.certificateContent) }.first
         let wrongTeam = HostSettingsError("Choose an App Store Connect API key for the specified Apple Developer team.")
         if let observed, observed != team { throw wrongTeam }
-        let sameIssuer = registered?.api.issuer == api.issuer && current != nil
         let recognized = current.map { active.contains($0.identity.certificate.id) } == true
-        let missingImport = current != nil && !sameIssuer && !recognized
+        let missingImport = verifyingImport && !recognized
         if missingImport && observed == team { try await invalidateImport(.certificate) }
         var imported = Set<UUID>()
         if let current, !sameIssuer && recognized {
@@ -375,8 +381,7 @@ extension DevelopmentProvisioning {
             guard ids.contains(where: { $0.attributes.seedId == team }) else { throw wrongTeam }
             if missingImport { try await invalidateImport(.certificate) }
         }
-        let devices = selectedDevices(in: enabled)
-        guard devices.count == macs.count, !devices.isEmpty else { throw HostSettingsError(Self.missingMac) }
+        guard available else { throw HostSettingsError(Self.missingMac) }
         var apps: [String: AppID] = [:]
         for bundle in bundles { apps[bundle] = try application(for: bundle, from: ids) }
         let resources = try await Resources(devices: devices, apps: apps, profiles: client.profiles(), certificates: certificates)
@@ -620,7 +625,11 @@ extension ReleaseKeychain {
                 value.pendingProvisioning = nil
             }
         }
-        renewals[entry.key.id] = .init(policy: policy, task: task)
+        var renewal = DevelopmentRenewal(policy: policy, task: task)
+        // Re-enabling a Mac while waiting for an earlier issuance does not
+        // restore a profile invalidated when that Mac was disabled.
+        if let devices, entry.pendingProvisioning != nil { _ = renewal.check(devices) }
+        renewals[entry.key.id] = renewal
         defer { renewals[entry.key.id] = nil }
         try await task.value
     }
