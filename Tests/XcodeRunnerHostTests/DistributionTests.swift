@@ -1846,7 +1846,7 @@ struct DistributionTests {
         #expect(key.provisioningIssue?.contains("certificates") == true)
         #expect(key.permissions.isEmpty)
         let entry = try #require(try await keys.localKeys().first)
-        let secret = try #require(entry.pendingDevelopmentKey)
+        let secret = try #require(entry.pendingDevelopmentKey?.data)
         #expect(!String(decoding: try JSONEncoder().encode(first), as: UTF8.self).contains(secret.base64EncodedString()))
         let csr = try #require(requests.withLock { $0.first })
         try csr.write(to: root.appending(path: "request.pem"), atomically: true, encoding: .utf8)
@@ -1878,10 +1878,23 @@ struct DistributionTests {
                                                      "-set_serial", "2", "-days", "1", "-outform", "DER", "-out", "expiring.cer"], in: root)
         let expiring = try Data(contentsOf: root.appending(path: "expiring.cer"))
         certificate.withLock { $0 = expiring }
-        _ = try await keys.answer(ReleaseKeyEditorDraft(key: updated).request()) { [] }
+        let waiting = try await keys.answer(ReleaseKeyEditorDraft(key: updated).request()) { [] }
         let fresh = try #require(try await keys.localKeys().first?.pendingDevelopmentKey)
         #expect(requests.withLock { $0.count } == 2)
-        #expect(fresh != secret)
+        #expect(fresh.data != secret)
+
+        let otherIssuer = UUID()
+        let apiKey = ReleaseKeyRequest.Material.notarization(keyID: "OTHER", issuerID: otherIssuer,
+                                                             pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let added = try await keys.answer(.add(name: "Other Team", material: apiKey)) { [] }
+        var changed = ReleaseKeyEditorDraft(key: try #require(waiting.keys.first { $0.id == key.id }))
+        changed.provisioningAPI = try #require(added.keys.compactMap(DevelopmentProvisioning.APIKey.init).first { $0.issuer == otherIssuer })
+        changed.team = "OTHER"
+        certificate.withLock { $0 = nil }
+        _ = try await keys.answer(changed.request()) { [] }
+        let switched = try #require(try await keys.localKeys().first?.pendingDevelopmentKey)
+        #expect(switched.issuer == otherIssuer)
+        #expect(switched.data != fresh.data)
     }
 
     @Test func automaticDevelopmentChecksTheWholeProfileSetAndKeepsAValidIdentityOnOutage() async throws {
@@ -1890,7 +1903,7 @@ struct DistributionTests {
         let (keys, api) = try await developmentRegistry(local: local) { request in
             let attempt = calls.withLock { $0 += 1; return $0 }
             let url = try #require(request.url)
-            if attempt == 3 {
+            if attempt == 3 || attempt == 4 {
                 #expect(url.lastPathComponent == "devices")
                 return (Data(#"{"data":[]}"#.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
             }
@@ -1936,6 +1949,10 @@ struct DistributionTests {
         }
         // Editing the targets reveals a disabled Mac. A later outage must not restore the old profile.
         let current = try #require(record.key.provisioning)
+        let picker = try await keys.answer(.developmentMacs(api)) { [repo] }
+        #expect(picker.developmentMacs == [])
+        #expect(try await keys.localKeys().first?.key.inactiveDevelopment == .profiles([host.id, extensionProfile.id]))
+        try await keys.saveLocal([record])
         let policy = DevelopmentProvisioning(api: api, team: current.team, bundles: current.bundles + ["app.new"], macs: current.macs)
         let result = try await keys.answer(.edit(id: key.id, revision: record.key.revision, name: key.name,
                                                  replacement: .automaticDevelopment(policy))) { [repo] }
@@ -1963,7 +1980,7 @@ struct DistributionTests {
         let live = try #require(try await keys.localKeys().first?.key)
         _ = try await keys.answer(.revoke(live.id, live.revision, approval.id)) { [repo] }
         #expect(try await keys.developmentSigning(for: repo, grant: grant, device: DevelopmentProvisioning.Mac.fingerprint("INCLUDED")) == nil)
-        #expect(calls.withLock { $0 } == 5)
+        #expect(calls.withLock { $0 } == 6)
     }
 
     @Test func anUnusableTeamKeyLeavesTheImportedIdentityAndItsGrantsIntact() async throws {
@@ -2123,7 +2140,7 @@ struct DistributionTests {
             }
             return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)))
         }, token: { "test" })
-        let resources = try await policy.resolve(using: client)
+        let resources = try await policy.resolve(using: client, enabled: client.devices())
         let host = try #require(resources.apps["app.a"])
         #expect(resources.apps["app.test.extension"]?.id == "bundle")
         let bytes = try await client.issueProfile(appID: host.id, certificate: "cert", devices: resources.devices.map(\.id))

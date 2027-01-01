@@ -287,7 +287,7 @@ package actor ReleaseKeychain {
     struct Entry: Codable, Sendable {
         var key: ReleaseKey
         var privateKey: Data?
-        var pendingDevelopmentKey: Data?
+        var pendingDevelopmentKey: DevelopmentProvisioning.SigningRequest.PendingKey?
         // Keep the active enrollment and its grants intact until every new
         // profile is ready. This candidate stays in the local Keychain.
         var pendingProvisioning: DevelopmentProvisioning?
@@ -316,7 +316,7 @@ package actor ReleaseKeychain {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             key = try container.decode(ReleaseKey.self, forKey: container.contains(.managedKey) ? .managedKey : .key)
             privateKey = try container.decodeIfPresent(Data.self, forKey: .privateKey)
-            pendingDevelopmentKey = try container.decodeIfPresent(Data.self, forKey: .pendingDevelopmentKey)
+            pendingDevelopmentKey = try container.decodeIfPresent(DevelopmentProvisioning.SigningRequest.PendingKey.self, forKey: .pendingDevelopmentKey)
             pendingProvisioning = try container.decodeIfPresent(DevelopmentProvisioning.self, forKey: .pendingProvisioning)
             localIdentity = try container.decodeIfPresent(LocalIdentity.self, forKey: .localIdentity)
         }
@@ -405,6 +405,7 @@ package actor ReleaseKeychain {
             _ = try await authorize()
             let devices = try await provisioningClient(api).devices()
             _ = try await authorize()
+            try checkEnabledMacs(devices, issuer: api.issuer)
             return ReleaseKeyReport(developmentMacs: devices.map { .init(id: $0.id, name: $0.attributes.name, udid: $0.attributes.udid) })
         case .list, .workflowBranch, .identities, .checkWorkflows, .connectedAccount:
             _ = try await authorize()

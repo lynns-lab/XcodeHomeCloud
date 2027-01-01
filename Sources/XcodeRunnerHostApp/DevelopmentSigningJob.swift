@@ -121,7 +121,9 @@ extension HostSettingsModel {
         try await github.verifyPrivateRepository(repo)
         event.reason = "developmentSigning"
         let signing = try await releaseKeys.developmentSigning(for: repo, grant: current.grant, device: device) { [github] in
+            event.reason = "repositoryVerification"
             try await github.verifyPrivateRepository(repo)
+            event.reason = "developmentSigning"
         }
         guard let signing else { throw revoked() }
         event.reason = "assignmentChanged"

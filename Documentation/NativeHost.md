@@ -150,7 +150,7 @@ An Admin can grant a private repository access to an Apple Development identity.
 
 1. Select an existing Apple Development identity and choose **Edit Key…**, or choose **Add Key…**. Select **Apple Development (Automatic)**.
 2. Select a registered [App Store Connect team API key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api) with access to certificates, devices, App IDs and profiles. If you need to add the key, choose **Add Key… → App Store Connect (.p8)** first. Individual API keys can't use provisioning endpoints.
-3. Enter the Apple Developer team ID and the exact bundle IDs of the test host and its extensions, one per line. Each must match a registered App ID. The coordinator prefers an explicit ID over a wildcard. Select the Macs that will run the tests and click **Save**.
+3. Enter the Apple Developer team ID and the exact bundle IDs of the test host and its extensions, one per line. Each must match a registered App ID. The coordinator prefers an explicit ID over a wildcard. Select every Mac that can run the tests, including the coordinator if it accepts jobs, and click **Save**. Xcode resolves the signing settings after job assignment. A signed test assigned to a Mac outside your selection will fail.
 
 The coordinator checks the registered devices, App IDs and signing assets with Apple. It reuses the saved identity and matching Mac development profiles when possible. If it needs a new certificate, it creates the private key locally and sends Apple a certificate signing request. The API key stays out of the checkout, runner connection and build environment. The coordinator never revokes certificates or registers devices.
 

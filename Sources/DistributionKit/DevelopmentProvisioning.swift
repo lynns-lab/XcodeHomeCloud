@@ -213,6 +213,11 @@ extension DevelopmentProvisioning {
     /// Keep the key of an outstanding CSR in the local registry. If a response
     /// was lost, find its certificate at Apple before submitting another CSR.
     struct SigningRequest {
+        struct PendingKey: Codable, Sendable {
+            let issuer: UUID
+            let data: Data
+        }
+
         let privateKey: Data
         let csr: String
         let publicKey: Data
@@ -276,6 +281,13 @@ extension DevelopmentProvisioning {
     }
 
     typealias Device = ProvisioningClient.Resource<ProvisioningClient.Device>
+    static let missingMac = "A selected Mac is no longer registered or enabled. Check Devices in Apple Developer and update Release Keys."
+
+    func selectedDevices(in enabled: [Device]) -> [Device] {
+        enabled.filter { device in
+            macs.contains { $0.id == device.id && $0.hardware == Mac.fingerprint(device.attributes.udid) }
+        }
+    }
 
     enum Inactive: Codable, Equatable, Sendable {
         case certificate
@@ -303,23 +315,11 @@ extension DevelopmentProvisioning {
 
     // Persist each confirmed invalidation before the next Apple request. An
     // outage later in the sequence must not re-enable a rejected credential.
-    func resolve(using client: ProvisioningClient, listedDevices: [Device]? = nil,
+    func resolve(using client: ProvisioningClient, enabled: [Device],
                  registered: DevelopmentProvisioning? = nil, current: DevelopmentSigning? = nil,
                  invalidate: @Sendable (Inactive) async throws -> Void = { _ in }) async throws -> Resources {
-        let enabled = if let listedDevices { listedDevices } else { try await client.devices() }
-        func selected(_ list: [Mac]) -> [Device] {
-            enabled.filter { device in
-                list.contains { $0.id == device.id && $0.hardware == Mac.fingerprint(device.attributes.udid) }
-            }
-        }
-        let sameIssuer = registered?.api.issuer == api.issuer
-        if let current, let registered, sameIssuer, selected(registered.macs).count != registered.macs.count {
-            try await invalidate(.profiles(Set(current.identity.profiles.map(\.id))))
-        }
-        let devices = selected(macs)
-        guard devices.count == macs.count, !devices.isEmpty else {
-            throw HostSettingsError("A selected Mac is no longer registered or enabled. Check Devices in Apple Developer and update Release Keys.")
-        }
+        let devices = selectedDevices(in: enabled)
+        guard devices.count == macs.count, !devices.isEmpty else { throw HostSettingsError(Self.missingMac) }
         let certificates = try await client.certificates()
         let observed = certificates.lazy.compactMap { DeveloperIdentity.teamID(in: $0.attributes.certificateContent) }.first
         let wrongTeam = HostSettingsError("Choose an App Store Connect API key for the specified Apple Developer team.")
@@ -327,7 +327,7 @@ extension DevelopmentProvisioning {
         let missing = current.map { signing in
             !certificates.contains { $0.attributes.fingerprint == signing.identity.certificate.id }
         } ?? false
-        let knownTeam = sameIssuer || observed == team
+        let knownTeam = registered?.api.issuer == api.issuer || observed == team
         if missing && knownTeam { try await invalidate(.certificate) }
         let ids = try await client.appIDs()
         if missing && !knownTeam {
@@ -393,6 +393,14 @@ extension DevelopmentProvisioning {
 }
 
 extension ReleaseKey {
+    mutating func invalidate(_ inactive: DevelopmentProvisioning.Inactive) {
+        switch (inactiveDevelopment, inactive) {
+        case (.certificate, _): break
+        case (.profiles(let prior), .profiles(let ids)): inactiveDevelopment = .profiles(prior.union(ids))
+        default: inactiveDevelopment = inactive
+        }
+    }
+
     func hasUsableDevelopmentSigning(at date: Date) -> Bool {
         guard inactiveDevelopment == nil, case .development(let identity?) = kind,
               let expiry = identity.certificate.expiration, expiry > date else { return false }
@@ -435,18 +443,24 @@ extension ReleaseKeychain {
         try saveLocal(entries)
     }
 
-    private func stageDevelopmentKey(_ bytes: Data, enrollment: UUID) throws {
-        try updateEnrollment(enrollment) { $0.pendingDevelopmentKey = bytes }
-    }
-
-    private func invalidateDevelopment(_ inactive: DevelopmentProvisioning.Inactive, enrollment: UUID) throws {
-        try updateEnrollment(enrollment) { entry in
-            switch (entry.key.inactiveDevelopment, inactive) {
-            case (.certificate, _): break
-            case (.profiles(let prior), .profiles(let ids)): entry.key.inactiveDevelopment = .profiles(prior.union(ids))
-            default: entry.key.inactiveDevelopment = inactive
+    // Disabling a device invalidates every profile containing it, even when
+    // the administrator only opened the device picker and canceled the edit.
+    func checkEnabledMacs(_ enabled: [DevelopmentProvisioning.Device], issuer: UUID) throws {
+        var entries = try localKeys()
+        var changed = false
+        for i in entries.indices {
+            var key = entries[i].key
+            guard let policy = key.provisioning, policy.api.issuer == issuer,
+                  case .development(let identity?) = key.kind,
+                  policy.selectedDevices(in: enabled).count != policy.macs.count else { continue }
+            key.invalidate(.profiles(Set(identity.profiles.map(\.id))))
+            key.provisioningIssue = DevelopmentProvisioning.missingMac
+            if entries[i].key != key {
+                entries[i].key = key
+                changed = true
             }
         }
+        if changed { try saveLocal(entries) }
     }
 
     func renewDevelopment(_ entry: Entry, devices: [DevelopmentProvisioning.Device]? = nil) async throws {
@@ -457,13 +471,16 @@ extension ReleaseKeychain {
             let client = provisioningClient(policy.api, enrollment: id)
             let signing: DevelopmentSigning
             do {
+                let enabled = if let devices { devices } else { try await client.devices() }
+                try checkEnabledMacs(enabled, issuer: policy.api.issuer)
                 let current = entry.privateKey == nil ? nil : try DevelopmentSigning.stored(in: entry)
-                let resources = try await policy.resolve(using: client, listedDevices: devices, registered: entry.key.provisioning,
+                let resources = try await policy.resolve(using: client, enabled: enabled, registered: entry.key.provisioning,
                                                          current: current) { inactive in
-                    try await self.invalidateDevelopment(inactive, enrollment: id)
+                    try await self.updateEnrollment(id) { $0.key.invalidate(inactive) }
                 }
-                signing = try await policy.prepare(using: client, resources: resources, current: current, pending: entry.pendingDevelopmentKey) { data in
-                    try await self.stageDevelopmentKey(data, enrollment: id)
+                let pending = entry.pendingDevelopmentKey.flatMap { $0.issuer == policy.api.issuer ? $0.data : nil }
+                signing = try await policy.prepare(using: client, resources: resources, current: current, pending: pending) { data in
+                    try await self.updateEnrollment(id) { $0.pendingDevelopmentKey = .init(issuer: policy.api.issuer, data: data) }
                 }
                 _ = try provisioningToken(policy.api, enrollment: id)
             } catch {

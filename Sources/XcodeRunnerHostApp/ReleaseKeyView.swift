@@ -4,6 +4,10 @@ import SwiftUI
 import SecretsManagerKit
 import XcodeRunnerHostProtocol
 
+private extension DevelopmentProvisioning.Mac {
+    var label: String { "\(name) (\(id))" }
+}
+
 extension ReleaseKey {
     var isDevelopment: Bool {
         if case .development = kind { return true }
@@ -244,7 +248,7 @@ struct ReleaseKeyView: View {
                     }
                     LabeledContent("Team ID", value: policy.team)
                     LabeledContent("Bundle IDs", value: policy.bundles.joined(separator: "\n"))
-                    LabeledContent("Macs", value: policy.macs.map(\.name).joined(separator: ", "))
+                    LabeledContent("Macs", value: policy.macs.map(\.label).joined(separator: "\n"))
                     Text("The coordinator checks for renewal when a test requests signing, starting 30 days before expiration.")
                     Button("Check Now") {
                         model.keychain.change(.edit(id: key.id, revision: key.revision, name: key.name,
@@ -676,12 +680,12 @@ private struct DevelopmentProvisioningFields: View {
         } else if let registered {
             if registered.isEmpty { Text("Register your runner Macs in Apple Developer first.") }
             ForEach(draft.macs.filter { chosen in !registered.contains { $0.id == chosen.id } }) { mac in
-                LabeledContent("\(mac.name) (Unavailable)") {
+                LabeledContent("\(mac.label) (Unavailable)") {
                     Button("Remove") { draft.macs.removeAll { $0.id == mac.id } }
                 }
             }
             ForEach(registered) { mac in
-                Toggle(mac.name, isOn: Binding(
+                Toggle(mac.label, isOn: Binding(
                     get: { draft.macs.contains { $0.id == mac.id } },
                     set: { selected in
                         draft.macs.removeAll { $0.id == mac.id }
@@ -692,6 +696,7 @@ private struct DevelopmentProvisioningFields: View {
         } else if draft.provisioningAPI != nil {
             ProgressView("Loading registered Macs…").controlSize(.small)
         }
+        Text("Select all Macs that can run these tests. This selection controls signing access and leaves job scheduling unchanged.")
         Text("Save allows the coordinator to request and renew an Apple Development certificate and profiles for these targets. Only the test signing identity and profiles go to runners. The API key stays on the coordinator.")
     }
 }
