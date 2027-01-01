@@ -1799,19 +1799,28 @@ struct DistributionTests {
         let files = DevelopmentSigning.Files(HostInstallation(homeDirectory: home))
         let folder = files.profiles
         let data = Data("fixture".utf8)
-        try await files.withProfiles([data]) {
-            let original = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-            try #require(original.count == 1)
-            await #expect(throws: CancellationError.self) {
-                try await files.withProfiles([data, Data("extension".utf8)]) {
-                    let paths = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-                    let shared = try paths.filter { try Data(contentsOf: $0) == data }
-                    #expect(shared.map(\.lastPathComponent) == original)
-                    #expect(paths.count == 2)
-                    throw CancellationError()
-                }
+        let ready = AsyncStream<URL>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        let first = Task {
+            defer { ready.continuation.finish() }
+            try await files.withProfiles([data]) {
+                let paths = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                ready.continuation.yield(try #require(paths.first))
+                var permit = finish.stream.makeAsyncIterator()
+                _ = await permit.next()
             }
-            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == original)
+        }
+        defer { first.cancel() }
+        var paths = ready.stream.makeAsyncIterator()
+        let original = try #require(await paths.next(isolation: MainActor.shared))
+        await #expect(throws: CancellationError.self) {
+            try await files.withProfiles([data, Data("extension".utf8)]) {
+                #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+                finish.continuation.finish()
+                try await first.value
+                #expect(try Data(contentsOf: original) == data)
+                throw CancellationError()
+            }
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
         #expect(try FileManager.default.contentsOfDirectory(atPath: files.directory.path).isEmpty)
