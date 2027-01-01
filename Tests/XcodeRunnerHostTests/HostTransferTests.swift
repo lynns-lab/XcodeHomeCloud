@@ -31,7 +31,7 @@ struct HostTransferTests {
         func requiresSigning(_ selection: String, allowed: String = "YES", team: String = "TEAM") throws -> Bool? {
             let settings = ["PLATFORM_NAME": "macosx", "CODE_SIGNING_ALLOWED": allowed,
                             "CODE_SIGN_IDENTITY": selection, "DEVELOPMENT_TEAM": team]
-            return request.requiresDevelopmentSigning(in: try JSONEncoder().encode([["buildSettings": settings]]))
+            return request.developmentSigningRequirements(in: try JSONEncoder().encode([["buildSettings": settings]]))?.required
         }
         for disabled in ["NO", "false", "0"] {
             #expect(try requiresSigning("Apple Development", allowed: disabled) == false)

@@ -64,6 +64,24 @@ extension ReleaseIdentity {
         }
     }
 
+    @concurrent static func development(certificate: Data, privateKey: Data, in directory: URL = .temporaryDirectory) async throws -> Self {
+        try await DevelopmentIdentity.withRegistration(in: directory) { folder in
+            try await withTemporaryKeychain(in: folder, forXcode: false) { _, keychain in
+                guard let leaf = SecCertificateCreateWithData(nil, certificate as CFData) else {
+                    throw HostSettingsError("Apple returned an invalid development certificate.")
+                }
+                var format = SecExternalFormat.formatOpenSSL
+                var kind = SecExternalItemType.itemTypePrivateKey
+                try check(SecItemImport(privateKey as CFData, nil, &format, &kind, [], nil, keychain, nil), "populate")
+                try check(SecCertificateAddToKeychain(leaf, keychain), "populate")
+                var identity: SecIdentity?
+                try check(SecIdentityCreateWithCertificate(keychain, leaf, &identity), "match")
+                guard let identity else { throw HostSettingsError("The issued certificate does not match the signing request.") }
+                return try export(identity)
+            }
+        }
+    }
+
     private static func check(_ status: OSStatus, _ operation: String) throws {
         guard status == errSecSuccess else {
             throw HostSettingsError("Could not \(operation) the temporary signing keychain (OSStatus \(status)).")

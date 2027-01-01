@@ -23,6 +23,10 @@ struct KeyPermissions: View {
         model.keychain.keys.filter { $0.signing != nil && ($0.id == key.id || $0.signing?.identity == key.id) }
     }
 
+    private var development: [ReleaseKey] {
+        model.keychain.keys.filter { $0.provisioning?.api.id == key.id }
+    }
+
     var body: some View {
         Section("Permissions") {
             if key.permissions.isEmpty {
@@ -89,11 +93,16 @@ struct KeyPermissions: View {
                     Button(api.name) { model.openKey(api.id) }.buttonStyle(.link)
                 }
             }
+            ForEach(development) { identity in
+                LabeledContent("Automatic Development Signing") {
+                    Button(identity.name) { model.openKey(identity.id) }.buttonStyle(.link)
+                }
+            }
             if key.kind == .shared || key.isDevelopment {
                 ForEach(key.permissions) { grant in
                     LabeledContent(grant.repository.fullName, value: grant.alias ?? grant.operation.rawValue)
                 }
-            } else if configurations.isEmpty && automatic.isEmpty {
+            } else if configurations.isEmpty && automatic.isEmpty && development.isEmpty {
                 Text("No signing or distribution settings reference this key.").foregroundStyle(.secondary)
             }
         }

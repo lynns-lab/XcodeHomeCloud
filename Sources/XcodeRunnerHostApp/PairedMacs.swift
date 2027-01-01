@@ -2116,6 +2116,18 @@ final class PairedMacs: MacList {
         }
     }
 
+    /// Ask the assigned runner on its authenticated management connection.
+    /// Never take the device identifier from the checkout or a job request.
+    func provisioningDevice(on id: HostPairing.ID) async throws -> Data {
+        guard let runner = mac(id) else { throw HostLinkError.rejected }
+        guard let endpoint = endpoints[id] else { throw notFound(runner) }
+        let reply = try await send(.provisioningDevice, to: runner, at: endpoint)
+        guard mac(id)?.pairing == runner.pairing else { throw HostLinkError.rejected }
+        if case .refused(let message) = reply { throw HostLinkError.refused(message) }
+        guard case .provisioningDevice(let device) = reply else { throw HostLinkError.unexpectedReply }
+        return device
+    }
+
     /// Sends a request about a Mac's runner folders, and throws the Mac's refusal.
     func requestRunners(_ request: RunnerRequest, from id: HostPairing.ID) async throws -> HostLinkReply {
         guard let mac = mac(id) else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
@@ -2325,7 +2337,7 @@ extension HostLinkRequest {
     @MainActor var replyTimeout: Duration {
         switch self {
         case .applySettings, .deliverAudit, .audit(.retention): PairedMacs.changeTimeout
-        case .audit(.list), .runs, .settings(.read), .syncJobOptions(_, nil), .installClientGrant, .github(.read):
+        case .audit(.list), .runs, .settings(.read), .syncJobOptions(_, nil), .installClientGrant, .github(.read), .provisioningDevice:
             HostLink.requestTimeout
         case .keyRequest, .cancelPreparation, .cancelKeyJob, .access, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions(_, .some), .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .requestSwiftBuild, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .developmentSigning, .signingJob, .signingFrame:
             PairedMacs.changeTimeout

@@ -1,4 +1,5 @@
 import CryptoKit
+import DistributionKit
 import Foundation
 import Network
 import Observation
@@ -404,6 +405,12 @@ final class HostManagement {
                         return try await reply(.refused("Admin access is required to change these settings."))
                     }
                     switch request {
+                    case .provisioningDevice:
+                        guard role == .coordinator else { throw HostLinkError.rejected }
+                        let device: Data
+                        do { device = try await DevelopmentSigning.provisioningDevice() }
+                        catch { return try await reply(.refused(error.localizedDescription)) }
+                        try await reply(.provisioningDevice(device))
                     case .installClientGrant(let grant):
                         guard role == .coordinator else { return try await reply(.refused("Only the coordinator can grant client access.")) }
                         do { try await self.install(grant, from: pairing) }

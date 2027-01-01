@@ -164,7 +164,7 @@ extension HostSettingsModel {
             }
             var result = try await releaseKeys.answer(operation, resolve: { login in
                 try await self.github.signingUser(login)
-            }, environment: environment, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current in
+            }, environment: environment, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current, savedID in
                 if case .allowDistribution(let access) = request {
                     var fields: [String: String] = [:]
                     for key in current where access.references(key.id) || !previous.contains(key) {
@@ -182,8 +182,7 @@ extension HostSettingsModel {
                     saved.withLock { $0 = fields }
                     return
                 }
-                let id = change?.key ?? current.first(where: { key in !previous.contains { $0.id == key.id } })?.id
-                guard let id else { return }
+                guard let id = change?.key ?? savedID else { return }
                 let old = previous.first { $0.id == id }
                 let new = current.first { $0.id == id }
                 var fields = new?.auditFields ?? ["keyID": id.uuidString]

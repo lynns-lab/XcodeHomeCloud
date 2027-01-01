@@ -30,6 +30,10 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
+    static func fingerprint(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02X", $0) }.joined()
+    }
+
     init?(_ certificates: [SecCertificate], purpose: Purpose = .release) {
         // TN3127 identifies a signing identity by both the leaf and issuer extensions.
         func hasExtension(_ oid: String, on certificate: SecCertificate) -> Bool {
@@ -51,7 +55,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
               hasExtension(purpose.issuer, on: chain[1]) else { return nil }
         name = summary
         let der = SecCertificateCopyData(certificate) as Data
-        id = SHA256.hash(data: der).map { String(format: "%02X", $0) }.joined()
+        id = Self.fingerprint(of: der)
         // codesign accepts a SHA-1 certificate selector. Trust is evaluated above.
         selector = Insecure.SHA1.hash(data: der).map { String(format: "%02X", $0) }.joined()
         let fields = [kSecOIDX509V1SubjectName, kSecOIDX509V1ValidityNotAfter] as CFArray
@@ -65,8 +69,15 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
 
     @concurrent package static func teamID(in data: Data, password: String) async throws -> String? {
         let chain = try SigningUpdate.importIdentity(data, password: password, install: false, type: "Developer ID Application")
-        guard let leaf = chain.first,
-              let values = SecCertificateCopyValues(leaf, [kSecOIDX509V1SubjectName] as CFArray, nil) as? [String: [String: Any]]
+        return chain.first.flatMap(teamID(in:))
+    }
+
+    static func teamID(in certificate: Data) -> String? {
+        SecCertificateCreateWithData(nil, certificate as CFData).flatMap(teamID(in:))
+    }
+
+    private static func teamID(in leaf: SecCertificate) -> String? {
+        guard let values = SecCertificateCopyValues(leaf, [kSecOIDX509V1SubjectName] as CFArray, nil) as? [String: [String: Any]]
         else { return nil }
         return teamID(in: values)
     }
@@ -191,7 +202,7 @@ package struct AutomaticSigning: Codable, Equatable, Sendable {
 package struct ReleaseKey: Codable, Identifiable, Equatable, Sendable {
     package enum Kind: Codable, Equatable, Sendable {
         case developerID(DeveloperIdentity)
-        case development(DevelopmentIdentity)
+        case development(DevelopmentIdentity?)
         case distribution(fingerprint: String)
         case shared
         case notarization(keyID: String, issuerID: UUID)
@@ -203,6 +214,9 @@ package struct ReleaseKey: Codable, Identifiable, Equatable, Sendable {
     package var kind: Kind
     package var repositories: [GitHubRepository] = []
     package var signing: AutomaticSigning?
+    package var provisioning: DevelopmentProvisioning?
+    package var provisioningIssue: String?
+    var inactiveDevelopment: DevelopmentProvisioning.Inactive?
     package var grants: [KeyGrant]?
     package var localTest: Bool?
     package var localOnly: Bool?
@@ -220,6 +234,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
         case distribution(Data, password: String)
         case certificate(Data, password: String)
         case development(archive: ReleaseIdentity?, profiles: [Data])
+        case automaticDevelopment(DevelopmentProvisioning)
         case notarization(keyID: String, issuerID: UUID, pem: Data)
     }
 
@@ -235,6 +250,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
     case localTest(UUID, UUID, allow: Bool)
     case test(UUID, UUID, grant: KeyGrant?)
     case identities
+    case developmentMacs(DevelopmentProvisioning.APIKey)
     case add(name: String, material: Material)
     case edit(id: UUID, revision: UUID, name: String, replacement: Material?)
     case access(id: UUID, revision: UUID, repository: GitHubRepository, allow: Bool)
@@ -247,6 +263,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
 package struct ReleaseKeyReport: Codable, Sendable {
     package var keys: [ReleaseKey] = []
     package var identities: [DeveloperIdentity] = []
+    package var developmentMacs: [DevelopmentProvisioning.Mac]?
     package var saved: UUID?
     package var sync: ReleaseSync?
     package var environments: [SigningEnvironment]?
@@ -270,6 +287,11 @@ package actor ReleaseKeychain {
     struct Entry: Codable, Sendable {
         var key: ReleaseKey
         var privateKey: Data?
+        var pendingDevelopmentKey: DevelopmentProvisioning.SigningRequest.PendingKey?
+        // Keep the active enrollment and its grants intact until every new
+        // profile is ready. This candidate stays in the local Keychain.
+        var pendingProvisioning: DevelopmentProvisioning?
+        var requestedProvisioning: DevelopmentProvisioning? { pendingProvisioning ?? key.provisioning }
         // Only local registries store this here. Cloud enrollment moves it
         // into the existing shared certificate collection.
         var localIdentity: LocalIdentity?
@@ -288,12 +310,14 @@ package actor ReleaseKeychain {
         }
 
         // V1 editors would discard grants when re-encoding their old metadata.
-        private enum CodingKeys: CodingKey { case key, managedKey, privateKey, localIdentity }
+        private enum CodingKeys: CodingKey { case key, managedKey, privateKey, localIdentity, pendingDevelopmentKey, pendingProvisioning }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             key = try container.decode(ReleaseKey.self, forKey: container.contains(.managedKey) ? .managedKey : .key)
             privateKey = try container.decodeIfPresent(Data.self, forKey: .privateKey)
+            pendingDevelopmentKey = try container.decodeIfPresent(DevelopmentProvisioning.SigningRequest.PendingKey.self, forKey: .pendingDevelopmentKey)
+            pendingProvisioning = try container.decodeIfPresent(DevelopmentProvisioning.self, forKey: .pendingProvisioning)
             localIdentity = try container.decodeIfPresent(LocalIdentity.self, forKey: .localIdentity)
         }
 
@@ -301,6 +325,8 @@ package actor ReleaseKeychain {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(key, forKey: .managedKey)
             try container.encodeIfPresent(privateKey, forKey: .privateKey)
+            try container.encodeIfPresent(pendingDevelopmentKey, forKey: .pendingDevelopmentKey)
+            try container.encodeIfPresent(pendingProvisioning, forKey: .pendingProvisioning)
             try container.encodeIfPresent(localIdentity, forKey: .localIdentity)
         }
     }
@@ -308,6 +334,8 @@ package actor ReleaseKeychain {
     let store: any SecretStore
     let localStore: (any SecretStore)?
     let cloud: any SynchronizedSecrets
+    let provisioningTransport: ProvisioningClient.Transport
+    var renewals: [UUID: DevelopmentRenewal] = [:]
     var generation = UUID()
     var environmentRevision = UUID()
     var activating = false
@@ -328,10 +356,12 @@ package actor ReleaseKeychain {
          transfer: @escaping @Sendable (String) throws -> ReleaseIdentity,
          install: @escaping @Sendable (ReleaseIdentity, String) throws -> Void,
          distributionIdentities: @escaping @Sendable () throws -> Set<String> = SigningUpdate.distributionIdentities,
+         provisioningTransport: @escaping ProvisioningClient.Transport = ProvisioningClient.send,
          checkSigning: @escaping @Sendable (ReleaseIdentity, String) async throws -> Void = { try await $0.checkSigning(selector: $1) }) {
         self.store = store
         self.localStore = localStore
         self.cloud = cloud
+        self.provisioningTransport = provisioningTransport
         self.identities = identities
         self.distributionIdentities = distributionIdentities
         self.transfer = transfer
@@ -345,7 +375,7 @@ package actor ReleaseKeychain {
                         },
                         environment: RepositoryEnvironment? = nil,
                         installed: @Sendable (String) -> Void = { _ in },
-                        committed: @Sendable ([ReleaseKey], [ReleaseKey]) -> Void = { _, _ in },
+                        committed: @Sendable ([ReleaseKey], [ReleaseKey], UUID?) -> Void = { _, _, _ in },
                         authorize: @MainActor @Sendable () throws -> [GitHubRepository]) async throws -> ReleaseKeyReport {
         try Task.checkCancellation()
         if case .identities = request {
@@ -353,11 +383,38 @@ package actor ReleaseKeychain {
             _ = try await authorize()
             return ReleaseKeyReport(identities: installed)
         }
+        // A device list can invalidate other profiles. Apply it independently
+        // of the edit, before taking the snapshot used to save the settings.
+        let proposed: DevelopmentProvisioning?
+        var verifyingImport = false
+        switch request {
+        case .add(_, .automaticDevelopment(let policy)):
+            proposed = policy
+        case .edit(let id, _, _, .automaticDevelopment(let policy)):
+            let existing = try localKeys().first { $0.key.id == id }
+            let active = existing?.key.provisioning
+            verifyingImport = active == nil && existing?.privateKey != nil
+            proposed = active?.matches(policy) == true ? nil : policy
+        default: proposed = nil
+        }
+        var devices: [DevelopmentProvisioning.Device]?
+        if let proposed {
+            try proposed.validate()
+            _ = try await authorize()
+            let enabled = try await enabledDevices(for: proposed.api)
+            // An unbound import needs the certificate lookup before a device
+            // omission can be attributed to its team.
+            guard verifyingImport || proposed.selectedDevices(in: enabled).count == proposed.macs.count else {
+                throw HostSettingsError(DevelopmentProvisioning.missingMac)
+            }
+            devices = enabled
+        }
         let base = generation
         let current = try registry()
         let previous = current.entries + (try localKeys())
         var entries = previous
         var saved: UUID?
+        var renewal: Entry?
         var install: ReleaseKeyRequest.Material?
         var prepareTeam: String?
         var certificate: DeveloperIdentity?
@@ -370,6 +427,11 @@ package actor ReleaseKeychain {
         }
 
         switch request {
+        case .developmentMacs(let api):
+            _ = try await authorize()
+            let devices = try await enabledDevices(for: api)
+            _ = try await authorize()
+            return ReleaseKeyReport(developmentMacs: devices.map { .init(id: $0.id, name: $0.attributes.name, udid: $0.attributes.udid) })
         case .list, .workflowBranch, .identities, .checkWorkflows, .connectedAccount:
             _ = try await authorize()
             return ReleaseKeyReport(keys: entries.map(\.key), sync: current.cloud?.summary)
@@ -489,6 +551,7 @@ package actor ReleaseKeychain {
             let entry = try makeEntry(name, material: material, excluding: nil, entries: entries,
                                       install: &install, development: development)
             entries.append(entry)
+            if case .automaticDevelopment = material { renewal = entry }
             if case .developerID(let identity) = entry.key.kind { certificate = identity }
             saved = entry.key.id
         case .edit(let id, let revision, let name, let replacement):
@@ -499,6 +562,7 @@ package actor ReleaseKeychain {
                                             install: &install, development: development)
                 updated.localIdentity = entries[i].localIdentity
                 entries[i] = updated
+                if case .automaticDevelopment = replacement { renewal = updated }
                 if case .developerID(let identity) = updated.key.kind {
                     certificate = identity
                     if let dependent = entries.first(where: { $0.key.signing?.identity == id }),
@@ -562,6 +626,9 @@ package actor ReleaseKeychain {
         func validate(_ repositories: [GitHubRepository]) throws {
             try Task.checkCancellation()
             guard generation == base else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
+            if let renewal, renewals[renewal.key.id] != nil {
+                throw HostSettingsError("This identity is being renewed. Wait for renewal to finish, then refresh Release Keys.")
+            }
             if case .allowDistribution(let access) = request, !repositories.contains(access.repository) {
                 throw HostSettingsError("The repository changed or is no longer selected. Refresh and try again.")
             }
@@ -638,7 +705,12 @@ package actor ReleaseKeychain {
                         else { "Select it from the coordinator’s Keychain to retry." }
             throw HostSettingsError("The identity is installed, but registration failed. \(retry) \(error.localizedDescription)")
         }
-        committed(previous.map(\.key), entries.map(\.key))
+        if let renewal {
+            try await renewDevelopment(renewal, devices: devices)
+            _ = try await authorize()
+            entries = try registry().entries + localKeys()
+        }
+        committed(previous.map(\.key), entries.map(\.key), saved)
         return ReleaseKeyReport(keys: entries.map(\.key), saved: saved, sync: sync)
     }
 
@@ -729,12 +801,59 @@ package actor ReleaseKeychain {
 
     private func prepareDevelopment(_ material: ReleaseKeyRequest.Material, previous: Entry?) async throws -> DevelopmentSigning? {
         guard case .development(let archive, let profiles) = material else { return nil }
-        return try await DevelopmentSigning.prepare(archive: archive, profiles: profiles, previous: previous)
+        let signing = try await DevelopmentSigning.prepare(archive: archive, profiles: profiles, previous: previous)
+        if let old = previous?.key, let inactive = old.inactiveDevelopment, case .development(let identity?) = old.kind {
+            let invalidProfiles: Set<UUID>
+            switch inactive {
+            case .certificate:
+                guard signing.identity.certificate != identity.certificate else {
+                    throw HostSettingsError("Replace the inactive development certificate.")
+                }
+                invalidProfiles = Set(identity.profiles.map(\.id))
+            case .profiles(let ids): invalidProfiles = ids
+            }
+            guard invalidProfiles.isDisjoint(with: signing.identity.profiles.map(\.id)) else {
+                throw HostSettingsError("Replace the inactive development profiles.")
+            }
+        }
+        return signing
     }
 
     private func makeEntry(_ rawName: String, material: ReleaseKeyRequest.Material, excluding old: ReleaseKey?,
                            entries: [Entry], install: inout ReleaseKeyRequest.Material?, development: DevelopmentSigning? = nil) throws -> Entry {
         let name = try checkedName(rawName, excluding: old?.id, entries: entries)
+        if case .automaticDevelopment(var policy) = material {
+            try policy.validate()
+            guard entries.contains(where: { DevelopmentProvisioning.APIKey($0.key) == policy.api }) else {
+                throw HostSettingsError("Choose a current App Store Connect team API key.")
+            }
+            var entry: Entry
+            if let old {
+                guard case .development(let identity) = old.kind,
+                      let existing = entries.first(where: { $0.key.id == old.id }) else {
+                    throw HostSettingsError("Select an Apple Development identity.")
+                }
+                guard (identity?.certificate.teamID ?? old.provisioning?.team) == policy.team ||
+                        (identity == nil && old.permissions.isEmpty) else {
+                    throw HostSettingsError("Choose the same Apple Developer team or add a new signing identity.")
+                }
+                entry = existing
+                entry.key.name = name
+                entry.key.revision = UUID()
+            } else {
+                entry = Entry(key: ReleaseKey(id: UUID(), revision: UUID(), name: name, kind: .development(nil)))
+            }
+            if let registered = old?.provisioning, registered.matches(policy) { policy.enrollment = registered.enrollment }
+            else { policy.enrollment = UUID() }
+            entry.key.localOnly = true
+            if entry.privateKey != nil, entry.key.provisioning?.enrollment != policy.enrollment {
+                entry.pendingProvisioning = policy
+            } else {
+                entry.key.provisioning = policy
+                entry.pendingProvisioning = nil
+            }
+            return entry
+        }
         let kind: ReleaseKey.Kind
         var secret: Data?
         switch material {
@@ -742,7 +861,7 @@ package actor ReleaseKeychain {
             guard !value.isEmpty, !value.utf8.contains(0) else { throw HostSettingsError("Enter a nonempty secret.") }
             kind = .shared
             secret = Data(value.utf8)
-        case .development:
+        case .development, .automaticDevelopment:
             guard let development else { throw HostSettingsError("Register Apple Development identities in Release Keys.") }
             kind = .development(development.identity)
             secret = try PropertyListEncoder().encode(development)
@@ -773,7 +892,7 @@ package actor ReleaseKeychain {
         if let old {
             switch (old.kind, kind) {
             case (.development(let before), .development(let after)):
-                guard before.certificate.teamID == after.certificate.teamID || old.permissions.isEmpty else {
+                guard (before?.certificate.teamID ?? old.provisioning?.team) == after?.certificate.teamID || old.permissions.isEmpty else {
                     throw HostSettingsError("Revoke the development signing permissions before switching teams.")
                 }
             case (.developerID, .developerID), (.notarization, .notarization), (.shared, .shared), (.distribution, .distribution): break

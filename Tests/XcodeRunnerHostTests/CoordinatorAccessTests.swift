@@ -487,8 +487,9 @@ extension HostPairingTests {
         let service = try NativeSigningSocket()
         async let _: Void = service.serveDevelopment({ .paired(id) }, on: host, coordinator: nil, runner: "Mac")
         func requestSigning(_ path: String) async throws {
-            let finish = try await KeyClient.prepareDevelopmentSigning(at: path)
-            try await finish()
+            let session = try await KeyClient.prepareDevelopmentSigning(at: path)
+            #expect(session.profiles == nil)
+            try await session.finish()
         }
         do {
             try await requestSigning(service.path)
