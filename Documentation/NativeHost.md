@@ -572,7 +572,9 @@ Under **Status & Jobs**, pause Simulator jobs, macOS jobs or short checks separa
 
 The CLI offers the same controls: `xcode-runner host pause --mac "Runner" --scope simulator`, then `host resume --mac "Runner" --scope simulator`. Use `all` (the default), `public` (all VM jobs, including private repositories), `simulator`, `macos` or `checks`. Resuming one queue does not clear a whole-Mac pause. In the settings CLI or MCP, use `{"scope":"paused","paused":true,"workload":"simulator"}`; omit `workload` to change the whole Mac. The settings catalog shows each queue’s saved `value` and effective `activeValue`.
 
-Use **Runners** to compare CPU load and memory pressure over the last two minutes, storage usage, slot usage and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Cards stay on the dashboard if the coordinator stops receiving updates.
+Use **Runners** to compare CPU load and memory pressure over the last two minutes, storage usage, slot usage and ready VMs across Macs. Hover over **CPU** for the latest percentage. The **Storage** bar shows usage on the job volume. On a dedicated VM runner or when the job volume reading is missing, it shows the VM volume if available. Hover over the bar to see which volume it represents and how much space is free.
+
+Slot counts include GitHub Actions jobs. A queue with a limit of zero has a dimmed label and no bar. Hover over the label to see **Off** and any jobs still finishing. A pause icon marks a paused queue with a nonzero limit. Click a warning next to a Mac’s name for details. Cards stay on the dashboard if the coordinator stops receiving updates.
 
 On the Mac’s pane, **Status & Jobs** shows the slots in use, the limit and the **Take new jobs** switch for each workload. **Actions VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
 

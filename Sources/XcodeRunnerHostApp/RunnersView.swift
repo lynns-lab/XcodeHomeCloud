@@ -186,6 +186,12 @@ struct RunnerCardData: Identifiable {
         return mac.isDedicatedVM ? 0 : mac.slots.waiting
     }
 
+    var storage: (source: String, usage: RunnerStorageUsage)? {
+        guard activity.isOnline else { return nil }
+        if !mac.isDedicatedVM, let usage = activity.report?.jobStorageUsage { return ("Job storage", usage) }
+        return activity.onlineVM?.details?.storageUsage.map { ("VM storage", $0) }
+    }
+
     var capacityDetail: String? {
         let detail = mac.slots.workloads?.isEmpty == false ? activity.serviceDetail : activity.runnerDetail
         return detail == status ? nil : detail
@@ -261,16 +267,16 @@ struct RunnerTitle: View {
             if let coordinator = model.coordinator, let cards = model.runnerCards(for: coordinator) {
                 let summary = RunnerSummary(cards)
                 HStack(spacing: 13) {
-                    count("desktopcomputer", "\(summary.online)", color: summary.online > 0 ? .green : .secondary,
+                    count("desktopcomputer", "\(summary.online)",
                           help: summary.online == 1 ? "1 Mac online" : "\(summary.online) Macs online")
                     let running = summary.running.map { $0 == 1 ? "1 job running" : "\($0) jobs running" }
                     count("play.circle.fill", summary.running.map { "\($0)" + (summary.partial ? "+" : "") } ?? "—",
-                          color: .accentColor, help: running.map { $0 + (summary.partial ? " (partial count)" : "") } ?? "Running count unavailable")
-                    count("hourglass", summary.waiting.map(String.init) ?? "—", color: (summary.waiting ?? 0) > 0 ? .orange : .secondary,
+                          help: running.map { $0 + (summary.partial ? " (partial count)" : "") } ?? "Running count unavailable")
+                    count("hourglass", summary.waiting.map(String.init) ?? "—",
                           help: summary.waiting.map { $0 == 1 ? "1 job waiting for a runner" : "\($0) jobs waiting for a runner" }
                             ?? "Some Macs could not report distinct waiting jobs.")
                     if summary.total > 0 {
-                        count("square.3.layers.3d", "\(summary.ready)/\(summary.total)", color: .secondary,
+                        count("square.3.layers.3d", "\(summary.ready)/\(summary.total)",
                               help: "\(summary.ready) of \(summary.total) VMs ready")
                     }
                 }
@@ -282,9 +288,9 @@ struct RunnerTitle: View {
         .fixedSize()
     }
 
-    private func count(_ symbol: String, _ value: String, color: Color, help: String) -> some View {
+    private func count(_ symbol: String, _ value: String, help: String) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol).foregroundStyle(color)
+            Image(systemName: symbol)
             Text(value)
         }
         .help(help)
@@ -337,23 +343,10 @@ private struct RunnerCard: View {
                 if activity.isOnline {
                     RunnerResourceGraphs(history: pane.resourceHistory)
                     if let error = pane.activityError { Text(error).font(.callout).foregroundStyle(.red) }
-                    if !mac.isDedicatedVM || activity.separateVMStorage != nil {
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                            if !mac.isDedicatedVM {
-                                RunnerStorageBar(title: "Job storage", free: activity.report?.jobStorageFreeBytes,
-                                                 total: activity.report?.jobStorageTotalBytes)
-                            }
-                            if let disk = activity.separateVMStorage {
-                                RunnerStorageBar(title: "VM storage", free: disk.volumeFreeBytes, total: disk.volumeTotalBytes)
-                            }
-                        }
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    }
+                    RunnerStorageBar(storage: runner.storage)
                 }
                 if runner.isReporting, mac.slots.workloads?.isEmpty == false || mac.publicVM != nil || runner.capacityDetail != nil {
-                    Spacer(minLength: 0)
-                    Divider()
+                    Divider().frame(maxHeight: .infinity, alignment: .bottom)
                     RunnerCapacity(runner: runner)
                 }
             }
@@ -375,32 +368,28 @@ private struct RunnerCard: View {
 }
 
 private struct RunnerStorageBar: View {
-    let title: String
-    let free: Int64?
-    let total: Int64?
+    let storage: (source: String, usage: RunnerStorageUsage)?
 
     var body: some View {
-        GridRow {
-            Text(title)
-            if let total, total > 0, let free, (0...total).contains(free) {
-                let used = total - free
-                let format = ByteCountFormatStyle(style: .decimal, spellsOutZero: false)
-                let detail = Text("\(used, format: format) of \(total, format: format) used · \(free, format: format) free")
-                ProgressView(value: Double(used), total: Double(total))
-                    .progressViewStyle(.linear)
-                    .controlSize(.small)
-                    .tint(.accentColor)
-                    .frame(minHeight: 18)
-                    .contentShape(Rectangle())
-                    .help(detail)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(detail)
-            } else if let free {
-                Text("\(free, format: .byteCount(style: .decimal, spellsOutZero: false)) free")
+        let detail = storage.map { Text("\($0.source) · \($0.usage.detail)") } ?? Text("Storage unavailable")
+        Group {
+            if let usage = storage?.usage, let used = usage.used, let total = usage.total {
+                ProgressView(value: Double(used), total: Double(total)) {
+                    Text("Storage").padding(.vertical, 4)
+                }
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+                .tint(.accentColor)
             } else {
-                Text("Unavailable")
+                LabeledContent("Storage", value: storage == nil ? "Unavailable" : "—")
             }
         }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .contentShape(Rectangle())
+        .help(detail)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(detail)
     }
 }
 
@@ -436,6 +425,8 @@ struct SlotMeter: View {
     let label: String
     let detail: String
     let note: String?
+    let isDisabled: Bool
+    let isPaused: Bool
     let hasWarning: Bool
     let limit: Int
     let inUse: Int
@@ -449,7 +440,9 @@ struct SlotMeter: View {
         inUse = work.active + (work.sharedVMJobs ?? 0)
         let draining = limit == 0 && inUse > 0 ? "\(inUse) in use" : nil
         detail = [work.capacity, draining, work.reason].compactMap { $0 }.joined(separator: " · ")
-        note = work.limit > 0 ? work.capacityNote : work.capacity
+        isDisabled = limit == 0
+        isPaused = !isDisabled && work.admission == .paused
+        note = work.admission == .paused ? nil : work.capacityNote
         hasWarning = work.reason != nil
         ready = 0
         preparing = 0
@@ -475,17 +468,20 @@ struct SlotMeter: View {
         let jobs = vm.state == .offline ? 0 : vm.occupiedCount()
         detail = [availability, jobs > 0 ? "\(jobs) running" : nil, preparing > 0 ? "\(preparing) preparing" : nil]
             .compactMap { $0 }.joined(separator: " · ")
-        note = limit == 0 || vm.details?.isPaused == true ? availability : nil
+        isDisabled = vm.state != .offline && vm.details?.vmCount == 0
+        isPaused = limit > 0 && vm.details?.isPaused == true
+        note = limit == 0 && !isDisabled ? availability : nil
         hasWarning = false
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 4) {
-                Text(title)
+                Text(title).opacity(isDisabled ? 0.56 : 1)
+                if isPaused { Image(systemName: "pause.fill").font(.caption) }
                 if hasWarning { Image(systemName: "exclamationmark.triangle") }
             }
-            if limit > 0 { bar }
+            if limit > 0 || isDisabled { bar }
             if let note { Text(note) }
         }
         .font(.callout).foregroundStyle(.secondary)
@@ -498,6 +494,7 @@ struct SlotMeter: View {
 
     private var bar: some View {
         Canvas { context, size in
+            guard limit > 0 else { return }
             let gap: CGFloat = 3
             let step = (size.width + gap) / CGFloat(limit)
             let groups: [(Int, Color)] = [
