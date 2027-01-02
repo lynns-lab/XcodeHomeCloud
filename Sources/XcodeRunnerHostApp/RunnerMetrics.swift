@@ -1,5 +1,33 @@
 import Darwin
 import Foundation
+import IOKit
+
+enum RunnerMacFamily: String, CaseIterable {
+    case macBook = "MacBook"
+    case macMini = "Mac mini"
+    case macStudio = "Mac Studio"
+    case macPro = "Mac Pro"
+    case iMac = "iMac"
+
+    // Recent model identifiers omit the family. Older Macs encode it in the model.
+    static let current = read("product-name", at: "IODeviceTree:/product") ?? read("model", at: "IODeviceTree:/")
+
+    private static func read(_ key: String, at path: String) -> Self? {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, path)
+        guard entry != 0 else { return nil }
+        defer { IOObjectRelease(entry) }
+        guard let data = IORegistryEntryCreateCFProperty(entry, key as CFString, nil, 0)?.takeRetainedValue() as? Data else { return nil }
+        return Self(productName: String(decoding: data.prefix { $0 != 0 }, as: UTF8.self))
+    }
+
+    init?(productName: String) {
+        let name = productName.replacingOccurrences(of: " ", with: "")
+        guard let family = Self.allCases.first(where: {
+            name.hasPrefix($0.rawValue.replacingOccurrences(of: " ", with: ""))
+        }) else { return nil }
+        self = family
+    }
+}
 
 /// A mounted external volume on the runner. APFS volumes may share free space, so each reports its own capacity.
 struct RunnerVolume: Codable, Equatable, Identifiable, Sendable {

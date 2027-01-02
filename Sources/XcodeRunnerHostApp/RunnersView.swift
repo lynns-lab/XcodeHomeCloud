@@ -128,13 +128,13 @@ extension RunnerSlots.Workload {
 }
 
 enum RunnerIndicatorStyle: ShapeStyle {
-    case idle, starting, running, ready, preparingVM, unused
+    case neutral, starting, running, ready, preparingVM, unused
 
     static let animation = Animation.easeInOut(duration: 0.22)
 
     func resolve(in environment: EnvironmentValues) -> AnyShapeStyle {
         switch self {
-        case .idle: AnyShapeStyle(Color.secondary)
+        case .neutral: AnyShapeStyle(Color.secondary)
         case .starting: AnyShapeStyle(.yellow)
         case .running: AnyShapeStyle(.blue)
         case .ready: AnyShapeStyle(.green)
@@ -216,8 +216,19 @@ struct RunnerCardData: Identifiable {
 
     var status: String { indicator.status }
 
-    var indicator: (status: String, style: RunnerIndicatorStyle?, showsLabel: Bool) {
-        guard isReporting else { return (activity.relayIsOnline ? activity.connection.title : "Offline", nil, true) }
+    var systemImage: String {
+        let family = mac.slots.macFamily ?? mac.publicVM?.details?.macFamily
+        switch family.flatMap(RunnerMacFamily.init(rawValue:)) ?? .macBook {
+        case .macBook: return "macbook"
+        case .macMini: return "macmini"
+        case .macStudio: return "macstudio"
+        case .macPro: return "macpro.gen3"
+        case .iMac: return "desktopcomputer"
+        }
+    }
+
+    var indicator: (status: String, style: RunnerIndicatorStyle, showsLabel: Bool) {
+        guard isReporting else { return (activity.relayIsOnline ? activity.connection.title : "Offline", .neutral, true) }
         if let jobs = confirmedRunning, jobs > 0 {
             if nativeJobs == nil { return ("\(jobs) running in VMs", .running, false) }
             if vmJobs == nil { return (jobs == 1 ? "1 native job running" : "\(jobs) native jobs running", .running, false) }
@@ -226,16 +237,16 @@ struct RunnerCardData: Identifiable {
         if let service = activity.serviceDetail {
             switch activity.report?.hostState {
             case .starting, .preparingStorage, .stillPreparingStorage: return (service, .starting, true)
-            default: return (service, nil, true)
+            default: return (service, .neutral, true)
             }
         }
-        if mac.publicVM?.state == .offline { return ("VM status unavailable", nil, true) }
+        if mac.publicVM?.state == .offline { return ("VM status unavailable", .neutral, true) }
         if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
-            if vm.readyCount > 0 { return ("Idle", .idle, false) }
-            return (vm.state.rawValue, vm.state.isPreparing ? .preparingVM : nil, true)
+            if vm.readyCount > 0 { return ("Idle", .neutral, false) }
+            return (vm.state.rawValue, vm.state.isPreparing ? .preparingVM : .neutral, true)
         }
         let text = mac.slots.activity(includingSharedVMs: false, includingWaiters: false)
-        return text == "Idle" ? (text, .idle, false) : (text, nil, true)
+        return (text, .neutral, text != "Idle")
     }
 }
 
@@ -327,12 +338,21 @@ private struct RunnerCard: View {
         let mac = runner.mac
         let activity = runner.activity
         let status = activity.sidebarStatus
+        let indicator = runner.indicator
         Button(action: open) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    Label(mac.name, systemImage: mac.isDedicatedVM ? "square.3.layers.3d" : "desktopcomputer")
-                        .font(.title2.weight(.semibold))
-                        .help("Open \(mac.name)")
+                    Label {
+                        Text(mac.name).help("Open \(mac.name)")
+                    } icon: {
+                        Image(systemName: runner.systemImage)
+                            .symbolVariant(.fill)
+                            .foregroundStyle(indicator.style)
+                            .animation(RunnerIndicatorStyle.animation, value: indicator.style)
+                            .frame(width: 26)
+                            .help(indicator.status)
+                    }
+                    .font(.title2.weight(.semibold))
                     if let access {
                         Text(access.title)
                             .font(.caption.weight(.semibold))
@@ -342,20 +362,10 @@ private struct RunnerCard: View {
                                         in: RoundedRectangle(cornerRadius: 6))
                     }
                     Spacer(minLength: 0)
-                    let indicator = runner.indicator
-                    HStack(spacing: 6) {
-                        if let style = indicator.style {
-                            Circle().fill(style)
-                                .animation(RunnerIndicatorStyle.animation, value: style)
-                                .frame(width: 7, height: 7)
-                        }
-                        if indicator.showsLabel {
-                            Text(indicator.status).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(2)
-                        }
+                    if indicator.showsLabel {
+                        Text(indicator.status).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(2)
+                            .help(indicator.status)
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(indicator.status)
-                    .help(indicator.status)
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
                 .padding(.trailing, status?.warning == nil ? 0 : 28)
@@ -376,6 +386,7 @@ private struct RunnerCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(indicator.status, isEnabled: !indicator.showsLabel)
         .accessibilityHint("Open \(mac.name)")
         .overlay(alignment: .topTrailing) {
             if let status, let warning = status.warning {
