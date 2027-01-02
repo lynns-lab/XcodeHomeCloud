@@ -639,7 +639,7 @@ extension HostPairingTests {
         #expect(window.shownPane == .settings(.buildSettings))
         #expect(window.title == "Build Settings")
         let localSettings = try #require(content.settingsWindow?.window)
-        #expect(localSettings.title == "This Mac")
+        #expect(localSettings.title == "Settings")
         defer { localSettings.close() }
         window.pane = .settings(.buildSettings)
         #expect(content.listItems.isEmpty)

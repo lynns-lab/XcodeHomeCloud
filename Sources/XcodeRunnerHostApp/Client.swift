@@ -1655,7 +1655,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         if settingsWindow == nil {
             let controller = NSHostingController(rootView: ThisMacSettings(window: model))
             let window = NSWindow(contentViewController: controller)
-            window.title = "This Mac"
+            window.title = "Settings"
             window.styleMask = [.titled, .closable, .resizable]
             window.isReleasedWhenClosed = false
             window.center()
