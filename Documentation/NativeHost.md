@@ -334,7 +334,9 @@ The list also refreshes when you open it or choose **View → Refresh** (⌘R). 
 
 ### Run workflows during quiet hours
 
-An administrator can open **Runners → Idle Jobs** on the coordinator or an updated paired Mac. Select a repository, enter a workflow filename and Git ref, and add any inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. For private repositories, copy the job’s `runs-on` labels into **Runs-on labels**, separated by commas. In JSON, use a `runsOn` array such as `["xcode-runnerkit-simulator", "xcode-27.3"]`. Enter `xcode-runnerkit-public` for a private VM job. Public jobs use the VM queue automatically. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
+An administrator can open **Administration → Idle Jobs** on the coordinator or an updated paired Mac. Choose **Add Workflow**, select a repository and enter a workflow filename and Git ref. Expand **Runs-on labels and inputs** to enter inputs as a JSON object with string values. Use a workflow with `workflow_dispatch`. For private repositories, copy the job’s `runs-on` labels into **Runs-on labels**, separated by commas. In JSON, use a `runsOn` array such as `["xcode-runnerkit-simulator", "xcode-27.3"]`. Enter `xcode-runnerkit-public` for a private VM job. Public jobs use the VM queue automatically. The [GitHub App and connected account need Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). Inputs are stored in plain text. Keep secrets in GitHub.
+
+Choose **Save** to apply the schedule. If another administrator saved changes first, their schedule stays in effect. Copy any edits you want to keep, then choose **Load Saved Schedule** to discard your draft and edit the latest schedule.
 
 The default window runs from 02:00 until 08:00 Japan time. The coordinator waits for ten quiet minutes across the pool. It checks GitHub demand and reservations, client submissions, native slots and VM jobs. It skips workflows without a matching runner offer. The coordinator holds new dispatches when a configured queue disconnects or a native runner cannot report capacity. Updated runners report the latest local slot admission. On older runners, a direct `--local` build can start and finish between capacity checks without being observed.
 
@@ -360,7 +362,7 @@ If the dispatch response was lost, check GitHub Actions for a queued or running 
 
 ### Configure a workflow
 
-For native jobs, set the limits for **Simulator jobs**, **macOS builds and tests**, and **Short checks** under **Activity & Jobs**. For VM jobs, [enable VM slots](#accept-vm-jobs) under **Actions VMs**. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.
+For native jobs, set the limits for **Simulator jobs**, **macOS builds and tests**, and **Short checks** under **Status & Jobs**. For VM jobs, [enable VM slots](#accept-vm-jobs) under **Actions VMs**. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.
 
 | Job | `runs-on` workload label |
 | --- | --- |
@@ -556,23 +558,25 @@ Update the app inside the VM template as well as the host. Use the tool names on
 
 ## Manage a runner
 
-Open **Runners** and click a Mac’s card to open its settings. Use **Back** and **Forward** in the toolbar to move between the dashboard and the Mac. The dashboard keeps your search.
+Open **Runners** and click a Mac’s card to open its settings. Use **Back** and **Forward** in the toolbar to move between the dashboard and the Mac. The dashboard keeps your search. Press ⌘R to refresh, or pull down on the cards in macOS 27 or later.
 
-In **Activity & Jobs**, turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+The icons below **Runners** show online Macs, running jobs, jobs waiting for a runner and ready VMs. Hover over an icon for details. The hourglass counts a submission once even when several Macs are holding its place. A dash means the count is unavailable, for example when older runners report overlapping queues without job IDs.
+
+In **Status & Jobs**, turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
 The coordinator can still queue builds, tests and workflows from paired Macs. If every eligible Mac is paused, the command waits for one to resume. Keep the command running to hold your place, or cancel it to withdraw. A disabled queue or an incompatible destination still makes a Mac ineligible.
 
 If the coordinator restarts, the client retries the connection for up to a minute, even for commands started during the restart. It keeps the same submission ID and request time. When you use `--repository-environment`, the coordinator also confirms the repository ID. If the client loses its connection after sending the request and cannot confirm that ID, the client asks you to review the repository and start a new run. Once a runner accepts the checkout, the client no longer retries automatically.
 
-Under **Activity & Jobs**, pause Simulator jobs, macOS jobs or short checks separately with that queue’s **Take new…** switch. Its limit and running jobs stay unchanged. Pausing Simulator jobs leaves shared VM capacity available. **Take new jobs** pauses the whole Mac on top of these switches; resuming the Mac preserves each queue’s saved pause. The switches require an updated host. `xcode-runner test --local` and other local build commands can still use the pool.
+Under **Status & Jobs**, pause Simulator jobs, macOS jobs or short checks separately with that queue’s **Take new jobs** switch. Its limit and running jobs stay unchanged. Pausing Simulator jobs leaves shared VM capacity available. **Take new jobs** pauses the whole Mac on top of these switches; resuming the Mac preserves each queue’s saved pause. The switches require an updated host. `xcode-runner test --local` and other local build commands can still use the pool.
 
 The CLI offers the same controls: `xcode-runner host pause --mac "Runner" --scope simulator`, then `host resume --mac "Runner" --scope simulator`. Use `all` (the default), `public` (all VM jobs, including private repositories), `simulator`, `macos` or `checks`. Resuming one queue does not clear a whole-Mac pause. In the settings CLI or MCP, use `{"scope":"paused","paused":true,"workload":"simulator"}`; omit `workload` to change the whole Mac. The settings catalog shows each queue’s saved `value` and effective `activeValue`.
 
-Use **Runners** to compare CPU load and memory pressure over the last two minutes, storage usage, slot usage, waiting jobs and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Cards stay on the dashboard if the coordinator stops receiving updates.
+Use **Runners** to compare CPU load and memory pressure over the last two minutes, storage usage, slot usage and ready VMs across Macs. Slot counts include GitHub Actions jobs. A queue with a limit of zero shows **Off**. Click a warning next to a Mac’s name for details. Cards stay on the dashboard if the coordinator stops receiving updates.
 
-On the Mac’s pane, **Activity & Jobs** shows usage and waiting counts beside each limit. **Actions VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
+On the Mac’s pane, **Status & Jobs** shows the slots in use, the limit and the **Take new jobs** switch for each workload. **Actions VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
 
-New runners start with VMs off. Set **Actions VMs → Concurrent VMs** to **2** to run two VM jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
+New runners start with VMs off. Set **Actions VMs → Concurrent VMs** to **2** to run two VM jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check CPU load and memory pressure in **Runners** during a build. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
 
 To move a VM template, enter an absolute path in **VM Image → New folder** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. For a dedicated VM service, edit **Active folder** in **VM Image** and choose **Save**. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **VM Image** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the service before running `seed` or `verify` on the active folder. The service holds the image lock even while paused or configured for zero guests. Restart the service after maintenance.
 

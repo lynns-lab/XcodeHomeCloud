@@ -23,7 +23,7 @@ final class MacViewController: NSHostingController<MacPaneView>, SavingPaneViewC
 struct MacPaneView: View {
     let model: MacPaneModel
     private enum Tab: String, CaseIterable {
-        case jobs = "Activity & Jobs"
+        case jobs = "Status & Jobs"
         case xcode = "Xcode & Simulators"
         case vms = "Actions VMs"
         case storage = "Storage"
@@ -58,9 +58,6 @@ struct MacPaneView: View {
         Form {
             Group {
                 if let vm = model.publicVM {
-                    if vm.details != nil, vm.state != .offline {
-                        RunnerResourceGraphs(history: model.resourceHistory)
-                    }
                     Section("Status") {
                         if let connection = model.connection { MacConnectionRows(connection: connection) }
                         LabeledContent("Service", value: vm.state.rawValue)
@@ -85,9 +82,6 @@ struct MacPaneView: View {
                     VMImageSection(model: model, vm: vm)
                 } else {
                     let report = model.report
-                    if tab == .jobs, report?.resourceSample != nil {
-                        RunnerResourceGraphs(history: model.resourceHistory)
-                    }
                     Section("Status") {
                         if let connection = model.connection { MacConnectionRows(connection: connection) }
                         if let report {
@@ -143,29 +137,35 @@ private extension RunnerSetting {
     }
 }
 
-extension HostExecutionPool.Status {
-    var usage: String {
-        let shared = configuration.macOSJobs == nil && configuration.checkJobs == nil
-        let usage = shared ? "\(usedSlots) in use by all jobs" : "\(usedSlots) in use"
-        return waitingJobCount > 0 ? "\(usage) · \(waitingJobCount) waiting" : usage
-    }
-}
-
 private struct JobsSection: View {
     let model: MacPaneModel
     let report: HostSettingsReport
     @Bindable var draft: RunnerSettingsDraft
 
+    private var shared: Bool {
+        report.poolStatus.map { $0.configuration.macOSJobs == nil && $0.configuration.checkJobs == nil } == true
+    }
+
     var body: some View {
         Section {
-            limit(report.poolStatus.map { $0.configuration.macOSJobs == nil && $0.configuration.checkJobs == nil } == true ? "Shared native jobs" : "Simulator jobs",
-                  $draft.pool.capacityInput, report.poolStatus)
-                .accessibilityIdentifier("execution-limit")
-            takeJobsToggle(.simulator, title: "Take new Simulator jobs")
-            limit("macOS builds and tests", $draft.pool.macOSInput, report.workloadStatuses[RunnerWorkload.macOS.rawValue])
-            takeJobsToggle(.macOS, title: "Take new macOS jobs")
-            limit("Short checks", $draft.pool.checksInput, report.workloadStatuses[RunnerWorkload.checks.rawValue])
-            takeJobsToggle(.checks, title: "Take new short checks")
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 12) {
+                GridRow {
+                    Text("Workload").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("In use")
+                    Text("Limit")
+                    if report.pausedWorkloads != nil { Text("Take new jobs") }
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                Divider()
+                row(.simulator, name: shared ? "Shared native jobs" : "Simulator jobs", input: $draft.pool.capacityInput,
+                    toggle: "Take new Simulator jobs", status: report.poolStatus)
+                Divider()
+                row(.macOS, name: "macOS builds and tests", input: $draft.pool.macOSInput,
+                    toggle: "Take new macOS jobs", status: report.workloadStatuses[RunnerWorkload.macOS.rawValue])
+                Divider()
+                row(.checks, name: "Short checks", input: $draft.pool.checksInput,
+                    toggle: "Take new short checks", status: report.workloadStatuses[RunnerWorkload.checks.rawValue])
+            }
             if let error = report.poolError { ErrorText(error) }
             if let error = report.defaultPoolError { ErrorText(error) }
             if let error = report.configurationCleanupError { ErrorText(error) }
@@ -179,30 +179,48 @@ private struct JobsSection: View {
         }
     }
 
-    @ViewBuilder private func takeJobsToggle(_ workload: RunnerWorkload, title: LocalizedStringKey) -> some View {
-        if let paused = report.pausedWorkloads {
-            LabeledContent(title) {
-                if let error = model.workloadPauseError(workload) {
-                    StatusDetails(title: error, messages: [error])
-                }
-                Toggle(title, isOn: Binding(get: { !paused.contains(workload) }, set: { model.setWorkloadPaused(!$0, workload: workload) }))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .disabled(model.isChangingPause)
-                    .accessibilityIdentifier("take-\(workload.commandName)-jobs")
-            }
-        }
-    }
-
-    private func limit(_ name: LocalizedStringKey, _ input: Binding<String>, _ status: HostExecutionPool.Status?) -> some View {
-        TextField(text: input) {
+    private func row(_ workload: RunnerWorkload, name: LocalizedStringKey, input: Binding<String>,
+                     toggle: LocalizedStringKey, status: HostExecutionPool.Status?) -> some View {
+        GridRow {
             Text(name)
-            if let status {
-                if report.runnerSlots.active == nil { Text("Refreshing capacity…") }
-                else { Text(status.usage).monospacedDigit() }
+            let usage = report.runnerSlots.active == nil ? nil : status?.usedSlots
+            Text(usage.map(String.init) ?? "—")
+                .monospacedDigit()
+                .gridColumnAlignment(.center)
+            HStack(spacing: 4) {
+                TextField(name, text: input)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.center)
+                    .frame(width: 52)
+                    .accessibilityIdentifier(workload == .simulator ? "execution-limit" : "\(workload.commandName)-limit")
+                Stepper(name, onIncrement: {
+                    if let value = Int(input.wrappedValue), value < Int.max { input.wrappedValue = String(value + 1) }
+                }, onDecrement: {
+                    if let value = Int(input.wrappedValue), value > 0 { input.wrappedValue = String(value - 1) }
+                }).labelsHidden()
+            }
+            .disabled(model.isSaving(.pool))
+            .gridColumnAlignment(.center)
+            if let paused = report.pausedWorkloads {
+                HStack {
+                    if let error = model.workloadPauseError(workload) {
+                        StatusDetails(title: error, messages: [error])
+                    }
+                    VStack(spacing: 3) {
+                        Toggle(toggle, isOn: Binding(get: { !paused.contains(workload) }, set: { model.setWorkloadPaused(!$0, workload: workload) }))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .disabled(model.isChangingPause)
+                            .accessibilityIdentifier("take-\(workload.commandName)-jobs")
+                        if shared && workload == .simulator {
+                            Text("Simulator only").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .gridColumnAlignment(.center)
             }
         }
-        .disabled(model.isSaving(.pool))
     }
 }
 

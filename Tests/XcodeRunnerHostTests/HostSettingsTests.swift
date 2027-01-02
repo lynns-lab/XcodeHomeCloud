@@ -91,7 +91,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
         #expect(settings.poolStatus?.activeJobCount == 0)
         #expect(settings.poolStatus?.waitingJobCount == 0)
-        #expect(settings.poolStatus?.usage == "0 in use")
+        #expect(settings.poolStatus?.usedSlots == 0)
         #expect(settings.pool.directory == settings.installation.poolDirectory)
         try await settings.audit.close()
         try FileManager.default.removeItem(at: root)
@@ -790,7 +790,7 @@ struct HostSettingsTests {
             #expect(report.jobCounts?.active == 1)
             #expect(slots.workloads?.first?.summary == "1 of 1 in use · 1 used by VMs · 0 waiting")
             #expect(slots.workloads?.first?.capacity == "1 of 1")
-            #expect(report.poolStatus?.usage == "1 in use")
+            #expect(report.poolStatus?.usedSlots == 1)
             #expect(report.activeJobsForRestart == 1)
             var sampler = RunnerMetricSampler()
             let draining = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .finishing,
@@ -1964,6 +1964,24 @@ struct HostSettingsTests {
         #expect(stale.jobStorageFreeBytes == nil && stale.jobStorageVolumeUUID == nil && stale.jobStorageTotalBytes == nil)
     }
 
+    @Test func runnerSummaryCountsUnassignedJobsAcrossMacs() {
+        let waiting = (0..<6).map { _ in UUID() }
+        func card(_ name: String, ids: [UUID]?) -> RunnerCardData {
+            var slots = RunnerSlots(state: .busy, limit: 1, active: 1, waiting: ids?.count ?? 1)
+            slots.waitingJobIDs = ids
+            let mac = RunnerMacStatus(id: UUID(), name: name, slots: slots)
+            return RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
+        }
+        let a = card("A", ids: waiting)
+        let b = card("B", ids: waiting)
+        let c = card("C", ids: Array(waiting.dropFirst()))
+        let summary = RunnerSummary([a, b, c])
+        #expect(summary.online == 3 && summary.running == 3 && summary.waiting == 6)
+        let earlier = card("Older", ids: nil)
+        #expect(RunnerSummary([earlier]).waiting == 1)
+        #expect(RunnerSummary([a, earlier]).waiting == nil)
+    }
+
     @Test func runnerCardsCountSharedVMJobsOnce() {
         let workload = RunnerSlots.Workload(id: RunnerWorkload.simulator.rawValue, limit: 3, active: 1, waiting: 0, sharedVMJobs: 1)
         let slots = RunnerSlots(state: .available, limit: 3, active: 1, waiting: 0, workloads: [workload])
@@ -2010,6 +2028,7 @@ struct HostSettingsTests {
         let partial = RunnerCardData(mac: vmSample, activity: timeout, hasSlotSample: true)
         #expect(partial.isReporting && partial.running == nil && partial.waiting == nil)
         #expect(partial.status == "1 running in VMs")
+        #expect(partial.jobSummary == "1 running in VMs")
         #expect([maintenance, partial].compactMap(\.confirmedRunning).reduce(0, +) == 1)
         let paused = RunnerMacStatus(name: "Mini", slots: .init(state: .nativePaused, limit: 3, active: 0, waiting: 0,
             workloads: reserved.slots.workloads), publicVM: vm)
@@ -2019,6 +2038,7 @@ struct HostSettingsTests {
         missingVM.publicVM?.state = .offline
         let native = RunnerCardData(mac: missingVM, activity: RunnerActivity(sample: missingVM, report: nil))
         #expect(native.confirmedRunning == 1 && native.running == nil)
+        #expect(native.jobSummary == "1 native job running")
     }
 
     @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {
@@ -2234,21 +2254,24 @@ struct HostSettingsTests {
         host.hostState = .running
         let older = try await pool.enqueue(requestedAt: Date())
         let slots = await host.readRunnerSlots()
-        #expect(slots == RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
+        var expected = RunnerSlots(state: .available, available: 1, limit: 2, active: 0, waiting: 1, workloads: [
             .init(id: RunnerWorkload.simulator.rawValue, limit: 2, active: 0, waiting: 1, admission: .accepting,
                   sharedWorkloads: Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0.rawValue, .accepting) })),
-        ]))
+        ])
+        let waiter = try #require(try await pool.status()?.waitingJobIDs?.first)
+        expected.waitingJobIDs = [waiter]
+        #expect(slots == expected)
         #expect(slots.activity == "0 running · 1 waiting")
-        #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")
+        #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use")
         await host.refreshPoolStatus()
-        #expect(host.poolStatus?.usage == "0 in use by all jobs · 1 waiting")
+        #expect(host.poolStatus?.usedSlots == 0)
         let spare = try #require(try await pool.reserveAvailableSlot())
         try await spare.withDescriptor { _ in
             let next = try #require(try await pool.reserve(older))
             try await next.withDescriptor { _ in
                 await host.refreshPoolStatus()
-                let usage = await host.poolStatus?.usage
-                #expect(usage == "2 in use by all jobs")
+                let usage = await host.poolStatus?.usedSlots
+                #expect(usage == 2)
                 let sample = await RunnerMacStatus(name: "Runner", slots: host.readRunnerSlots())
                 let detail = await RunnerActivity(sample: sample, report: nil).runnerDetail
                 #expect(detail == "2 of 2 in use")
@@ -2273,8 +2296,8 @@ struct HostSettingsTests {
                     _ = try await base.configureHosted(.init(checkJobs: 0))
                     #expect(try await checks.status()?.activeJobCount == 1)
                     await host.refreshPoolStatus()
-                    let usage = await host.additionalPoolStatus[RunnerWorkload.checks.rawValue]?.usage
-                    #expect(usage == "1 in use")
+                    let usage = await host.additionalPoolStatus[RunnerWorkload.checks.rawValue]?.usedSlots
+                    #expect(usage == 1)
                     let slots = await host.readRunnerSlots()
                     #expect(slots.workloads?.last?.summary == "Disabled · 1 running · 0 waiting")
                     #expect(slots.workloads?.last?.capacity == "Off")
@@ -2551,7 +2574,7 @@ struct HostSettingsTests {
         settings.runnerDraft.pool.capacityInput = "1"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.activeJobCount == 2)
-        #expect(settings.poolStatus?.usage == "2 in use")
+        #expect(settings.poolStatus?.usedSlots == 2)
         for job in jobs { job.finish.finish() }
         for job in jobs { try await job.job.value }
         await settings.refreshPoolStatus()
@@ -2589,9 +2612,13 @@ struct HostSettingsTests {
         }
         #expect(settings.poolStatus?.activeJobCount == 1)
         #expect(settings.poolStatus?.waitingJobCount == 3)
-        #expect(settings.poolStatus?.usage == "1 in use · 3 waiting")
+        #expect(settings.poolStatus?.usedSlots == 1)
         let slots = await settings.readRunnerSlots()
-        #expect(slots.workloads?.first?.capacity == "1 of 1 · 3 waiting")
+        #expect(slots.workloads?.first?.capacity == "1 of 1")
+        let mac = RunnerMacStatus(name: "Runner", slots: slots)
+        let card = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
+        #expect(card.status == "1 running")
+        #expect(RunnerSummary([card]).waiting == 3)
         #expect(settings.runnerDraft.pool.capacityInput == "1")
 
         second.cancel()

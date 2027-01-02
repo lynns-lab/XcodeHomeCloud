@@ -321,6 +321,8 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     struct Submission: Codable, Equatable, Sendable {
         let id: UUID
         let requestedAt: Date
+        /// The coordinator shares this opaque ID with every pool holding a place for the request.
+        var waiterID: UUID?
     }
     var submission: Submission? = nil
     /// Set after this hop acknowledges a monitored submission. An attempt may only use that live hold.

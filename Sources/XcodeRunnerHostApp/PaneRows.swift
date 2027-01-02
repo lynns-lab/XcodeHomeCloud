@@ -195,9 +195,8 @@ struct RunnerActivity {
         guard let slots, sample?.isDedicatedVM != true else { return nil }
         var parts = [serviceDetail].compactMap { $0 }
         if slots.workloads == nil || slots.workloads?.contains(where: { $0.sharedWorkloads != nil }) == true,
-           let active = slots.occupiedSlots, let limit = slots.limit, let waiting = slots.waiting {
+           let active = slots.occupiedSlots, let limit = slots.limit {
             parts.append("\(active) of \(limit) in use")
-            if waiting > 0 { parts.append("\(waiting) waiting") }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

@@ -2197,7 +2197,7 @@ extension GitHubHostSettings {
         if let edit {
             guard let account, edit.login == account.login else { throw GitHubError.authenticationChanged }
             if let original = edit.original, original != state.schedule {
-                throw HostSettingsError("Another administrator changed idle jobs. Reopen the schedule before saving.")
+                throw HostSettingsError("Another administrator changed idle jobs. Refresh Idle Jobs before saving.")
             }
             let wasEnabled = state.schedule.enabled
             let schedule = edit.schedule ?? state.schedule
@@ -2236,7 +2236,8 @@ extension GitHubHostSettings {
             idleStatus = "Waiting for the next pool check."
         }
         let status = state.active == nil && !state.schedule.enabled ? "Disabled" : idleStatus
-        return IdleJobReport(state: state, status: status)
+        return IdleJobReport(state: state, status: status,
+                             requiresAuthorization: state.schedule.enabled && state.accountID != account?.id)
     }
 
     private func idleRepository(_ id: Int) throws -> GitHubRepository {

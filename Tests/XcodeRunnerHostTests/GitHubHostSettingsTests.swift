@@ -294,7 +294,7 @@ struct GitHubHostSettingsTests {
 
     private func actionsHost(
         at root: URL, repositoryIDs: [Int] = [1], isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
-        listing: String? = nil, replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
+        listing: String? = nil, idleJobs: IdleJobState? = nil, replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
         didRequest: @escaping @Sendable (URLRequest) -> Void = { _ in },
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
@@ -302,7 +302,7 @@ struct GitHubHostSettingsTests {
         let selected = repositoryIDs.map {
             GitHubRepository(id: $0, fullName: "owner/Project\($0)", isPrivate: isPrivate, visibility: isPrivate ? "private" : "public")
         }
-        try GitHubHostConfiguration(repositories: selected).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        try GitHubHostConfiguration(repositories: selected, idleJobs: idleJobs).save(to: installation.hostRoot.appending(path: "github-host.json"))
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
             refreshToken: refreshToken, expiresAt: nil, refreshExpiresAt: nil
@@ -340,6 +340,94 @@ struct GitHubHostSettingsTests {
         {"id":\(id),"name":"\(name)","status":"completed","conclusion":"\(conclusion)","runner_name":"\(runner)",
          "started_at":"\(start.ISO8601Format())","completed_at":"\(end.ISO8601Format())"}
         """
+    }
+
+    @Test func idleJobsPanePreservesEditsAcrossRefreshAndRevertsToTheLatestSchedule() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (github, _) = try await actionsHost(at: root, replies: [])
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        let window = serviceWindow(host)
+        let row = try #require(window.sidebarGroups.last?.rows.first { $0.pane.pane == .settings(.idleJobs) })
+        window.select(row.pane)
+        #expect(window.title == "Idle Jobs")
+        let model = try #require(window.panes?.idleJobs)
+        model.refresh()
+        try await waitUntil { model.report != nil }
+        #expect(!model.canSave)
+        model.addWorkflow()
+        let job = try #require(model.entries.first?.job)
+        model.entries[0].job.file = "checks.yml"
+        model.entries[0].labels = "  , "
+        model.entries[0].inputs = #"{"configuration":"Release"}"#
+        #expect(model.canSave)
+        model.save()
+        try await waitUntil { !model.isSaving }
+        let saved = try #require(try github.idleJobs().state.schedule.workflows.first)
+        #expect(saved.repository == job.repository && saved.file == "checks.yml" && saved.inputs == ["configuration": "Release"])
+        #expect(saved.runsOn == nil && !model.hasEdits && model.error == nil)
+
+        var existing = saved
+        existing.runsOn = [""]
+        _ = try github.idleJobs(.init(login: "owner", schedule: .init(workflows: [existing])))
+        model.refresh()
+        try await waitUntil { model.report?.state.schedule.workflows.first?.runsOn == [""] }
+        #expect(!model.hasEdits && !model.hasConflict)
+        model.schedule.startHour = 4
+        _ = try github.idleJobs(.init(login: "owner", schedule: .init(startHour: 5)))
+        model.refresh()
+        try await waitUntil { model.report?.state.schedule.startHour == 5 }
+        #expect(model.schedule.startHour == 4 && model.hasConflict && !model.canSave)
+        model.schedule.startHour = 2
+        #expect(model.hasEdits && model.hasConflict)
+        model.revert()
+        #expect(model.schedule.startHour == 5 && model.entries.isEmpty && !model.hasEdits)
+
+        model.schedule.startHour = 6
+        _ = try github.idleJobs(.init(login: "owner", schedule: .init(startHour: 7)))
+        model.save()
+        try await waitUntil { !model.isSaving }
+        #expect(model.schedule.startHour == 6 && model.hasConflict && !model.canSave)
+        #expect(try github.idleJobs().state.schedule.startHour == 7)
+        model.revert()
+        #expect(model.schedule.startHour == 7 && !model.hasConflict && !model.hasEdits)
+    }
+
+    @Test func idleJobsPaneCanAuthorizeAnUnchangedScheduleForANewAccount() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listing = #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}]}"#
+        let job = IdleWorkflow(repository: 1, file: "checks.yml", ref: "main", inputs: [:])
+        let schedule = IdleSchedule(enabled: true, workflows: [job])
+        let (github, _) = try await actionsHost(at: root, isPrivate: false, listing: listing,
+                                                idleJobs: .init(schedule: schedule, accountID: 2), replies: [])
+        let host = try coordinator(at: root, github: github)
+        defer { await closeAuditLogs(host) }
+        let pane = IdleJobsModel(coordinator: .local(host))
+        pane.refresh()
+        try await waitUntil { pane.report != nil }
+        #expect(!pane.hasEdits && pane.canSave)
+        let other = IdleJobsModel(coordinator: .local(host))
+        other.refresh()
+        try await waitUntil { other.canSave }
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(pane.error == nil && !pane.canSave)
+        let state = try github.idleJobs().state
+        #expect(state.accountID == 1 && state.schedule == schedule)
+        other.schedule.quietMinutes = 0
+        other.save()
+        try await waitUntil { !other.isSaving }
+        #expect(other.report?.requiresAuthorization == false && other.error != nil)
+        #expect(other.schedule.quietMinutes == 0 && other.hasEdits && !other.hasConflict)
+        let entry = try #require(pane.entries.first)
+        let status = pane.report?.status
+        let noon = try Date("2027-01-01T12:00:00+09:00", strategy: .iso8601)
+        await github.checkIdleJobs { noon }
+        pane.refresh()
+        try await waitUntil { pane.report?.status != status }
+        #expect(pane.entries.first?.id == entry.id)
     }
 
     @Test func idleJobsObserveTheWholePool() throws {

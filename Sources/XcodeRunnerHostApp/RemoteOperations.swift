@@ -51,6 +51,8 @@ final class RemoteOperations {
 
     @MainActor fileprivate final class Pending {
         let key: HostRun.ID
+        let waiterID: UUID
+
         struct LocalCandidate {
             enum State {
                 case preparingStorage
@@ -89,7 +91,13 @@ final class RemoteOperations {
         var environmentRepositoryID: Int?
         var valueRequest: UUID?
 
-        init(key: HostRun.ID) { self.key = key }
+        init(key: HostRun.ID) {
+            self.key = key
+            // A worker can retain the old hold across a coordinator restart. Keep the same
+            // queue identity without exposing client or submission IDs in capacity reports.
+            let digest = SHA256.hash(data: Data("XcodeHomeRunner waiter \(key.client) \(key.submission)".utf8))
+            waiterID = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        }
 
         var hold: Hold? {
             if case .held(let hold) = contact { hold } else { nil }
@@ -230,8 +238,8 @@ final class RemoteOperations {
             changed = false
         } else {
             clearLocalCandidate(request, reason: "poolChanged")
-            waiter = try await pool.enqueue(requestedAt: submission.requestedAt, work: .paired(workload, intake: installation.intake),
-                                            publication: publication(for: workload))
+            waiter = try await pool.enqueue(requestedAt: submission.requestedAt, id: submission.waiterID ?? request.waiterID,
+                                            work: .paired(workload, intake: installation.intake), publication: publication(for: workload))
             do { try request.checkWaiting() }
             catch {
                 withdraw(waiter)
@@ -1820,10 +1828,11 @@ extension HostSettingsModel {
             event.restricted = true
             self.submitAudit(event)
         }
-        let prepared: RemoteOperation
+        var prepared: RemoteOperation
         do {
             prepared = includingManagedMacs ? try preparingEnvironment(operation) : operation
             if includingManagedMacs, let request {
+                prepared.submission?.waiterID = request.waiterID
                 if let original = request.environmentRepositoryID, prepared.repositoryEnvironment?.id != original {
                     throw HostSettingsError("The selected repository changed while waiting for a runner.")
                 }

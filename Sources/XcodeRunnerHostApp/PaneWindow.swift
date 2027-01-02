@@ -24,6 +24,7 @@ final class RefreshTask {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var delay: Task<Void, any Error>?
     @ObservationIgnored private var refreshPending = false
+    @ObservationIgnored private var completions: [@MainActor () -> Void] = []
     private(set) var isRunning = false
 
     isolated deinit { stop() }
@@ -32,6 +33,9 @@ final class RefreshTask {
         task?.cancel()
         delay?.cancel()
         isRunning = false
+        let pending = completions
+        completions.removeAll()
+        for finish in pending { finish() }
     }
 
     func stopAndWait() async {
@@ -54,7 +58,10 @@ final class RefreshTask {
         start { [weak self] in
             while !Task.isCancelled {
                 self?.refreshPending = false
+                let pending = self?.completions ?? []
+                self?.completions.removeAll()
                 await read()
+                for finish in pending { finish() }
                 guard !Task.isCancelled, self != nil else { return }
                 if self?.refreshPending == true { continue }
                 let delay = Task { try await Task.sleep(for: interval) }
@@ -65,7 +72,11 @@ final class RefreshTask {
         }
     }
 
-    func refresh() {
+    func refresh(completion: (@MainActor () -> Void)? = nil) {
+        if let completion {
+            guard isRunning else { completion(); return }
+            completions.append(completion)
+        }
         if let delay { delay.cancel() }
         else { refreshPending = true }
     }
@@ -77,6 +88,7 @@ final class WindowPanes {
     let id = UUID()
     let environments: OverviewModel
     let swiftBuild: SwiftBuildModel
+    let idleJobs: IdleJobsModel
     let github: OverviewModel
     let mac: MacPaneModel
     let coordinator: CoordinatorSource
@@ -139,6 +151,7 @@ final class WindowPanes {
         github = OverviewModel(coordinator: coordinator, pane: .github)
         environments = OverviewModel(coordinator: coordinator, pane: .buildSettings)
         swiftBuild = SwiftBuildModel(coordinator: coordinator)
+        idleJobs = IdleJobsModel(coordinator: coordinator)
         environments.windowPanes = self
     }
 
@@ -183,6 +196,7 @@ final class WindowPanes {
         case .repositories(let scope):
             needsRepositoryRefresh = true
             updateRepositoryDetail(scope, refresh: true)
+        case .idleJobs: idleJobs.refresh()
         case .buildSettings, .swiftBuild:
             coordinator.localSettings?.refreshJobOptions()
         case .releaseKeys:
@@ -240,7 +254,7 @@ final class WindowPanes {
             selectedRunner = nil
         }
         runners = runners.filter { ids.contains($0.key) }
-        let visible = pane == .runners ? visibleRunnerCards : [pane].compactMap { $0 }
+        let visible = pane == .runners ? visibleRunnerCards : []
         watchActivity(visible.compactMap { item in
             switch item {
             case .mac: mac
@@ -560,7 +574,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     private func updateSidebarItems() {
         // When the sidebar is closed the window controls share the list's toolbar section.
         let collapsed = splitViewItems[0].isCollapsed
-        let hideTitle = splitViewItems.count == 3 && collapsed
+        let hideTitle = model.showingRunnerList || (splitViewItems.count == 3 && collapsed)
         viewIfLoaded?.window?.titleVisibility = hideTitle ? .hidden : .visible
         showIssue.isHidden = !collapsed || (model.noticePairing.removalNotice == nil && model.issues.isEmpty)
         showIssue.toolTip = model.noticePairing.removalNotice ?? model.issues.first
