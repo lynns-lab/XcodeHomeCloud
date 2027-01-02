@@ -271,9 +271,15 @@ public struct HostExecutionPool: Sendable {
 
     /// The configured limit, slots observed in use, and waiting operation count.
     public struct Status: Sendable, Equatable, Codable {
+        // Only the runner inventory carries waiter identities. The public pool JSON reports counts.
+        private enum CodingKeys: String, CodingKey {
+            case configuration, activeJobCount, waitingJobCount, admissionWaitingJobCount, sharedVMJobs
+        }
+
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
+        package var waitingJobIDs: [UUID]?
         package var admissionWaitingJobCount: Int?
         package var sharedVMJobs: Int?
         package var usedSlots: Int { activeJobCount + (sharedVMJobs ?? 0) }
@@ -326,14 +332,13 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func readStatus(_ configuration: Configuration) throws -> Status {
-        let waiting: [String]
+        let waiting: [(name: String, id: UUID)]
         do {
-            waiting = try entryNames().filter { name in
-                guard let location = WaiterLocation(name: name), location != .claimed else { return false }
+            waiting = try entryNames().compactMap { name in
+                guard let location = WaiterLocation(name: name), location != .claimed else { return nil }
                 let entry = directory.appending(path: name)
-                guard try Self.isLocked(entry) else { return false }
-                _ = try Self.waiterSequence(in: name, at: entry)
-                return true
+                guard try Self.isLocked(entry) else { return nil }
+                return (name, try Self.waiterIdentity(in: name, at: entry).id)
             }
         } catch let error as CocoaError where workload != .simulator && error.code == .fileReadNoSuchFile {
             return Status(configuration: configuration, activeJobCount: 0, waitingJobCount: 0)
@@ -341,10 +346,11 @@ public struct HostExecutionPool: Sendable {
         // Observe waiters first. A job that takes a slot during the sample can
         // be counted twice, but does not disappear from both counts.
         let slots = try inspectSlots(in: entryNames())
-        let admissionWaiting = waiting.count { name in
+        let admissionWaiting = waiting.count { name, _ in
             WaiterLocation(name: name) == .published && !Self.isPausedWaiter(directory.appending(path: name))
         }
         return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waiting.count,
+                      waitingJobIDs: waiting.isEmpty ? nil : waiting.map(\.id),
                       admissionWaitingJobCount: admissionWaiting == waiting.count ? nil : admissionWaiting,
                       sharedVMJobs: try sharedVMJobs(configuration)?.count)
     }
@@ -699,9 +705,9 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    package func enqueue(requestedAt: Date, work: RunnerIntake.Work = .continuingWork,
+    package func enqueue(requestedAt: Date, id: UUID = UUID(), work: RunnerIntake.Work = .continuingWork,
                          publication: WaitingJob.Publication = .published) async throws -> WaitingJob {
-        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, work: work, publication: publication)
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, id: id, work: work, publication: publication)
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
@@ -1035,7 +1041,7 @@ public struct HostExecutionPool: Sendable {
         let url: URL
     }
 
-    private func registerWaiter(requestedAt: Date, work: RunnerIntake.Work = .continuingWork,
+    private func registerWaiter(requestedAt: Date, id: UUID = UUID(), work: RunnerIntake.Work = .continuingWork,
                                 publication: WaitingJob.Publication = .published) async throws -> (waiter: Waiter, ownership: FileHandle) {
         let admission: RunnerIntake.Work
         if case .continuingWork = work, let updateIntake { admission = .standalone(updateIntake) }
@@ -1046,7 +1052,7 @@ public struct HostExecutionPool: Sendable {
             let previousSequence = try inspectWaiters(in: entryNames(), removingAbandoned: true, includingPaused: true)
                 .map(\.sequence).max() ?? -1
             let sequence = try allocateWaiterSequence(after: previousSequence, coordinator: coordinator)
-            let url = directory.appending(path: "waiter-\(sequence)-\(UUID().uuidString).lock")
+            let url = directory.appending(path: "waiter-\(sequence)-\(id.uuidString).lock")
             let location: WaiterLocation = publication == .published ? .published : .retained
             let stored = directory.appending(path: location.name(url.lastPathComponent))
             let handle = try Self.open(stored)
@@ -1108,7 +1114,7 @@ public struct HostExecutionPool: Sendable {
                     if removingAbandoned { try Self.removeWaiter(entry) }
                 } else {
                     if !includingPaused, location != .published { return }
-                    let sequence = try Self.waiterSequence(in: name, at: entry)
+                    let sequence = try Self.waiterIdentity(in: name, at: entry).sequence
                     var info = stat()
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
                     if !includingPaused, info.st_size > 0 {
@@ -1126,14 +1132,14 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private static func waiterSequence(in name: String, at url: URL) throws -> Int {
+    private static func waiterIdentity(in name: String, at url: URL) throws -> (sequence: Int, id: UUID) {
         let canonical = WaiterLocation(name: name)?.canonical(name) ?? name
         let parts = canonical.dropFirst(7).dropLast(5).split(separator: "-", maxSplits: 1)
         guard parts.count == 2, let sequence = Int(parts[0]), sequence >= 0,
-              UUID(uuidString: String(parts[1])) != nil else {
+              let id = UUID(uuidString: String(parts[1])) else {
             throw ConfigurationError.invalidStoredWaiter(url)
         }
-        return sequence
+        return (sequence, id)
     }
 
     private static func removeWaiter(_ url: URL) throws {

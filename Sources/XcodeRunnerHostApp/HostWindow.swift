@@ -12,6 +12,7 @@ enum HostPane: Hashable {
     case buildSettings
     case swiftBuild
     case runners
+    case idleJobs
     case repositories(RepositoryScope)
     /// The displayed coordinator’s runner services and execution settings, listed under Runners.
     case mac
@@ -26,6 +27,7 @@ enum HostPane: Hashable {
         case .buildSettings: "Build Settings"
         case .swiftBuild: "Swift Build"
         case .runners: "Runners"
+        case .idleJobs: "Idle Jobs"
         case .repositories(let scope): scope.title
         case .mac: coordinator.name
         case .managedMac(let id): coordinator.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Runner"
@@ -34,7 +36,7 @@ enum HostPane: Hashable {
 
     var isAdministrationPane: Bool {
         switch self {
-        case .github, .access, .releaseKeys, .buildSettings, .swiftBuild: true
+        case .github, .access, .releaseKeys, .buildSettings, .swiftBuild, .idleJobs: true
         default: false
         }
     }
@@ -46,6 +48,7 @@ enum HostPane: Hashable {
         case .releaseKeys: .symbol("key")
         case .buildSettings: .symbol("hammer")
         case .swiftBuild: .symbol("swift")
+        case .idleJobs: .symbol("calendar.badge.clock")
         case .runners: .symbol("server.rack")
         case .repositories: .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
@@ -70,7 +73,11 @@ extension CoordinatorSource {
 
     var administrationPanes: [HostPane] {
         if accessReport?.access == .developer { return managedBy == nil ? [.access] : [] }
-        guard managedBy != nil else { return [.buildSettings, .swiftBuild, .releaseKeys, .access, .github] }
+        if managedBy == nil {
+            var panes: [HostPane] = [.buildSettings, .swiftBuild, .releaseKeys, .access, .github]
+            if canAdminister, github?.accountLogin != nil { panes.append(.idleJobs) }
+            return panes
+        }
         // A managed Mac keeps its local client list and can disconnect an earlier GitHub account.
         return localSettings == nil ? [.github] : [.access, .github]
     }

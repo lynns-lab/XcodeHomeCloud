@@ -1725,6 +1725,7 @@ final class HostSettingsModel {
 
     private func reportedSlots(_ sample: RunnerSlots) -> RunnerSlots {
         var result = sample.forHost(self)
+        result.waitingJobIDs = sample.waitingJobIDs
         result.lastAdmission = lastAdmission
         result.admissionReadError = admissionReadError
         result.hasClientWork = hasClientWork ? true : nil

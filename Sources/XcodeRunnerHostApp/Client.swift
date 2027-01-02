@@ -678,11 +678,8 @@ final class ClientWindowModel {
             messages.append(browser.report?.warning)
         case .settings(.access):
             messages += coordinator.localSettings?.managedMacs.settingsSyncErrors() ?? []
-        case .settings(.mac):
-            messages.append(panes.mac.activityError)
         case .settings(.managedMac(let id)):
-            let runner = panes.runner(id)
-            messages += [runner.connection?.explanation, runner.activityError]
+            messages.append(panes.runner(id).connection?.explanation)
         default: break
         }
         messages.append(coordinator.waitingForGroup)
@@ -761,7 +758,7 @@ final class ClientWindowModel {
 
     func becameActive() {
         switch settingsPane {
-        case .repositories, .buildSettings, .swiftBuild, .releaseKeys, .access, .github: refreshSettings()
+        case .repositories, .buildSettings, .swiftBuild, .releaseKeys, .access, .github, .idleJobs: refreshSettings()
         default: break
         }
     }
@@ -771,14 +768,14 @@ final class ClientWindowModel {
         if hasCoordinatorEndpoint { panes?.refresh(settingsPane) }
     }
 
-    func refresh() {
+    func refresh(completion: (@MainActor () -> Void)? = nil) {
         refreshSettings()
         localSlots.refresh()
         if hasCoordinatorEndpoint {
-            capacity.refresh()
+            capacity.refresh(completion: completion)
             panes?.refreshRunners()
             history.refresh()
-        }
+        } else { completion?() }
         browser.refresh()
     }
 
@@ -916,6 +913,8 @@ final class ClientWindowModel {
         default: selectedPane
         }
     }
+
+    var showingRunnerList: Bool { selectedPane?.pane == .settings(.runners) }
 
     var showingRunner: Bool {
         switch shownPane {
@@ -1055,6 +1054,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
             return stack
         case .settings(.buildSettings): return EnvironmentsController(model: panes.environments)
         case .settings(.swiftBuild): return SwiftBuildController(model: panes.swiftBuild)
+        case .settings(.idleJobs): return IdleJobsController(model: panes.idleJobs)
         case .settings(.releaseKeys): return hosting(ReleaseKeysView(model: panes.environments))
         case .settings(.access): return hosting(AccessView(model: panes.environments))
         case .runs:
@@ -1314,8 +1314,42 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         return item
     }
 
-    private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), priority: .high)
-    private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), priority: .high)
+    private lazy var historyButtons: NSToolbarItemGroup = {
+        let actions = [(label: "Back", symbol: "chevron.backward", action: #selector(goBack)),
+                       (label: "Forward", symbol: "chevron.forward", action: #selector(goForward))]
+        let item = NSToolbarItemGroup(itemIdentifier: .init("history"), titles: actions.map(\.label),
+                                      selectionMode: .momentary, labels: actions.map(\.label), target: nil, action: nil)
+        item.label = "Back and Forward"
+        item.visibilityPriority = .high
+        item.controlRepresentation = .expanded
+        item.autovalidates = false
+        for (button, action) in zip(item.subitems, actions) {
+            button.autovalidates = false
+            if let image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: action.label) {
+                button.title = ""
+                button.image = image
+            }
+            button.toolTip = action.label
+            button.target = self
+            button.action = action.action
+        }
+        return item
+    }()
+    private var back: NSToolbarItem { historyButtons.subitems[0] }
+    private var forward: NSToolbarItem { historyButtons.subitems[1] }
+
+    private lazy var runnerTitle: NSToolbarItem = {
+        let item = NSToolbarItem(itemIdentifier: .init("runner-summary"))
+        item.label = "Runners"
+        item.isBordered = false
+        item.visibilityPriority = .high
+        item.autovalidates = false
+        let title = NSHostingView(rootView: RunnerTitle(model: model))
+        title.sizingOptions = [.intrinsicContentSize]
+        item.view = title
+        return item
+    }()
+
     private lazy var addRunnerItem = button("add-mac", "Add Runner…", "plus", #selector(addRunner))
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
     private lazy var expandRun = button("expandRun", "Open Run", "arrow.up.left.and.arrow.down.right", #selector(openSelectedRun))
@@ -1503,7 +1537,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         pane.selectedRepositoryEnvironment?.section = .distribution
     }
 
-    override var navigationItems: [NSToolbarItem] { [back, forward] }
+    override var navigationItems: [NSToolbarItem] { [historyButtons, runnerTitle] }
     override var listItems: [NSToolbarItem] {
         if repositoryPane != nil { return [ownerFilter, addRepositories] }
         return runs == nil ? [] : [filter, newRun]
@@ -1557,27 +1591,31 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
            !model.containsPane(next.page), let root = navigation.viewControllers.first {
             navigation.setViewControllers([root], animated: false)
         }
-        viewIfLoaded?.window?.subtitle = navigation != nil ? host?.name ?? "" : ""
+        runnerTitle.isHidden = !model.showingRunnerList
+        if showingRunners, let host, case .settings(let key) = model.shownPane, key != .runners {
+            let runner = model.runnerCards(for: host)?.first { $0.id == key }
+            let status = [key == .mac && host.managedBy == nil ? "Coordinator" : nil, runner?.jobSummary].compactMap { $0 }
+            viewIfLoaded?.window?.subtitle = status.joined(separator: " · ")
+        } else {
+            viewIfLoaded?.window?.subtitle = runs != nil ? host?.name ?? "" : ""
+        }
         back.isEnabled = navigation?.canGoBack == true
         forward.isEnabled = navigation?.canGoForward == true
-        back.isHidden = !showingRunners && !back.isEnabled && !forward.isEnabled
-        forward.isHidden = back.isHidden
+        historyButtons.isHidden = !showingRunners && !back.isEnabled && !forward.isEnabled
         // Navigational items precede the window title, which belongs to the list when both columns are visible.
         let fullWidth = navigation?.canGoBack == true
-        back.isNavigational = showingRunners || fullWidth
-        forward.isNavigational = showingRunners || fullWidth
+        historyButtons.isNavigational = showingRunners || fullWidth
         updateColumns(showList: !fullWidth)
         openGitHub.isHidden = runURL == nil
         expandRun.isHidden = fullWidth || (selectedRunID == nil && selectedAction == nil)
         let actions = macRunActions
         stop.isHidden = actions.stop == nil
         rerun.isHidden = actions.runAgain == nil
-        runnerSearch.isHidden = model.shownPane != .settings(.runners)
+        runnerSearch.isHidden = !model.showingRunnerList
         if runnerSearch.searchField.stringValue != model.runnerQuery {
             runnerSearch.searchField.stringValue = model.runnerQuery
         }
-        addRunnerItem.isHidden = model.shownPane != .settings(.runners)
-        addRunnerItem.style = .prominent
+        addRunnerItem.isHidden = !model.showingRunnerList
         addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.style = .prominent
         newRun.isEnabled = host?.acceptsSubmissions == true

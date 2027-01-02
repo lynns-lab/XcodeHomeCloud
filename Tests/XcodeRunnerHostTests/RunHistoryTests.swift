@@ -79,11 +79,15 @@ extension HostPairingTests {
         #expect(!content.validateMenuItem(ClientSplitViewController.newRunCommand()))
         let back = ClientSplitViewController.backCommand()
         let forward = ClientSplitViewController.forwardCommand()
-        #expect(content.navigationItems.allSatisfy { $0.isNavigational && !$0.isHidden && !$0.isEnabled })
+        let history = try #require(content.navigationItems.first as? NSToolbarItemGroup)
+        #expect(history.isNavigational && !history.isHidden && history.selectionMode == .momentary)
+        #expect(history.subitems.count == 2 && history.subitems.allSatisfy { !$0.isEnabled })
+        let summary = try #require(content.navigationItems.first { $0.itemIdentifier == .init("runner-summary") })
+        #expect(!summary.isHidden && window.subtitle.isEmpty && addRunner.style == .plain)
         model.runnerQuery = "Coord"
         model.pane = .settings(.mac)
         try await waitUntil { content.title == "Coordinator" && content.validateMenuItem(back) }
-        #expect(!content.validateMenuItem(forward) && addRunner.isHidden)
+        #expect(!content.validateMenuItem(forward) && addRunner.isHidden && summary.isHidden)
         content.goBack(nil)
         try await waitUntil { content.title == "Runners" && content.validateMenuItem(forward) }
         #expect(!content.validateMenuItem(back) && model.runnerQuery == "Coord")
@@ -160,6 +164,17 @@ extension HostPairingTests {
         try await waitUntil { Set(panes.visibleRunnerCards) == [.mac, .managedMac(id)] }
         model.runnerQuery = "Mini"
         try await waitUntil { panes.visibleRunnerCards == [.managedMac(id)] }
+        if #available(macOS 27, *) {
+            func refreshController(in view: NSView) -> NSRefreshController? {
+                if let refresh = (view as? NSScrollView)?.refreshController { return refresh }
+                return view.subviews.lazy.compactMap { refreshController(in: $0) }.first
+            }
+            let refresh = try #require(refreshController(in: content.view))
+            refresh.beginRefreshing()
+            let action = try #require(refresh.action)
+            #expect(NSApp.sendAction(action, to: refresh.target, from: refresh))
+            try await waitUntil { !refresh.isRefreshing }
+        }
         let back = ClientSplitViewController.backCommand()
         let forward = ClientSplitViewController.forwardCommand()
         let stack = try #require(content.splitViewItems.last?.viewController.children.first)
@@ -183,6 +198,12 @@ extension HostPairingTests {
         try await waitUntil { !content.validateMenuItem(forward) }
         content.goForward(nil)
         #expect(model.shownPane == .settings(.runners))
+        let summary = try #require(content.navigationItems.first { $0.itemIdentifier.rawValue == "runner-summary" })
+        #expect(!summary.isHidden && window.titleVisibility == .hidden)
+        await client.remove(coordinator.id)
+        try await waitUntil { content.title == "XcodeHomeRunner" && summary.isHidden }
+        #expect(window.titleVisibility == .visible)
+        #expect(!content.validateMenuItem(ClientSplitViewController.findCommand()))
     }
 
     @Test func submittedRunStaysSelectedWhenItFinishesOutsideTheFilter() throws {

@@ -2,28 +2,15 @@ import ComputeKit
 import SwiftUI
 import XcodeRunnerKit
 import XcodeRunnerHostProtocol
-import XcodeRunnerGitHub
 
 struct RunnersView: View {
     let model: ClientWindowModel
     let panes: WindowPanes
     private var coordinator: CoordinatorSource { panes.coordinator }
-    @State private var showingIdleJobs = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             let runners = model.runnerCards(for: coordinator)
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Runner capacity").font(.title.bold())
-                    if let runners { RunnerSummary(runners: runners) }
-                }
-                Spacer()
-                if coordinator.canAdminister, coordinator.github?.accountLogin != nil {
-                    Button("Idle Jobs…") { showingIdleJobs = true }
-                }
-                Button("Refresh", systemImage: "arrow.clockwise") { model.refresh() }.labelStyle(.iconOnly)
-            }
             if let runners {
                 let query = model.runnerQuery
                 let visible = runners.filter { query.isEmpty || $0.mac.name.localizedStandardContains(query) }
@@ -38,8 +25,12 @@ struct RunnersView: View {
                         }
                     }
                     .scrollTargetLayout()
+                    .background {
+                        if #available(macOS 27, *) { RunnerRefresh(model: model) }
+                    }
                 }
                 .onScrollTargetVisibilityChange(idType: HostPane.self, threshold: 0.01) { panes.visibleRunnerCards = $0 }
+                .scrollBounceBehavior(.always, axes: .vertical)
                 .overlay { if visible.isEmpty { ContentUnavailableView.search(text: query) } }
                 let warnings = model.runnerRows.filter { $0.status != nil }
                 if !warnings.isEmpty {
@@ -57,12 +48,6 @@ struct RunnersView: View {
                         .frame(maxHeight: 112)
                     }
                 }
-                HStack {
-                    Label("CPU and memory over the last 2 minutes", systemImage: "clock")
-                    Spacer()
-                    Text("Slots include GitHub Actions jobs.")
-                }
-                .font(.callout).foregroundStyle(.secondary)
             } else if model.waitingForCoordinator {
                 ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
             } else if model.loadingInventory {
@@ -77,8 +62,43 @@ struct RunnersView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .sheet(isPresented: $showingIdleJobs) {
-            IdleJobsView(coordinator: coordinator)
+    }
+}
+
+@available(macOS 27, *)
+private struct RunnerRefresh: NSViewRepresentable {
+    let model: ClientWindowModel
+
+    func makeNSView(context: Context) -> Attachment { Attachment(model: model) }
+    func updateNSView(_ view: Attachment, context: Context) {}
+
+    final class Attachment: NSView {
+        let model: ClientWindowModel
+        private let refresh = NSRefreshController()
+        private weak var scroll: NSScrollView?
+
+        init(model: ClientWindowModel) {
+            self.model = model
+            super.init(frame: .zero)
+            refresh.target = self
+            refresh.action = #selector(reload)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if scroll?.refreshController === refresh { scroll?.refreshController = nil }
+            scroll = window == nil ? nil : enclosingScrollView
+            // SwiftUI configures the scroll view during attachment, clearing any earlier controller.
+            Task { [weak self] in
+                guard let self else { return }
+                scroll?.refreshController = refresh
+            }
+        }
+
+        @objc private func reload() {
+            model.refresh { [weak refresh] in refresh?.endRefreshing() }
         }
     }
 }
@@ -86,11 +106,10 @@ struct RunnersView: View {
 extension RunnerSlots.Workload {
     var capacity: String {
         let slots = limit == 0 ? "Off" : "\(active + (sharedVMJobs ?? 0)) of \(limit)"
-        let usage = waiting > 0 ? "\(slots) · \(waiting) waiting" : slots
-        let policy = partialPauseSummary.map { "\(usage) · \($0)" } ?? usage
+        let policy = partialPauseSummary.map { "\(slots) · \($0)" } ?? slots
         return switch admission {
-        case .paused: "Paused · \(usage)"
-        case .unknown(let value): "\(value) · \(usage)"
+        case .paused: "Paused · \(slots)"
+        case .unknown(let value): "\(value) · \(slots)"
         case .accepting, nil: policy
         }
     }
@@ -145,6 +164,11 @@ struct RunnerCardData: Identifiable {
         return known
     }
 
+    var jobSummary: String? {
+        guard let running else { return confirmedRunning == nil ? nil : status }
+        return running == 1 ? "1 job running" : "\(running) jobs running"
+    }
+
     var waiting: Int? {
         guard isReporting else { return nil }
         return mac.isDedicatedVM ? 0 : mac.slots.waiting
@@ -167,33 +191,80 @@ struct RunnerCardData: Identifiable {
         if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
             return vm.readyCount > 0 ? "Idle" : vm.state.rawValue
         }
-        return mac.slots.activity(includingSharedVMs: false)
+        return mac.slots.activity(includingSharedVMs: false, includingWaiters: false)
     }
 }
 
-private struct RunnerSummary: View {
-    let runners: [RunnerCardData]
+@MainActor
+struct RunnerSummary {
+    let online: Int
+    let running: Int?
+    let partial: Bool
+    let waiting: Int?
+    let ready: Int
+    let total: Int
+
+    init(_ runners: [RunnerCardData]) {
+        let reporting = runners.filter(\.isReporting)
+        online = reporting.count
+        let counts = reporting.compactMap(\.confirmedRunning)
+        running = counts.isEmpty ? nil : counts.reduce(0, +)
+        partial = reporting.contains { $0.running == nil }
+        let queues = reporting.filter { ($0.waiting ?? 0) > 0 }
+        if reporting.isEmpty || reporting.contains(where: { $0.waiting == nil }) {
+            waiting = nil
+        } else if queues.count <= 1 {
+            waiting = queues.first?.waiting ?? 0
+        } else if queues.allSatisfy({ $0.mac.slots.waitingJobIDs != nil }) {
+            waiting = Set(queues.flatMap { $0.mac.slots.waitingJobIDs ?? [] }).count
+        } else {
+            // Older hosts only report counts. Adding them can count the same request several times.
+            waiting = nil
+        }
+        let vms = reporting.compactMap(\.mac.publicVM).filter { $0.state != .offline && $0.details?.vmCount != nil }
+        total = vms.compactMap(\.details?.vmCount).reduce(0, +)
+        ready = vms.map(\.readyCount).reduce(0, +)
+    }
+}
+
+struct RunnerTitle: View {
+    let model: ClientWindowModel
 
     var body: some View {
-        let online = runners.filter(\.isReporting)
-        let active = online.compactMap(\.confirmedRunning)
-        let queued = online.compactMap(\.waiting)
-        let running = active.reduce(0, +)
-        let vms = online.compactMap(\.mac.publicVM).filter { $0.state != .offline && $0.details?.vmCount != nil }
-        let total = vms.compactMap(\.details?.vmCount).reduce(0, +)
-        let ready = vms.map(\.readyCount).reduce(0, +)
-        let count = runners.count == 1 ? "1 Mac" : "\(runners.count) Macs"
-        let jobs = active.isEmpty ? "Running count unavailable" : running == 1 ? "1 job running" : "\(running) jobs running"
-        let waiting = queued.isEmpty ? "Queue unavailable" : "\(queued.reduce(0, +)) waiting"
-        let partial = (!active.isEmpty && online.contains { $0.running == nil }) || (!queued.isEmpty && queued.count < online.count)
-        HStack(spacing: 7) {
-            Circle().fill(online.count == runners.count ? Color.green : .secondary).frame(width: 7, height: 7)
-            let status = online.count == runners.count ? "\(count) online" : "\(online.count) of \(count) online"
-            let availability = total > 0 ? " · \(ready) of \(total) VMs ready" : ""
-            Text("\(status) · \(jobs) · \(waiting)\(partial ? " (partial counts)" : "")\(availability)")
+        VStack(alignment: .leading, spacing: 1) {
+            Text("Runners").font(.headline)
+            if let coordinator = model.coordinator, let cards = model.runnerCards(for: coordinator) {
+                let summary = RunnerSummary(cards)
+                HStack(spacing: 13) {
+                    count("desktopcomputer", "\(summary.online)", color: summary.online > 0 ? .green : .secondary,
+                          help: summary.online == 1 ? "1 Mac online" : "\(summary.online) Macs online")
+                    let running = summary.running.map { $0 == 1 ? "1 job running" : "\($0) jobs running" }
+                    count("play.circle.fill", summary.running.map { "\($0)" + (summary.partial ? "+" : "") } ?? "—",
+                          color: .accentColor, help: running.map { $0 + (summary.partial ? " (partial count)" : "") } ?? "Running count unavailable")
+                    count("hourglass", summary.waiting.map(String.init) ?? "—", color: (summary.waiting ?? 0) > 0 ? .orange : .secondary,
+                          help: summary.waiting.map { $0 == 1 ? "1 job waiting for a runner" : "\($0) jobs waiting for a runner" }
+                            ?? "Some Macs could not report distinct waiting jobs.")
+                    if summary.total > 0 {
+                        count("square.3.layers.3d", "\(summary.ready)/\(summary.total)", color: .secondary,
+                              help: "\(summary.ready) of \(summary.total) VMs ready")
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            }
         }
-        .foregroundStyle(.secondary)
-        .monospacedDigit()
+        .fixedSize()
+    }
+
+    private func count(_ symbol: String, _ value: String, color: Color, help: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).foregroundStyle(color)
+            Text(value)
+        }
+        .help(help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(help)
     }
 }
 
@@ -224,14 +295,14 @@ private struct RunnerCard: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 6) {
                         Circle().frame(width: 7, height: 7)
-                        Text(runner.status).font(.callout.weight(.medium))
+                        Text(runner.status).font(.callout.weight(.medium)).lineLimit(2).help(runner.status)
                     }
                     .foregroundStyle((runner.confirmedRunning ?? 0) > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
                 .padding(.trailing, status?.warning == nil ? 0 : 28)
                 if activity.isOnline {
-                    RunnerResourceGraphs(history: pane.resourceHistory, compact: true)
+                    RunnerResourceGraphs(history: pane.resourceHistory)
                     if let error = pane.activityError { Text(error).font(.callout).foregroundStyle(.red) }
                     if !mac.isDedicatedVM {
                         RunnerStorageBar(title: "Job storage", free: activity.report?.jobStorageFreeBytes,
@@ -242,12 +313,13 @@ private struct RunnerCard: View {
                     }
                 }
                 if runner.isReporting, mac.slots.workloads?.isEmpty == false || mac.publicVM != nil || runner.capacityDetail != nil {
+                    Spacer(minLength: 0)
                     Divider()
                     RunnerCapacity(runner: runner)
                 }
             }
             .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color.white.opacity(colorScheme == .dark ? 0.065 : 1), in: RoundedRectangle(cornerRadius: 15))
             .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.separator, lineWidth: 0.5) }
             .contentShape(Rectangle())
@@ -309,11 +381,9 @@ private struct RunnerCapacity: View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 10) {
                 ForEach(workloads) { work in
-                    if work.id != workloads.first?.id { Divider() }
                     capacity(work)
                 }
                 if let vm = runner.mac.publicVM {
-                    if !workloads.isEmpty { Divider() }
                     availability(vm)
                 }
             }
@@ -330,7 +400,7 @@ private struct RunnerCapacity: View {
     }
 
     private func capacity(_ work: RunnerSlots.Workload) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(work.name).font(.callout).foregroundStyle(.secondary)
             Group {
                 if let reason = work.reason {
@@ -341,17 +411,50 @@ private struct RunnerCapacity: View {
             }
             .fontWeight(.semibold)
             .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
+            SlotMeter(count: work.active + (work.sharedVMJobs ?? 0), limit: work.limit,
+                      color: work.admission == .paused ? .secondary : .accentColor)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func availability(_ vm: PublicRunnerStatus) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             Text("Actions VMs").font(.callout).foregroundStyle(.secondary)
             Text(vm.availability ?? vm.state.rawValue).fontWeight(.semibold)
                 .foregroundStyle(vm.details?.isPaused == true || vm.state == .offline ? .secondary : .primary)
+            if let limit = vm.details?.vmCount, vm.state != .offline {
+                SlotMeter(count: vm.readyCount, limit: limit, color: .green)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SlotMeter: View {
+    let count: Int
+    let limit: Int
+    let color: Color
+
+    var body: some View {
+        Canvas { context, size in
+            let slots = max(1, limit)
+            let gap: CGFloat = 3
+            let step = (size.width + gap) / CGFloat(slots)
+            let available = Color.secondary.opacity(limit == 0 ? 0.1 : 0.3)
+            if step < size.height + gap {
+                let width = size.width * min(1, CGFloat(count) / CGFloat(slots))
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(available))
+                context.fill(Path(CGRect(x: 0, y: 0, width: width, height: size.height)), with: .color(color))
+            } else {
+                for index in 0..<slots {
+                    let rect = CGRect(x: CGFloat(index) * step, y: 0, width: step - gap, height: size.height)
+                    context.fill(Capsule().path(in: rect), with: .color(index < min(limit, count) ? color : available))
+                }
+            }
+        }
+        .frame(height: 5)
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
     }
 }
 
@@ -369,153 +472,6 @@ private struct RunnerWarning: View {
         .accessibilityLabel(warning)
         .popover(isPresented: $showing) {
             Text(warning).textSelection(.enabled).frame(width: 300).padding()
-        }
-    }
-}
-
-private struct IdleJobsView: View {
-    let coordinator: CoordinatorSource
-    @Environment(\.dismiss) private var dismiss
-    @State private var schedule = IdleSchedule()
-    @State private var original: IdleSchedule?
-    @State private var entries: [Entry] = []
-    @State private var report: IdleJobReport?
-    @State private var login: String?
-    @State private var error: String?
-    @State private var saving = false
-    @State private var confirming = false
-
-    private struct Entry: Identifiable {
-        let id = UUID()
-        var job: IdleWorkflow
-        var inputs: String
-        var labels: String
-
-        init(_ job: IdleWorkflow) throws {
-            self.job = job
-            labels = job.runsOn?.joined(separator: ", ") ?? ""
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            inputs = String(decoding: try encoder.encode(job.inputs), as: UTF8.self)
-        }
-
-        func workflow() throws -> IdleWorkflow {
-            var value = job
-            let runsOn = labels.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            value.runsOn = runsOn.isEmpty && job.runsOn == nil ? nil : runsOn
-            do { value.inputs = try JSONDecoder().decode([String: String].self, from: Data(inputs.utf8)) }
-            catch { throw HostSettingsError("Enter inputs for \(job.file) as a JSON object with string values.") }
-            return value
-        }
-    }
-
-    private var repositories: [GitHubRepository] {
-        guard let github = coordinator.github else { return [] }
-        return github.environmentRepositories(in: .privateRunners) + github.environmentRepositories(in: .publicRunners)
-    }
-
-    var body: some View {
-        Form {
-            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            if let report {
-                Section("Idle Jobs") {
-                    Toggle("Run workflows when all runners are quiet", isOn: $schedule.enabled)
-                    Stepper("Start at \(schedule.startHour):00 JST", value: $schedule.startHour, in: 0...23)
-                    Stepper("Stop submitting at \(schedule.endHour):00 JST", value: $schedule.endHour, in: 0...24)
-                    TextField("Quiet period (minutes)", value: $schedule.quietMinutes, format: .number)
-                    LabeledContent("Status", value: report.status)
-                    if let last = report.state.last {
-                        let run = last.runID.map { " #\($0)" } ?? ""
-                        LabeledContent("Last result", value: "\(last.workflow.file)\(run) · \(report.state.result ?? "unknown")")
-                    }
-                    if let active = report.state.active {
-                        LabeledContent("Current workflow", value: active.workflow.file)
-                        Button("Clear Dispatch…", role: .destructive) { confirming = true }
-                            .confirmationDialog("Have you verified that this run is no longer active on GitHub?", isPresented: $confirming) {
-                                Button("Clear Dispatch", role: .destructive) { save(acknowledge: active.id) }
-                            }
-                    }
-                    Button("Refresh Status") { Task { await read() } }
-                }
-                ForEach($entries) { $entry in
-                    Section("Workflow") {
-                        Picker("Repository", selection: $entry.job.repository) {
-                            ForEach(repositories) { repo in Text(repo.fullName).tag(repo.id) }
-                            if !repositories.contains(where: { $0.id == entry.job.repository }) {
-                                Text("Unavailable (\(entry.job.repository))").tag(entry.job.repository)
-                            }
-                        }
-                        TextField("Workflow file", text: $entry.job.file, prompt: Text("checks.yml"))
-                        TextField("Git ref", text: $entry.job.ref)
-                        TextField("Runs-on labels", text: $entry.labels, prompt: Text("Private queues, comma-separated"))
-                        TextField("Inputs (JSON)", text: $entry.inputs, axis: .vertical)
-                        Button("Remove Workflow", role: .destructive) {
-                            let id = entry.id
-                            entries.removeAll { $0.id == id }
-                        }
-                    }
-                }
-                Section {
-                    Button("Add Workflow") {
-                        guard let repo = repositories.first else { return }
-                        do { entries.append(try Entry(.init(repository: repo.id, file: "", ref: "main", inputs: [:]))) }
-                        catch { self.error = error.localizedDescription }
-                    }
-                    .disabled(repositories.isEmpty)
-                } footer: {
-                    Text("The coordinator runs one workflow at a time in list order. Inputs are stored in plain text. Keep secrets in GitHub.")
-                }
-            } else if error == nil { ProgressView() }
-        }
-        .formStyle(.grouped)
-        .frame(width: 540, height: 560)
-        .disabled(saving)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
-            ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(saving || report == nil) }
-        }
-        .task { await read() }
-    }
-
-    private func request(_ edit: IdleJobEdit?) async throws -> IdleJobReport {
-        switch coordinator {
-        case .local(let settings): return try settings.github.idleJobs(edit)
-        case .remote(let hosts, let host):
-            guard case .github(let response) = try await hosts.clientReply(.github(.idleJobs(edit)), from: host),
-                  let current = response.idleJobs else { throw HostLinkError.unexpectedReply }
-            return current
-        }
-    }
-
-    private func read() async {
-        do {
-            let current = try await request(nil)
-            if report == nil {
-                login = coordinator.github?.accountLogin
-                original = current.state.schedule
-                schedule = current.state.schedule
-                entries = try schedule.workflows.map(Entry.init)
-            }
-            report = current
-            error = nil
-        } catch { self.error = error.localizedDescription }
-    }
-
-    private func save(acknowledge: UUID? = nil) {
-        saving = true
-        Task {
-            defer { saving = false }
-            do {
-                guard let login else { throw GitHubError.notSignedIn }
-                if let acknowledge {
-                    report = try await request(IdleJobEdit(login: login, schedule: nil, acknowledge: acknowledge))
-                    error = nil
-                } else {
-                    schedule.workflows = try entries.map { try $0.workflow() }
-                    _ = try await request(IdleJobEdit(login: login, schedule: schedule, original: original))
-                    dismiss()
-                }
-            } catch { self.error = error.localizedDescription }
         }
     }
 }

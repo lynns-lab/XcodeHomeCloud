@@ -203,7 +203,10 @@ extension HostPairingTests {
         let occupied = await host.readRunnerSlots()
         #expect(occupied.active == 0 && occupied.occupiedSlots == 1)
         #expect(occupied.workloads?.first?.capacity.hasPrefix("1 of 1") == true)
-        #expect(RunnerActivity(sample: .init(name: "Runner", slots: occupied), report: nil).runnerDetail == "1 of 1 in use · 1 waiting")
+        let sample = RunnerMacStatus(name: "Runner", slots: occupied)
+        let activity = RunnerActivity(sample: sample, report: nil)
+        #expect(activity.runnerDetail == "1 of 1 in use")
+        #expect(RunnerSummary([RunnerCardData(mac: sample, activity: activity)]).waiting == 1)
         guest = nil
         let checks = try await pool.enqueue(requestedAt: .now)
         defer { try? checks.withdraw() }

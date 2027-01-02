@@ -47,7 +47,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case status = "state"
-        case available, limit, active, waiting, reason, workloads, sharedSimulatorLimit, lastAdmission, admissionReadError, hasClientWork
+        case available, limit, active, waiting, waitingJobIDs, reason, workloads, sharedSimulatorLimit, lastAdmission, admissionReadError, hasClientWork
     }
 
     public struct Workload: Codable, Equatable, Sendable, Identifiable {
@@ -157,11 +157,12 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
 
     public var activity: String { activity(includingSharedVMs: true) }
 
-    package func activity(includingSharedVMs: Bool) -> String {
+    package func activity(includingSharedVMs: Bool, includingWaiters: Bool = true) -> String {
         guard status == .available || status == .busy || status == .paused || status == .nativePaused else { return summary }
         var parts: [String] = []
         if status == .paused { parts.append("Paused") }
         if status == .nativePaused { parts.append("Native queues paused") }
+        let waiting = includingWaiters ? self.waiting : nil
         if let active = includingSharedVMs ? occupiedSlots : active, active > 0 || (waiting ?? 0) > 0 {
             parts.append("\(active) running")
             if let limit, active > limit { parts.append("Limit \(limit)") }
@@ -193,6 +194,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public let limit: Int?
     public let active: Int?
     public let waiting: Int?
+    package var waitingJobIDs: [UUID]?
     package var lastAdmission: Date?
     package var admissionReadError: String?
     package var hasClientWork: Bool?
@@ -227,6 +229,10 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.init(state: free > 0 ? .available : .busy, available: free, limit: limit, active: active, waiting: waiting)
         } else {
             self.init(state: .unknown, available: nil, reason: poolError ?? "No pool status.")
+        }
+        if let workloads, let waiting, waiting > 0 {
+            let ids = workloads.flatMap { $0.waitingJobIDs ?? [] }
+            if ids.count == waiting { waitingJobIDs = ids }
         }
         if let pool {
             let shared: [String: Workload.Admission]? = additional.isEmpty

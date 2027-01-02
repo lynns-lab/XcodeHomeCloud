@@ -1,4 +1,5 @@
 @testable import CompilerCacheKit
+import ComputeKit
 import DistributionKit
 import Darwin
 import Foundation
@@ -25,21 +26,29 @@ extension HostPairingTests {
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: .init(id: UUID(), requestedAt: Date()))
-        try await host.pool.withSlot {
-            try await host.dispatch(job, from: UUID(), includingManagedMacs: false, allowRuntimeDownload: false,
-                next: { throw HostLinkError.unexpectedReply }, reply: { response in
-                    guard case .operation(.busy) = response else { Issue.record("Expected a busy pool"); return }
-                    clock.advance(by: .seconds(6))
-                    let status = try await host.pool.status()
-                    #expect(status?.waitingJobCount == 1)
-                    #expect(activities.active == 1)
-                })
+        func queueUntilExpired(from client: UUID) async throws -> UUID {
+            let id = try await host.pool.withSlot {
+                try await host.dispatch(job, from: client, includingManagedMacs: false, allowRuntimeDownload: false,
+                    next: { throw HostLinkError.unexpectedReply }, reply: { response in
+                        guard case .operation(.busy) = response else { throw HostLinkError.unexpectedReply }
+                        clock.advance(by: .seconds(6))
+                        let status = try await host.pool.status()
+                        #expect(status?.waitingJobCount == 1)
+                        #expect(activities.active == 1)
+                    })
+                return try #require(try await host.pool.status()?.waitingJobIDs?.first)
+            }
+            #expect(activities.active == 1)
+            clock.advance(by: .seconds(5))
+            try await waitForObservation { activities.active == 0 }
+            #expect(host.poolError == nil)
+            #expect(try await host.pool.status()?.waitingJobCount == 0)
+            return id
         }
-        #expect(activities.active == 1)
-        clock.advance(by: .seconds(5))
-        try await waitForObservation { activities.active == 0 }
-        #expect(host.poolError == nil)
-        #expect(try await host.pool.status()?.waitingJobCount == 0)
+        let client = UUID()
+        let first = try await queueUntilExpired(from: client)
+        #expect(try await queueUntilExpired(from: client) == first)
+        #expect(try await queueUntilExpired(from: UUID()) != first)
     }
 
     @Test(arguments: [false, true])
@@ -104,6 +113,16 @@ extension HostPairingTests {
                 #expect(try await pool.status()?.waitingJobCount == 2)
                 #expect(try await pool.reserve(next) == nil)
             }
+            let samples = await [host.readRunnerSlots(), worker.readRunnerSlots()]
+            let reported = try JSONDecoder().decode([RunnerSlots].self, from: JSONEncoder().encode(samples))
+            let count = await MainActor.run {
+                RunnerSummary(reported.map { slots in
+                    let mac = RunnerMacStatus(name: "Runner", slots: slots)
+                    return RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
+                }).waiting
+            }
+            // One paired request waiting on both Macs, plus one local request on each.
+            #expect(count == 3)
             if silent {
                 try await coordinatorClock.waitForTimer(after: timeout)
                 try await workerClock.waitForTimer(after: timeout)

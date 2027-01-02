@@ -268,11 +268,13 @@ extension HostPairingTests {
             replies += 1
         }
         try await waitUntil { reads == 1 }
+        var finishedAt: Int?
+        poll.refresh { finishedAt = replies }
         poll.refresh()
-        poll.refresh()
+        #expect(finishedAt == nil)
         release.continuation.finish()
         try await waitUntil { replies >= 2 }
-        #expect(reads == 2)
+        #expect(reads == 2 && finishedAt == 2)
     }
 
     @Test func clientWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {

@@ -10,13 +10,15 @@ struct HostExecutionPoolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let pool = HostExecutionPool(directory: root)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let older = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100))
+        let id = UUID()
+        let older = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100), id: id)
         let younger = try await pool.enqueue(requestedAt: Date(timeIntervalSince1970: 100))
         defer { try? older.withdraw(); try? younger.withdraw() }
         let identity = older.identifier
         try older.setPublication(.retained)
         let paused = try #require(try await pool.status())
         #expect(paused.waitingJobCount == 2 && paused.admissionWaitingJobCount == 1)
+        #expect(paused.waitingJobIDs?.contains(id) == true)
         let first = try #require(try await pool.reserve(younger, preservingWaiter: true))
         try younger.withdraw()
         try await first.withDescriptor { _ in }
@@ -26,7 +28,8 @@ struct HostExecutionPoolTests {
         #expect(try await pool.reserve(local) == nil)
         let reserved = try #require(try await pool.reserve(older, preservingWaiter: true))
         #expect(try older.setPublication(.retained) == false)
-        #expect((try await pool.status())?.waitingJobCount == 1)
+        let claimed = try #require(try await pool.status())
+        #expect(claimed.waitingJobCount == 1 && claimed.waitingJobIDs?.contains(id) == false)
         try older.returnToQueue(.retained)
         try await reserved.withDescriptor { _ in }
         #expect(older.identifier == identity)

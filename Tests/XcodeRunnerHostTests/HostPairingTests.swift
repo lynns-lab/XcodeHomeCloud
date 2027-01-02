@@ -865,8 +865,10 @@ struct HostPairingTests {
         #expect(closed.inventory(for: shown.id) == nil)
         #expect(pane.report?.runnerScanError == "Unreadable")
         #expect(pane.draft?.runnerLabels == "edited")
-        window.pane = .settings(.managedMac(mac.id))
+        panes.visibleRunnerCards = [.managedMac(mac.id)]
+        window.pane = .settings(.runners)
         try await waitUntil { pane.resourceHistory.samples == runner.resourceHistory.samples }
+        window.pane = .settings(.managedMac(mac.id))
         window.pane = .runs
         #expect(window.inventory(for: shown.id)?.last?.id == mac.id)
         window.pane = .settings(.runners)

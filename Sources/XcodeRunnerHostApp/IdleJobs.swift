@@ -68,6 +68,7 @@ struct IdleJobEdit: Codable, Sendable {
 struct IdleJobReport: Codable, Equatable, Sendable {
     let state: IdleJobState
     let status: String
+    var requiresAuthorization: Bool?
 }
 
 /// Short jobs may start and finish between two capacity samples.
