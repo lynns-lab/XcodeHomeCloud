@@ -109,13 +109,20 @@ private struct RunnerRefresh: NSViewRepresentable {
 }
 
 extension RunnerSlots.Workload {
+    fileprivate var capacityNote: String? {
+        switch admission {
+        case .paused: "Paused"
+        case .unknown(let value): value
+        case .accepting, nil: partialPauseSummary
+        }
+    }
+
     var capacity: String {
         let slots = limit == 0 ? "Off" : "\(active + (sharedVMJobs ?? 0)) of \(limit)"
-        let policy = partialPauseSummary.map { "\(slots) · \($0)" } ?? slots
-        return switch admission {
-        case .paused: "Paused · \(slots)"
-        case .unknown(let value): "\(value) · \(slots)"
-        case .accepting, nil: policy
+        guard let capacityNote else { return slots }
+        switch admission {
+        case .paused, .unknown: return "\(capacityNote) · \(slots)"
+        case .accepting, nil: return "\(slots) · \(capacityNote)"
         }
     }
 }
@@ -184,20 +191,33 @@ struct RunnerCardData: Identifiable {
         return detail == status ? nil : detail
     }
 
-    var status: String {
-        guard isReporting else { return activity.relayIsOnline ? activity.connection.title : "Offline" }
+    var status: String { indicator.status }
+
+    var indicator: (status: String, color: Color?, showsLabel: Bool) {
+        guard isReporting else { return (activity.relayIsOnline ? activity.connection.title : "Offline", nil, true) }
         if let jobs = confirmedRunning, jobs > 0 {
-            if nativeJobs == nil { return "\(jobs) running in VMs" }
-            if vmJobs == nil { return jobs == 1 ? "1 native job running" : "\(jobs) native jobs running" }
-            return "\(jobs) running"
+            if nativeJobs == nil { return ("\(jobs) running in VMs", .blue, false) }
+            if vmJobs == nil { return (jobs == 1 ? "1 native job running" : "\(jobs) native jobs running", .blue, false) }
+            return ("\(jobs) running", .blue, false)
         }
-        if let service = activity.serviceDetail { return service }
-        if mac.publicVM?.state == .offline { return "VM status unavailable" }
+        if let service = activity.serviceDetail {
+            switch activity.report?.hostState {
+            case .starting, .preparingStorage, .stillPreparingStorage: return (service, .yellow, true)
+            default: return (service, nil, true)
+            }
+        }
+        if mac.publicVM?.state == .offline { return ("VM status unavailable", nil, true) }
         if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
-            return vm.readyCount > 0 ? "Idle" : vm.state.rawValue
+            if vm.readyCount > 0 { return ("Idle", .secondary, false) }
+            return (vm.state.rawValue, vm.state.isPreparing ? .yellow : nil, true)
         }
-        return mac.slots.activity(includingSharedVMs: false, includingWaiters: false)
+        let text = mac.slots.activity(includingSharedVMs: false, includingWaiters: false)
+        return text == "Idle" ? (text, .secondary, false) : (text, nil, true)
     }
+}
+
+private extension RunnerServiceState {
+    var isPreparing: Bool { self == .preparingVM || self == .starting }
 }
 
 @MainActor
@@ -289,6 +309,7 @@ private struct RunnerCard: View {
                 HStack(spacing: 10) {
                     Label(mac.name, systemImage: mac.isDedicatedVM ? "square.3.layers.3d" : "desktopcomputer")
                         .font(.title2.weight(.semibold))
+                        .help("Open \(mac.name)")
                     if let access {
                         Text(access.title)
                             .font(.caption.weight(.semibold))
@@ -298,23 +319,36 @@ private struct RunnerCard: View {
                                         in: RoundedRectangle(cornerRadius: 6))
                     }
                     Spacer(minLength: 0)
+                    let indicator = runner.indicator
                     HStack(spacing: 6) {
-                        Circle().frame(width: 7, height: 7)
-                        Text(runner.status).font(.callout.weight(.medium)).lineLimit(2).help(runner.status)
+                        if let color = indicator.color {
+                            Circle().fill(color).frame(width: 7, height: 7)
+                        }
+                        if indicator.showsLabel {
+                            Text(indicator.status).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(2)
+                        }
                     }
-                    .foregroundStyle((runner.confirmedRunning ?? 0) > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(indicator.status)
+                    .help(indicator.status)
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
                 .padding(.trailing, status?.warning == nil ? 0 : 28)
                 if activity.isOnline {
                     RunnerResourceGraphs(history: pane.resourceHistory)
                     if let error = pane.activityError { Text(error).font(.callout).foregroundStyle(.red) }
-                    if !mac.isDedicatedVM {
-                        RunnerStorageBar(title: "Job storage", free: activity.report?.jobStorageFreeBytes,
-                                         total: activity.report?.jobStorageTotalBytes)
-                    }
-                    if let disk = activity.separateVMStorage {
-                        RunnerStorageBar(title: "VM storage", free: disk.volumeFreeBytes, total: disk.volumeTotalBytes)
+                    if !mac.isDedicatedVM || activity.separateVMStorage != nil {
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                            if !mac.isDedicatedVM {
+                                RunnerStorageBar(title: "Job storage", free: activity.report?.jobStorageFreeBytes,
+                                                 total: activity.report?.jobStorageTotalBytes)
+                            }
+                            if let disk = activity.separateVMStorage {
+                                RunnerStorageBar(title: "VM storage", free: disk.volumeFreeBytes, total: disk.volumeTotalBytes)
+                            }
+                        }
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 if runner.isReporting, mac.slots.workloads?.isEmpty == false || mac.publicVM != nil || runner.capacityDetail != nil {
@@ -330,7 +364,7 @@ private struct RunnerCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Open \(mac.name)")
+        .accessibilityHint("Open \(mac.name)")
         .overlay(alignment: .topTrailing) {
             if let status, let warning = status.warning {
                 RunnerWarning(status: status, warning: warning)
@@ -345,34 +379,26 @@ private struct RunnerStorageBar: View {
     let free: Int64?
     let total: Int64?
 
-    private var usage: (used: Int64, total: Int64)? {
-        guard let total, total > 0, let free, (0...total).contains(free) else { return nil }
-        return (total - free, total)
-    }
-
     var body: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Text(title).font(.body.weight(.semibold))
-                if let usage {
-                    Text("\(usage.used, format: .byteCount(style: .decimal, spellsOutZero: false)) of \(usage.total, format: .byteCount(style: .decimal)) used")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let free {
-                    Text("\(free, format: .byteCount(style: .decimal, spellsOutZero: false)) free")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Unavailable")
-                }
-            }
-            .font(.callout)
-            if let usage {
-                ProgressView(value: Double(usage.used), total: Double(usage.total))
+        GridRow {
+            Text(title)
+            if let total, total > 0, let free, (0...total).contains(free) {
+                let used = total - free
+                let format = ByteCountFormatStyle(style: .decimal, spellsOutZero: false)
+                let detail = Text("\(used, format: format) of \(total, format: format) used · \(free, format: format) free")
+                ProgressView(value: Double(used), total: Double(total))
                     .progressViewStyle(.linear)
                     .controlSize(.small)
                     .tint(.accentColor)
-                    .accessibilityLabel("Space used")
+                    .frame(minHeight: 18)
+                    .contentShape(Rectangle())
+                    .help(detail)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(detail)
+            } else if let free {
+                Text("\(free, format: .byteCount(style: .decimal, spellsOutZero: false)) free")
+            } else {
+                Text("Unavailable")
             }
         }
     }
@@ -386,16 +412,16 @@ private struct RunnerCapacity: View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 10) {
                 ForEach(workloads) { work in
-                    capacity(work)
+                    SlotMeter(work)
                 }
                 if let vm = runner.mac.publicVM {
-                    availability(vm)
+                    SlotMeter(vm)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), alignment: .topLeading)]) {
-                ForEach(workloads) { work in capacity(work) }
-                if let vm = runner.mac.publicVM { availability(vm) }
+                ForEach(workloads) { work in SlotMeter(work) }
+                if let vm = runner.mac.publicVM { SlotMeter(vm) }
             }
         }
         .monospacedDigit()
@@ -403,63 +429,98 @@ private struct RunnerCapacity: View {
             Text(detail).foregroundStyle(.secondary)
         }
     }
-
-    private func capacity(_ work: RunnerSlots.Workload) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(work.name).font(.callout).foregroundStyle(.secondary)
-            Group {
-                if let reason = work.reason {
-                    Label(work.capacity, systemImage: "exclamationmark.triangle").help(reason).accessibilityHint(reason)
-                } else {
-                    Text(work.capacity).help(work.capacity)
-                }
-            }
-            .fontWeight(.semibold)
-            .foregroundStyle(work.limit == 0 || work.admission == .paused ? .secondary : .primary)
-            SlotMeter(count: work.active + (work.sharedVMJobs ?? 0), limit: work.limit,
-                      color: work.admission == .paused ? .secondary : .accentColor)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func availability(_ vm: PublicRunnerStatus) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Actions VMs").font(.callout).foregroundStyle(.secondary)
-            Text(vm.availability ?? vm.state.rawValue).fontWeight(.semibold)
-                .foregroundStyle(vm.details?.isPaused == true || vm.state == .offline ? .secondary : .primary)
-            if let limit = vm.details?.vmCount, vm.state != .offline {
-                SlotMeter(count: vm.readyCount, limit: limit, color: .green)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
 }
 
-private struct SlotMeter: View {
-    let count: Int
+struct SlotMeter: View {
+    let title: String
+    let label: String
+    let detail: String
+    let note: String?
+    let hasWarning: Bool
     let limit: Int
-    let color: Color
+    let inUse: Int
+    let ready: Int
+    let preparing: Int
+
+    init(_ work: RunnerSlots.Workload) {
+        title = work.sharedWorkloads == nil && work.id == RunnerWorkload.checks.rawValue ? "Checks" : work.name
+        label = work.name
+        limit = work.limit
+        inUse = work.active + (work.sharedVMJobs ?? 0)
+        let draining = limit == 0 && inUse > 0 ? "\(inUse) in use" : nil
+        detail = [work.capacity, draining, work.reason].compactMap { $0 }.joined(separator: " · ")
+        note = work.limit > 0 ? work.capacityNote : work.capacity
+        hasWarning = work.reason != nil
+        ready = 0
+        preparing = 0
+    }
+
+    init(_ vm: PublicRunnerStatus) {
+        title = "VM"
+        label = "Actions VMs"
+        let count = vm.state == .offline ? 0 : vm.details?.vmCount ?? 0
+        limit = count
+        // A VM removed from the pool can still be finishing a job.
+        let retired = Set((vm.details?.slots ?? []).filter { $0.number > count }.map(\.number))
+        inUse = count > 0 ? vm.occupiedCount(excluding: retired) : 0
+        ready = vm.readyCount
+        if count == 0 || vm.details?.isPaused == true {
+            preparing = 0
+        } else if let slots = vm.details?.slots {
+            preparing = slots.count { $0.number <= count && $0.state.isPreparing }
+        } else {
+            preparing = vm.state.isPreparing ? 1 : 0
+        }
+        let availability = vm.availability ?? vm.state.rawValue
+        let jobs = vm.state == .offline ? 0 : vm.occupiedCount()
+        detail = [availability, jobs > 0 ? "\(jobs) running" : nil, preparing > 0 ? "\(preparing) preparing" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+        note = limit == 0 || vm.details?.isPaused == true ? availability : nil
+        hasWarning = false
+    }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 4) {
+                Text(title)
+                if hasWarning { Image(systemName: "exclamationmark.triangle") }
+            }
+            if limit > 0 { bar }
+            if let note { Text(note) }
+        }
+        .font(.callout).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .help(detail)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label), \(detail)")
+    }
+
+    private var bar: some View {
         Canvas { context, size in
-            let slots = max(1, limit)
             let gap: CGFloat = 3
-            let step = (size.width + gap) / CGFloat(slots)
-            let available = Color.secondary.opacity(limit == 0 ? 0.1 : 0.3)
-            if step < size.height + gap {
-                let width = size.width * min(1, CGFloat(count) / CGFloat(slots))
-                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(available))
-                context.fill(Path(CGRect(x: 0, y: 0, width: width, height: size.height)), with: .color(color))
-            } else {
-                for index in 0..<slots {
-                    let rect = CGRect(x: CGFloat(index) * step, y: 0, width: step - gap, height: size.height)
-                    context.fill(Capsule().path(in: rect), with: .color(index < min(limit, count) ? color : available))
+            let step = (size.width + gap) / CGFloat(limit)
+            let groups: [(Int, Color)] = [
+                (ready, .green), (inUse, .blue), (preparing, .yellow), (limit, .secondary.opacity(0.3))
+            ]
+            var start = 0
+            for (count, color) in groups where count > 0 && start < limit {
+                let end = start + min(count, limit - start)
+                if step < size.height + gap {
+                    let unit = size.width / CGFloat(limit)
+                    let rect = CGRect(x: unit * CGFloat(start), y: 0, width: unit * CGFloat(end - start), height: size.height)
+                    context.fill(Path(rect), with: .color(color))
+                } else {
+                    for index in start..<end {
+                        let rect = CGRect(x: CGFloat(index) * step, y: 0, width: step - gap, height: size.height)
+                        context.fill(Capsule().path(in: rect), with: .color(color))
+                    }
                 }
+                start = end
             }
         }
         .frame(height: 5)
         .clipShape(Capsule())
-        .accessibilityHidden(true)
     }
 }
 
