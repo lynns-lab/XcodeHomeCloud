@@ -528,6 +528,7 @@ extension NativeReport {
 /// One outstanding offer per free pool slot, shared by all repositories with an idle folder.
 @MainActor final class NativeRunnerSlot {
     let offer: NativeOffer
+    private let request = RunnerOffer()
     let coordinator: HostPairing?
     let folders: [Int: NativeRunnerFolder]
     private(set) var selected: NativeRunnerFolder?
@@ -601,6 +602,10 @@ extension NativeReport {
         return failure
     }
 
+    func reconcile(_ plan: NativePlan, requestedAt: ContinuousClock.Instant) {
+        request.reconcile(slot: offer.number, registered: plan.registeredSlots?[offer.workload], requestedAt: requestedAt)
+    }
+
     func receive(on host: HostSettingsModel, validate: @escaping @MainActor @Sendable (NativeRunnerFolder) async throws -> Void) async throws -> GitHubRunnerJob {
         let intake = host.installation.intake
         let workload = offer.workload
@@ -614,7 +619,8 @@ extension NativeReport {
             return target
         }
         if let coordinator {
-            return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
+            return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey,
+                                               identity: coordinator.id.uuidString, forOperation: true) { link in
                 try await self.receive(over: link, root: host.installation.hostRoot, beforeReceipt: beforeReceipt, prepare: prepare)
             }
         }
@@ -624,8 +630,9 @@ extension NativeReport {
 
     func receive(over link: HostLink.Exchange, root: URL = HostInstallation().hostRoot,
                  beforeReceipt: @escaping @Sendable () throws -> Void = {}, prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
-        try await link.send(.nativeReady(offer))
-        guard case .prepareNative(let repository) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
+        guard case .prepareNative(let repository) = try await request.send(.nativeReady(offer), over: link) else {
+            throw HostLinkError.unexpectedReply
+        }
         let target = try await prepare(repository)
         return try await HostLink.within(PairedMacs.changeTimeout) {
             try await link.send(.nativePrepared(target))
@@ -1330,10 +1337,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         defer { reporting = nil }
         do {
             if let coordinator {
+                let requestedAt = HostLink.clock.now
                 let reply = try await coordinator.sendToCoordinator(.nativeReport(report))
                 if case .refused(let reason) = reply { throw HostSettingsError(reason) }
                 guard case .nativePlan(let response) = reply else { throw HostLinkError.unexpectedReply }
                 plan = response
+                for group in slots.values {
+                    for slot in group.values where slot.coordinator == coordinator {
+                        slot.reconcile(plan, requestedAt: requestedAt)
+                    }
+                }
             } else {
                 plan = try await settings.github.nativePlan(report, from: settings.management.hostID)
             }

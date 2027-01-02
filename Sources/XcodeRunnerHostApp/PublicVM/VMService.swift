@@ -1,6 +1,7 @@
 import CompilerCacheKit
 import Darwin
 import Foundation
+import Network
 import Observation
 import OSLog
 import SecretsManagerKit
@@ -105,6 +106,20 @@ final class PublicRunnerControls {
         self.plan = plan
         updateRepositories(plan.repositories)
     }
+
+    func planUnavailable() {
+        plan?.readySlots.removeAll()
+    }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    func update(_ plan: PublicRunnerPlan, requestedAt: ContinuousClock.Instant, slots: [PublicVMSlot]) {
+        update(plan)
+        for slot in slots {
+            slot.offer.reconcile(slot: slot.number, registered: plan.registeredSlots, requestedAt: requestedAt)
+        }
+    }
+    #endif
 
     func updateRepositories(_ selected: [GitHubRepository]) {
         let eligible = selected.filter {
@@ -244,6 +259,7 @@ final class PublicRunnerControls {
 @MainActor @Observable final class PublicVMSlot {
     let number: Int
     let controls: PublicRunnerControls
+    fileprivate let offer = RunnerOffer()
     var state: RunnerServiceState = .preparingVM
     weak var worker: VMWorker?
     var failure: String?
@@ -310,10 +326,11 @@ final class PublicRunnerControls {
         }
     }
 
-    func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob? {
+    func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, coordinator: HostPairing?,
+                    endpoint: NWEndpoint? = nil) async throws -> GitHubRunnerJob? {
         guard canWait(on: wire) else { return nil }
         return try await withThrowingTaskGroup(of: GitHubRunnerJob?.self) { group in
-            group.addTask { try await self.requestJob(at: location, coordinator: coordinator) }
+            group.addTask { try await self.requestJob(at: location, coordinator: coordinator, endpoint: endpoint) }
             group.addTask {
                 try await self.waitUntilUnavailable(on: wire)
                 return nil
@@ -333,7 +350,8 @@ final class PublicRunnerControls {
         }
     }
 
-    private func requestJob(at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob {
+    private func requestJob(at location: GitHubJobDispatch.Slot, coordinator: HostPairing?,
+                            endpoint: NWEndpoint?) async throws -> GitHubRunnerJob {
         if let nextOffer {
             try await HostLink.clock.sleep(until: nextOffer, tolerance: nil)
             self.nextOffer = nil
@@ -345,10 +363,14 @@ final class PublicRunnerControls {
             state = .waitingForJob
             do {
                 if let coordinator {
-                    return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
-                        try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned, supportsSwiftBuild: supportsSwiftBuild,
-                                                          supportsPrivateVM: true))
-                        guard case .runnerJob(let job) = try await link.receiveJobReply() else { throw HostLinkError.unexpectedReply }
+                    return try await HostLink.exchange(with: endpoint ?? coordinator.coordinatorEndpoint,
+                                                       key: coordinator.coordinatorKey, identity: coordinator.id.uuidString,
+                                                       forOperation: true) { link in
+                        let request = HostLinkRequest.publicVMReady(slot: location.number, repositoryID: pinned,
+                                                                    supportsSwiftBuild: supportsSwiftBuild, supportsPrivateVM: true)
+                        guard case .runnerJob(let job) = try await self.offer.send(request, over: link) else {
+                            throw HostLinkError.unexpectedReply
+                        }
                         try await self.claim(job.repositoryID, name: job.repository)
                         try await HostLink.within(PairedMacs.changeTimeout) {
                             try await job.acknowledge(over: link, root: self.controls.installation.hostRoot)
@@ -521,6 +543,7 @@ final class PublicRunnerControls {
         let status: RunnerServiceState = if finishing { .finishing }
         else if failure != nil || (unavailable && !draining) { .failed }
         else if draining { busy ? .finishing : .paused }
+        else if current == .waitingForJob && !controls.repositories.contains(where: { isReady(for: $0.id) }) { .waitingForCoordinator }
         else { current }
         let issues = [failure, controls.pinnedRepositoryID.flatMap { controls.plan?.errors[$0] }].compactMap { $0 }
         let error = issues.isEmpty ? nil : issues.joined(separator: "\n")
@@ -629,7 +652,7 @@ extension VMImage {
             let disk = usage?.disk?.recent
             let reports = slots.compactMap(\.report)
             let states = reports.map(\.state)
-            let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForMemory, .waitingForSlot]
+            let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .failed, .waitingForJob, .waitingForCoordinator, .waitingForMemory, .waitingForSlot]
             let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? .off : controls.hasLoadedRepositories && controls.repositoryIDs.isEmpty
                 ? .waitingForRepositories : .preparingVM)
             let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil && controls.hasLoadedRepositories ? controls.repositories.map { repository in
@@ -686,11 +709,12 @@ extension VMImage {
                         continue
                     }
                     guard let coordinator else { return }
+                    let requestedAt = HostLink.clock.now
                     let reply = try await coordinator.sendToCoordinator(.publicRunnerReport(
                         repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
                     guard case .publicRunnerPlan(let plan, let change) = reply else { throw HostLinkError.unexpectedReply }
-                    controls.update(plan)
+                    controls.update(plan, requestedAt: requestedAt, slots: slots)
                     delivered = details.hostSample.clock
                     if let change {
                         let repeated = controls.receipt?.id == change.id
@@ -709,6 +733,7 @@ extension VMImage {
                     controls.incompatibleCoordinator = true
                     return
                 } catch {
+                    controls.planUnavailable()
                     // The next heartbeat includes undelivered samples still in the two-minute history.
                 }
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
@@ -724,16 +749,18 @@ extension VMImage {
                         settings.vmError = "The coordinator changed. Reattach the VM image to confirm the new pairing."
                         return
                     }
+                    let requestedAt = HostLink.clock.now
                     let selected: PublicRunnerPlan
                     if let coordinator {
                         let response = try await coordinator.sendToCoordinator(.publicRepositories(repositoryID: repositoryID, supportsPrivateVM: true))
                         guard case .publicRunnerPlan(let repositories, _) = response else { throw HostLinkError.unexpectedReply }
                         selected = repositories
                     } else { selected = settings.github.publicPlan(for: pairing) }
-                    controls.update(selected)
+                    controls.update(selected, requestedAt: requestedAt, slots: slots)
                     settings.vmError = nil
                 } catch {
                     if Task.isCancelled { return }
+                    controls.planUnavailable()
                     settings.vmError = error.localizedDescription
                 }
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }

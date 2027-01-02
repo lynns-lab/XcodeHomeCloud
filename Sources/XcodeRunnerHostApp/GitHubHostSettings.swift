@@ -1908,6 +1908,7 @@ extension GitHubHostSettings {
             try jobs.updateLabels(report.labels[kind] ?? [:], for: mac)
             await jobs.reconnect(mac, service: report.service)
             let plan = jobs.plan([], for: mac)
+            result.registeredSlots?[kind] = plan.registeredSlots
             result.listening[kind] = plan.listening
             result.errors[kind] = plan.errors
             result.withdrawn.formUnion(plan.withdrawn)

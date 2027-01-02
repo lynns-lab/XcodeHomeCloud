@@ -73,6 +73,7 @@ enum RunnerServiceState: RawRepresentable, Codable, Hashable, Sendable {
     case waitingForSlot
     case waitingForMemory
     case waitingForJob
+    case waitingForCoordinator
     case startingJob
     case offline
     case movingStorage
@@ -94,6 +95,7 @@ enum RunnerServiceState: RawRepresentable, Codable, Hashable, Sendable {
         case "Waiting for a shared slot": .waitingForSlot
         case "Waiting for memory": .waitingForMemory
         case "Waiting for a job": .waitingForJob
+        case "Waiting for coordinator": .waitingForCoordinator
         case "Starting job": .startingJob
         case "Offline": .offline
         case "Moving storage": .movingStorage
@@ -117,6 +119,7 @@ enum RunnerServiceState: RawRepresentable, Codable, Hashable, Sendable {
         case .waitingForSlot: "Waiting for a shared slot"
         case .waitingForMemory: "Waiting for memory"
         case .waitingForJob: "Waiting for a job"
+        case .waitingForCoordinator: "Waiting for coordinator"
         case .startingJob: "Starting job"
         case .offline: "Offline"
         case .movingStorage: "Moving storage"
