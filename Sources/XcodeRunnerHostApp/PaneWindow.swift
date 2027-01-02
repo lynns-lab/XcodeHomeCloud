@@ -335,11 +335,10 @@ struct StatusDetails: View {
             .help(messages.joined(separator: "\n"))
             .popover(isPresented: $showing) {
                 ViewThatFits(in: .vertical) {
-                    text.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { text }
+                    text.fixedSize(horizontal: false, vertical: true).padding()
+                    ScrollView { text.padding() }
                 }
                 .frame(width: 320).frame(maxHeight: 220)
-                .padding()
             }
     }
 }

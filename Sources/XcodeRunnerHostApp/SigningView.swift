@@ -150,7 +150,7 @@ struct SigningView: View {
         }
         .formStyle(.grouped).textSelection(.enabled).disabled(removing)
         .sheet(item: $selected) { selection in
-            VStack {
+            VStack(spacing: 0) {
                 if let settings, let run = archives.first(where: { $0.id == selection.id }) {
                     Form {
                         ArchiveDetails(run: run, signingMac: HostPane.macName) {
@@ -163,7 +163,9 @@ struct SigningView: View {
                     ContentUnavailableView("Run no longer in history", systemImage: "clock")
                 }
                 Button("Done") { selected = nil }.keyboardShortcut(.defaultAction)
-            }.padding().frame(width: 500, height: 500)
+                    .padding()
+            }
+            .presentationSizing(.form)
         }
         .task(id: coordinator.canAdminister) { await loadRegistry() }
         .sheet(item: $permissions) { access in
@@ -331,8 +333,9 @@ private struct TestFlightPermissions: View {
     @State private var issue: String?
 
     var body: some View {
-        VStack(alignment: .leading) {
+        VStack(alignment: .leading, spacing: 0) {
             Text("Review TestFlight Permissions").font(.title2.bold())
+                .padding([.horizontal, .top])
             if case .testFlight(let target, _, _, _) = access.destination {
                 let identity = keys.first { $0.id == target.distributionIdentity }
                 let api = keys.first { $0.id == target.apiKey }
@@ -341,24 +344,28 @@ private struct TestFlightPermissions: View {
                                        identityName: identity?.name, apiName: api?.name)
                 }.formStyle(.grouped)
             }
-            if let issue { ErrorText(issue) }
-            HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer()
-                if saving { ProgressView().controlSize(.small) }
-                Button("Allow TestFlight") {
-                    saving = true
-                    Task {
-                        defer { saving = false }
-                        do {
-                            update(try await coordinator.releaseKeys(.allowDistribution(access)))
-                            dismiss()
-                        } catch { issue = error.localizedDescription }
-                    }
-                }.keyboardShortcut(.defaultAction)
-                    .disabled(!canAllow)
+            VStack(alignment: .leading) {
+                if let issue { ErrorText(issue) }
+                HStack {
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if saving { ProgressView().controlSize(.small) }
+                    Button("Allow TestFlight") {
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            do {
+                                update(try await coordinator.releaseKeys(.allowDistribution(access)))
+                                dismiss()
+                            } catch { issue = error.localizedDescription }
+                        }
+                    }.keyboardShortcut(.defaultAction)
+                        .disabled(!canAllow)
+                }
             }
-        }.padding().frame(width: 540, height: 455).disabled(saving).interactiveDismissDisabled(saving)
+            .padding()
+        }
+        .presentationSizing(.form).disabled(saving).interactiveDismissDisabled(saving)
     }
 
     private var canAllow: Bool {
@@ -381,9 +388,12 @@ private struct SigningEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text("Signing & TestFlight").font(.title2.bold())
-            Text(repository.fullName).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading) {
+                Text("Signing & TestFlight").font(.title2.bold())
+                Text(repository.fullName).foregroundStyle(.secondary)
+            }
+            .padding([.horizontal, .top])
             Form {
                 switch step {
                 case .app:
@@ -470,24 +480,28 @@ private struct SigningEditor: View {
                     }
                 }
             }.formStyle(.grouped)
-            if let error { ErrorText(error).lineLimit(4).help(error) }
-            HStack {
-                if saving { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                if step != .app {
-                    Button("Back") { step = step == .access ? .signing : .app }
-                }
-                switch step {
-                case .app:
-                    Button("Choose Signing Keys") { step = .signing }.keyboardShortcut(.defaultAction)
-                case .signing:
-                    Button("Review Mac Access") { step = .access }.keyboardShortcut(.defaultAction)
-                case .access:
-                    Button("Save Signing Settings") { save() }.keyboardShortcut(.defaultAction)
+            VStack(alignment: .leading) {
+                if let error { ErrorText(error).lineLimit(4).help(error) }
+                HStack {
+                    if saving { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    if step != .app {
+                        Button("Back") { step = step == .access ? .signing : .app }
+                    }
+                    switch step {
+                    case .app:
+                        Button("Choose Signing Keys") { step = .signing }.keyboardShortcut(.defaultAction)
+                    case .signing:
+                        Button("Review Mac Access") { step = .access }.keyboardShortcut(.defaultAction)
+                    case .access:
+                        Button("Save Signing Settings") { save() }.keyboardShortcut(.defaultAction)
+                    }
                 }
             }
-        }.padding().frame(width: 510, height: 560).disabled(saving).interactiveDismissDisabled(saving)
+            .padding()
+        }
+        .presentationSizing(.form).disabled(saving).interactiveDismissDisabled(saving)
         .onAppear {
             number = entry.buildNumber.map(String.init) ?? ""
             if let macs = registry?.macs {

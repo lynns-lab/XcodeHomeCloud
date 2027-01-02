@@ -78,15 +78,18 @@ private struct VMSetupSheet: View {
     private var xcodes: [InstalledXcode] { model.report?.installedXcodes ?? [] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Set Up Actions VMs on \(model.mac.subject)").font(.title2.bold())
-            Picker("Image", selection: $existing) {
-                Text("Create New").tag(false)
-                Text("Use Existing").tag(true)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading) {
+                Text("Set Up Actions VMs on \(model.mac.subject)").font(.title2.bold())
+                Picker("Image", selection: $existing) {
+                    Text("Create New").tag(false)
+                    Text("Use Existing").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: existing) { image = ""; failure = nil }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .onChange(of: existing) { image = ""; failure = nil }
+            .padding([.horizontal, .top])
             Form {
                 Section {
                     if !existing {
@@ -155,17 +158,19 @@ private struct VMSetupSheet: View {
                 }
             }
             .formStyle(.grouped)
-            if let failure { ErrorText(failure) }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(existing ? "Verify and Register" : "Create and Verify") { start() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(existing ? image.isEmpty : !accepted || !xcodes.contains { $0.applicationPath == xcode })
+            VStack(alignment: .leading) {
+                if let failure { ErrorText(failure) }
+                HStack {
+                    Spacer()
+                    Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button(existing ? "Verify and Register" : "Create and Verify") { start() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(existing ? image.isEmpty : !accepted || !xcodes.contains { $0.applicationPath == xcode })
+                }
             }
+            .padding()
         }
-        .padding(20)
-        .frame(width: 540, height: 590)
+        .presentationSizing(.form)
         .onChange(of: xcode, initial: true) { inventory.load(xcode, on: model) }
         .onDisappear { inventory.read.stop() }
         .disabled(starting)

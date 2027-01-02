@@ -233,13 +233,13 @@ private final class SidebarCellView: NSTableCellView {
             addSubview(view)
         }
         NSLayoutConstraint.activate([
-            icon.centerXAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(lessThanOrEqualToConstant: 24),
-            icon.heightAnchor.constraint(lessThanOrEqualToConstant: 24),
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 34),
+            icon.widthAnchor.constraint(equalTo: heightAnchor),
+            icon.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor),
+            content.leadingAnchor.constraint(equalToSystemSpacingAfter: icon.trailingAnchor, multiplier: 1),
             content.centerYAnchor.constraint(equalTo: centerYAnchor),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
     }
 

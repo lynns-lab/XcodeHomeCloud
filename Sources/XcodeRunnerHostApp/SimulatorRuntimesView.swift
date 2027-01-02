@@ -7,19 +7,21 @@ struct SimulatorRuntimesView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Simulator Runtimes").font(.title2.bold())
-            if let inventory = model.inventory {
-                LabeledContent(inventory.mac, value: "Xcode \(inventory.xcode)")
-                    .help(inventory.developerDirectory)
-            } else { Text(model.pane.mac.subject) }
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading) {
+                Text("Simulator Runtimes").font(.title2.bold())
+                if let inventory = model.inventory {
+                    LabeledContent(inventory.mac, value: "Xcode \(inventory.xcode)")
+                        .help(inventory.developerDirectory)
+                } else { Text(model.pane.mac.subject) }
 
-            Picker("Runtimes", selection: $model.showsDownloads) {
-                Text("Installed").tag(false)
-                Text("Add Runtime").tag(true)
+                Picker("Runtimes", selection: $model.showsDownloads) {
+                    Text("Installed").tag(false)
+                    Text("Add Runtime").tag(true)
+                }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
-
+            .padding()
             List {
                 RuntimeInstallationRows(operations: model.operations)
                 if let inventory = model.inventory {
@@ -57,15 +59,17 @@ struct SimulatorRuntimesView: View {
                     }
                 } else if model.isLoading { ProgressView("Reading runtimes…") }
             }
-            if let loadError = model.loadError { ErrorText(loadError) }
-            if let installError = model.installError { ErrorText(installError) }
-            HStack {
-                Button("Refresh") { model.refresh() }
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            VStack(alignment: .leading) {
+                if let loadError = model.loadError { ErrorText(loadError) }
+                if let installError = model.installError { ErrorText(installError) }
+                HStack {
+                    Button("Refresh") { model.refresh() }
+                    Spacer()
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
             }
+            .padding()
         }
-        .padding()
         .frame(minWidth: 480, idealWidth: 550, minHeight: 360, idealHeight: 480)
         .onAppear { model.refresh() }
         .onDisappear { model.stop() }

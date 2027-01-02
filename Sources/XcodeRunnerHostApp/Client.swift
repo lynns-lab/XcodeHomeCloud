@@ -971,10 +971,10 @@ private final class ListColumn: NSViewController, NSSearchFieldDelegate {
             view.addSubview(item)
         }
         NSLayoutConstraint.activate([
-            search.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            search.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            search.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            list.view.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 8),
+            search.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            search.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            search.topAnchor.constraint(equalToSystemSpacingBelow: view.safeAreaLayoutGuide.topAnchor, multiplier: 1),
+            list.view.topAnchor.constraint(equalToSystemSpacingBelow: search.bottomAnchor, multiplier: 1),
             list.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             list.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             list.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -1800,12 +1800,10 @@ struct NoMacsView: View {
                     }
                 }
                 .formStyle(.grouped)
-                .frame(width: 490, height: 280)
-                HStack {
-                    Spacer()
-                    Button("Done") { setup = nil }.keyboardShortcut(.defaultAction)
+                .safeAreaBar(edge: .bottom, alignment: .trailing) {
+                    Button("Done") { setup = nil }.keyboardShortcut(.defaultAction).padding()
                 }
-                .padding()
+                .presentationSizing(.form)
             }
         }
     }

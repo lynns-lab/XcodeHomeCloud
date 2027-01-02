@@ -164,12 +164,20 @@ extension HostPairingTests {
         try await waitUntil { Set(panes.visibleRunnerCards) == [.mac, .managedMac(id)] }
         model.runnerQuery = "Mini"
         try await waitUntil { panes.visibleRunnerCards == [.managedMac(id)] }
+        func runnerScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { runnerScroll(in: $0) }.first
+        }
+        let detail = try #require(content.splitViewItems.last?.viewController.view)
+        let scroll = try #require(runnerScroll(in: detail))
+        for width in [CGFloat(975), 1176] {
+            window.setContentSize(NSSize(width: width, height: 600))
+            content.view.layoutSubtreeIfNeeded()
+            let frame = scroll.convert(scroll.bounds, to: detail)
+            #expect(frame.contains(detail.safeAreaRect))
+        }
         if #available(macOS 27, *) {
-            func refreshController(in view: NSView) -> NSRefreshController? {
-                if let refresh = (view as? NSScrollView)?.refreshController { return refresh }
-                return view.subviews.lazy.compactMap { refreshController(in: $0) }.first
-            }
-            let refresh = try #require(refreshController(in: content.view))
+            let refresh = try #require(scroll.refreshController)
             refresh.beginRefreshing()
             let action = try #require(refresh.action)
             #expect(NSApp.sendAction(action, to: refresh.target, from: refresh))

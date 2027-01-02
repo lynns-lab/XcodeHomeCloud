@@ -439,7 +439,7 @@ struct ReleaseKeyEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack {
+        VStack(spacing: 0) {
             Form {
                 Section(stage != nil ? (draft.source == .notarization ? "App Store Connect API Key" : "Developer ID Application") : (draft.key == nil ? "Add Key" : "Edit Key")) {
                     TextField("Name", text: $draft.name)
@@ -542,15 +542,18 @@ struct ReleaseKeyEditor: View {
                     }
                 }
             }.formStyle(.grouped)
-            if let issue { ErrorText(issue) }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(stage == nil ? "Save" : "Use Key") { save() }.keyboardShortcut(.defaultAction)
-                    .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            VStack(alignment: .leading) {
+                if let issue { ErrorText(issue) }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button(stage == nil ? "Save" : "Use Key") { save() }.keyboardShortcut(.defaultAction)
+                        .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
+            .padding()
         }
-        .padding().frame(width: 490, height: draft.source == .automaticDevelopment ? 610 : 420)
+        .presentationSizing(.form)
         .disabled(model.keychain.saving || exporting).interactiveDismissDisabled(model.keychain.saving || exporting)
         .onChange(of: draft.source) {
             draft.certificate = nil
@@ -719,7 +722,7 @@ struct ReleaseCloudView: View {
     private var keychain: ReleaseKeychainModel { model.keychain }
 
     var body: some View {
-        VStack {
+        VStack(spacing: 0) {
             Form {
                 Section {
                     if let sync = keychain.sync {
@@ -798,8 +801,9 @@ struct ReleaseCloudView: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
+            .padding()
         }
-        .padding().frame(width: 530, height: 450)
+        .presentationSizing(.form)
         .disabled(keychain.saving).interactiveDismissDisabled(keychain.saving)
         .task { await load() }
         .confirmationDialog("Restore release keys and permissions on this Mac?", isPresented: Binding(
