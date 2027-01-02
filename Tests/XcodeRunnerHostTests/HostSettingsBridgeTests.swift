@@ -1060,12 +1060,17 @@ struct HostSettingsBridgeTests {
         }
 
         var wire = try fields(HostSettingsReport(settings))
+        var slotFields = try #require(wire["runnerSlots"] as? [String: Any])
+        let family = slotFields.removeValue(forKey: "macFamily") as? String
+        #expect(family == RunnerMacFamily.current?.rawValue)
+        wire["runnerSlots"] = slotFields
         wire.removeValue(forKey: "buildProvenance")
         wire.removeValue(forKey: "isInstallingSwiftBuild")
         func decode(_ fields: [String: Any]) throws -> HostSettingsReport {
             try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         let older = try decode(wire)
+        #expect(older.runnerSlots.macFamily == nil)
         #expect(older.isInstallingSwiftBuild == nil)
         #expect(older.defaultPoolError == nil)
         #expect(older.runnerLabelsReadError == nil)
@@ -1127,7 +1132,9 @@ struct HostSettingsBridgeTests {
         )
         var shared = try #require(dedicated.publicVM)
         shared.details?.hosted = true
-        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .available, available: 3))
+        var slots = RunnerSlots(state: .available, available: 3)
+        slots.macFamily = "Mac Studio"
+        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: slots)
         let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .unknown), publicVM: shared)
         let merged = runner.withNativeCapacity(from: [capacity])
         #expect(merged.slots == capacity.slots && merged.publicVM == shared)
@@ -1140,6 +1147,7 @@ struct HostSettingsBridgeTests {
         let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .unknown, reason: "Timeout"))
         let offlineVM = merged.withNativeCapacity(from: [failed])
         #expect(offlineVM.publicVM?.state == .offline)
+        #expect(offlineVM.slots.macFamily == "Mac Studio")
         #expect(offlineVM.withNativeCapacity(from: [polledVM]).publicVM == polledVM.publicVM)
         #expect(offlineVM.withNativeCapacity(from: [merged]).publicVM?.state == .offline)
         let refreshing = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: .refreshing, available: nil))

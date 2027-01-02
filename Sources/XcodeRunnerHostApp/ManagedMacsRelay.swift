@@ -63,16 +63,16 @@ extension RunnerSlots {
         }
         if host.isPaused || host.hostState != .running || host.activeStorageDirectory == nil {
             let reason = host.isPaused ? nil : (host.storageError ?? host.hostState.rawValue)
-            return Self(state: host.isPaused ? .paused : .unavailable, limit: limit, active: active,
-                              waiting: waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
-        }
-        if (status == .available || status == .busy || status == .paused), let workloads = slots.workloads {
+            slots = Self(state: host.isPaused ? .paused : .unavailable, limit: limit, active: active,
+                         waiting: waiting, reason: reason, workloads: slots.workloads, sharedSimulatorLimit: sharedSimulatorLimit)
+        } else if (status == .available || status == .busy || status == .paused), let workloads = slots.workloads {
             let free = workloads.reduce(0) { $0 + $1.available }
             let enabled = workloads.filter { $0.limit > 0 }
             let allPaused = !enabled.isEmpty && enabled.allSatisfy { $0.admission == .paused }
-            return Self(state: allPaused ? .nativePaused : free > 0 ? .available : .busy, available: free, limit: limit, active: active,
-                        waiting: waiting, reason: reason, workloads: workloads, sharedSimulatorLimit: sharedSimulatorLimit)
+            slots = Self(state: allPaused ? .nativePaused : free > 0 ? .available : .busy, available: free, limit: limit, active: active,
+                         waiting: waiting, reason: reason, workloads: workloads, sharedSimulatorLimit: sharedSimulatorLimit)
         }
+        slots.macFamily = RunnerMacFamily.current?.rawValue
         return slots
     }
 }
@@ -122,6 +122,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var volumeUUID: String?
         let guest: Guest?
         var hostSample: RunnerMetricSample
+        var macFamily: String?
         var isPaused: Bool?
         var receipt: PublicRunnerChange.Receipt?
         var storage: Storage?
@@ -235,7 +236,9 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
            current.session == next.session, current.elapsed < next.elapsed {
             latest = fresh
         }
-        return Self(id: id, name: name, slots: sample.slots, publicVM: latest)
+        var capacity = sample.slots
+        if capacity.macFamily == nil { capacity.macFamily = slots.macFamily }
+        return Self(id: id, name: name, slots: capacity, publicVM: latest)
     }
 }
 

@@ -1687,7 +1687,7 @@ struct HostSettingsTests {
             let activity = RunnerActivity(sample: mac, report: HostSettingsReport(host))
             let card = RunnerCardData(mac: mac, activity: activity)
             #expect(card.status == state.rawValue && card.indicator.showsLabel)
-            #expect(card.indicator.style == (state == .stopping ? nil : .starting))
+            #expect(card.indicator.style == (state == .stopping ? .neutral : .starting))
             #expect(window.runnerRows.last?.status == nil)
         }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
@@ -1994,6 +1994,26 @@ struct HostSettingsTests {
         #expect(RunnerSummary([a, earlier]).waiting == nil)
     }
 
+    @Test func runnerCardsUseTheReportedMacFamilyRegardlessOfTheDisplayName() throws {
+        for (product, symbol) in [
+            ("MacBook Air", "macbook"), ("MacBookPro16,1", "macbook"), ("Mac mini (2024)", "macmini"),
+            ("Macmini8,1", "macmini"), ("Mac Studio", "macstudio"), ("MacPro7,1", "macpro.gen3"), ("iMac", "desktopcomputer")
+        ] {
+            var slots = RunnerSlots(state: .available)
+            slots.macFamily = try #require(RunnerMacFamily(productName: product)).rawValue
+            let mac = RunnerMacStatus(name: "Build Mac", slots: slots)
+            let received = try JSONDecoder().decode(RunnerMacStatus.self, from: JSONEncoder().encode(mac))
+            let card = RunnerCardData(mac: received, activity: RunnerActivity(sample: received, report: nil))
+            #expect(card.systemImage == symbol)
+        }
+        for family in [nil, "Future Mac"] {
+            var slots = RunnerSlots(state: .unavailable)
+            slots.macFamily = family
+            let mac = RunnerMacStatus(name: "Mac mini", slots: slots)
+            #expect(RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil)).systemImage == "macbook")
+        }
+    }
+
     @Test func runnerCardsCountSharedVMJobsOnce() {
         let workload = RunnerSlots.Workload(id: RunnerWorkload.simulator.rawValue, limit: 3, active: 1, waiting: 0, sharedVMJobs: 1)
         let slots = RunnerSlots(state: .available, limit: 3, active: 1, waiting: 0, workloads: [workload])
@@ -2027,7 +2047,7 @@ struct HostSettingsTests {
         hosted.details?.slots?.removeFirst()
         hosted.state = .waitingForJob
         #expect(vmOnly().status == "Idle")
-        #expect(vmOnly().indicator.style == .idle && !vmOnly().indicator.showsLabel)
+        #expect(vmOnly().indicator.style == .neutral && !vmOnly().indicator.showsLabel)
         hosted.state = .preparingVM
         hosted.details?.slots = [.init(number: 1, state: .preparingVM, guest: nil, error: nil)]
         #expect(vmOnly().indicator.style == .preparingVM && vmOnly().indicator.showsLabel)
@@ -2035,7 +2055,7 @@ struct HostSettingsTests {
         hosted.state = .offline
         #expect(vmOnly().running == nil && vmOnly().status == "VM status unavailable")
         #expect(vmOnly().storage == nil)
-        #expect(vmOnly().indicator.style == nil)
+        #expect(vmOnly().indicator.style == .neutral)
         #expect(SlotMeter(hosted).note == "Offline" && SlotMeter(hosted).preparing == 0)
         let offline = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil, relayIsOnline: false))
         #expect(offline.running == nil && offline.status == "Offline")
@@ -2073,13 +2093,14 @@ struct HostSettingsTests {
     @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {
         let metrics = RunnerMetricSample(time: .now, clock: nil, cpu: nil, memory: .init(load: 0.95, pressure: 4))
         let vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .running,
-            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 0, guest: nil, hostSample: metrics,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 0, guest: nil, hostSample: metrics, macFamily: "Mac mini",
                            slots: [.init(number: 1, state: .waitingForMemory, guest: nil, error: nil)]))
         var mac = RunnerMacStatus(name: "Mini", slots: .init(state: .unavailable), publicVM: vm)
         let activity = RunnerActivity(sample: mac, report: nil)
         #expect(activity.sidebarStatus?.warning?.contains("Memory pressure is critical.") == true)
         #expect(activity.sidebarStatus?.warning?.contains("VM storage is low on space") == true)
         #expect(RunnerCardData(mac: mac, activity: activity).storage?.usage.free == 0)
+        #expect(RunnerCardData(mac: mac, activity: activity).systemImage == "macmini")
         #expect(activity.sidebarStatus?.warning?.contains("A VM is waiting for memory.") == true)
         let unreachable = RunnerActivity(sample: mac, report: nil, connection: .unreachable("Timed out."))
         #expect(unreachable.sidebarStatus?.warning == "Timed out.")

@@ -665,6 +665,7 @@ extension VMImage {
                 cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
                 volumeTotalBytes: disk?.totalBytes, volumeUUID: disk?.volumeUUID,
                 guest: reports.compactMap(\.guest).first, hostSample: sample,
+                macFamily: settings == nil ? RunnerMacFamily.current?.rawValue : nil,
                 isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
                 vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true, supportsPrivateVM: true
             )

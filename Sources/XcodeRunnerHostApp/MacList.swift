@@ -110,13 +110,15 @@ extension MacList {
                                    slots: RunnerSlots(state: .unavailable, reason: vm.state.rawValue), publicVM: vm)
         }
         let connection = status(of: mac.id)
-        let slots: RunnerSlots
+        let report = settings(of: mac.id)?.report
+        var slots: RunnerSlots
         if connection == .online {
-            slots = settings(of: mac.id)?.report?.runnerSlots ?? RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.")
+            slots = report?.runnerSlots ?? RunnerSlots(state: .unknown, available: nil, reason: "No runner slot report.")
         } else {
             slots = RunnerSlots(state: .unavailable, reason: connection.title)
+            slots.macFamily = report?.runnerSlots.macFamily
         }
-        var vm = settings(of: mac.id)?.report?.publicVM
+        var vm = report?.publicVM
         if connection != .online { vm?.state = .offline }
         return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots, publicVM: vm)
     }
