@@ -127,6 +127,23 @@ extension RunnerSlots.Workload {
     }
 }
 
+enum RunnerIndicatorStyle: ShapeStyle {
+    case idle, starting, running, ready, preparingVM, unused
+
+    static let animation = Animation.easeInOut(duration: 0.22)
+
+    func resolve(in environment: EnvironmentValues) -> AnyShapeStyle {
+        switch self {
+        case .idle: AnyShapeStyle(Color.secondary)
+        case .starting: AnyShapeStyle(.yellow)
+        case .running: AnyShapeStyle(.blue)
+        case .ready: AnyShapeStyle(.green)
+        case .preparingVM: AnyShapeStyle(.green.secondary)
+        case .unused: AnyShapeStyle(Color.secondary.opacity(0.3))
+        }
+    }
+}
+
 @MainActor
 struct RunnerCardData: Identifiable {
     let mac: RunnerMacStatus
@@ -199,26 +216,26 @@ struct RunnerCardData: Identifiable {
 
     var status: String { indicator.status }
 
-    var indicator: (status: String, color: Color?, showsLabel: Bool) {
+    var indicator: (status: String, style: RunnerIndicatorStyle?, showsLabel: Bool) {
         guard isReporting else { return (activity.relayIsOnline ? activity.connection.title : "Offline", nil, true) }
         if let jobs = confirmedRunning, jobs > 0 {
-            if nativeJobs == nil { return ("\(jobs) running in VMs", .blue, false) }
-            if vmJobs == nil { return (jobs == 1 ? "1 native job running" : "\(jobs) native jobs running", .blue, false) }
-            return ("\(jobs) running", .blue, false)
+            if nativeJobs == nil { return ("\(jobs) running in VMs", .running, false) }
+            if vmJobs == nil { return (jobs == 1 ? "1 native job running" : "\(jobs) native jobs running", .running, false) }
+            return ("\(jobs) running", .running, false)
         }
         if let service = activity.serviceDetail {
             switch activity.report?.hostState {
-            case .starting, .preparingStorage, .stillPreparingStorage: return (service, .yellow, true)
+            case .starting, .preparingStorage, .stillPreparingStorage: return (service, .starting, true)
             default: return (service, nil, true)
             }
         }
         if mac.publicVM?.state == .offline { return ("VM status unavailable", nil, true) }
         if let vm = mac.publicVM, mac.isDedicatedVM || mac.slots.limit == 0 {
-            if vm.readyCount > 0 { return ("Idle", .secondary, false) }
-            return (vm.state.rawValue, vm.state.isPreparing ? .yellow : nil, true)
+            if vm.readyCount > 0 { return ("Idle", .idle, false) }
+            return (vm.state.rawValue, vm.state.isPreparing ? .preparingVM : nil, true)
         }
         let text = mac.slots.activity(includingSharedVMs: false, includingWaiters: false)
-        return text == "Idle" ? (text, .secondary, false) : (text, nil, true)
+        return text == "Idle" ? (text, .idle, false) : (text, nil, true)
     }
 }
 
@@ -327,8 +344,10 @@ private struct RunnerCard: View {
                     Spacer(minLength: 0)
                     let indicator = runner.indicator
                     HStack(spacing: 6) {
-                        if let color = indicator.color {
-                            Circle().fill(color).frame(width: 7, height: 7)
+                        if let style = indicator.style {
+                            Circle().fill(style)
+                                .animation(RunnerIndicatorStyle.animation, value: style)
+                                .frame(width: 7, height: 7)
                         }
                         if indicator.showsLabel {
                             Text(indicator.status).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(2)
@@ -493,31 +512,41 @@ struct SlotMeter: View {
     }
 
     private var bar: some View {
+        let counts = [ready, inUse, preparing, limit]
+        // Blend the canvases in isolation so unchanged slots keep their brightness on any background.
+        return ZStack {
+            slots.blendMode(.plusLighter).id(counts).transition(.opacity)
+        }
+        .drawingGroup()
+        .animation(RunnerIndicatorStyle.animation, value: counts)
+        .frame(height: 5)
+        .clipShape(Capsule())
+    }
+
+    private var slots: some View {
         Canvas { context, size in
             guard limit > 0 else { return }
             let gap: CGFloat = 3
             let step = (size.width + gap) / CGFloat(limit)
-            let groups: [(Int, Color)] = [
-                (ready, .green), (inUse, .blue), (preparing, .yellow), (limit, .secondary.opacity(0.3))
+            let groups: [(Int, RunnerIndicatorStyle)] = [
+                (ready, .ready), (inUse, .running), (preparing, .preparingVM), (limit, .unused)
             ]
             var start = 0
-            for (count, color) in groups where count > 0 && start < limit {
+            for (count, style) in groups where count > 0 && start < limit {
                 let end = start + min(count, limit - start)
                 if step < size.height + gap {
                     let unit = size.width / CGFloat(limit)
                     let rect = CGRect(x: unit * CGFloat(start), y: 0, width: unit * CGFloat(end - start), height: size.height)
-                    context.fill(Path(rect), with: .color(color))
+                    context.fill(Path(rect), with: .style(style))
                 } else {
                     for index in start..<end {
                         let rect = CGRect(x: CGFloat(index) * step, y: 0, width: step - gap, height: size.height)
-                        context.fill(Capsule().path(in: rect), with: .color(color))
+                        context.fill(Capsule().path(in: rect), with: .style(style))
                     }
                 }
                 start = end
             }
         }
-        .frame(height: 5)
-        .clipShape(Capsule())
     }
 }
 

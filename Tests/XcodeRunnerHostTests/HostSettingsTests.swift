@@ -5,7 +5,6 @@ import Darwin
 import Foundation
 import Network
 import Observation
-import struct SwiftUI.Color
 import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
@@ -1688,7 +1687,7 @@ struct HostSettingsTests {
             let activity = RunnerActivity(sample: mac, report: HostSettingsReport(host))
             let card = RunnerCardData(mac: mac, activity: activity)
             #expect(card.status == state.rawValue && card.indicator.showsLabel)
-            #expect(card.indicator.color == (state == .stopping ? nil : .yellow))
+            #expect(card.indicator.style == (state == .stopping ? nil : .starting))
             #expect(window.runnerRows.last?.status == nil)
         }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
@@ -2007,7 +2006,7 @@ struct HostSettingsTests {
         let card = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
         #expect(card.running == 2)
         #expect(card.status == "2 running")
-        #expect(card.indicator.color == .blue && !card.indicator.showsLabel)
+        #expect(card.indicator.style == .running && !card.indicator.showsLabel)
         let simulator = SlotMeter(workload)
         #expect(simulator.inUse == 2 && simulator.note == nil)
         let meter = SlotMeter(vm)
@@ -2028,15 +2027,15 @@ struct HostSettingsTests {
         hosted.details?.slots?.removeFirst()
         hosted.state = .waitingForJob
         #expect(vmOnly().status == "Idle")
-        #expect(vmOnly().indicator.color == .secondary && !vmOnly().indicator.showsLabel)
+        #expect(vmOnly().indicator.style == .idle && !vmOnly().indicator.showsLabel)
         hosted.state = .preparingVM
         hosted.details?.slots = [.init(number: 1, state: .preparingVM, guest: nil, error: nil)]
-        #expect(vmOnly().indicator.color == .yellow && vmOnly().indicator.showsLabel)
+        #expect(vmOnly().indicator.style == .preparingVM && vmOnly().indicator.showsLabel)
         #expect(SlotMeter(hosted).preparing == 1)
         hosted.state = .offline
         #expect(vmOnly().running == nil && vmOnly().status == "VM status unavailable")
         #expect(vmOnly().storage == nil)
-        #expect(vmOnly().indicator.color == nil)
+        #expect(vmOnly().indicator.style == nil)
         #expect(SlotMeter(hosted).note == "Offline" && SlotMeter(hosted).preparing == 0)
         let offline = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil, relayIsOnline: false))
         #expect(offline.running == nil && offline.status == "Offline")
@@ -2057,7 +2056,7 @@ struct HostSettingsTests {
         let partial = RunnerCardData(mac: vmSample, activity: timeout, hasSlotSample: true)
         #expect(partial.isReporting && partial.running == nil && partial.waiting == nil)
         #expect(partial.status == "1 running in VMs")
-        #expect(partial.indicator.color == .blue)
+        #expect(partial.indicator.style == .running)
         #expect(partial.jobSummary == "1 running in VMs")
         #expect([maintenance, partial].compactMap(\.confirmedRunning).reduce(0, +) == 1)
         let paused = RunnerMacStatus(name: "Mini", slots: .init(state: .nativePaused, limit: 3, active: 0, waiting: 0,
