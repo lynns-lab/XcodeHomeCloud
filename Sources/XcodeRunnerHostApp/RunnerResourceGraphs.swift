@@ -21,7 +21,8 @@ private struct ResourceGraph: View {
     private var accessibleValue: String {
         guard let latest = samples.last else { return "Waiting for samples" }
         if kind == .cpu, let cpu = latest.cpu {
-            return "User \(cpu.user.formatted(.percent.precision(.fractionLength(0)))), system \(cpu.system.formatted(.percent.precision(.fractionLength(0))))"
+            let percent = FloatingPointFormatStyle<Double>.Percent.percent.precision(.fractionLength(0))
+            return "\((cpu.user + cpu.system).formatted(percent)) (user \(cpu.user.formatted(percent)), system \(cpu.system.formatted(percent)))"
         }
         if kind == .memory, let memory = latest.memory {
             switch memory.pressure {
@@ -49,10 +50,7 @@ private struct ResourceGraph: View {
                 Text(kind == .cpu ? "CPU" : "Memory")
                     .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                 Spacer(minLength: 3)
-                if kind == .cpu, let cpu = samples.last?.cpu {
-                    Text(cpu.user + cpu.system, format: .percent.precision(.fractionLength(0)))
-                        .font(.title3.weight(.semibold)).monospacedDigit()
-                } else if kind == .cpu || samples.last?.memory == nil {
+                if kind == .cpu ? samples.last?.cpu == nil : samples.last?.memory == nil {
                     Text("—").foregroundStyle(.secondary)
                 }
             }

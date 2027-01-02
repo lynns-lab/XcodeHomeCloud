@@ -42,8 +42,36 @@ struct HostStatusRows: View {
     }
 }
 
+struct RunnerStorageUsage {
+    let free: Int64
+    let total: Int64?
+
+    var used: Int64? {
+        guard let total, total > 0, (0...total).contains(free) else { return nil }
+        return total - free
+    }
+
+    var detail: Text {
+        let format = ByteCountFormatStyle(style: .decimal, spellsOutZero: false)
+        if let used, let total {
+            return Text("\(used, format: format) of \(total, format: format) used · \(free, format: format) free")
+        }
+        return Text("\(free, format: format) free")
+    }
+}
+
+extension PublicRunnerStatus.Details {
+    var storageUsage: RunnerStorageUsage? {
+        volumeFreeBytes.map { RunnerStorageUsage(free: $0, total: volumeTotalBytes) }
+    }
+}
+
 @MainActor
 extension HostSettingsReport {
+    var jobStorageUsage: RunnerStorageUsage? {
+        jobStorageFreeBytes.map { RunnerStorageUsage(free: $0, total: jobStorageTotalBytes) }
+    }
+
     // A paused Mac runs as its person chose, so it does not look like a service that needs attention.
 
     /// The service state shown in the Mac's pane.

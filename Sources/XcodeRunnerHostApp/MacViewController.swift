@@ -339,25 +339,24 @@ private struct VMImageSection: View {
                         LabeledContent("iOS Simulators", value: runtimes.isEmpty ? "None" : runtimes.joined(separator: ", "))
                     }
                 }
+                if model.isOnline, vm.state != .offline, let usage = details.storageUsage {
+                    LabeledContent("VM storage") { usage.detail }
+                }
                 if let storage = details.storage, let target = vm.target {
                     let hosted = details.hosted == true
                     if !hosted {
                         ForEach(storage.volumes ?? []) { VolumeUsageRow(volume: $0) }
-                        TextField(text: Binding(
+                        TextField(model.hasEdits ? "New folder" : "Active folder", text: Binding(
                             get: { model.publicStoragePath },
                             set: { model.editPublicStorage($0, target: target) }
-                        )) {
-                            if model.hasEdits { Text("New folder") } else { folderLabel(details) }
-                        }
+                        ))
                         .accessibilityIdentifier("storage-folder")
                         .help(model.publicStoragePath)
                         .disabled(!model.canEditPublicStorage)
                     }
                     if hosted || model.hasEdits {
-                        LabeledContent {
+                        LabeledContent("Active folder") {
                             Text(storage.directory.path).textSelection(.enabled).help(storage.directory.path)
-                        } label: {
-                            folderLabel(details)
                         }
                     }
                     if hosted {
@@ -386,13 +385,6 @@ private struct VMImageSection: View {
                     Text("Use a new folder on a local APFS volume with ownership enabled. The original stays in place.")
                 }
             }
-        }
-    }
-
-    @ViewBuilder private func folderLabel(_ details: PublicRunnerStatus.Details) -> some View {
-        Text("Active folder")
-        if vm.state != .offline, let bytes = details.volumeFreeBytes {
-            Text("\(bytes, format: .byteCount(style: .decimal)) available")
         }
     }
 }
@@ -538,6 +530,10 @@ private struct StorageSection: View {
         let isRestarting = model.isRestarting
         let canEdit = model.canEditStorageDirectory
         Section {
+            if model.isOnline, let usage = report.jobStorageUsage,
+               report.externalVolumes?.contains(where: { $0.containsJobStorage && $0.usage?.used != nil }) != true {
+                LabeledContent("Job storage") { usage.detail }
+            }
             if let volumes = report.externalVolumes {
                 ForEach(volumes) { volume in
                     VolumeUsageRow(volume: volume)
@@ -594,6 +590,12 @@ private struct StorageSection: View {
     }
 }
 
+private extension RunnerVolume {
+    var usage: RunnerStorageUsage? {
+        availableBytes.map { RunnerStorageUsage(free: $0, total: totalBytes) }
+    }
+}
+
 private struct VolumeUsageRow: View {
     let volume: RunnerVolume
 
@@ -607,8 +609,7 @@ private struct VolumeUsageRow: View {
                 Label(volume.name, systemImage: "externaldrive.fill")
                 if volume.containsJobStorage { Text("Job storage") }
             }
-            if let total = volume.totalBytes, total > 0, let free = volume.availableBytes, (0...total).contains(free) {
-                let used = total - free
+            if let usage = volume.usage, let used = usage.used, let total = usage.total {
                 Gauge(value: Double(used), in: 0...Double(total)) {
                     EmptyView()
                 }
@@ -618,7 +619,7 @@ private struct VolumeUsageRow: View {
                 HStack {
                     Text("\(used, format: .byteCount(style: .decimal)) used")
                     Spacer()
-                    Text("\(free, format: .byteCount(style: .decimal)) free")
+                    Text("\(usage.free, format: .byteCount(style: .decimal)) free")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
