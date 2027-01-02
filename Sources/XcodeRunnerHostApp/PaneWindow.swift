@@ -339,7 +339,11 @@ private struct WindowStatus: View {
         let issues = model.issues
         VStack(alignment: .leading, spacing: 4) {
             messages(pairing, removal: removal, issues: issues)
-            connection
+            if model.coordinator != nil {
+                Button("Settings…", systemImage: "gear") { model.showSettings() }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, 8)
+            }
         }
     }
 
@@ -372,34 +376,6 @@ private struct WindowStatus: View {
         }
         .lineLimit(1).controlSize(.small).font(.callout)
         .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder private var connection: some View {
-        if let coordinator = model.coordinator {
-            Divider()
-            Button(action: model.showSettings) {
-                HStack(spacing: 9) {
-                    Image(systemName: "circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(model.connectionFailure != nil ? Color.orange : model.waitingForCoordinator ? .gray : .green)
-                    VStack(alignment: .leading) {
-                        Text(coordinator.name).fontWeight(.medium)
-                        ViewThatFits(in: .horizontal) {
-                            Text(coordinator.accessReport.map { "Coordinator · " + $0.access.title } ?? "Coordinator")
-                                .fixedSize()
-                            Text(coordinator.accessReport?.access.title ?? "Coordinator")
-                        }
-                        .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "gearshape").foregroundStyle(.secondary)
-                }
-                .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-            .help("Settings…")
-            .padding(.vertical, 8)
-        }
     }
 }
 
