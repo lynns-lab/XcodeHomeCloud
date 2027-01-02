@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import Network
 import Observation
+import struct SwiftUI.Color
 import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
@@ -1422,6 +1423,8 @@ struct HostSettingsTests {
         #expect(futureReport.workloads?.first?.admission == .unknown("Maintenance"))
         #expect(futureReport.workloads?.first?.summary.hasPrefix("Maintenance · ") == true)
         #expect(futureReport.workloads?.first?.capacity.hasPrefix("Maintenance · ") == true)
+        let futureMeter = SlotMeter(try #require(futureReport.workloads?.first))
+        #expect(futureMeter.note == "Maintenance")
         #expect(try HostControl.Pause.parse([]).scope == .all)
         for workload in RunnerWorkload.allCases {
             #expect(try HostControl.Pause.parse(["--scope", workload.commandName]).scope.workload == workload)
@@ -1679,7 +1682,9 @@ struct HostSettingsTests {
             ])
             let mac = RunnerMacStatus(name: "Mini", slots: paused)
             let activity = RunnerActivity(sample: mac, report: HostSettingsReport(host))
-            #expect(RunnerCardData(mac: mac, activity: activity).status == state.rawValue)
+            let card = RunnerCardData(mac: mac, activity: activity)
+            #expect(card.status == state.rawValue && card.indicator.showsLabel)
+            #expect(card.indicator.color == (state == .stopping ? nil : .yellow))
             #expect(window.runnerRows.last?.status == nil)
         }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
@@ -1994,6 +1999,13 @@ struct HostSettingsTests {
         let card = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil))
         #expect(card.running == 2)
         #expect(card.status == "2 running")
+        #expect(card.indicator.color == .blue && !card.indicator.showsLabel)
+        let simulator = SlotMeter(workload)
+        #expect(simulator.inUse == 2 && simulator.note == nil)
+        let meter = SlotMeter(vm)
+        #expect(meter.title == "VM" && meter.note == nil)
+        #expect(meter.ready == 1 && meter.inUse == 1)
+        #expect(meter.detail == "1 of 2 ready · 1 running")
         #expect(card.activity.onlineVM?.readyCount == 1)
         #expect(card.activity.separateVMStorage?.volumeTotalBytes == 256)
         let disabled = RunnerSlots(state: .busy, limit: 0, active: 0, waiting: 0)
@@ -2007,8 +2019,15 @@ struct HostSettingsTests {
         hosted.details?.slots?.removeFirst()
         hosted.state = .waitingForJob
         #expect(vmOnly().status == "Idle")
+        #expect(vmOnly().indicator.color == .secondary && !vmOnly().indicator.showsLabel)
+        hosted.state = .preparingVM
+        hosted.details?.slots = [.init(number: 1, state: .preparingVM, guest: nil, error: nil)]
+        #expect(vmOnly().indicator.color == .yellow && vmOnly().indicator.showsLabel)
+        #expect(SlotMeter(hosted).preparing == 1)
         hosted.state = .offline
         #expect(vmOnly().running == nil && vmOnly().status == "VM status unavailable")
+        #expect(vmOnly().indicator.color == nil)
+        #expect(SlotMeter(hosted).note == "Offline" && SlotMeter(hosted).preparing == 0)
         let offline = RunnerCardData(mac: mac, activity: RunnerActivity(sample: mac, report: nil, relayIsOnline: false))
         #expect(offline.running == nil && offline.status == "Offline")
         #expect(offline.activity.separateVMStorage == nil)
@@ -2028,6 +2047,7 @@ struct HostSettingsTests {
         let partial = RunnerCardData(mac: vmSample, activity: timeout, hasSlotSample: true)
         #expect(partial.isReporting && partial.running == nil && partial.waiting == nil)
         #expect(partial.status == "1 running in VMs")
+        #expect(partial.indicator.color == .blue)
         #expect(partial.jobSummary == "1 running in VMs")
         #expect([maintenance, partial].compactMap(\.confirmedRunning).reduce(0, +) == 1)
         let paused = RunnerMacStatus(name: "Mini", slots: .init(state: .nativePaused, limit: 3, active: 0, waiting: 0,
@@ -2120,8 +2140,20 @@ struct HostSettingsTests {
         #expect(vm.availability == "0 of 1 ready")
         vm.details?.repositories?.append(.init(id: 8, fullName: "owner/Other", error: nil, readyCount: 1))
         #expect(vm.availability == "1 of 1 ready")
-        vm.state = .waitingForRepositories
+        vm.details?.slots?.append(.init(number: 2, state: .finishing, guest: nil, error: nil))
+        let meter = SlotMeter(vm)
+        #expect(meter.limit == 1 && meter.ready == 1 && meter.inUse == 0)
+        #expect(meter.detail == "1 of 1 ready · 1 running")
+        vm.details?.vmCount = 2
+        vm.details?.slots?[1] = .init(number: 2, state: .preparingVM, guest: nil, error: nil)
+        let mixed = SlotMeter(vm)
+        #expect(mixed.ready == 1 && mixed.preparing == 1 && mixed.inUse == 0)
+        #expect(mixed.detail == "1 of 2 ready · 1 preparing")
+        vm.details?.vmCount = 1
+        vm.state = .preparingVM
         vm.details?.slots = []
+        #expect(SlotMeter(vm).preparing == 0)
+        vm.state = .waitingForRepositories
         #expect(vm.availability == "0 of 1 ready")
         vm.state = .running
         vm.details?.slots = [.init(number: 1, state: .running, guest: nil, error: nil)]
@@ -2306,6 +2338,11 @@ struct HostSettingsTests {
                     let slots = await host.readRunnerSlots()
                     #expect(slots.workloads?.last?.summary == "Disabled · 1 running · 0 waiting")
                     #expect(slots.workloads?.last?.capacity == "Off")
+                    try await MainActor.run {
+                        let meter = SlotMeter(try #require(slots.workloads?.last))
+                        #expect(meter.title == "Checks" && meter.note == "Off")
+                        #expect(meter.detail == "Off · 1 in use")
+                    }
                     #expect(try await checks.reserveAvailableSlot() == nil)
                 }
             }

@@ -43,30 +43,25 @@ private struct ResourceGraph: View {
         }
     }
 
-    private var currentValue: String {
-        if kind == .cpu, let cpu = samples.last?.cpu {
-            return (cpu.user + cpu.system).formatted(.percent.precision(.fractionLength(0)))
-        }
-        return samples.last?.memory != nil && kind == .memory ? accessibleValue : "—"
-    }
-
     var body: some View {
         VStack(spacing: 3) {
             HStack {
-                Text(kind == .cpu ? "CPU load" : "Memory pressure")
+                Text(kind == .cpu ? "CPU" : "Memory")
                     .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                 Spacer(minLength: 3)
-                Text(currentValue)
-                    .font(kind == .cpu ? .title3 : .body).fontWeight(.semibold).monospacedDigit()
-                    .foregroundStyle(kind == .cpu ? .primary : pressureColor(samples.last?.memory?.pressure ?? 0))
+                if kind == .cpu, let cpu = samples.last?.cpu {
+                    Text(cpu.user + cpu.system, format: .percent.precision(.fractionLength(0)))
+                        .font(.title3.weight(.semibold)).monospacedDigit()
+                } else if kind == .cpu || samples.last?.memory == nil {
+                    Text("—").foregroundStyle(.secondary)
+                }
             }
             .frame(minHeight: 20)
             graph.frame(height: 46)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(accessibleValue)
-        .help("\(title) over the last 2 minutes")
+        .accessibilityLabel("\(title), \(accessibleValue)")
+        .help("\(title) over the last 2 minutes\n\(accessibleValue)")
     }
 
     private var graph: some View {
