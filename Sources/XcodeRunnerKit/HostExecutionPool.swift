@@ -271,6 +271,11 @@ public struct HostExecutionPool: Sendable {
 
     /// The configured limit, slots observed in use, and waiting operation count.
     public struct Status: Sendable, Equatable, Codable {
+        // Only the runner inventory carries waiter identities. The public pool JSON reports counts.
+        private enum CodingKeys: String, CodingKey {
+            case configuration, activeJobCount, waitingJobCount, admissionWaitingJobCount, sharedVMJobs
+        }
+
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
