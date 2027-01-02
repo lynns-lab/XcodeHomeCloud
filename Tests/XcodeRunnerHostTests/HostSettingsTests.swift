@@ -2115,6 +2115,11 @@ struct HostSettingsTests {
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
                            hostSample: sampler.sample(), vmCount: 1))
         #expect(vm.availability == "0 of 1 ready")
+        vm.details?.slots = [.init(number: 1, state: .waitingForJob, guest: nil, error: nil)]
+        vm.details?.repositories = [.init(id: 7, fullName: "owner/App", error: nil, readyCount: 0)]
+        #expect(vm.availability == "0 of 1 ready")
+        vm.details?.repositories?.append(.init(id: 8, fullName: "owner/Other", error: nil, readyCount: 1))
+        #expect(vm.availability == "1 of 1 ready")
         vm.state = .waitingForRepositories
         vm.details?.slots = []
         #expect(vm.availability == "0 of 1 ready")

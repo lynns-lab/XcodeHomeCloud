@@ -26,6 +26,31 @@ struct NativePlan: Codable, Sendable {
     var listening: [RunnerWorkload: Set<Int>] = [:]
     var errors: [RunnerWorkload: [Int: String]] = [:]
     var withdrawn: Set<UUID> = []
+    var registeredSlots: [RunnerWorkload: Set<Int>]? = [:]
+}
+
+/// Slot reports and the connection that waits for an assignment travel independently.
+/// A failed delivery may release the slot without the waiting Mac ever seeing a disconnect.
+@MainActor final class RunnerOffer {
+    private var pending: (deadline: ContinuousClock.Instant, reply: Task<HostLinkReply, any Error>)?
+
+    func send(_ request: HostLinkRequest, over link: HostLink.Exchange) async throws -> HostLinkReply {
+        try await HostLink.within(HostLink.requestTimeout) { try await link.send(request) }
+        let reply = Task { try await link.receiveJobReply() }
+        pending = (HostLink.clock.now + HostLink.requestTimeout, reply)
+        defer { pending = nil }
+        return try await withTaskCancellationHandler {
+            try await reply.value
+        } onCancel: {
+            reply.cancel()
+        }
+    }
+
+    func reconcile(slot: Int, registered: Set<Int>?, requestedAt: ContinuousClock.Instant) {
+        // Ignore older plans and allow the initial request to reach the coordinator.
+        guard let pending, requestedAt >= pending.deadline, let registered, !registered.contains(slot) else { return }
+        pending.reply.cancel()
+    }
 }
 
 extension HostLink.Exchange {
@@ -69,7 +94,8 @@ struct GitHubRunnerJob: Codable, Sendable {
 struct PublicRunnerPlan: Codable, Sendable {
     var repositories: [GitHubRepository]
     var listening: Set<Int>
-    let readySlots: Set<Int>
+    var readySlots: Set<Int>
+    var registeredSlots: Set<Int>?
     var errors: [Int: String]
     let completed: Set<UUID>
     let withdrawn: Set<UUID>
@@ -492,7 +518,10 @@ final class GitHubJobDispatch {
         for (slot, failure) in guestErrors where slot.mac == mac && issues[failure.repository] == nil {
             issues[failure.repository] = failure.message
         }
-        return .init(repositories: repositories, listening: Set(intakes.keys), readySlots: Set(ready), errors: issues,
+        // A slot leaves the waiting list during provisioning, before the runner gets its first reply.
+        let registered = Set(offers.map { $0.slot.number }).union(assignedSlots(on: mac))
+        return .init(repositories: repositories, listening: Set(intakes.keys), readySlots: Set(ready),
+                     registeredSlots: registered, errors: issues,
                      completed: Set(runs.filter(\.completed).map(\.id)), withdrawn: withdrawn)
     }
 

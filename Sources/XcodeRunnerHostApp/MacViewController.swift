@@ -451,7 +451,7 @@ private extension RunnerServiceState {
         case .individualService: count == 1 ? "1 individual service" : "\(count) individual services"
         case .paused: "\(count) paused"
         case .finishing: count == 1 ? "1 finishing a job" : "\(count) finishing jobs"
-        case .preparingVM, .waitingForSlot, .waitingForMemory, .waitingForJob, .startingJob, .offline,
+        case .preparingVM, .waitingForSlot, .waitingForMemory, .waitingForJob, .waitingForCoordinator, .startingJob, .offline,
              .movingStorage, .off, .waitingForRepositories, .unknown: "\(count) \(rawValue)"
         }
     }

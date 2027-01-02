@@ -161,7 +161,13 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
 
     var readyCount: Int {
         guard state != .offline, details?.isPaused != true else { return 0 }
-        return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
+        let waiting = details?.slots?.count { $0.state == .waitingForJob } ?? 0
+        // Older runners also reported an unregistered guest as waiting. The same slots can
+        // serve many repositories, so their per-repository counts must not be added.
+        if let repositories = details?.repositories, repositories.allSatisfy({ $0.readyCount != nil }) {
+            return min(waiting, repositories.compactMap(\.readyCount).max() ?? 0)
+        }
+        return waiting
     }
 
     func occupiedCount(excluding guests: Set<Int> = []) -> Int {

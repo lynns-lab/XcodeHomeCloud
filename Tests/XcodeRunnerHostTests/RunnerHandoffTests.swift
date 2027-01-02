@@ -81,6 +81,81 @@ extension HostPairingTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
+    @available(macOS 27, *)
+    @Test func publicVMReoffersAnUnclaimedGuestAfterTheCoordinatorDropsItsOffer() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await closeAuditLogs(host) }
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 3, count: 32))
+        let location = GitHubJobDispatch.Slot(mac: pairing.id, number: 1)
+        let dispatch = host.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9, 10])
+        dispatch.open(intake)
+        let repository = GitHubRepository(id: 1, fullName: "owner/Project1", isPrivate: false, visibility: "public")
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.update(dispatch.plan([repository], for: pairing.id))
+        let slot = PublicVMSlot(1, controls: controls)
+        let (failures, failed) = AsyncStream<Void>.makeStream()
+        let (server, endpoint) = try await listener(key: pairing.coordinatorKey, identity: pairing.id.uuidString) { request, reply, next in
+            guard case .publicVMReady = request else { throw HostLinkError.unexpectedReply }
+            do {
+                _ = try await dispatch.offer(location, pinned: nil) { job in
+                    if job.runnerID == 9 {
+                        let provisioning = dispatch.plan([repository], for: pairing.id)
+                        #expect(provisioning.readySlots.isEmpty && provisioning.registeredSlots == [1])
+                        throw HostLinkError.timedOut
+                    }
+                    try await reply(.runnerJob(job))
+                    guard case .runnerReceived(job.id) = try await next() else { throw HostLinkError.unexpectedReply }
+                    try await reply(.completed)
+                }
+            } catch HostLinkError.timedOut {
+                // The registration is gone but the waiting Mac has received neither a job nor EOF.
+                failed.yield()
+                _ = try await next()
+            }
+        }
+        defer { server.cancel() }
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { for fd in sockets { close(fd) } }
+        let wire = try VMWire(sockets[0])
+        let clock = ManualClock()
+        let waiting = HostLink.$clock.withValue(clock) {
+            Task { try await slot.waitForJob(on: wire, at: location, coordinator: pairing, endpoint: endpoint) }
+        }
+        defer { waiting.cancel() }
+        try await HostLink.within(.seconds(15)) { @MainActor in
+            try await waitUntil { dispatch.capacity(for: 1) == 1 }
+            let active = dispatch.plan([repository], for: pairing.id)
+            controls.update(active, requestedAt: clock.now, slots: [slot])
+            #expect(slot.isReady(for: 1))
+            #expect(slot.report?.state == .waitingForJob)
+            controls.planUnavailable()
+            #expect(slot.report?.state == .waitingForCoordinator)
+            controls.update(active, requestedAt: clock.now, slots: [slot])
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+            for await _ in failures { break }
+        }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        #expect(dispatch.capacity(for: 1) == 0)
+        clock.advance(by: HostLink.requestTimeout + PairedMacs.settingsInterval)
+        controls.update(dispatch.plan([repository], for: pairing.id), requestedAt: clock.now, slots: [slot])
+        #expect(!slot.isReady(for: 1))
+        #expect(slot.report?.state == .waitingForCoordinator)
+        try await HostLink.within(.seconds(12)) { @MainActor in
+            try await waitUntil { slot.claimed == 1 }
+        }
+        let job = try #require(try await waiting.value)
+        #expect(job.runnerID == 10)
+        slot.release()
+        try await waitUntil { dispatch.awaitingExit(repository: 1, runner: job.runnerID) }
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try await dispatch.finish(location, id: job.id, error: nil)
+        #expect(dispatch.activeAssignmentCount == 0)
+    }
+
     func nativeFolder(at root: URL, repository: Int, kind: RunnerWorkload = .simulator) throws -> NativeRunnerFolder {
         let directory = RunnerDirectory(url: root.appending(path: "\(repository)-\(kind.rawValue)", directoryHint: .isDirectory))
         try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
@@ -537,6 +612,41 @@ extension HostPairingTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(!host.github.reservations.contains(folder.directory.url))
         try await host.pool.withSlot {}
+    }
+
+    @Test(arguments: [false, true])
+    func nativeOfferSurvivesOlderReportsUntilItsRegistrationDisappears(lost: Bool) async throws {
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 7, count: 32))
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: pairing, folders: [:])
+        let clock = ManualClock()
+        let (messages, replies) = AsyncStream<HostLinkReply>.makeStream()
+        let (reads, reading) = AsyncStream<Void>.makeStream()
+        let link = HostLink.Exchange(send: { request in
+            guard case .nativeReady = request else { throw HostLinkError.unexpectedReply }
+        }, receive: {
+            reading.yield()
+            for await message in messages { return message }
+            try Task.checkCancellation()
+            throw HostLinkError.unexpectedReply
+        })
+        let waiting = HostLink.$clock.withValue(clock) {
+            Task { try await slot.receive(over: link) { _ in throw HostLinkError.rejected } }
+        }
+        defer { waiting.cancel(); replies.finish() }
+        for await _ in reads { break }
+        let missing = NativePlan(registeredSlots: [.simulator: [], .macOS: [0]])
+        slot.reconcile(missing, requestedAt: clock.now)
+        clock.advance(by: HostLink.requestTimeout)
+        slot.reconcile(NativePlan(registeredSlots: nil), requestedAt: clock.now)
+        slot.reconcile(NativePlan(registeredSlots: [.simulator: [0]]), requestedAt: clock.now)
+        if lost {
+            slot.reconcile(missing, requestedAt: clock.now)
+            await #expect(throws: CancellationError.self) { try await waiting.value }
+        } else {
+            replies.yield(.prepareNative(1))
+            await #expect(throws: HostLinkError.rejected) { try await waiting.value }
+        }
+        #expect(slot.selected == nil)
     }
 
     @Test(arguments: [false, true])
