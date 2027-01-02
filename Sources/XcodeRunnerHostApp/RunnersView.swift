@@ -7,31 +7,33 @@ struct RunnersView: View {
     let model: ClientWindowModel
     let panes: WindowPanes
     private var coordinator: CoordinatorSource { panes.coordinator }
+    private let cardSpacing: CGFloat = 14
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            let runners = model.runnerCards(for: coordinator)
-            if let runners {
-                let query = model.runnerQuery
-                let visible = runners.filter { query.isEmpty || $0.mac.name.localizedStandardContains(query) }
-                let access = coordinator.accessReport
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 400), spacing: 14, alignment: .top)], spacing: 14) {
-                        ForEach(visible) { runner in
-                            RunnerCard(runner: runner, pane: runner.mac.id.map(panes.runner) ?? panes.mac,
-                                       access: runner.access(in: access, coordinator: coordinator)) {
-                                model.pane = .settings(runner.id)
-                            }
+        let runners = model.runnerCards(for: coordinator)
+        if let runners {
+            let query = model.runnerQuery
+            let visible = runners.filter { query.isEmpty || $0.mac.name.localizedStandardContains(query) }
+            let access = coordinator.accessReport
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 400), spacing: cardSpacing, alignment: .top)], spacing: cardSpacing) {
+                    ForEach(visible) { runner in
+                        RunnerCard(runner: runner, pane: runner.mac.id.map(panes.runner) ?? panes.mac,
+                                   access: runner.access(in: access, coordinator: coordinator)) {
+                            model.pane = .settings(runner.id)
                         }
                     }
-                    .scrollTargetLayout()
-                    .background {
-                        if #available(macOS 27, *) { RunnerRefresh(model: model) }
-                    }
                 }
-                .onScrollTargetVisibilityChange(idType: HostPane.self, threshold: 0.01) { panes.visibleRunnerCards = $0 }
-                .scrollBounceBehavior(.always, axes: .vertical)
-                .overlay { if visible.isEmpty { ContentUnavailableView.search(text: query) } }
+                .scrollTargetLayout()
+                .background {
+                    if #available(macOS 27, *) { RunnerRefresh(model: model) }
+                }
+            }
+            .contentMargins(cardSpacing, for: .scrollContent)
+            .onScrollTargetVisibilityChange(idType: HostPane.self, threshold: 0.01) { panes.visibleRunnerCards = $0 }
+            .scrollBounceBehavior(.always, axes: .vertical)
+            .overlay { if visible.isEmpty { ContentUnavailableView.search(text: query) } }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 let warnings = model.runnerRows.filter { $0.status != nil }
                 if !warnings.isEmpty {
                     DisclosureGroup("Needs attention (\(warnings.count))") {
@@ -47,21 +49,24 @@ struct RunnersView: View {
                         }
                         .frame(maxHeight: 112)
                     }
+                    .padding()
+                    .background(.bar)
                 }
-            } else if model.waitingForCoordinator {
-                ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
-            } else if model.loadingInventory {
-                ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            }
+        } else if model.waitingForCoordinator {
+            ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
+        } else if model.loadingInventory {
+            ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 0) {
                 ContentUnavailableView("Runner status unavailable", systemImage: "network.slash",
                     description: Text("Check the coordinator connection and refresh."))
                 List(model.runnerRows, id: \.pane) { entry in
                     Button(entry.title) { model.select(entry.pane) }
                 }
+                .listStyle(.inset)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
     }
 }
 

@@ -131,12 +131,14 @@ struct ArchiveComposer: View {
                     Button(model.environment == nil ? "Set Up Signing…" : "View Signing…") { setup = true }
                         .disabled(model.environment == nil && !model.coordinator.canAdminister)
                         .sheet(isPresented: $setup) {
-                            VStack {
+                            VStack(spacing: 0) {
                                 SigningView(repository: selection, settings: nil, remote: model.environment, coordinator: model.coordinator) { request in
                                     try await model.changeSigning(request, for: selection.id)
                                 }
                                 Button("Done") { setup = false; model.refresh(fetchNumber: false) }.keyboardShortcut(.defaultAction)
-                            }.padding().frame(width: 440, height: 450)
+                                    .padding()
+                            }
+                            .presentationSizing(.form)
                         }
                 }
             }
@@ -160,7 +162,9 @@ struct ArchiveComposer: View {
             if model.fetching && model.plan == nil { ProgressView("Loading release information…") }
             if let issue = model.issue { ErrorText(issue) }
         }
-        .formStyle(.grouped).frame(height: 420).disabled(busy)
+        .formStyle(.grouped)
+        .frame(minHeight: 300, idealHeight: 420)
+        .disabled(busy)
         .onChange(of: repositories, initial: true) {
             if selection == nil { model.repository = repositories.first(where: { $0.id == initial })?.id ?? repositories.first?.id }
         }
@@ -185,6 +189,7 @@ struct ArchiveComposer: View {
             .keyboardShortcut(.defaultAction)
             .disabled(busy || !model.isPrepared || selection?.id != model.plan?.environment.id)
         }
+        .padding(.horizontal)
     }
 
     private func start(_ proposal: ArchivePlan) {
@@ -242,7 +247,8 @@ private struct UploadReview: View {
                 Button(existing ? "Upload" : "Archive & Upload") { submit(plan) }
                     .disabled(plan.delivery == .archive)
             }
-        }.padding(24).frame(width: 460)
+        }
+        .padding().frame(width: 460)
     }
 }
 
@@ -387,27 +393,37 @@ private struct ArchiveOutputView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text("Output · \(output.step)").font(.title2.bold())
-            if output.truncated {
-                Text("Only the last 64 KB of output was saved.").foregroundStyle(.secondary)
-            }
-            if let text = model.text {
-                ScrollView([.horizontal, .vertical]) {
-                    Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading) {
+                Text("Output · \(output.step)").font(.title2.bold())
+                if output.truncated {
+                    Text("Only the last 64 KB of output was saved.").foregroundStyle(.secondary)
                 }
-            } else if let issue = model.issue {
-                ErrorText(issue)
-                Button("Try Again") { model.refresh() }
-            } else {
-                ProgressView("Loading output…")
             }
-            Spacer()
+            .padding()
+            Group {
+                if let text = model.text {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
+                            .padding(.horizontal)
+                    }
+                } else if let issue = model.issue {
+                    VStack(alignment: .leading) {
+                        ErrorText(issue)
+                        Button("Try Again") { model.refresh() }
+                    }
+                    .padding(.horizontal)
+                } else {
+                    ProgressView("Loading output…")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             HStack {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
+            .padding()
         }
-        .padding().frame(minWidth: 620, minHeight: 400)
+        .frame(minWidth: 620, minHeight: 400)
     }
 }

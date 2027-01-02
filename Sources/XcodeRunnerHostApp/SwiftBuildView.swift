@@ -235,8 +235,8 @@ private struct SwiftBuildAssetsSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 500, height: 360)
+        .padding()
+        .presentationSizing(.form)
         .task(id: attempt) {
             failure = nil
             do {

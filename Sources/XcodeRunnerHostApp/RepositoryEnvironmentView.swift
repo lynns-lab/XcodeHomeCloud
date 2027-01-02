@@ -356,9 +356,12 @@ private struct ReleaseSetup: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text("Distribute a Mac App Directly").font(.title2.bold())
-            Text(repository.fullName).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading) {
+                Text("Distribute a Mac App Directly").font(.title2.bold())
+                Text(repository.fullName).foregroundStyle(.secondary)
+            }
+            .padding([.horizontal, .top])
             Form {
                 if let review {
                     DistributionReview(access: review, team: team, identity: identity?.registered, api: api?.registered,
@@ -389,29 +392,32 @@ private struct ReleaseSetup: View {
                     }
                 }
             }.formStyle(.grouped)
-            if let issue { ErrorText(issue) }
-            HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer()
-                if loading || model.keychain.saving { ProgressView().controlSize(.small) }
-                if accountStep {
-                    Button("Back") {
-                        issue = nil
-                        if review != nil { review = nil } else { accountStep = false }
+            VStack(alignment: .leading) {
+                if let issue { ErrorText(issue) }
+                HStack {
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if loading || model.keychain.saving { ProgressView().controlSize(.small) }
+                    if accountStep {
+                        Button("Back") {
+                            issue = nil
+                            if review != nil { review = nil } else { accountStep = false }
+                        }
+                    }
+                    if let review {
+                        Button("Allow Distribution") { save(review) }.keyboardShortcut(.defaultAction)
+                    } else if accountStep {
+                        Button("Review Permissions") { prepare() }.keyboardShortcut(.defaultAction)
+                            .disabled(!useConnectedAccount && login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        Button("Choose Account") { accountStep = true }.keyboardShortcut(.defaultAction)
+                            .disabled(identity == nil || api == nil || conflictingIdentity)
                     }
                 }
-                if let review {
-                    Button("Allow Distribution") { save(review) }.keyboardShortcut(.defaultAction)
-                } else if accountStep {
-                    Button("Review Permissions") { prepare() }.keyboardShortcut(.defaultAction)
-                        .disabled(!useConnectedAccount && login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } else {
-                    Button("Choose Account") { accountStep = true }.keyboardShortcut(.defaultAction)
-                        .disabled(identity == nil || api == nil || conflictingIdentity)
-                }
             }
+            .padding()
         }
-        .padding().frame(width: 540, height: 476)
+        .presentationSizing(.form)
         .disabled(loading || model.keychain.saving || !model.coordinator.canAdminister)
         .interactiveDismissDisabled(loading || model.keychain.saving)
         .onAppear {
@@ -673,7 +679,7 @@ private struct RepositoryEntryEditor: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 300)
+        .presentationSizing(.form)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }

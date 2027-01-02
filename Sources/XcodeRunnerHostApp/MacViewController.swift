@@ -34,7 +34,7 @@ struct MacPaneView: View {
         if model.isRemoved {
             ContentUnavailableView("This Mac was removed", systemImage: "desktopcomputer")
         } else {
-            VStack(spacing: 0) {
+            settings.safeAreaBar(edge: .top, spacing: 0) {
                 if model.publicVM == nil, model.report != nil, model.draft != nil {
                     ViewThatFits(in: .horizontal) {
                         tabs.pickerStyle(.segmented).fixedSize()
@@ -42,7 +42,6 @@ struct MacPaneView: View {
                     }
                     .padding()
                 }
-                settings
             }
         }
     }

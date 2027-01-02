@@ -152,9 +152,12 @@ private struct GrantEditor: View {
     private var release: Bool { operation == .sign || operation == .notarize }
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text(key.kind == .shared || key.isDevelopment ? "Add Permission" : "Custom Permission").font(.title2.bold())
-            Text(key.name).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading) {
+                Text(key.kind == .shared || key.isDevelopment ? "Add Permission" : "Custom Permission").font(.title2.bold())
+                Text(key.name).foregroundStyle(.secondary)
+            }
+            .padding([.horizontal, .top])
             Form {
                 Picker("Repository", selection: $repositoryID) {
                     Text("Choose…").tag(Int?.none)
@@ -202,20 +205,23 @@ private struct GrantEditor: View {
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
                 }
             }.formStyle(.grouped)
-            if let issue { ErrorText(issue) }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Allow") {
-                    if operation == .privateRun || operation == .development { confirmation = true } else { save() }
-                }.keyboardShortcut(.defaultAction)
-                    .disabled(repo == nil || operation == nil || (testFlight && target == nil) || (operation?.requiresDefaultBranch == true && branch.isEmpty))
-                    .confirmationDialog(key.isDevelopment ? "Allow development signing for this repository’s macOS tests?" : "Share this secret with private runs without GitHub OIDC?", isPresented: $confirmation) {
-                        Button("Allow Without OIDC") { save() }
-                    }
+            VStack(alignment: .leading) {
+                if let issue { ErrorText(issue) }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Allow") {
+                        if operation == .privateRun || operation == .development { confirmation = true } else { save() }
+                    }.keyboardShortcut(.defaultAction)
+                        .disabled(repo == nil || operation == nil || (testFlight && target == nil) || (operation?.requiresDefaultBranch == true && branch.isEmpty))
+                        .confirmationDialog(key.isDevelopment ? "Allow development signing for this repository’s macOS tests?" : "Share this secret with private runs without GitHub OIDC?", isPresented: $confirmation) {
+                            Button("Allow Without OIDC") { save() }
+                        }
+                }
             }
+            .padding()
         }
-        .padding().frame(width: 480, height: 470).disabled(model.keychain.saving)
+        .presentationSizing(.form).disabled(model.keychain.saving)
         .onChange(of: repositoryID) {
             operation = operations.count == 1 ? operations.first : nil
             login = ""

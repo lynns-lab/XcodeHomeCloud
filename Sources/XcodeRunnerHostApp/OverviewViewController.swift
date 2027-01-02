@@ -251,7 +251,35 @@ struct RepositoryList: View {
     var body: some View {
         let environments = panes.environments
         let rows = model.repositoryRows
-        VStack(spacing: 0) {
+        List(rows, selection: Binding(get: { environments.selectedRepositoryID }, set: { id in
+            if let id { environments.selectedRepositoryID = id }
+        })) { row in
+            HStack {
+                Label(row.name, systemImage: model.scope == .privateRunners ? "lock" : model.scope == .publicRunners ? "globe" : "folder")
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if let warning = row.warning ?? row.error ?? row.guidance {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        .accessibilityLabel(warning).help(warning)
+                }
+                if row.selected == true, row.guidance == nil {
+                    Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityLabel("Selected")
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .listStyle(.inset)
+        .overlay {
+            if rows.isEmpty {
+                if model.waitingForSettings || model.github?.isLoadingRepositories == true {
+                    ProgressView()
+                } else {
+                    ContentUnavailableView(model.query.isEmpty && model.selectedOwner.isEmpty ? "No Repositories" : "No Matching Repositories",
+                                           systemImage: "folder")
+                }
+            }
+        }
+        .safeAreaBar(edge: .top, spacing: 0) {
             Picker("Visibility", selection: Binding(get: { model.scope ?? .privateRunners }, set: {
                 window.pane = .settings(.repositories($0))
             })) {
@@ -259,36 +287,9 @@ struct RepositoryList: View {
                     Text(scope == .privateRunners ? "Private" : scope == .publicRunners ? "Public" : "Other").tag(scope)
                 }
             }
-            .pickerStyle(.segmented).labelsHidden().padding(12)
-            List(rows, selection: Binding(get: { environments.selectedRepositoryID }, set: { id in
-                if let id { environments.selectedRepositoryID = id }
-            })) { row in
-                HStack {
-                    Label(row.name, systemImage: model.scope == .privateRunners ? "lock" : model.scope == .publicRunners ? "globe" : "folder")
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    if let warning = row.warning ?? row.error ?? row.guidance {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                            .accessibilityLabel(warning).help(warning)
-                    }
-                    if row.selected == true, row.guidance == nil {
-                        Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityLabel("Selected")
-                    }
-                }
-                .padding(.vertical, 6)
-            }
-            .listStyle(.inset)
-            .overlay {
-                if rows.isEmpty {
-                    if model.waitingForSettings || model.github?.isLoadingRepositories == true {
-                        ProgressView()
-                    } else {
-                        ContentUnavailableView(model.query.isEmpty && model.selectedOwner.isEmpty ? "No Repositories" : "No Matching Repositories",
-                                               systemImage: "folder")
-                    }
-                }
-            }
-            Divider()
+            .pickerStyle(.segmented).labelsHidden().padding()
+        }
+        .safeAreaBar(edge: .bottom) {
             HStack {
                 Text("\(model.selection.count) selected").foregroundStyle(.secondary)
                 Spacer()
@@ -296,7 +297,7 @@ struct RepositoryList: View {
                     Button("Retry Registration") { model.retryRegistration() }.disabled(!model.canRetryRegistration)
                 }
             }
-            .padding(12)
+            .padding()
         }
     }
 }
@@ -553,7 +554,7 @@ private struct JobOptionsSection: View {
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             }
             .disabled(model.isSavingJobOptions || !model.coordinator.canAdminister)
-            .padding([.horizontal, .top])
+            .padding([.horizontal, .bottom])
         }
         Table(rows) {
             TableColumn("Enabled") { entry in
@@ -598,17 +599,17 @@ private struct JobOptionEditor: View {
 
     var body: some View {
         let editing = model[jobOptions: kind].contains { $0.id == entry.id }
-        Form {
-            Section {
+        let name = kind == .buildSettings ? "Build Setting" : "Environment Variable"
+        VStack(alignment: .leading) {
+            Text(editing ? "Edit " + name : "Add " + name).font(.headline)
+            Form {
                 TextField("Name", text: $entry.name)
                 TextField("Value", text: $entry.value, axis: .vertical).lineLimit(1...6)
-            } header: {
-                let name = kind == .buildSettings ? "Build Setting" : "Environment Variable"
-                Text(editing ? "Edit " + name : "Add " + name)
             }
+            .formStyle(.columns)
         }
-        .formStyle(.grouped)
-        .frame(width: 420, height: 148)
+        .padding()
+        .presentationSizing(.form.fitted(horizontal: false, vertical: true))
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }

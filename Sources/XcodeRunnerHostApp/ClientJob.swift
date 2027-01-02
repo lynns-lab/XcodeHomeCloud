@@ -398,84 +398,93 @@ struct NewRunView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("New Run").font(.title2.bold())
-                    Text(plan.action == .archive ? "Use a commit from the private repository." : "Run on a Mac managed by \(archive.coordinator.name).")
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading) {
+            Group {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("New Run").font(.title2.bold())
+                        Text(plan.action == .archive ? "Use a commit from the private repository." : "Run on a Mac managed by \(archive.coordinator.name).")
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: plan.action == .archive ? "shippingbox" : plan.action == .test ? "testtube.2" :
+                            plan.action == .workflow ? "arrow.triangle.branch" : "hammer")
+                        .font(.title2).foregroundStyle(.tint)
                 }
-            } icon: {
-                Image(systemName: plan.action == .archive ? "shippingbox" : plan.action == .test ? "testtube.2" :
-                        plan.action == .workflow ? "arrow.triangle.branch" : "hammer")
-                    .font(.title2).foregroundStyle(.tint)
+                Picker("Action", selection: $plan.action) {
+                    ForEach(RunPlan.Action.allCases, id: \.self) { Text($0.rawValue.capitalized) }
+                }
+                .pickerStyle(.segmented).labelsHidden().disabled(busy)
+                .onChange(of: plan.action) { previous, current in
+                    error = nil
+                    if previous == .workflow || current == .workflow { plan.source = nil }
+                }
             }
-            Picker("Action", selection: $plan.action) {
-                ForEach(RunPlan.Action.allCases, id: \.self) { Text($0.rawValue.capitalized) }
-            }
-            .pickerStyle(.segmented).labelsHidden().disabled(busy)
-            .onChange(of: plan.action) { previous, current in
-                error = nil
-                if previous == .workflow || current == .workflow { plan.source = nil }
-            }
+            .padding(.horizontal)
             if plan.action == .archive {
                 ArchiveComposer(model: archive, finish: { id in
                     if let id { archived(id) } else { cancel() }
                 }, busy: $busy, initial: plan.archiveRepository)
             } else {
-                Form {
-                    LabeledContent(plan.action == .workflow ? "Workflow" : "Project") {
-                        Text(plan.source.map { ($0.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath } ?? (plan.action == .workflow ? "Choose a YAML file" : "Workspace, project or Package.swift"))
-                            .truncationMode(.middle).lineLimit(1).help(plan.source?.path ?? "")
-                        Button("Choose…") { chooseSource() }.padding(.leading, 8)
-                    }
-                    if plan.action == .workflow {
-                        Picker("Event", selection: $plan.event) {
-                            Text("workflow_dispatch").tag("workflow_dispatch")
-                            Text("push").tag("push")
-                            Text("pull_request").tag("pull_request")
-                        }
-                        if plan.event == "pull_request" {
-                            TextField("Base branch", text: $plan.base, prompt: Text("Default branch"))
-                        }
-                    } else {
-                        TextField("Scheme", text: $plan.scheme, prompt: Text("Shared scheme"))
-                        TextField("Destination", text: $plan.destination, prompt: Text("platform=macOS"))
-                        TextField("Configuration", text: $plan.configuration, prompt: Text("Scheme default"))
-                        if plan.action == .test {
-                            TextField("Test plan", text: $plan.testPlan, prompt: Text("Scheme default"))
-                            TextField("Only testing", text: $plan.onlyTesting, prompt: Text("TestTarget/TestClass/testName"))
-                        }
-                    }
-                    Picker("Repository environment", selection: $plan.repositoryEnvironment) {
-                        Text("Off").tag(RepositoryEnvironmentSelection?.none)
-                        if let unavailable {
-                            Text("\(unavailable.name) (Unavailable)").tag(Optional(unavailable)).disabled(true)
-                        }
-                        ForEach(environments, id: \.self) { option in
-                            Text(option.name).tag(Optional(option))
-                        }
-                    }
+                runFields.padding(.horizontal)
+            }
+        }
+        .padding(.vertical)
+        .frame(width: 566)
+    }
+
+    @ViewBuilder private var runFields: some View {
+        Form {
+            LabeledContent(plan.action == .workflow ? "Workflow" : "Project") {
+                Text(plan.source.map { ($0.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath } ?? (plan.action == .workflow ? "Choose a YAML file" : "Workspace, project or Package.swift"))
+                    .truncationMode(.middle).lineLimit(1).help(plan.source?.path ?? "")
+                Button("Choose…") { chooseSource() }.padding(.leading, 8)
+            }
+            if plan.action == .workflow {
+                Picker("Event", selection: $plan.event) {
+                    Text("workflow_dispatch").tag("workflow_dispatch")
+                    Text("push").tag("push")
+                    Text("pull_request").tag("pull_request")
                 }
-                if plan.repositoryEnvironment != nil {
-                    Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if plan.event == "pull_request" {
+                    TextField("Base branch", text: $plan.base, prompt: Text("Default branch"))
                 }
-                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(archive.coordinator.name).")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
-                HStack {
-                    Spacer()
-                    Button("Cancel", role: .cancel) { cancel() }.keyboardShortcut(.cancelAction)
-                    Button("Start \(plan.action.rawValue.capitalized)") {
-                        do {
-                            _ = try plan.invocation()
-                            try finish(plan)
-                        } catch { self.error = error.localizedDescription }
-                    }.keyboardShortcut(.defaultAction).disabled(plan.source == nil || unavailable != nil)
+            } else {
+                TextField("Scheme", text: $plan.scheme, prompt: Text("Shared scheme"))
+                TextField("Destination", text: $plan.destination, prompt: Text("platform=macOS"))
+                TextField("Configuration", text: $plan.configuration, prompt: Text("Scheme default"))
+                if plan.action == .test {
+                    TextField("Test plan", text: $plan.testPlan, prompt: Text("Scheme default"))
+                    TextField("Only testing", text: $plan.onlyTesting, prompt: Text("TestTarget/TestClass/testName"))
                 }
             }
-        }.padding(24).frame(width: 566)
+            Picker("Repository environment", selection: $plan.repositoryEnvironment) {
+                Text("Off").tag(RepositoryEnvironmentSelection?.none)
+                if let unavailable {
+                    Text("\(unavailable.name) (Unavailable)").tag(Optional(unavailable)).disabled(true)
+                }
+                ForEach(environments, id: \.self) { option in
+                    Text(option.name).tag(Optional(option))
+                }
+            }
+        }
+        if plan.repositoryEnvironment != nil {
+            Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(archive.coordinator.name).")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+        HStack {
+            Spacer()
+            Button("Cancel", role: .cancel) { cancel() }.keyboardShortcut(.cancelAction)
+            Button("Start \(plan.action.rawValue.capitalized)") {
+                do {
+                    _ = try plan.invocation()
+                    try finish(plan)
+                } catch { self.error = error.localizedDescription }
+            }.keyboardShortcut(.defaultAction).disabled(plan.source == nil || unavailable != nil)
+        }
     }
 
     private func cancel() {

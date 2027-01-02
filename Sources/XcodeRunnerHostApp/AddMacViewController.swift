@@ -174,7 +174,7 @@ struct AddMacView: View {
             }
             .padding()
         }
-        .frame(width: 440, height: model.isChoosingMac && model.thisMac?.xcodeStorageWarning != nil ? 480 : 400)
+        .frame(minWidth: 440, minHeight: 400)
         .onAppear { model.start() }
         .onDisappear { model.stop() }
     }
